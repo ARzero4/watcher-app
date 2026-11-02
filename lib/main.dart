@@ -148,9 +148,11 @@ class _GateState extends State<Gate> {
     if (!answer.passing && answer.http != 401) notice = answer.message;
   }
 
-  // Development builds that draw their own pictures never ask GitHub.
+  // Watcher is shared by hand now, with no release page to ask, so the check stays off. Set this
+  // to true if releases are published again (lib/shell/update_check.dart says where).
+  static const _askForUpdates = false;
   void lookForUpdate() {
-    if (!preview && shots.isEmpty) unawaited(app.updates.run());
+    if (_askForUpdates && !preview && shots.isEmpty) unawaited(app.updates.run());
   }
 
   void startOffline() {

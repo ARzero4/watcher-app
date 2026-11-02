@@ -7,8 +7,6 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../browse/browse_page.dart' show Intro, PageHeading;
 import '../design/tap.dart';
 import '../design/tokens.dart';
-import '../home/widgets.dart' show LinkButton;
-import 'update_check.dart' show releasesPage;
 
 class AboutPage extends StatefulWidget {
   const AboutPage({super.key, this.version});
@@ -50,15 +48,16 @@ class _AboutPageState extends State<AboutPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _Part(
+                  const _Part(
                     title: 'Playback',
                     children: [
-                      const _Line(
+                      _Line(
                         'Video plays through FFmpeg and mpv, used under the GNU Lesser General '
-                        'Public License, version 2.1 or later. Their source, with the recipes to '
-                        'rebuild them or put in your own build, comes with every release.',
+                        'Public License, version 2.1 or later. Their sources, with the recipes to '
+                        'rebuild them or put in your own build, come with Watcher’s download as '
+                        'Watcher-engine-sources.zip; ask whoever shared Watcher with you if it '
+                        'wasn’t included.',
                       ),
-                      LinkButton(label: 'Engine sources', onTap: () => openLink(releasesPage)),
                     ],
                   ),
                   const _Part(
