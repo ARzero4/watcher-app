@@ -2,6 +2,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:path_provider/path_provider.dart';
 
 import 'access/access_client.dart';
@@ -22,6 +23,9 @@ class App {
   final String databasePath;
   final CatalogueFile file;
   Catalogue? _catalogue;
+  // True while a signed-in device can't reach Watcher. Downloads keep playing, with no time
+  // limit, and the app reconnects by itself.
+  final offline = ValueNotifier<bool>(false);
 
   // Open only once the device is signed in: that's when the file is available to it.
   Catalogue get catalogue => _catalogue ??= Catalogue(databasePath);

@@ -36,7 +36,7 @@ Effort: **S** = under 2 hours, **M** = up to 2 days, **L** = more.
 These steps are blocked until you decide.
 
 1. **Commit and push WatcherApp** to the private repo (F35, the biggest risk). Nothing is under version control or copied off this PC.
-2. **Offline use:** how many days a device may open the app without reaching the service (F6). This lets downloaded films play offline. A suggestion: 14 days.
+2. ~~**Offline use**~~ **Decided 2 Nov: downloads are permanent.** A signed-in device that can't reach the service opens anyway, with no time limit, and downloaded films play (F6, done). Still open: on Android, uninstalling the app deletes its downloads, because they sit in the app's own storage (see batch 8).
 3. **Where off-site backups go:** this PC each night, or a cloud bucket (F24).
 4. **Intel Macs:** does any friend use one? If not, drop Intel Mac builds (U1.8).
 5. **Android developer verification:** register a free "limited distribution" account before Google's 2027 rollout reaches India (U1.3). Without it, friends' phones will refuse new installs.
@@ -60,7 +60,7 @@ Every file here is free to edit now that the Android agent has finished.
 | F55, F57, F54, U2.6 | A stream switch restarts at 0:00 and saves that. A network drop counts as the end. A stream that can't seek overwrites the resume point. | Carry the start time with each open. Ignore near-zero saves after a switch. Count only the last 3 minutes as the end. Turn on FFmpeg's reconnect options: `reconnect_on_network_error`, `reconnect_streamed`, `reconnect_delay_max=30` and `seg_max_retry=5`. | S–M |
 | J1 | Turning subtitles off doesn't stick. Choosing an embedded or own subtitle breaks subtitle choice in every later film. | Save `''` for Off, the real language for an embedded track, and never `'own'`. | S |
 | F94, F175, F21, F176 | Requests fail after sleep and during every renewal. A wrong clock breaks renewal. No time limits. | Keep the old session while renewing, allow one renewal at a time, retry once, renew on wake, and time renewal from the session's length. Add connect and stall timeouts. | S |
-| F6 | Offline, or with the VPS down, downloaded films are locked out. | Offline mode for a stored token, for the number of days you choose. | M |
+| F6 | Offline, or with the VPS down, downloaded films are locked out. | **Done 2 Nov:** a stored sign-in opens offline with no time limit, shows a notice, and reconnects by itself. | — |
 | F96, J12, N22 | Sync never starts sending on a new device. A first catalogue download still running is treated as current, so Home opens with no catalogue. A locked catalogue file crashes start-up invisibly on every launch. | Start the listener first. Return the in-flight download. Wrap the swap in a try/catch and keep the old copy. | S |
 | F10, N23, J14 | Settings and download lists are rewritten in place. A full disk or locked file throws from timers. Saving one setting freezes every default for good. | Write to a temporary file and rename it, inside a try/catch. Always continue the queue. Save only changed keys. | S |
 | F20, F125, J13 | The catalogue version comes from one file. There is no format number, so old apps break on a new format, and a new app runs once against the old catalogue. | Version from the whole database. Add a format number. Wait for the update when the local copy is too old. | S–M |
@@ -205,6 +205,7 @@ This needs your go-ahead for the deploy. Run it with the tested prompt and `stat
 | A11, A12 | Service crash paths. The notification permission prompt has no context, and the notification has no actions. | A minimal `startForeground` before stopping. Ask from the Download button. Add Pause and Cancel actions. | S |
 | A13, U2.5 | The desktop-sized 192 MB buffer. | 48 MB ahead and 16 MB behind on phones, plus a hysteresis setting. | S |
 | A15, A16, A17, A18 | Screenshots, backup rules, Back in the filter sheet, stale docs. | As listed in the round 2 notes. | S |
+| — | Downloads must be permanent, but on Android they are deleted when the app is uninstalled. | Offer saving to the phone's shared Movies/Watcher folder through MediaStore, played through a file descriptor. | M |
 | U1.3, U1.4, U1.6 | Developer verification, AGP 10 removing opt-outs, an implicit target SDK. | Register the package. Test the two flags on AGP 9.5. Pin `targetSdk = 36`. | S–M |
 | F128 | Android uses media_kit's 2023 engine. | Ship with it and document the gap. Build our own engine later. | L |
 

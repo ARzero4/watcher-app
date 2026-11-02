@@ -130,8 +130,19 @@ class _GateState extends State<Gate> {
     final answer = await app.api.renew();
     if (!mounted) return;
     if (answer.ok) return afterSignIn();
+    // A saved sign-in that just can't reach Watcher opens anyway, so downloaded films play
+    // offline for as long as it takes. Only a first start, with no catalogue yet, has to wait.
+    if (answer.passing && app.file.present) return startOffline();
     setState(() => stage = answer.passing ? Stage.offline : Stage.signIn);
     if (!answer.passing && answer.http != 401) notice = answer.message;
+  }
+
+  void startOffline() {
+    notice = null;
+    app.offline.value = true;
+    scheduleRenewal();
+    unawaited(app.pullSync());
+    setState(() => stage = Stage.ready);
   }
 
   Future<void> afterSignIn() async {
@@ -164,7 +175,13 @@ class _GateState extends State<Gate> {
     renewal = Timer(app.api.renewIn, () async {
       final answer = await app.api.renew();
       if (!mounted) return;
+      if (answer.ok && app.offline.value) {
+        app.offline.value = false;
+        unawaited(app.pullSync());
+        unawaited(app.file.update());
+      }
       if (answer.ok || answer.passing) return scheduleRenewal();
+      app.offline.value = false;
       setState(() {
         notice = answer.http == 401 ? 'Please sign in again.' : answer.message;
         stage = Stage.signIn;
@@ -361,8 +378,45 @@ class _ShellState extends State<Shell> {
               child: Header(router: router, raised: raised, pointer: widget.pointer),
             ),
           ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: Space.s6,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: app.offline,
+              builder: (_, offline, _) => offline ? const OfflineNote() : const SizedBox.shrink(),
+            ),
+          ),
         ],
       ),
     );
   }
+}
+
+// Said while the device can't reach Watcher, so it's clear why only some things work.
+class OfflineNote extends StatelessWidget {
+  const OfflineNote({super.key});
+
+  @override
+  Widget build(BuildContext context) => Row(
+    mainAxisAlignment: MainAxisAlignment.center,
+    children: [
+      Flexible(
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: Space.s4),
+          padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s2),
+          decoration: BoxDecoration(
+            color: Tone.surface2,
+            border: Border.all(color: Tone.rule),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Text(
+            'Offline. Downloaded films still play, and Watcher reconnects by itself.',
+            textAlign: TextAlign.center,
+            style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
+          ),
+        ),
+      ),
+    ],
+  );
 }
