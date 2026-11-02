@@ -1,5 +1,6 @@
 // What every screen shares.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show ValueNotifier;
@@ -59,6 +60,46 @@ class App {
       final answer = await api.send('PUT', '/v1/sync', body: store.toSync());
       if (answer.ok && sending == store.version) store.markSent();
     });
+  }
+
+  // The Windows uninstaller runs `watcher.exe --uninstall`, so downloaded films and everything
+  // else Watcher kept go with the app, as they do on a phone. Only files Watcher saved itself
+  // are deleted, never a folder someone chose for downloads.
+  static Future<void> removeEverything() async {
+    final support = await getApplicationSupportDirectory();
+    final cache = await getApplicationCacheDirectory();
+    try {
+      final saved = jsonDecode(await File('${support.path}/downloads.json').readAsString());
+      for (final j in ((saved as Map<String, dynamic>)['items'] as List? ?? const [])) {
+        await Downloads.deleteFiles(Download.fromJson(j as Map<String, dynamic>));
+      }
+      final films = (await getDownloadsDirectory())?.path;
+      if (films != null) await _deleteIfEmpty(Directory('$films${Platform.pathSeparator}Watcher'));
+    } on Object {
+      // Nothing was downloaded, or the list can't be read: the films stay where they are.
+    }
+    for (final dir in [
+      support,
+      cache,
+      Directory('${(await getTemporaryDirectory()).path}/watcher-torrents'),
+    ]) {
+      try {
+        await dir.delete(recursive: true);
+      } on FileSystemException {
+        // Already gone.
+      }
+    }
+    // The company folders above them (dev.abhiman), when nothing else is inside.
+    await _deleteIfEmpty(support.parent);
+    await _deleteIfEmpty(cache.parent);
+  }
+
+  static Future<void> _deleteIfEmpty(Directory dir) async {
+    try {
+      if (await dir.list().isEmpty) await dir.delete();
+    } on FileSystemException {
+      // Missing, or still in use.
+    }
   }
 
   static Future<App> start() async {

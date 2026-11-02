@@ -182,4 +182,30 @@ void main() {
     );
     expect(jsonEncode(bytes(1536)), '"1.5 KB"');
   });
+
+  test('removing a download deletes everything it put on disk, and nothing else', () async {
+    final dir = await Directory.systemTemp.createTemp('watcher-remove-');
+    final film = '${dir.path}/Film (2001).mp4';
+    final kept = File('${dir.path}/Someone else.mp4')..writeAsStringSync('mine');
+    for (final path in [film, '$film.part', '${dir.path}/Film (2001).sound.m4a']) {
+      File(path).writeAsStringSync('x');
+    }
+    Directory('$film.pieces').createSync();
+    File('$film.pieces/v-0').writeAsStringSync('x');
+    final d = Download(
+      id: '1',
+      slug: 'film-2001',
+      title: 'Film',
+      label: 'Film (2001)',
+      url: 'http://x/film.mp4',
+      kind: 'file',
+      file: film,
+    )..audio = '${dir.path}/Film (2001).sound.m4a';
+    await Downloads.deleteFiles(d);
+    expect(dir.listSync().map((e) => e.uri.pathSegments.where((s) => s.isNotEmpty).last), [
+      'Someone else.mp4',
+    ]);
+    expect(kept.readAsStringSync(), 'mine');
+    await dir.delete(recursive: true);
+  });
 }

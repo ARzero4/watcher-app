@@ -27,8 +27,13 @@ import 'title/title_page.dart';
 import 'data/filters.dart' show browsePaths;
 import 'design/tap.dart' show TouchWatch;
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Run by the uninstaller, with no window: the app's films and data go with it.
+  if (Platform.isWindows && args.contains('--uninstall')) {
+    await App.removeEverything();
+    exit(0);
+  }
   MediaKit.ensureInitialized();
   await AndroidHost.start(selfTest: shots.isNotEmpty);
   if (Platform.isAndroid && shots.isNotEmpty) await Directory(shots).create(recursive: true);

@@ -36,7 +36,7 @@ Effort: **S** = under 2 hours, **M** = up to 2 days, **L** = more.
 These steps are blocked until you decide.
 
 1. **Commit and push WatcherApp** to the private repo (F35, the biggest risk). Nothing is under version control or copied off this PC.
-2. ~~**Offline use**~~ **Decided 2 Nov: downloads are permanent.** A signed-in device that can't reach the service opens anyway, with no time limit, and downloaded films play (F6, done). Still open: on Android, uninstalling the app deletes its downloads, because they sit in the app's own storage (see batch 8).
+2. ~~**Offline use**~~ **Decided 2 Nov: downloads are permanent.** A signed-in device that can't reach the service opens anyway, with no time limit, and downloaded films play (F6, done). They last until the app is removed: deleting the app deletes its films. Android already works that way, and the Windows uninstaller now runs `watcher.exe --uninstall`, which deletes the films Watcher downloaded and its own data.
 3. **Where off-site backups go:** this PC each night, or a cloud bucket (F24).
 4. **Intel Macs:** does any friend use one? If not, drop Intel Mac builds (U1.8).
 5. **Android developer verification:** register a free "limited distribution" account before Google's 2027 rollout reaches India (U1.3). Without it, friends' phones will refuse new installs.
@@ -204,9 +204,7 @@ This needs your go-ahead for the deploy. Run it with the tested prompt and `stat
 | A7, A8, A9 | Tablets locked upright. The phone control row overflows. Brightness is read on the wrong scale on Xiaomi phones. | Decide the orientation after the first frame. A phone layout for the time and volume. Use the real maximum brightness. | S |
 | A11, A12 | Service crash paths. The notification permission prompt has no context, and the notification has no actions. | A minimal `startForeground` before stopping. Ask from the Download button. Add Pause and Cancel actions. | S |
 | A13, U2.5 | The desktop-sized 192 MB buffer. | 48 MB ahead and 16 MB behind on phones, plus a hysteresis setting. | S |
-| A15, A16, A17, A18 | Screenshots, backup rules, Back in the filter sheet, stale docs. | As listed in the round 2 notes. | S |
-| — | Downloads must be permanent, but on Android they are deleted when the app is uninstalled. | Offer saving to the phone's shared Movies/Watcher folder through MediaStore, played through a file descriptor. | M |
-| U1.3, U1.4, U1.6 | Developer verification, AGP 10 removing opt-outs, an implicit target SDK. | Register the package. Test the two flags on AGP 9.5. Pin `targetSdk = 36`. | S–M |
+| A15, A16, A17, A18 | Screenshots, backup rules, Back in the filter sheet, stale docs. | As listed in the round 2 notes. | S || U1.3, U1.4, U1.6 | Developer verification, AGP 10 removing opt-outs, an implicit target SDK. | Register the package. Test the two flags on AGP 9.5. Pin `targetSdk = 36`. | S–M |
 | F128 | Android uses media_kit's 2023 engine. | Ship with it and document the gap. Build our own engine later. | L |
 
 ## Batch 9: desktop polish (about 2–3 days)

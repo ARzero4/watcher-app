@@ -70,3 +70,5 @@ Filename: "{app}\watcher.exe"; Description: "{cm:LaunchProgram,Watcher}"; Flags:
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM watcher-torrent.exe"; Flags: runhidden; RunOnceId: "StopTorrentHelper"
+; Downloaded films and Watcher's own data go with the app, as they do on a phone.
+Filename: "{app}\watcher.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveFilmsAndData"

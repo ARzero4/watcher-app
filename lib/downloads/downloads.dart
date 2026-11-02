@@ -397,7 +397,11 @@ class Downloads extends ChangeNotifier {
     save();
     notifyListeners();
     pump();
-    if (!deleteFile) return;
+    if (deleteFile) await deleteFiles(d);
+  }
+
+  // Everything one download put on disk: the film, its sound and any unfinished parts.
+  static Future<void> deleteFiles(Download d) async {
     for (final path in [d.file, '${d.file}.part', ?d.audio]) {
       try {
         await File(path).delete();
