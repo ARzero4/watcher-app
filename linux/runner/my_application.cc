@@ -14,6 +14,27 @@ struct _MyApplication {
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
+// Flutter draws with Impeller by default, and media_kit's video textures still have open
+// issues with it. WATCHER_RENDERER=skia, or an empty file named renderer-skia in Watcher's
+// support folder (~/.local/share/dev.abhiman.watcher), starts with Skia instead: the fallback
+// for black video or crashes while playing.
+static gboolean use_skia() {
+  const gchar* renderer = g_getenv("WATCHER_RENDERER");
+  if (renderer != nullptr && g_ascii_strcasecmp(renderer, "skia") == 0) {
+    return TRUE;
+  }
+  // path_provider's support folder: the application ID, or the older name if that exists.
+  const gchar* folders[] = {APPLICATION_ID, "watcher"};
+  for (const gchar* folder : folders) {
+    g_autofree gchar* flag = g_build_filename(g_get_user_data_dir(), folder,
+                                              "renderer-skia", nullptr);
+    if (g_file_test(flag, G_FILE_TEST_EXISTS)) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
@@ -55,6 +76,9 @@ static void my_application_activate(GApplication* application) {
   gtk_window_set_default_size(window, 1280, 720);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
+  if (use_skia()) {
+    fl_dart_project_set_enable_impeller(project, FALSE);
+  }
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
 

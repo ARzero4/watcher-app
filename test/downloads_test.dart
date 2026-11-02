@@ -28,8 +28,12 @@ void main() {
   final pieces = [for (var i = 0; i < 4; i++) filled(5000 + i, i)];
   final sound = [for (var i = 0; i < 4; i++) filled(700 + i, 50 + i)];
   final requests = <String>[];
+  // How many times the key is refused before it's given.
+  var keyRefusals = 0;
 
   setUp(() async {
+    requests.clear();
+    keyRefusals = 0;
     folder = await Directory.systemTemp.createTemp('watcher-downloads-');
     server = await HttpServer.bind('127.0.0.1', 0);
     base = 'http://127.0.0.1:${server.port}';
@@ -71,7 +75,12 @@ void main() {
           '#EXTM3U\n${[for (var i = 0; i < 4; i++) '#EXTINF:4,\ns$i.ts\n'].join()}#EXT-X-ENDLIST\n',
         );
       } else if (path == '/hls/key.bin') {
-        r.add(key);
+        if (keyRefusals > 0) {
+          keyRefusals--;
+          r.statusCode = 503;
+        } else {
+          r.add(key);
+        }
       } else if (RegExp(r'^/hls/p(\d)\.ts$').hasMatch(path)) {
         final i = int.parse(RegExp(r'p(\d)').firstMatch(path)![1]!);
         final iv = Uint8List(16)..[15] = 5 + i;
@@ -151,6 +160,17 @@ void main() {
     expect(await File(item.audio!).readAsBytes(), [for (final p in sound) ...p]);
     expect(requests.any((r) => r.startsWith('/hls/low')), isFalse, reason: 'the best picture');
     expect(Directory('${folder.path}/A Film (1940).pieces').existsSync(), isFalse);
+    d.dispose();
+  });
+
+  test('a key that fails once is fetched again, not given up on for every piece', () async {
+    keyRefusals = 1;
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..language = 'hin'
+      ..setSettings(boost: 1, folder: folder.path);
+    final item = await save(d, '$base/hls/master.m3u8', 'hls');
+    expect(await File(item.file).readAsBytes(), [for (final p in pieces) ...p]);
+    expect(requests.where((r) => r.startsWith('/hls/key.bin')).length, 2);
     d.dispose();
   });
 

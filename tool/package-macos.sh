@@ -3,7 +3,7 @@
 #   tool/package-macos.sh [path/to/Watcher.app]
 #
 # 1. copies the app to dist/macos/stage, so the build folder stays as Flutter left it
-# 2. puts our engine and the torrent helper in it (macos/bundle-engine.sh)
+# 2. puts our engine and the torrent helper in it (macos/bundle-engine.sh), and the licence texts
 # 3. signs every nested binary, then the app, inside out
 # 4. builds a compressed disk image with a shortcut to /Applications
 #
@@ -28,6 +28,12 @@ mkdir -p "$STAGE"
 # ditto keeps the framework symlinks and extended attributes intact.
 ditto "$BUILT" "$APP"
 bash "$ROOT/macos/bundle-engine.sh" "$APP"
+# The licence texts (engine, fonts, torrent helper's crates), also inside the app's assets, where
+# anyone can open them: Watcher.app/Contents/Resources/licences. Before signing, which seals them.
+[ -f "$ROOT/assets/licences/ffmpeg.txt" ] || { echo "No licence texts in $ROOT/assets/licences"; exit 1; }
+rm -rf "$APP/Contents/Resources/licences"
+mkdir -p "$APP/Contents/Resources/licences"
+cp "$ROOT"/assets/licences/*.txt "$APP/Contents/Resources/licences/"
 
 sign() { codesign --force --timestamp=none --sign "$IDENTITY" "$@"; }
 

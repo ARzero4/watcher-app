@@ -30,8 +30,8 @@ const _viewing = {
 const _types = {'movie': 'Movies', 'series': 'Series', 'anime': 'Anime'};
 
 bool _viewingTest(String value, Title m, Store s) => switch (value) {
-  'not-started' => !s.progress.containsKey(m.slug),
-  'in-progress' => s.progress.containsKey(m.slug),
+  'not-started' => !s.started(m.slug),
+  'in-progress' => s.started(m.slug),
   _ => s.list.contains(m.slug),
 };
 

@@ -20,6 +20,14 @@
 	<string>$(FLUTTER_BUILD_NAME)</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<!-- Impeller, Flutter's default renderer. Unlike on Windows and Linux, a Mac release build
+	     reads this only from here, so it can't be switched at run time: false makes a Skia build,
+	     for black video or crashes. In an installed copy it can be flipped with
+	     `plutil -replace FLTEnableImpeller -bool NO Watcher.app/Contents/Info.plist`, after which
+	     the app must be signed again ad hoc (codesign with force, deep and the identity "-"),
+	     because the edit breaks its signature. Comments here must not contain two hyphens. -->
+	<key>FLTEnableImpeller</key>
+	<true/>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSHumanReadableCopyright</key>

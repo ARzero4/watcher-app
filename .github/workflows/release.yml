@@ -4,6 +4,24 @@
 # Pushing a tag such as v1.2.0 (it must equal the version in pubspec.yaml) builds everything
 # and publishes. Running it by hand from the Actions tab builds everything and keeps the files
 # as workflow artifacts; it only publishes when "publish" is ticked.
+#
+# How the jobs fit together:
+#   check                           the Check workflow (analyze, tests, advisories); nothing is
+#                                   built into an app until it passes
+#   engine-*                        our libmpv, cached by recipe (runs alongside check)
+#   windows, macos                  build the apps and upload them UNSIGNED
+#   linux                           builds the AppImage in Docker (nothing to sign)
+#   sign-windows, sign-macos        package and sign; the only jobs that see a signing secret
+#   publish                         the only job that sees RELEASES_TOKEN
+#
+# Rules that keep the signing key safe (S10, S16):
+# - A job that reads a signing secret runs only official actions/* actions (checkout,
+#   download-artifact, upload-artifact) and our own scripts. Third-party actions (Flutter, Rust)
+#   run only in build jobs, which have no secrets.
+# - Build jobs restore no caches written elsewhere: the Flutter SDK is downloaded fresh
+#   (cache: false) and cargo builds from scratch, so the Check workflow's caches can't leak into
+#   a release. The engine caches are written only by this workflow's engine jobs.
+# - Every action is pinned to a full commit SHA, with its version in the comment.
 name: Release
 
 on:
@@ -28,13 +46,19 @@ env:
   RELEASES_REPO: ARzero4/watcher-releases
 
 jobs:
+  check:
+    name: Check
+    uses: ./.github/workflows/check.yml
+
   version:
     name: Version
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: v
         name: Read the version and check the tag matches pubspec.yaml
         run: |
@@ -56,16 +80,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: engine/out/windows
           key: engine-windows-${{ hashFiles('engine/windows.Dockerfile', 'engine/windows-cross.ini', 'engine/static-pkg-config') }}
       - if: steps.cache.outputs.cache-hit != 'true'
         name: Build libmpv-2.dll in Docker
         run: docker build -f engine/windows.Dockerfile --output engine/out/windows engine
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-windows
           path: engine/out/windows
@@ -76,16 +102,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: engine/out/linux
           key: engine-linux-${{ hashFiles('engine/linux.Dockerfile', 'engine/static-pkg-config') }}
       - if: steps.cache.outputs.cache-hit != 'true'
         name: Build libmpv in Docker
         run: docker build -f engine/linux.Dockerfile --output engine/out/linux engine
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-linux
           path: engine/out/linux
@@ -103,9 +131,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: engine/out/macos/${{ matrix.arch }}
           key: engine-macos-${{ matrix.arch }}-${{ hashFiles('engine/macos/build.sh') }}
@@ -115,147 +145,108 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         name: Build libmpv for ${{ matrix.arch }}
         run: bash engine/macos/build.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-macos-${{ matrix.arch }}
           path: engine/out/macos/${{ matrix.arch }}
           if-no-files-found: error
 
-  # ---------------------------------------------------------------- apps
+  # ---------------------------------------------------------------- apps (no secrets here)
 
   windows:
-    name: Windows app
-    needs: [version, engine-windows]
+    name: Windows app (unsigned)
+    needs: [check, version, engine-windows]
     runs-on: windows-2022
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      HAS_CERT: ${{ secrets.WINDOWS_CERT_PFX != '' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-windows
           path: engine/out/windows
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10-16 (no tags)
         with:
-          workspaces: torrent
+          toolchain: stable
       - name: Build the torrent helper
         working-directory: torrent
         run: cargo build --release --locked
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
-          cache: true
+          cache: false
+      - name: Fetch packages exactly as locked
+        run: flutter pub get --enforce-lockfile
       - name: Build the app
         run: flutter build windows --release --build-name "$env:VERSION" --build-number "$env:GITHUB_RUN_NUMBER" --dart-define=WATCHER_VERSION=$env:VERSION
-      - name: Make sure Inno Setup is installed
+      - name: Check the engine and torrent helper are in the build
         run: |
-          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
-      - name: Load the signing certificate
-        if: env.HAS_CERT == 'true'
-        env:
-          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
-          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
-        run: |
-          $pfx = Join-Path $env:RUNNER_TEMP 'watcher.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
-          $password = ConvertTo-SecureString $env:WINDOWS_CERT_PASSWORD -AsPlainText -Force
-          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
-          Remove-Item $pfx
-          New-Item -ItemType Directory -Force dist\windows | Out-Null
-          Export-Certificate -Cert $cert -FilePath dist\windows\watcher-signing.cer -Type CERT | Out-Null
-          "WATCHER_SIGN_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
-      - name: No certificate
-        if: env.HAS_CERT != 'true'
-        run: echo "::warning::WINDOWS_CERT_PFX is not set, so the Windows build is unsigned."
-      - name: Package (zip and installer, signed when a certificate is loaded)
-        run: ./tool/package-windows.ps1 -Version $env:VERSION
-      - name: Check both packages exist
-        run: |
-          foreach ($f in 'dist\windows\Watcher-windows.zip', 'dist\windows\Watcher-windows-setup.exe') {
-            if (-not (Test-Path $f)) { throw "Missing $f" }
+          foreach ($f in 'watcher.exe', 'libmpv-2.dll', 'watcher-torrent.exe') {
+            if (-not (Test-Path "build\windows\x64\runner\Release\$f")) { throw "Missing $f in the Release folder" }
           }
-      - name: Remove the certificate from the runner
-        if: always() && env.WATCHER_SIGN_THUMBPRINT != ''
-        run: Remove-Item "Cert:\CurrentUser\My\$env:WATCHER_SIGN_THUMBPRINT" -DeleteKey
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: app-windows
-          path: |
-            dist/windows/Watcher-windows.zip
-            dist/windows/Watcher-windows-setup.exe
-            dist/windows/watcher-signing.cer
+          name: unsigned-windows
+          path: build/windows/x64/runner/Release
           if-no-files-found: error
+          retention-days: 7
 
   linux:
     name: Linux app
-    needs: [version, engine-linux]
+    needs: [check, version, engine-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      VERSION: ${{ needs.version.outputs.version }}
+      # tool/package-linux.sh builds the app with this version (it falls back to pubspec.yaml).
+      WATCHER_VERSION: ${{ needs.version.outputs.version }}
+      WATCHER_BUILD_NUMBER: ${{ github.run_number }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-linux
           path: engine/out/linux
-      - name: Install Linux build packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config \
-            libgtk-3-dev liblzma-dev libstdc++-12-dev libsecret-1-dev libjsoncpp-dev libfuse2t64 file
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: torrent
-      - name: Build the torrent helper
-        working-directory: torrent
-        run: cargo build --release --locked
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: true
-      - name: Build the app
-        run: flutter build linux --release --build-name "$VERSION" --build-number "$GITHUB_RUN_NUMBER" --dart-define=WATCHER_VERSION="$VERSION"
-      - name: Package the AppImage
+      # The script builds the torrent helper and the app inside Docker (Debian/Ubuntu images
+      # pinned in tool/*.Dockerfile), so nothing from the runner's own toolchains is used.
+      - name: Build and package the AppImage
         run: bash tool/package-linux.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-linux
           path: dist/linux/Watcher-x86_64.AppImage
           if-no-files-found: error
 
   macos:
-    name: macOS app
-    needs: [version, engine-macos]
+    name: macOS app (unsigned)
+    needs: [check, version, engine-macos]
     runs-on: macos-15
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      HAS_CERT: ${{ secrets.MAC_CERT_P12 != '' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-macos-arm64
           path: engine/out/macos/arm64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: engine-macos-x86_64
           path: engine/out/macos/x86_64
       - name: Join the two engines into one universal libmpv
         run: bash engine/macos/build.sh merge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10-16 (no tags)
         with:
+          toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: torrent
       - name: Build the torrent helper for both Mac CPUs
         working-directory: torrent
         run: |
@@ -265,13 +256,131 @@ jobs:
           lipo -create target/aarch64-apple-darwin/release/watcher-torrent \
             target/x86_64-apple-darwin/release/watcher-torrent -output target/universal/watcher-torrent
           lipo -info target/universal/watcher-torrent
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
-          cache: true
+          cache: false
+      - name: Fetch packages exactly as locked
+        run: flutter pub get --enforce-lockfile
       - name: Build the app
         run: flutter build macos --release --build-name "$VERSION" --build-number "$GITHUB_RUN_NUMBER" --dart-define=WATCHER_VERSION="$VERSION"
+      # One tar file, because artifacts don't keep the symlinks and permissions an .app needs.
+      # The engine and torrent helper go along so sign-macos can put them in the app.
+      - name: Pack the unsigned app, engine and torrent helper
+        run: |
+          tar -czf "$RUNNER_TEMP/watcher-macos-unsigned.tar.gz" \
+            build/macos/Build/Products/Release/Watcher.app \
+            engine/out/macos/libmpv.2.dylib \
+            torrent/target/universal/watcher-torrent
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-macos
+          path: ${{ runner.temp }}/watcher-macos-unsigned.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  # ---------------------------------------------------------------- signing (official actions only)
+
+  sign-windows:
+    name: Windows (package and sign)
+    needs: [version, windows]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      HAS_CERT: ${{ secrets.WINDOWS_CERT_PFX != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-windows
+          path: unsigned/windows
+      # Before the certificate is loaded, so nothing installed later shares the step with it.
+      - name: Make sure Inno Setup is installed
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Load the signing certificate into the user store (non-exportable)
+        if: env.HAS_CERT == 'true'
+        env:
+          WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'watcher.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+            $password = ConvertTo-SecureString $env:WINDOWS_CERT_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfx
+          }
+          New-Item -ItemType Directory -Force dist\windows | Out-Null
+          Export-Certificate -Cert $cert -FilePath dist\windows\watcher-signing.cer -Type CERT | Out-Null
+          "WATCHER_SIGN_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+          Write-Host "Signing with certificate $($cert.Thumbprint)"
+      - name: No certificate
+        if: env.HAS_CERT != 'true'
+        run: echo "::warning::WINDOWS_CERT_PFX is not set, so the Windows build is unsigned."
+      # package-windows.ps1 signs watcher.exe, watcher-torrent.exe and libmpv-2.dll with signtool
+      # by thumbprint (WATCHER_SIGN_THUMBPRINT), then the installer and its uninstaller.
+      - name: Package (zip and installer, signed when a certificate is loaded)
+        run: ./tool/package-windows.ps1 -Release unsigned\windows -Version $env:VERSION
+      - name: Check both packages exist
+        run: |
+          foreach ($f in 'dist\windows\Watcher-windows.zip', 'dist\windows\Watcher-windows-setup.exe') {
+            if (-not (Test-Path $f)) { throw "Missing $f" }
+          }
+      - name: Check the signatures
+        if: env.WATCHER_SIGN_THUMBPRINT != ''
+        run: |
+          $check = Join-Path $env:RUNNER_TEMP 'zip-check'
+          Expand-Archive dist\windows\Watcher-windows.zip -DestinationPath $check -Force
+          $files = @('dist\windows\Watcher-windows-setup.exe') +
+            (@('watcher.exe', 'watcher-torrent.exe', 'libmpv-2.dll') | ForEach-Object { Join-Path $check "Watcher\$_" })
+          foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature $f
+            # A self-signed certificate is not trusted on the runner (UnknownError); what matters
+            # is that the file is intact and was signed by our certificate.
+            if ("$($sig.Status)" -in @('NotSigned', 'HashMismatch', 'NotSupportedFileFormat') -or
+                $sig.SignerCertificate.Thumbprint -ne $env:WATCHER_SIGN_THUMBPRINT) {
+              throw "$f is not signed by $env:WATCHER_SIGN_THUMBPRINT ($($sig.Status))"
+            }
+            Write-Host "Signed: $f"
+          }
+      - name: Remove the certificate from the runner
+        if: always() && env.WATCHER_SIGN_THUMBPRINT != ''
+        run: Remove-Item "Cert:\CurrentUser\My\$env:WATCHER_SIGN_THUMBPRINT" -DeleteKey
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-windows
+          path: |
+            dist/windows/Watcher-windows.zip
+            dist/windows/Watcher-windows-setup.exe
+            dist/windows/watcher-signing.cer
+          if-no-files-found: error
+
+  # Signing on a Mac needs codesign, so this job runs on macOS too, but separately from the build
+  # job: none of the build's third-party actions (or their post-job steps) run here.
+  sign-macos:
+    name: macOS (package and sign)
+    needs: [macos]
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      HAS_CERT: ${{ secrets.MAC_CERT_P12 != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-macos
+          path: ${{ runner.temp }}/unsigned
+      - name: Unpack the unsigned app, engine and torrent helper
+        run: tar -xzf "$RUNNER_TEMP/unsigned/watcher-macos-unsigned.tar.gz"
       - name: Load the signing certificate into a temporary keychain
         if: env.HAS_CERT == 'true'
         env:
@@ -284,6 +393,7 @@ jobs:
           security create-keychain -p "$keychain_password" "$keychain"
           security set-keychain-settings -lut 3600 "$keychain"
           security unlock-keychain -p "$keychain_password" "$keychain"
+          trap 'rm -f "$RUNNER_TEMP/watcher.p12"' EXIT
           printf '%s' "$MAC_CERT_P12" | base64 --decode > "$RUNNER_TEMP/watcher.p12"
           security import "$RUNNER_TEMP/watcher.p12" -k "$keychain" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign
           rm -f "$RUNNER_TEMP/watcher.p12"
@@ -305,14 +415,14 @@ jobs:
       - name: No certificate
         if: env.HAS_CERT != 'true'
         run: echo "::warning::MAC_CERT_P12 is not set, so the Mac build is signed ad hoc only."
-      - name: Package the disk image
+      - name: Package the disk image (puts in the engine and helper, then signs)
         env:
           WATCHER_REQUIRE_ENGINE: '1'
         run: bash tool/package-macos.sh build/macos/Build/Products/Release/Watcher.app
       - name: Remove the temporary keychain
         if: always() && env.WATCHER_KEYCHAIN != ''
         run: security delete-keychain "$WATCHER_KEYCHAIN"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-macos
           path: dist/macos/Watcher.dmg
@@ -322,13 +432,13 @@ jobs:
 
   publish:
     name: Publish to watcher-releases
-    needs: [version, windows, linux, macos]
+    needs: [version, sign-windows, linux, sign-macos]
     if: github.ref_type == 'tag' || inputs.publish
     runs-on: ubuntu-24.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: app-*
           path: release
@@ -351,7 +461,7 @@ jobs:
             echo "| macOS 12 or later (Apple silicon and Intel) | Watcher.dmg |"
             echo
             if [ -f release/watcher-signing.cer ]; then
-              echo "The apps are signed with Watcher's own certificate, watcher-signing.cer. Trust it once by following the steps you were sent; after that, Windows shows \"Watcher (ARzero4)\" as the publisher."
+              echo "The Windows files are signed with Watcher's own certificate, watcher-signing.cer (\"Watcher (ARzero4)\"). Check that its fingerprint matches the one you were sent. Windows may still show a SmartScreen warning; see the steps you were sent."
               echo
             fi
             echo "Checksums are in SHA256SUMS.txt."

@@ -13,7 +13,7 @@ import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/home_page.dart' show Spill;
 import '../home/widgets.dart';
-import '../player/stream_picker.dart';
+import '../player/streams.dart' show watchHref;
 import '../shell/router.dart';
 import 'episodes.dart';
 
@@ -114,7 +114,7 @@ class _TitlePageState extends State<TitlePage> {
     final size = MediaQuery.sizeOf(context);
     final phone = size.width <= phoneWidth;
     final g = gutter(size.width);
-    final progress = app.store.progress[widget.slug] as Map<String, dynamic>?;
+    final progress = app.store.resumeOf(widget.slug);
     final inList = app.store.list.contains(widget.slug);
     final until = m.ended != '${m.year}' ? m.ended : null;
     final years = m.series
@@ -157,7 +157,7 @@ class _TitlePageState extends State<TitlePage> {
                   key: ValueKey(widget.slug),
                   seasons: seasons,
                   onPlay: (season, number) =>
-                      showStreamPicker(context, widget.router, m, '$season:$number'),
+                      widget.router.go(watchHref(m.slug, '$season:$number')),
                 ),
               ],
               if (m.stills.isNotEmpty) ...[
@@ -217,10 +217,9 @@ class _Top extends StatelessWidget {
           children: [
             PlayButton(
               label: p == null ? 'Play' : 'Resume at ${formatClock(p['time'] as num)}',
-              // A film that hasn't begun offers its streams first, as an episode does.
-              onTap: () => m.series || p != null
-                  ? router.go(watch)
-                  : showStreamPicker(context, router, m, null),
+              // Straight into the film: the player starts the stream best for this device, and
+              // its Quality page lists the others that answered.
+              onTap: () => router.go(watch),
             ),
             LinkButton(
               label: inList ? 'Remove from my list' : 'Add to my list',

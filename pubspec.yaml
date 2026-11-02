@@ -47,6 +47,7 @@ dependencies:
   screen_retriever: 0.2.2
   pointycastle: ^4.0.0
   xml: ^7.1.0
+  package_info_plus: ^10.2.2
 
 dev_dependencies:
   flutter_test:
@@ -76,6 +77,9 @@ flutter:
     - family: Libre Franklin
       fonts:
         - asset: assets/fonts/LibreFranklin.ttf
+  # Licence texts for the engine, the fonts and the torrent helper (lib/shell/licences.dart).
+  assets:
+    - assets/licences/
 
   # To add assets to your application, add an assets section, like this:
   # assets:

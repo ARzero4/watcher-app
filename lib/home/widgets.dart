@@ -22,7 +22,9 @@ double filmTitleSize(int length, double width) {
   return (width * vw).clamp(low, high);
 }
 
-// text-wrap: balance. The narrowest width that doesn't add a line.
+// text-wrap: balance. The narrowest width that doesn't add a line, and never narrower than the
+// longest word, which would otherwise be broken in two ("The Pa / radise"). A word too long for
+// the space at all makes the text smaller instead.
 class Balanced extends StatelessWidget {
   const Balanced(this.text, {super.key, required this.style, this.align = TextAlign.start});
 
@@ -30,15 +32,40 @@ class Balanced extends StatelessWidget {
   final TextStyle style;
   final TextAlign align;
 
+  double _longestWord(TextStyle s) {
+    var widest = 0.0;
+    for (final word in text.split(RegExp(r'\s+'))) {
+      if (word.isEmpty) continue;
+      final p = TextPainter(
+        text: TextSpan(text: word, style: s),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      widest = max(widest, p.width);
+    }
+    return widest;
+  }
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (_, box) {
+      var style = this.style;
+      var longest = _longestWord(style);
+      if (longest > box.maxWidth && longest > 0 && style.fontSize != null) {
+        final size = style.fontSize! * box.maxWidth / longest * 0.98;
+        style = style.copyWith(
+          fontSize: size,
+          letterSpacing: style.letterSpacing == null
+              ? null
+              : style.letterSpacing! * size / this.style.fontSize!,
+        );
+        longest = _longestWord(style);
+      }
       TextPainter lay(double width) => TextPainter(
         text: TextSpan(text: text, style: style),
         textDirection: TextDirection.ltr,
       )..layout(maxWidth: width);
       final lines = lay(box.maxWidth).computeLineMetrics().length;
-      var low = 0.0, high = box.maxWidth;
+      var low = min(longest, box.maxWidth), high = box.maxWidth;
       while (high - low > 2) {
         final middle = (low + high) / 2;
         if (lay(middle).computeLineMetrics().length > lines) {

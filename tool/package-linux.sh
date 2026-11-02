@@ -9,11 +9,28 @@
 #
 # It builds what's missing first: engine/out/linux (our libmpv), dist/linux/torrent (the torrent
 # helper) and the watcher-linux-build image. Delete those to rebuild them.
+#
+# Version: WATCHER_VERSION (x.y.z; the release workflow sets it from the tag), otherwise the
+# x.y.z of `version:` in pubspec.yaml. Build number: WATCHER_BUILD_NUMBER, otherwise the +n
+# there, otherwise 1. The app gets both, plus --dart-define=WATCHER_VERSION for its update check.
 set -euo pipefail
 
 if [ -z "${WATCHER_IN_DOCKER:-}" ]; then
   root=$(cd "$(dirname "$0")/.." && pwd)
   cd "$root"
+  # tr: pubspec.yaml may have Windows line endings.
+  pubspec_version=$(tr -d '\r' < pubspec.yaml | sed -nE 's/^version:[[:space:]]*([^[:space:]#]+).*/\1/p' | head -n 1)
+  version=${WATCHER_VERSION:-${pubspec_version%%+*}}
+  build_number=${WATCHER_BUILD_NUMBER:-}
+  if [ -z "$build_number" ] && [ "$pubspec_version" != "${pubspec_version#*+}" ]; then
+    build_number=${pubspec_version#*+}
+  fi
+  build_number=${build_number:-1}
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    { echo "Version must look like 1.2.3, got '$version' (WATCHER_VERSION or pubspec.yaml)"; exit 1; }
+  [[ "$build_number" =~ ^[0-9]+$ ]] ||
+    { echo "Build number must be a whole number, got '$build_number'"; exit 1; }
+  echo "Packaging Watcher $version (build $build_number)"
   # Git Bash would rewrite the container's paths; Docker wants the Windows form of ours.
   export MSYS_NO_PATHCONV=1
   host() { if pwd -W >/dev/null 2>&1; then (cd "$1" && pwd -W); else (cd "$1" && pwd); fi; }
@@ -30,6 +47,7 @@ if [ -z "${WATCHER_IN_DOCKER:-}" ]; then
     docker build -f tool/linux-torrent.Dockerfile --output dist/linux/torrent torrent
   docker build -q -t watcher-linux-build -f tool/linux-build.Dockerfile tool >/dev/null
   exec docker run --rm -e WATCHER_IN_DOCKER=1 -e WATCHER_MODE="$mode" \
+    -e WATCHER_VERSION="$version" -e WATCHER_BUILD_NUMBER="$build_number" \
     -v "$(host "$root"):/src:ro" -v "$(host "$out"):/out" \
     -v watcher-linux-pub:/root/.pub-cache \
     watcher-linux-build bash /src/tool/package-linux.sh
@@ -37,13 +55,16 @@ fi
 
 # ---- Inside watcher-linux-build ----
 mode=${WATCHER_MODE:-release}
+version=${WATCHER_VERSION:?the host side passes WATCHER_VERSION}
+versioned=(--build-name "$version" --build-number "${WATCHER_BUILD_NUMBER:-1}"
+  "--dart-define=WATCHER_VERSION=$version")
 if [ "$mode" = preview ]; then
   name=Watcher-preview
-  bash /src/tool/linux-build.sh /tmp/bundle \
+  bash /src/tool/linux-build.sh /tmp/bundle "${versioned[@]}" \
     --dart-define=WATCHER_PREVIEW=true --dart-define=WATCHER_SHOTS=/shots
 else
   name=Watcher
-  bash /src/tool/linux-build.sh /tmp/bundle
+  bash /src/tool/linux-build.sh /tmp/bundle "${versioned[@]}"
 fi
 
 # Libraries a desktop always has (or that must match the system, like GL, glibc, GTK and the
@@ -88,7 +109,7 @@ exec "$here/watcher" "$@"
 EOF
 chmod +x "$app/AppRun" "$app/watcher"
 [ ! -f "$app/watcher-torrent" ] || chmod +x "$app/watcher-torrent"
-cat > "$app/watcher.desktop" <<'EOF'
+cat > "$app/watcher.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Watcher
@@ -98,6 +119,7 @@ Icon=watcher
 Categories=AudioVideo;Video;Player;
 StartupWMClass=dev.abhiman.watcher
 Terminal=false
+X-AppImage-Version=$version
 EOF
 # The same picture as the Windows icon: the largest PNG inside app_icon.ico.
 python3 -I - /src/windows/runner/resources/app_icon.ico "$app/watcher.png" <<'EOF'
@@ -113,7 +135,7 @@ open(sys.argv[2], 'wb').write(best[1])
 EOF
 cp "$app/watcher.png" "$app/.DirIcon"
 
-ARCH=x86_64 appimagetool --no-appstream --runtime-file /opt/appimage/runtime-x86_64 \
+VERSION=$version ARCH=x86_64 appimagetool --no-appstream --runtime-file /opt/appimage/runtime-x86_64 \
   "$app" "/out/$name-x86_64.AppImage"
 if [ "$mode" = release ]; then
   rm -rf /out/bundle
@@ -121,3 +143,4 @@ if [ "$mode" = release ]; then
   for so in /out/bundle/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$so"; done
 fi
 ls -l "/out/$name-x86_64.AppImage" "$app/lib/libmpv.so.2"
+echo "Version $version"

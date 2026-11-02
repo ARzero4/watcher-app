@@ -29,6 +29,21 @@ Future<void> setUpWindow() async {
     windowButtonVisibility: Platform.isMacOS,
   );
   await windowManager.setMinimumSize(const Size(360, 480));
+  if (Platform.isWindows) windowManager.addListener(_AboveTaskbar());
+}
+
+// Windows keeps its taskbar over a window that merely fills the screen, so a fullscreen film
+// stays on top while it has the focus, and steps back down when another program is chosen.
+class _AboveTaskbar with WindowListener {
+  @override
+  void onWindowFocus() {
+    if (fullscreen.value) windowManager.setAlwaysOnTop(true);
+  }
+
+  @override
+  void onWindowBlur() {
+    if (fullscreen.value) windowManager.setAlwaysOnTop(false);
+  }
 }
 
 // Fullscreen fills the screen the window is on. The window library's own fullscreen leaves the
@@ -60,7 +75,9 @@ Future<void> setFullscreen(bool on) async {
     if (_wasMaximized) await windowManager.unmaximize();
     _before = await windowManager.getBounds();
     await windowManager.setBounds(await _screenOf(_before!));
+    if (Platform.isWindows) await windowManager.setAlwaysOnTop(true);
   } else {
+    if (Platform.isWindows) await windowManager.setAlwaysOnTop(false);
     if (_before != null) await windowManager.setBounds(_before!);
     if (_wasMaximized) await windowManager.maximize();
   }
@@ -69,8 +86,11 @@ Future<void> setFullscreen(bool on) async {
 
 Future<Rect> _screenOf(Rect window) async {
   final screens = await screenRetriever.getAllDisplays();
+  final primary = (await screenRetriever.getPrimaryDisplay()).id;
+  // Only the area beside the taskbar has a known corner, which a taskbar at the top or left
+  // moves. The main screen's own corner is always 0, 0.
   Rect whole(Display d) {
-    final at = d.visiblePosition ?? Offset.zero;
+    final at = d.id == primary ? Offset.zero : d.visiblePosition ?? Offset.zero;
     return Rect.fromLTWH(at.dx, at.dy, d.size.width, d.size.height);
   }
 

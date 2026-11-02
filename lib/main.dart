@@ -25,7 +25,11 @@ import 'shell/router.dart';
 import 'shell/window_bar.dart';
 import 'title/title_page.dart';
 import 'data/filters.dart' show browsePaths;
-import 'design/tap.dart' show TouchWatch;
+import 'design/tap.dart' show TouchWatch, openLink;
+import 'home/widgets.dart' show LinkButton;
+import 'shell/about_page.dart';
+import 'shell/licences.dart';
+import 'shell/update_check.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -34,6 +38,8 @@ Future<void> main(List<String> args) async {
     await App.removeEverything();
     exit(0);
   }
+  // The engine's, the fonts' and the torrent helper's licences, beside the Dart packages'.
+  registerLicences();
   MediaKit.ensureInitialized();
   await AndroidHost.start(selfTest: shots.isNotEmpty);
   if (Platform.isAndroid && shots.isNotEmpty) await Directory(shots).create(recursive: true);
@@ -142,9 +148,15 @@ class _GateState extends State<Gate> {
     if (!answer.passing && answer.http != 401) notice = answer.message;
   }
 
+  // Development builds that draw their own pictures never ask GitHub.
+  void lookForUpdate() {
+    if (!preview && shots.isEmpty) unawaited(app.updates.run());
+  }
+
   void startOffline() {
     notice = null;
     app.offline.value = true;
+    lookForUpdate();
     scheduleRenewal();
     unawaited(app.pullSync());
     setState(() => stage = Stage.ready);
@@ -152,6 +164,9 @@ class _GateState extends State<Gate> {
 
   Future<void> afterSignIn() async {
     notice = null;
+    // A list and progress left by another person's account on this device don't carry over.
+    app.store.belongTo(app.api.username);
+    lookForUpdate();
     scheduleRenewal();
     unawaited(app.pullSync());
     if (app.file.present) {
@@ -332,6 +347,7 @@ class _ShellState extends State<Shell> {
       '/list' => MyListPage(router: router),
       '/addons' => box(const AddonsPage()),
       '/downloads' => box(DownloadsPage(router: router)),
+      '/about' => box(const AboutPage()),
       _ => box(NotFoundPage(router: router)),
     };
   }
@@ -350,12 +366,26 @@ class _ShellState extends State<Shell> {
   );
 
   Widget content(BuildContext context) {
-    final top = headerHeight ?? Header.heightFor(MediaQuery.sizeOf(context).width);
     // The player fills the window: no header, nothing to scroll.
     final parts = router.path.split('/');
     if (parts.length == 3 && parts[1] == 'watch') {
       return WatchPage(key: ValueKey(router.here), slug: parts[2], router: router);
     }
+    // Back and forward as in a browser: the mouse's side buttons, Alt+Left and Alt+Right, or
+    // ⌘[ and ⌘] on a Mac.
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true): router.back,
+        const SingleActivator(LogicalKeyboardKey.arrowRight, alt: true): router.forward,
+        const SingleActivator(LogicalKeyboardKey.bracketLeft, meta: true): router.back,
+        const SingleActivator(LogicalKeyboardKey.bracketRight, meta: true): router.forward,
+      },
+      child: Focus(autofocus: true, child: browsing()),
+    );
+  }
+
+  Widget browsing() {
+    final top = headerHeight ?? Header.heightFor(MediaQuery.sizeOf(context).width);
     return Listener(
       onPointerDown: (e) {
         if (e.buttons == kBackMouseButton) router.back();
@@ -387,15 +417,56 @@ class _ShellState extends State<Shell> {
             left: 0,
             right: 0,
             bottom: Space.s6,
-            child: ValueListenableBuilder<bool>(
-              valueListenable: app.offline,
-              builder: (_, offline, _) => offline ? const OfflineNote() : const SizedBox.shrink(),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ValueListenableBuilder<UpdateNotice?>(
+                  valueListenable: app.updates.available,
+                  builder: (_, found, _) => found == null ? const SizedBox.shrink() : UpdateNote(found),
+                ),
+                ValueListenableBuilder<bool>(
+                  valueListenable: app.offline,
+                  builder: (_, offline, _) =>
+                      offline ? const OfflineNote() : const SizedBox.shrink(),
+                ),
+              ],
             ),
           ),
         ],
       ),
     );
   }
+}
+
+// A newer Watcher is out: one line, with the release page a click away. "Not now" hides it until
+// a still newer one appears.
+class UpdateNote extends StatelessWidget {
+  const UpdateNote(this.found, {super.key});
+
+  final UpdateNotice found;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    margin: const EdgeInsets.fromLTRB(Space.s4, 0, Space.s4, Space.s2),
+    padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s1),
+    decoration: BoxDecoration(
+      color: Tone.surface2,
+      border: Border.all(color: Tone.rule),
+      borderRadius: BorderRadius.circular(6),
+    ),
+    child: Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: Space.s4,
+      children: [
+        Text(
+          'Watcher ${found.version} is ready.',
+          style: textStyle(size: TypeSize.fs15, height: 1.4),
+        ),
+        LinkButton(label: 'Get it', onTap: () => openLink(found.page.toString())),
+        LinkButton(label: 'Not now', onTap: () => unawaited(app.updates.dismiss())),
+      ],
+    ),
+  );
 }
 
 // Said while the device can't reach Watcher, so it's clear why only some things work.

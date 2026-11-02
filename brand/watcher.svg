@@ -15,16 +15,16 @@
   <rect x="3" y="3" width="1018" height="1018" rx="225" fill="none" stroke="url(#rim)" stroke-width="6"/>
   <g id="eyes">
     <g fill="#ffe2b2" fill-opacity="0.42" filter="url(#glow)">
-      <ellipse cx="372" cy="527" rx="99" ry="250"/>
-      <ellipse cx="652" cy="445" rx="98" ry="198"/>
+      <ellipse cx="372" cy="542" rx="98" ry="224"/>
+      <ellipse cx="652" cy="482" rx="98" ry="224"/>
     </g>
     <g fill="#fff">
-      <ellipse cx="372" cy="527" rx="99" ry="250"/>
-      <ellipse cx="652" cy="445" rx="98" ry="198"/>
+      <ellipse cx="372" cy="542" rx="98" ry="224"/>
+      <ellipse cx="652" cy="482" rx="98" ry="224"/>
     </g>
     <g fill="#000">
-      <circle cx="372" cy="527" r="62"/>
-      <circle cx="652" cy="445" r="62"/>
+      <circle cx="372" cy="542" r="62"/>
+      <circle cx="652" cy="482" r="62"/>
     </g>
   </g>
 </svg>

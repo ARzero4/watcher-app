@@ -3,7 +3,7 @@ import 'dart:math';
 import 'dart:ui';
 
 import 'package:flutter/material.dart'
-    show InputBorder, InputDecoration, Material, MaterialType, TextField;
+    show Icon, Icons, InputBorder, InputDecoration, Material, MaterialType, TextField;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
@@ -28,6 +28,7 @@ const links = [
   ('/list', 'My list'),
   ('/addons', 'Add-ons'),
   ('/downloads', 'Downloads'),
+  ('/about', 'About'),
 ];
 
 const _duration = Duration(milliseconds: 150);
@@ -81,10 +82,20 @@ class Header extends StatelessWidget {
     final phone = width <= phoneWidth;
     final mark = Padding(
       padding: const EdgeInsets.only(right: Space.s4),
-      child: Wordmark(
-        size: phone ? TypeSize.fs28 : TypeSize.fs42,
-        pointer: pointer,
-        onTap: () => router.go('/'),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // A phone has its own Back; a computer gets one here once there's somewhere to go.
+          if (!phone && router.canGoBack) ...[
+            BackArrow(onTap: router.back),
+            const SizedBox(width: Space.s2),
+          ],
+          Wordmark(
+            size: phone ? TypeSize.fs28 : TypeSize.fs42,
+            pointer: pointer,
+            onTap: () => router.go('/'),
+          ),
+        ],
       ),
     );
     final nav = _Nav(router: router, gap: phone ? (width <= 400 ? Space.s3 : Space.s5) : Space.s6);
@@ -167,6 +178,28 @@ class Header extends StatelessWidget {
       child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: bar),
     );
   }
+}
+
+// Back to the previous page: just the arrow, a little dimmer until the pointer is on it.
+class BackArrow extends StatelessWidget {
+  const BackArrow({super.key, required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Tap(
+    onTap: onTap,
+    label: 'Back',
+    builder: (_, hover) => SizedBox(
+      width: 40,
+      height: 40,
+      child: Icon(
+        Icons.arrow_back,
+        size: 24,
+        color: hover ? Tone.print : Tone.print.withValues(alpha: 0.8),
+      ),
+    ),
+  );
 }
 
 // Country, search and the filter menu.

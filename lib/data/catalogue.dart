@@ -223,15 +223,19 @@ class Catalogue {
         Season(s[0] as int, [
           for (final e in s[1] as List)
             Episode(
-              e[0] as int?,
-              e[1] as String?,
-              e[2] as int?,
-              e.length > 3 ? e[3] as int? : null,
-              e.length > 4 ? e[4] as String? : null,
+              _number(e[0]),
+              _text(e[1]),
+              _number(e[2]),
+              e.length > 3 ? _number(e[3]) : null,
+              e.length > 4 ? _text(e[4]) : null,
             ),
         ]),
     ];
   }
+
+  // Episode lists write 0 for "none" in every field, numbers and text alike.
+  static int? _number(Object? v) => v is int && v != 0 ? v : null;
+  static String? _text(Object? v) => v is String && v.isNotEmpty ? v : null;
 
   // These index positions, in this order.
   List<Title> titlesAt(List<int> positions) {

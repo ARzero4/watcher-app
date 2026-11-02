@@ -28,6 +28,7 @@ import 'audio.dart';
 import 'engine.dart';
 import 'player_menu.dart';
 import 'prefs.dart';
+import 'stream_info.dart';
 import 'streams.dart' as s;
 import 'torrents.dart';
 
@@ -65,6 +66,39 @@ class WatchPageState extends State<WatchPage> {
 
   final focus = FocusNode();
   final checks = <String, Future<bool?>>{};
+  // What each stream's check said once it came back: false for one that didn't answer.
+  final answered = <String, bool?>{};
+  // The fastest a stream has arrived during this film, in bytes a second.
+  double fastest = 0;
+
+  // What "Best for you" weighs for this device: its screen, its connection so far, the sound
+  // language, and how long this film or episode runs.
+  Viewing get viewing {
+    final display = View.of(context).display.size;
+    final speed = prefs.number('netSpeed');
+    return Viewing(
+      language: prefs.get<String>('audioLang'),
+      screen: display.shortestSide.round(),
+      speed: speed > 0 ? speed : null,
+      minutes: episodeMinutes ?? movie?.runtime,
+    );
+  }
+
+  int? get episodeMinutes {
+    if (ep == null) return null;
+    final [season, number] = ep!.split(':');
+    final episodes = seasons.where((x) => '${x.number}' == season).firstOrNull?.episodes;
+    return episodes?.where((e) => '${e.number}' == number).firstOrNull?.runtime;
+  }
+
+  // While a stream from the internet plays, notes how fast it arrives; torrents and copies on
+  // this device say nothing about the connection.
+  Future<void> sampleSpeed() async {
+    final current = stream;
+    if (current == null || current.kind == 'torrent' || !current.url.startsWith('http')) return;
+    final seen = double.tryParse(await engine.read('cache-speed')) ?? 0;
+    if (seen > fastest) fastest = seen;
+  }
   int loads = 0;
   final subs = <StreamSubscription<Object?>>[];
   s.StreamAnswer? answer;
@@ -144,7 +178,7 @@ class WatchPageState extends State<WatchPage> {
   @override
   void initState() {
     super.initState();
-    final saved = app.store.progress[saveAs] as Map<String, dynamic>?;
+    final saved = app.store.resumeOf(saveAs);
     startAt = Duration(milliseconds: (((saved?['time'] as num?) ?? 0) * 1000).round());
     subs.addAll([
       player.stream.playing.listen((v) {
@@ -172,6 +206,11 @@ class WatchPageState extends State<WatchPage> {
       }),
       player.stream.completed.listen((done) {
         if (!done || !started) return;
+        // Ending well before the credits means the connection dropped: carry on from here.
+        final left = player.state.duration - player.state.position;
+        if (player.state.duration > Duration.zero && left > const Duration(minutes: 3)) {
+          return reconnect();
+        }
         save(finished: true);
         if (nextHref != null) beginCountdown();
       }),
@@ -183,6 +222,7 @@ class WatchPageState extends State<WatchPage> {
     if (shots.isNotEmpty) subs.add(player.stream.error.listen((e) => debugPrint('watcher-player $e')));
     saver = Timer.periodic(const Duration(seconds: 5), (_) {
       if (playing) save();
+      unawaited(sampleSpeed());
     });
     ticker = Timer.periodic(const Duration(seconds: 1), (_) => readDetails());
     BackSteps.add(onBack);
@@ -353,7 +393,7 @@ class WatchPageState extends State<WatchPage> {
     }
     setState(() {
       answer = found;
-      order = s.playOrder(found.streams, params['pick'], params['binge']);
+      order = s.playOrder(found.streams, params['pick'], params['binge'], viewing: viewing);
       at = 0;
     });
     checkAll();
@@ -364,7 +404,13 @@ class WatchPageState extends State<WatchPage> {
   // ones ranked above the one that plays, and dead hosts cost no time of their own.
   void checkAll() {
     for (final stream in order) {
-      checks[stream.url] ??= s.checkStream(stream);
+      if (checks.containsKey(stream.url)) continue;
+      final check = checks[stream.url] = s.checkStream(stream);
+      unawaited(
+        check.then((alive) {
+          if (mounted) setState(() => answered[stream.url] = alive);
+        }),
+      );
     }
   }
 
@@ -469,6 +515,20 @@ class WatchPageState extends State<WatchPage> {
     }
   }
 
+  // A stream that stopped mid-film opens again where it was; after a few drops in a row the
+  // next stream gets a turn.
+  int drops = 0;
+  void reconnect() {
+    keepPlace();
+    save();
+    if (++drops > 3) {
+      drops = 0;
+      return skipStream('The connection kept dropping');
+    }
+    say('The connection dropped. Picking up where it stopped…');
+    unawaited(load());
+  }
+
   void choose(int i) {
     keepPlace();
     save();
@@ -493,7 +553,17 @@ class WatchPageState extends State<WatchPage> {
   void save({bool finished = false}) {
     final d = player.state.duration.inMilliseconds / 1000;
     final t = finished ? d : player.state.position.inMilliseconds / 1000;
-    if (started) app.store.saveProgress(saveAs, t, d);
+    // A stream that can't skip ahead plays from the start; the place already saved stays until
+    // this one passes it.
+    if (noSeek && !finished && t < startAt.inMilliseconds / 1000) return;
+    if (started) {
+      app.store.saveProgress(
+        saveAs,
+        t,
+        d,
+        next: following == null ? null : '${widget.slug}/$following',
+      );
+    }
   }
 
   void say(String text) {
@@ -637,15 +707,22 @@ class WatchPageState extends State<WatchPage> {
     }
   }
 
+  // The language chosen carries on to the next film: none after Off, a track's own language for
+  // one inside the file, and no change for a file of the viewer's own.
   Future<void> pick(s.Subtitle? subtitle) async {
     setState(() => chosen = subtitle);
-    if (subtitle == null) return player.setSubtitleTrack(SubtitleTrack.no());
-    prefs.set({'subLang': subtitle.lang});
+    if (subtitle == null) {
+      prefs.set({'subLang': ''});
+      return player.setSubtitleTrack(SubtitleTrack.no());
+    }
     if (subtitle.id.startsWith('track:')) {
       final id = subtitle.id.substring(6);
       final track = player.state.tracks.subtitle.firstWhere((t) => t.id == id);
+      final language = track.language;
+      if (language != null && language.isNotEmpty) prefs.set({'subLang': language});
       return player.setSubtitleTrack(track);
     }
+    if (subtitle.lang != 'own') prefs.set({'subLang': subtitle.lang});
     final path = await s.fetchSubtitle(app.api, subtitle);
     if (path == null) return flash('That subtitle couldn’t load');
     await player.setSubtitleTrack(
@@ -773,17 +850,26 @@ class WatchPageState extends State<WatchPage> {
     if (twice) unawaited(toggleFullscreen());
   }
 
+  // The wheel turns the volume over the picture only. With a menu open, it scrolls the menu,
+  // and a list under the pointer always gets it first.
   void onWheel(PointerSignalEvent e) {
-    if (e is! PointerScrollEvent) return;
-    wheel += e.scrollDelta.dy;
-    if (wheel.abs() < 100) return;
-    setVolume(prefs.number('volume') - wheel.sign * 0.05);
-    wheel = 0;
+    if (e is! PointerScrollEvent || tab.isNotEmpty) return;
+    GestureBinding.instance.pointerSignalResolver.register(e, (event) {
+      wheel += (event as PointerScrollEvent).scrollDelta.dy;
+      if (wheel.abs() < 100) return;
+      setVolume(prefs.number('volume') - wheel.sign * 0.05);
+      wheel = 0;
+    });
   }
 
   @override
   void dispose() {
     save();
+    // The connection's speed carries on to the next film, leaning on the newest.
+    if (fastest > 0) {
+      final before = prefs.number('netSpeed');
+      prefs.set({'netSpeed': before > 0 ? before * 0.6 + fastest * 0.4 : fastest});
+    }
     for (final t in [
       hide,
       stall,
@@ -1035,14 +1121,15 @@ class _TopBar extends StatelessWidget {
             Tap(
               onTap: page.leave,
               label: 'Back to $title',
-              builder: (_, hover) => Container(
+              // Just the arrow; it dims a little until the pointer is on it.
+              builder: (_, hover) => SizedBox(
                 width: 44,
                 height: 44,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border: Border.all(color: hover ? Tone.print : Tone.ruleStrong),
+                child: Icon(
+                  Icons.arrow_back,
+                  size: 24,
+                  color: hover ? Tone.print : Tone.print.withValues(alpha: 0.85),
                 ),
-                child: const Icon(Icons.arrow_back, size: 22, color: Tone.print),
               ),
             ),
             const SizedBox(width: Space.s4),
@@ -1068,12 +1155,20 @@ class _TopBar extends StatelessWidget {
 }
 
 class _Tool extends StatelessWidget {
-  const _Tool({required this.icon, required this.label, required this.onTap, this.on = false});
+  const _Tool({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.on = false,
+    this.child,
+  });
 
   final IconData icon;
   final String label;
   final VoidCallback? onTap;
   final bool on;
+  // Drawn instead of the icon, when it needs more than one.
+  final Widget? child;
 
   @override
   Widget build(BuildContext context) => Tap(
@@ -1087,9 +1182,43 @@ class _Tool extends StatelessWidget {
         color: hover || on ? const Color.fromRGBO(255, 255, 255, 0.1) : null,
         borderRadius: BorderRadius.circular(6),
       ),
-      child: Icon(icon, size: 22, color: Tone.print),
+      child: child ?? Icon(icon, size: 22, color: Tone.print),
     ),
   );
+}
+
+// The skip buttons show the "Skip by" setting: the system's own icons where they exist, and the
+// same circular arrow with the number in it for the rest.
+class _SkipIcon extends StatelessWidget {
+  const _SkipIcon({required this.by, required this.back});
+
+  final int by;
+  final bool back;
+
+  static const _back = {5: Icons.replay_5, 10: Icons.replay_10, 30: Icons.replay_30};
+  static const _forward = {5: Icons.forward_5, 10: Icons.forward_10, 30: Icons.forward_30};
+
+  @override
+  Widget build(BuildContext context) {
+    final own = (back ? _back : _forward)[by];
+    if (own != null) return Icon(own, size: 22, color: Tone.print);
+    return Stack(
+      alignment: Alignment.center,
+      children: [
+        Transform.flip(
+          flipX: !back,
+          child: const Icon(Icons.replay, size: 26, color: Tone.print),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(top: 3),
+          child: Text(
+            '$by',
+            style: textStyle(size: 8, weight: 700, height: 1),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class _BottomBar extends StatelessWidget {
@@ -1129,16 +1258,13 @@ class _BottomBar extends StatelessWidget {
                 onTap: page.togglePlay,
               ),
               if (!page.noSeek && !phone) ...[
-                _Tool(
-                  icon: Icons.replay_10,
-                  label: 'Back 10 seconds',
-                  onTap: () => page.skipBy(-10),
-                ),
-                _Tool(
-                  icon: Icons.forward_10,
-                  label: 'Forward 10 seconds',
-                  onTap: () => page.skipBy(10),
-                ),
+                for (final back in const [true, false])
+                  _Tool(
+                    icon: Icons.replay,
+                    label: '${back ? 'Back' : 'Forward'} ${page.prefs.get<num>('skip')} seconds',
+                    onTap: () => page.skipBy((back ? -1 : 1) * page.prefs.get<num>('skip').toInt()),
+                    child: _SkipIcon(by: page.prefs.get<num>('skip').toInt(), back: back),
+                  ),
               ],
               if (page.nextHref != null)
                 _Tool(

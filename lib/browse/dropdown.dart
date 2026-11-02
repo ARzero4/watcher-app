@@ -2,7 +2,7 @@
 // and opens a list in place, or over the page when `floating`. It picks several options, or one
 // with `single`, which closes on choosing. `searchable` adds a box that narrows the list.
 import 'package:flutter/material.dart'
-    show InputBorder, InputDecoration, Material, MaterialType, TextField;
+    show Icon, Icons, InputBorder, InputDecoration, Material, MaterialType, TextField;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -342,24 +342,24 @@ class _Row extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: Space.s3),
         child: Row(
           children: [
-            Container(
-              width: 14,
-              height: 14,
-              padding: const EdgeInsets.all(3),
-              decoration: BoxDecoration(
-                shape: round ? BoxShape.circle : BoxShape.rectangle,
-                borderRadius: round ? null : BorderRadius.circular(2),
-                border: Border.all(color: chosen ? Tone.print : Tone.ruleStrong),
+            // A list that takes one choice ticks it, as the player's menus do; one that takes
+            // several keeps a box for each.
+            if (round)
+              SizedBox(
+                width: 16,
+                child: chosen ? const Icon(Icons.check, size: 16, color: Tone.print) : null,
+              )
+            else
+              Container(
+                width: 14,
+                height: 14,
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(2),
+                  border: Border.all(color: chosen ? Tone.print : Tone.ruleStrong),
+                ),
+                child: chosen ? const DecoratedBox(decoration: BoxDecoration(color: Tone.print)) : null,
               ),
-              child: chosen
-                  ? DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: Tone.print,
-                        shape: round ? BoxShape.circle : BoxShape.rectangle,
-                      ),
-                    )
-                  : null,
-            ),
             const SizedBox(width: Space.s3),
             Expanded(
               child: Text(

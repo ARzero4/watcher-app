@@ -6,11 +6,12 @@ Friends download from there, and the app checks there once a day for a newer ver
 
 Pushing a tag such as `v1.2.0` runs `.github/workflows/release.yml`, which:
 
-1. checks that the tag matches `version:` in `pubspec.yaml`
+1. runs the Check workflow (below) and checks that the tag matches `version:` in `pubspec.yaml`;
+   no app is built unless both pass
 2. builds the playback engine (our own LGPL libmpv) for Windows, Linux and macOS, or reuses
    the cached one if its recipe hasn't changed
 3. builds the torrent helper and the app for each system, with the version built in
-4. packages and signs them:
+4. packages and signs them, in separate jobs (see "How the signing key is kept safe"):
 
    | File | What it is |
    | --- | --- |
@@ -23,8 +24,33 @@ Pushing a tag such as `v1.2.0` runs `.github/workflows/release.yml`, which:
 
 5. creates the release `v1.2.0` in `ARzero4/watcher-releases` with those files.
 
-`.github/workflows/check.yml` runs the app's tests (against a local copy of the service, never
-the live one) and the service's tests on every push.
+`.github/workflows/check.yml` runs on every push and pull request, and as the first step of
+every release:
+
+- `flutter analyze`, then the app's tests against a local copy of the service (never the live one)
+- the service's tests (`node --test`, Node 24)
+- the torrent helper's `cargo test --release`, and `cargo deny check advisories` against the
+  RustSec database. RUSTSEC-2026-0293 (ringbuf 0.4.8) is ignored because the affected code isn't
+  reachable from the helper; the reason is written next to the ignore in `check.yml`.
+
+### How the signing key is kept safe
+
+- **Build jobs never see a secret.** The jobs that build the apps run third-party actions
+  (Flutter and Rust setup) and upload the apps unsigned.
+- **Signing jobs run nothing third-party.** `sign-windows` and `sign-macos` use only GitHub's own
+  `actions/checkout`, `actions/download-artifact` and `actions/upload-artifact`, plus our scripts.
+  They load the certificate from the secrets, sign (Windows: `signtool` by thumbprint from the
+  user certificate store, key non-exportable; Mac: `codesign` from a temporary keychain), check
+  the signatures and remove the certificate again. Signing on a Mac needs a Mac, so `sign-macos`
+  is a second macOS job rather than steps in the build job.
+- **No shared caches.** Release builds download the Flutter SDK fresh and build Rust code from
+  scratch, so nothing the Check workflow caches can end up in a signed app. (The engine caches
+  are written only by the release workflow's own engine jobs.)
+- **Pinned actions.** Every `uses:` names a full commit SHA, with the version in a comment. To
+  update one, look up the new tag's commit with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>`
+  (for an annotated tag, follow it with `gh api repos/<owner>/<repo>/git/tags/<sha>`) and change
+  both the SHA and the comment.
+- `RELEASES_TOKEN` is used only by the `publish` job, which also runs only GitHub's own actions.
 
 ## Cutting a release
 
@@ -51,7 +77,8 @@ can be deleted from its page in `watcher-releases`.
 Builds take time: the first run of each engine takes roughly an hour, later runs reuse the cache
 (it is keyed by the recipe files, so changing a version in `engine/` rebuilds that engine). On
 a private repository, GitHub counts each macOS minute as ten minutes of the monthly allowance,
-so the first Mac engine build uses a large share of a free account's minutes.
+so the first Mac engine build uses a large share of a free account's minutes. The apps themselves
+are built without caches (see below), which adds a few minutes per system to every release.
 
 ## One-time setup
 
@@ -79,28 +106,36 @@ secret**, name it `RELEASES_TOKEN` and paste the token. (A classic token with on
 
 ### 3. The signing certificate
 
-On the Windows PC, from the project folder:
+Needs the GitHub CLI, signed in (`gh auth login`) as an admin of `ARzero4/watcher-app`. On the
+Windows PC, from the project folder:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tool\make-signing-cert.ps1
 ```
 
-It creates `%USERPROFILE%\.watcher-signing\` (outside the project, never committed) containing
-the certificate `CN=Watcher (ARzero4)`, valid for five years. The password is written only to
-`password.txt` there; it is never shown. Then add four more secrets to `watcher-app`. The `gh`
-commands read the files directly, so nothing passes through the clipboard or the screen:
+It makes the certificate `CN=Watcher (ARzero4)`, valid for five years, and:
 
-```powershell
-$s = "$env:USERPROFILE\.watcher-signing"
-Get-Content -Raw "$s\watcher-signing.pfx.base64" | gh secret set WINDOWS_CERT_PFX --repo ARzero4/watcher-app
-Get-Content -Raw "$s\password.txt"               | gh secret set WINDOWS_CERT_PASSWORD --repo ARzero4/watcher-app
-Get-Content -Raw "$s\watcher-signing.pfx.base64" | gh secret set MAC_CERT_P12 --repo ARzero4/watcher-app
-Get-Content -Raw "$s\password.txt"               | gh secret set MAC_CERT_PASSWORD --repo ARzero4/watcher-app
-```
+- sends the private key (as a password-protected pfx) and its random password straight into the
+  four secrets below, through `gh`'s standard input. The password is never written to disk or
+  shown, and no pfx or password file is kept.
+- keeps the key in your own Windows certificate store (`Cert:\CurrentUser\My`), marked
+  non-exportable, so you can sign local test builds with
+  `tool\package-windows.ps1 -SignThumbprint <thumbprint>`.
+- writes only the public certificate, to `%USERPROFILE%\.watcher-signing\watcher-signing.cer`,
+  and prints its thumbprint. Send friends that thumbprint through a different channel than the
+  download (a chat message, say), so they can check the certificate they download.
 
-The same certificate signs both systems. Copy the whole `.watcher-signing` folder somewhere safe,
-such as a password manager or an encrypted USB stick. If it is lost, a new certificate can be
-made with `-Force`, but every friend would have to trust the new one.
+The same certificate signs both systems. There is deliberately no backup: GitHub never shows a
+secret again and the store copy can't be exported. If the secrets are lost, or the certificate
+expires, run the script again with `-Force`. It replaces the secrets and the store copy, and
+friends then check and import the new certificate.
+
+Where the key lives, honestly: in your Windows certificate store (encrypted by Windows for your
+account; "non-exportable" is enforced by Windows, so a program running as you can still sign
+with it, and one running as administrator could extract it), and in GitHub's encrypted Actions
+secrets, from which GitHub's build machines load it during the signing jobs of each release.
+Anyone who can push to `watcher-app` can write a workflow that uses it, so keep write access to
+yourself and your GitHub account behind two-factor sign-in.
 
 Without these secrets the workflow still works: Windows builds come out unsigned and Mac builds
 are signed "ad hoc", with a warning in the run.
@@ -110,22 +145,26 @@ are signed "ad hoc", with a warning in the run.
 | Secret | Value |
 | --- | --- |
 | `RELEASES_TOKEN` | fine-grained token, Contents read/write on `watcher-releases` only |
-| `WINDOWS_CERT_PFX` | contents of `watcher-signing.pfx.base64` |
-| `WINDOWS_CERT_PASSWORD` | contents of `password.txt` |
-| `MAC_CERT_P12` | contents of `watcher-signing.pfx.base64` (same as Windows) |
-| `MAC_CERT_PASSWORD` | contents of `password.txt` (same as Windows) |
+| `WINDOWS_CERT_PFX` | the certificate and key as a base64 pfx, set by `make-signing-cert.ps1` |
+| `WINDOWS_CERT_PASSWORD` | the pfx password, set by `make-signing-cert.ps1` |
+| `MAC_CERT_P12` | the same pfx as `WINDOWS_CERT_PFX` |
+| `MAC_CERT_PASSWORD` | the same password as `WINDOWS_CERT_PASSWORD` |
 
 ## What signing does and doesn't do
 
 The apps are **self-signed**: signed with Watcher's own certificate rather than one bought from
 a certificate authority (Windows) or from Apple's paid developer programme (Mac).
 
-- **Windows.** Once a friend trusts `watcher-signing.cer`, Windows shows "Watcher (ARzero4)" as
-  the publisher, and any tampering with the signed files breaks the signature. `watcher.exe`,
-  `watcher-torrent.exe`, `libmpv-2.dll`, the installer and its uninstaller are signed, with a
-  timestamp so the signatures stay valid after the certificate expires. **SmartScreen may still
-  warn** ("Windows protected your PC"), because SmartScreen goes by a file's download reputation,
-  not by certificates a user has trusted. The warning tends to fade as more people run the same
+- **Windows.** `watcher.exe`, `watcher-torrent.exe`, `libmpv-2.dll`, the installer and its
+  uninstaller are signed, with a timestamp so the signatures stay valid after the certificate
+  expires. Anyone can see in a file's Properties > Digital Signatures that it was signed by
+  "Watcher (ARzero4)" with the certificate whose thumbprint Abhiman sent, and any change to a
+  signed file makes Windows report the signature as invalid. That check is the real benefit.
+  Because the certificate is self-signed and friends don't add it as a root authority (see
+  below), Windows never treats the signature as fully verified: some dialogs still say the
+  publisher couldn't be verified. **SmartScreen still warns** ("Windows protected your PC"),
+  because it goes by a file's download reputation, not by certificates a user has trusted; no
+  step a friend takes removes that. The warning tends to fade as more people run the same
   release, but there is no guarantee.
 - **Mac.** Gatekeeper only accepts apps signed with an Apple Developer ID and notarised by
   Apple, which needs the paid programme, so friends will see a warning the first time either
@@ -139,25 +178,42 @@ Send these along with the link to `https://github.com/ARzero4/watcher-releases/r
 
 ### Windows
 
-**Once, before the first install: trust Watcher's certificate.** Download `watcher-signing.cer`
-from the release page. Check with Abhiman that its fingerprint matches before trusting it: in
-PowerShell, `(Get-PfxCertificate "$HOME\Downloads\watcher-signing.cer").Thumbprint`. Then
-paste these two lines into PowerShell (no admin needed; it only affects your own account):
+**Once, before the first install: check Watcher's certificate and add it to your Trusted
+Publishers.** Download `watcher-signing.cer` from the release page. Check that its fingerprint
+matches the one Abhiman sent you (in a message, not on the release page): in PowerShell,
+`(Get-PfxCertificate "$HOME\Downloads\watcher-signing.cer").Thumbprint`. If it doesn't match,
+stop and ask. Then paste this line into PowerShell (no admin needed; it only affects your own
+account):
 
 ```powershell
 Import-Certificate -FilePath "$HOME\Downloads\watcher-signing.cer" -CertStoreLocation Cert:\CurrentUser\TrustedPublisher
-Import-Certificate -FilePath "$HOME\Downloads\watcher-signing.cer" -CertStoreLocation Cert:\CurrentUser\Root
 ```
 
-Windows asks to confirm the second one with a security warning; choose **Yes**.
-
 Without PowerShell: double-click `watcher-signing.cer` > **Install Certificate** > **Current
-User** > **Place all certificates in the following store** > **Browse** > **Trusted Root
-Certification Authorities** > Finish. Do it a second time choosing **Trusted Publishers**.
+User** > **Place all certificates in the following store** > **Browse** > **Trusted
+Publishers** > Finish.
 
-This certificate can only vouch for programs, not websites, and only programs signed with
-Watcher's private key, which never leaves Abhiman's hands. To undo it later, run `certmgr.msc`
-and delete "Watcher (ARzero4)" from both folders.
+What this does and doesn't do:
+
+- It adds Watcher to your account's list of publishers you have chosen to trust. It does **not**
+  make Watcher's certificate a root authority, which is deliberate: a root authority can vouch
+  for other certificates, and Watcher's key is stored with GitHub to sign releases, so the less
+  your PC lets it vouch for, the better. Don't add it to "Trusted Root Certification
+  Authorities".
+- On its own it changes little that you will see. Windows only treats a signature as fully
+  verified when the certificate leads back to a root authority it trusts, so some windows may
+  still say the publisher couldn't be verified, and **SmartScreen still warns** the first time
+  ("Windows protected your PC"), because SmartScreen goes by how often a download has been seen,
+  not by certificates you trust.
+- What protects you is the check: before running a new version, right-click the installer or
+  `watcher.exe` > **Properties** > **Digital Signatures**. The signer should be "Watcher
+  (ARzero4)", and **Details** > **View Certificate** > **Details** > **Thumbprint** should be
+  the fingerprint you were sent. If a file was changed after it was signed, Windows says the
+  signature is not valid.
+
+Watcher's private key is kept in Abhiman's Windows certificate store and in the project's
+encrypted GitHub secrets, which GitHub's build machines use to sign each release. To undo the
+import later, run `certmgr.msc` and delete "Watcher (ARzero4)" from **Trusted Publishers**.
 
 **Install.** Run `Watcher-windows-setup.exe`. If a blue "Windows protected your PC" box
 appears, click **More info** > **Run anyway**. Watcher installs for your account only, appears

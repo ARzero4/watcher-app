@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import '../access/access_client.dart';
 import '../data/catalogue.dart' as data;
 import '../data/names.dart';
+import 'stream_info.dart';
 import 'torrents.dart';
 
 const _leftOut = {
@@ -193,19 +194,27 @@ StreamAnswer readAnswer(Map<String, dynamic> d) => StreamAnswer(
 );
 
 // Streams in the order to try them: the chosen one, then those from the same group as the last
-// episode (Stremio's `bingeGroup`), then the rest as the add-ons ranked them, with those that
-// can't skip ahead last.
-List<Stream> playOrder(List<Stream> streams, String? pick, String? binge) {
+// episode (Stremio's `bingeGroup`), then the rest by what's best for this screen, connection and
+// sound language (see stream_info.dart), with those that can't skip ahead last.
+List<Stream> playOrder(
+  List<Stream> streams,
+  String? pick,
+  String? binge, {
+  Viewing viewing = const Viewing(),
+}) {
   final list = streams.where((s) => s.playsHere).toList();
   int score(Stream s) =>
       (pick != null && streamKey(s.url) == pick ? 0 : 8) +
       (binge != null && s.bingeGroup == binge ? 0 : 4) +
       (s.cantSeek ? 2 : 0) +
       (s.uncertain ? 1 : 0);
+  final best = {for (final s in list) s: bestScore(StreamInfo.of(s), viewing)};
   final ranked = list.indexed.toList()
     ..sort((a, b) {
       final by = score(a.$2) - score(b.$2);
-      return by != 0 ? by : a.$1 - b.$1;
+      if (by != 0) return by;
+      final match = best[a.$2]! - best[b.$2]!;
+      return match != 0 ? match : a.$1 - b.$1;
     });
   return ranked.map((e) => e.$2).toList();
 }

@@ -31,9 +31,13 @@ APKs land in `build/app/outputs/flutter-apk/`.
 The key is kept outside the project: `C:\Users\admin\.android-watcher\watcher-release.jks`, with
 its path and passwords in `C:\Users\admin\.android-watcher\keystore.properties` (never print or
 copy it). `android/key.properties` only points at that file and is git-ignored; nothing about it
-goes into the APK. Without `android/key.properties` a release build falls back to the debug key
-and Gradle prints a warning. Losing the key means phones can't update the app in place, so back up
-the `.android-watcher` folder.
+goes into the APK. Without `android/key.properties` (or if it names no `storeFile`), a release
+build stops with "No release key" when the APK or app bundle is packaged; debug builds and
+`flutter run` are unaffected. A release APK signed with the debug key can't update, or be updated
+by, the real one, and Android gives it a different device id (see below), so it must never reach a
+friend. For a throwaway test build only, `flutter build apk --release -PallowDebugSigning=true`
+signs it with the debug key and Gradle prints a warning. Losing the key means phones can't update
+the app in place, so back up the `.android-watcher` folder.
 
 ## What differs from the desktop
 

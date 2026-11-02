@@ -42,6 +42,86 @@ foreach ($needed in 'libmpv-2.dll', 'watcher-torrent.exe') {
   if (-not (Test-Path (Join-Path $app $needed))) { Write-Warning "$needed is missing from $Release" }
 }
 
+# media_kit's ANGLE package brings these, and nothing loads them (windows\CMakeLists.txt leaves
+# them out; this catches a Release folder from an older build): a 2022 developer build of the
+# Vulkan loader, SwiftShader, and zlib 1.2.12 built against the debug runtime.
+foreach ($stray in 'vulkan-1.dll', 'vk_swiftshader.dll', 'zlib.dll') {
+  $file = Join-Path $app $stray
+  if (Test-Path $file) { Remove-Item -Force $file; Write-Host "Left out $stray" }
+}
+
+# The licence texts, also inside the app's assets, in a folder anyone can open.
+$licences = Join-Path $root 'assets\licences'
+if (-not (Test-Path (Join-Path $licences 'ffmpeg.txt'))) { throw "No licence texts in $licences" }
+New-Item -ItemType Directory -Force (Join-Path $app 'licences') | Out-Null
+Copy-Item -Force (Join-Path $licences '*') (Join-Path $app 'licences')
+
+# The DLLs each .exe and .dll imports, read from its PE import tables (normal and delay-loaded).
+function Get-Imports([string]$path) {
+  $b = [IO.File]::ReadAllBytes($path)
+  if ($b.Length -lt 64 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { return @() }
+  $pe = [BitConverter]::ToInt32($b, 0x3C)
+  if ([BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { return @() }
+  $sections = [BitConverter]::ToUInt16($b, $pe + 6)
+  $opt = $pe + 24
+  $plus = [BitConverter]::ToUInt16($b, $opt) -eq 0x20B
+  $dirs = $opt + $(if ($plus) { 112 } else { 96 })
+  $base = if ($plus) { [BitConverter]::ToUInt64($b, $opt + 24) } else { [BitConverter]::ToUInt32($b, $opt + 28) }
+  $table = $opt + [BitConverter]::ToUInt16($b, $pe + 20)
+  $at = {
+    param([uint64]$rva)
+    for ($i = 0; $i -lt $sections; $i++) {
+      $s = $table + 40 * $i
+      $va = [BitConverter]::ToUInt32($b, $s + 12)
+      $size = [Math]::Max([BitConverter]::ToUInt32($b, $s + 8), [BitConverter]::ToUInt32($b, $s + 16))
+      if ($rva -ge $va -and $rva -lt $va + $size) { return [int]($rva - $va + [BitConverter]::ToUInt32($b, $s + 20)) }
+    }
+    -1
+  }
+  $name = { param([int]$o) $e = $o; while ($b[$e]) { $e++ }; [Text.Encoding]::ASCII.GetString($b, $o, $e - $o) }
+  # Directory 1 is the import table (20-byte entries, name at +12); 13 the delay-load table
+  # (32-byte entries, name at +4, an address rather than an offset in old-style entries).
+  foreach ($d in @(@(1, 20, 12), @(13, 32, 4))) {
+    $rva = [BitConverter]::ToUInt32($b, $dirs + 8 * $d[0])
+    if (-not $rva) { continue }
+    for ($o = & $at $rva; $o -ge 0; $o += $d[1]) {
+      [uint64]$n = [BitConverter]::ToUInt32($b, $o + $d[2])
+      if (-not $n) { break }
+      if ($d[0] -eq 13 -and -not ([BitConverter]::ToUInt32($b, $o) -band 1)) { $n -= $base }
+      $p = & $at $n
+      if ($p -lt 0) { throw "Can't read the imports of $path" }
+      & $name $p
+    }
+  }
+}
+
+# Every DLL a file imports must be in the folder, or be part of Windows. The Visual C++ runtime
+# counts as missing even when this PC has it, as a friend's PC may not; debug runtimes may never
+# ship. dartjni.dll (the jni package, for Android) imports a Java VM, but nothing on Windows
+# loads it.
+$system32 = [Environment]::GetFolderPath('System')
+$redistributable = '^(msvcp|vcruntime|concrt|vccorlib|vcomp|vcamp|mfc|msvcr)\d'
+$debugRuntime = '^((msvcp|vcruntime|concrt|vccorlib|vcomp|mfc|msvcr)\d+[\d_]*d|ucrtbased)\.dll$'
+$present = @{}
+Get-ChildItem $app -Recurse -File | ForEach-Object { $present[$_.Name.ToLowerInvariant()] = $true }
+$problems = @()
+foreach ($file in Get-ChildItem $app -Recurse -File -Include *.exe, *.dll) {
+  if ($file.Name -match $debugRuntime) { $problems += "$($file.Name) is a debug runtime" }
+  foreach ($dll in Get-Imports $file.FullName | Sort-Object -Unique) {
+    $lower = $dll.ToLowerInvariant()
+    if ($lower -match $debugRuntime) { $problems += "$($file.Name) needs the debug runtime $dll"; continue }
+    if ($present[$lower] -or $lower -match '^(api|ext)-ms-win-') { continue }
+    if ($lower -notmatch $redistributable -and (Test-Path (Join-Path $system32 $dll))) { continue }
+    if ($file.Name -eq 'dartjni.dll' -and $lower -eq 'jvm.dll') { continue }
+    $problems += "$($file.Name) needs $dll, which isn't in the package"
+  }
+}
+if ($problems.Count) {
+  throw ("Not packaging:`n  " + ($problems -join "`n  ") +
+    "`nRebuild with flutter build windows --release (windows\CMakeLists.txt copies the Visual C++ runtime).")
+}
+Write-Host 'Every imported DLL is in the package or part of Windows'
+
 function Find-SignTool {
   $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
   $found = Get-ChildItem $kits -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |

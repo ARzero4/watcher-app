@@ -1,5 +1,6 @@
 // The account service at api.abhiman.dev. An account is linked to one PC and one phone, so
 // every sign-in says which device this is.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -124,11 +125,13 @@ class SecureVault implements DeviceVault {
 }
 
 class Answer {
-  const Answer({required this.http, this.data = const {}});
+  const Answer({required this.http, this.data = const {}, this.date});
 
   // 0 means no connection.
   final int http;
   final Map<String, dynamic> data;
+  // The service's clock when it answered, from the Date header.
+  final DateTime? date;
 
   bool get ok => http >= 200 && http < 300;
   bool get passing => http == 0 || http == 429 || http >= 500;
@@ -140,30 +143,54 @@ class Answer {
 }
 
 class Api {
-  Api(this.vault, this.device, {this.address = apiAddress, HttpClient? http})
-    : http = http ?? HttpClient();
+  Api(this.vault, this.device, {this.address = apiAddress, this.app = '', HttpClient? http})
+    : http = (http ?? HttpClient())..connectionTimeout = const Duration(seconds: 15);
 
   final DeviceVault vault;
   final ThisDevice? device;
   final String address;
+  // "<version> <platform>", so the admin can see which app each device runs.
+  final String app;
   final HttpClient http;
   String? session;
   String? username;
   DateTime? expires;
+  Future<Answer>? _renewing;
+
+  static const _wait = Duration(seconds: 30);
 
   bool get signedIn => session != null;
   Map<String, String> get authHeader => {'authorization': 'Bearer $session'};
 
+  void _sign(HttpClientRequest request) {
+    if (session != null) request.headers.set('authorization', 'Bearer $session');
+    if (app.isNotEmpty) request.headers.set('x-watcher-app', app);
+  }
+
+  // A request the service refuses as signed out is tried once more after a renewal, which
+  // covers a session that ran out while the computer slept.
   Future<Answer> send(String method, String path, {Map<String, dynamic>? body}) async {
+    final answer = await _send(method, path, body);
+    if (answer.http != 401 || session == null || !path.startsWith('/v1/') || _public(path)) {
+      return answer;
+    }
+    final renewed = await renew();
+    return renewed.ok ? _send(method, path, body) : answer;
+  }
+
+  static bool _public(String path) =>
+      const ['/v1/signup', '/v1/signin', '/v1/renew', '/v1/reset'].contains(path);
+
+  Future<Answer> _send(String method, String path, Map<String, dynamic>? body) async {
     try {
       final request = await http.openUrl(method, Uri.parse('$address$path'));
-      if (session != null) request.headers.set('authorization', 'Bearer $session');
+      _sign(request);
       if (body != null) {
         request.headers.contentType = ContentType.json;
         request.write(jsonEncode(body));
       }
-      final response = await request.close();
-      final text = await response.transform(utf8.decoder).join();
+      final response = await request.close().timeout(_wait);
+      final text = await response.transform(utf8.decoder).join().timeout(_wait);
       Map<String, dynamic> data = const {};
       try {
         final parsed = jsonDecode(text);
@@ -171,8 +198,10 @@ class Api {
       } on FormatException {
         // An error page. The status says enough.
       }
-      return Answer(http: response.statusCode, data: data);
+      return Answer(http: response.statusCode, data: data, date: response.headers.date);
     } on IOException {
+      return const Answer(http: 0);
+    } on TimeoutException {
       return const Answer(http: 0);
     }
   }
@@ -181,11 +210,13 @@ class Api {
   Future<String?> text(String path) async {
     try {
       final request = await http.getUrl(Uri.parse('$address$path'));
-      if (session != null) request.headers.set('authorization', 'Bearer $session');
-      final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
+      _sign(request);
+      final response = await request.close().timeout(_wait);
+      final body = await response.transform(utf8.decoder).join().timeout(_wait);
       return response.statusCode == 200 ? body : null;
     } on IOException {
+      return null;
+    } on TimeoutException {
       return null;
     }
   }
@@ -197,10 +228,15 @@ class Api {
   }
 
   Future<void> _keep(Answer a) async {
+    // The new token is saved before anything uses the session, so a crash can't leave the
+    // device holding the old one, which the service would take for a copy.
+    await vault.write(a.data['renewal'] as String);
     session = a.data['session'] as String;
     username = a.data['username'] as String?;
-    expires = DateTime.fromMillisecondsSinceEpoch(a.data['sessionExpiresAt'] as int);
-    await vault.write(a.data['renewal'] as String);
+    // Timed by the service's own clock, so a computer clock that's off can't make it renew
+    // too late or every few seconds.
+    final ends = DateTime.fromMillisecondsSinceEpoch(a.data['sessionExpiresAt'] as int);
+    expires = DateTime.now().add(ends.difference(a.date ?? DateTime.now()));
   }
 
   Answer get _noDevice => const Answer(
@@ -233,22 +269,21 @@ class Api {
         });
 
   // Picks up where the last run left off. A refused renewal means signing in again; a
-  // passing fault keeps the token for the next try.
-  Future<Answer> renew() async {
+  // passing fault keeps the token for the next try. Only one runs at a time: the service takes
+  // a token shown twice for a copy and ends the device's sign-in.
+  Future<Answer> renew() => _renewing ??= _renew().whenComplete(() => _renewing = null);
+
+  Future<Answer> _renew() async {
     final renewal = await vault.read();
     if (renewal == null || device == null) return const Answer(http: 401);
-    final previous = session;
-    session = null;
-    final answer = await send(
-      'POST',
-      '/v1/renew',
-      body: {'renewal': renewal, 'hardware': device!.hardware},
-    );
+    // The current session keeps working for other requests while this one is out.
+    final answer = await _send('POST', '/v1/renew', {
+      'renewal': renewal,
+      'hardware': device!.hardware,
+    });
     if (answer.ok) {
       await _keep(answer);
-    } else if (answer.passing) {
-      session = previous;
-    } else {
+    } else if (!answer.passing) {
       await forget();
     }
     return answer;

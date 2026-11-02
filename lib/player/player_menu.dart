@@ -15,15 +15,16 @@ import '../title/title_page.dart' show formatClock;
 import 'audio.dart';
 import 'menu_parts.dart';
 import 'prefs.dart';
+import 'stream_info.dart';
 import 'streams.dart';
 import 'watch_page.dart';
 
 const _titles = {
   'main': 'Settings',
   'speed': 'Speed',
-  'quality': 'Quality',
+  'quality': 'Resolution',
   'audio': 'Audio',
-  'stream': 'Stream',
+  'stream': 'Quality',
   'episodes': 'Episodes',
   'sleep': 'Sleep timer',
   'subtitles': 'Subtitles',
@@ -165,7 +166,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
         ),
         if (videos.length > 1)
           MenuRow(
-            label: 'Quality',
+            label: 'Resolution',
             value: page.player.state.track.video.h == null
                 ? 'Auto'
                 : '${page.player.state.track.video.h}p',
@@ -182,7 +183,11 @@ class _PlayerMenuState extends State<PlayerMenu> {
           onTap: () => open('subtitles'),
         ),
         if (page.order.length > 1)
-          MenuRow(label: 'Stream', value: stream?.name, onTap: () => open('stream')),
+          MenuRow(
+            label: 'Quality',
+            value: stream == null ? null : StreamInfo.of(stream).quality,
+            onTap: () => open('stream'),
+          ),
         if (page.seasons.isNotEmpty) MenuRow(label: 'Episodes', onTap: () => open('episodes')),
         const MenuLine(),
         MenuRow(label: 'Picture', onTap: () => open('picture')),
@@ -252,17 +257,70 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  Widget get streamList => Column(
-    children: [
+  // Every stream that answered its check, sharpest first, by quality and size alone. Those that
+  // didn't answer are left out; any still being checked show up as they answer.
+  Widget get streamList {
+    final viewing = page.viewing;
+    final shown = [
       for (final (i, s) in page.order.indexed)
-        MenuOption(
-          label: s.name,
-          detail: [s.title, if (s.cantSeek) 'Can’t skip ahead'].nonNulls.join('. '),
-          chosen: i == page.at,
-          onTap: () => page.choose(i),
-        ),
-    ],
-  );
+        if (i == page.at || (page.answered.containsKey(s.url) && page.answered[s.url] != false))
+          (i, s, StreamInfo.of(s)),
+    ]..sort((a, b) {
+        // The one playing comes first among its equals, so a duplicate never hides it.
+        if (a.$1 == page.at) return -1;
+        if (b.$1 == page.at) return 1;
+        final sharper = (b.$3.height ?? 0) - (a.$3.height ?? 0);
+        return sharper != 0 ? sharper : bestScore(a.$3, viewing) - bestScore(b.$3, viewing);
+      });
+    // The same file offered by several add-ons is listed once; the others stay behind it in the
+    // player's order, in case the one listed stops answering.
+    final seen = <String>{};
+    shown.retainWhere((e) => seen.add(sameStream(e.$2, e.$3)));
+    shown.sort((a, b) {
+      final sharper = (b.$3.height ?? 0) - (a.$3.height ?? 0);
+      return sharper != 0 ? sharper : bestScore(a.$3, viewing) - bestScore(b.$3, viewing);
+    });
+    final waiting = page.order.where((s) => !page.answered.containsKey(s.url)).length;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final (i, s, info) in shown)
+          Row(
+            children: [
+              Expanded(
+                child: MenuOption(
+                  label: s.addon == 'This device' ? 'On this device' : info.quality,
+                  detail: info.size,
+                  chosen: i == page.at,
+                  onTap: () => page.choose(i),
+                ),
+              ),
+              if (Downloads.canSave(s) && s.addon != 'This device')
+                Padding(
+                  padding: const EdgeInsets.only(right: Space.s4),
+                  child: FilterButton(
+                    label: app.downloads.has(s.url) ? 'Downloading' : 'Download',
+                    onTap: app.downloads.has(s.url) ? null : () => save(s),
+                  ),
+                ),
+            ],
+          ),
+        if (waiting > 0) MenuHelp('Checking $waiting more…'),
+      ],
+    );
+  }
+
+  Future<void> save(Stream s) async {
+    await app.downloads.add(
+      slug: page.widget.slug,
+      title: page.movie!.title,
+      stream: s,
+      ep: page.ep,
+      year: page.movie!.year,
+    );
+    page.flash('Added to Downloads');
+    if (mounted) setState(() {});
+  }
 
   Widget get episodeList {
     final [season, ...] = page.ep!.split(':');

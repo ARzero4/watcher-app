@@ -11,7 +11,9 @@ use std::io::SeekFrom;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session, SessionOptions,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -255,7 +257,19 @@ async fn main() -> anyhow::Result<()> {
     let folder = PathBuf::from(folder);
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder)?;
-    let session = Session::new(folder.clone()).await?;
+    // Peers come from the torrent's own trackers, and the helper only ever connects out. With no
+    // DHT, local discovery or listening port, nothing waits for connections from the network, so
+    // the system firewall never asks about it, and nothing is kept between runs.
+    let options = SessionOptions {
+        dht: None,
+        listen: None,
+        disable_local_service_discovery: true,
+        persistence: None,
+        fastresume: false,
+        client_name_and_version: Some(format!("Watcher {}", env!("CARGO_PKG_VERSION"))),
+        ..Default::default()
+    };
+    let session = Session::new_with_opts(folder.clone(), options).await?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let open = Arc::new(Open { session, sites, token, port, playing: Mutex::new(HashMap::new()) });
@@ -274,7 +288,15 @@ async fn main() -> anyhow::Result<()> {
     });
 
     loop {
-        let (socket, _) = listener.accept().await?;
+        // A connection the player dropped mid-seek, or a moment with too many open files, fails
+        // just that one connection; the helper carries on for the rest.
+        let socket = match listener.accept().await {
+            Ok((socket, _)) => socket,
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         let open = open.clone();
         tokio::spawn(async move {
             let _ = handle(open, socket).await;

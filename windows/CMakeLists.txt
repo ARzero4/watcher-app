@@ -81,6 +81,16 @@ install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
+# media_kit_libs_windows_video bundles all of the ANGLE package it downloads, including three
+# files nothing loads: a 2022 developer build of the Vulkan loader, SwiftShader (found only
+# through a vk_swiftshader_icd.json that isn't shipped) and zlib 1.2.12 built against the debug
+# runtime. They stay out, and copies left by older builds are removed.
+list(FILTER PLUGIN_BUNDLED_LIBRARIES EXCLUDE REGEX "/(vulkan-1|vk_swiftshader|zlib)\\.dll$")
+install(CODE "
+  file(REMOVE \"${INSTALL_BUNDLE_LIB_DIR}/vulkan-1.dll\" \"${INSTALL_BUNDLE_LIB_DIR}/vk_swiftshader.dll\"
+    \"${INSTALL_BUNDLE_LIB_DIR}/zlib.dll\")
+  " COMPONENT Runtime)
+
 if(PLUGIN_BUNDLED_LIBRARIES)
   install(FILES "${PLUGIN_BUNDLED_LIBRARIES}"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
@@ -106,6 +116,35 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# The Visual C++ runtime that watcher.exe and the plugins are linked against, from the
+# redistributable folder of the Visual Studio that builds them, so Watcher starts on a PC that
+# has never installed it. Only the release runtime: debug builds use the debug one installed
+# with Visual Studio. tool/package-windows.ps1 refuses to package if any DLL a file imports is
+# missing, so a plugin that needs another runtime DLL (msvcp140_1.dll, ...) shows up there.
+if(MSVC)
+  string(REGEX REPLACE "/Tools/MSVC/.*$" "" WATCHER_VC_DIR "${CMAKE_CXX_COMPILER}")
+  set(WATCHER_REDIST_VERSION_FILE
+    "${WATCHER_VC_DIR}/Auxiliary/Build/Microsoft.VCRedistVersion.default.txt")
+  set(WATCHER_CRT_DIR "")
+  if(EXISTS "${WATCHER_REDIST_VERSION_FILE}")
+    file(STRINGS "${WATCHER_REDIST_VERSION_FILE}" WATCHER_REDIST_VERSION LIMIT_COUNT 1)
+    string(STRIP "${WATCHER_REDIST_VERSION}" WATCHER_REDIST_VERSION)
+    file(GLOB WATCHER_CRT_DIR LIST_DIRECTORIES true
+      "${WATCHER_VC_DIR}/Redist/MSVC/${WATCHER_REDIST_VERSION}/x64/Microsoft.VC*.CRT")
+  endif()
+  if(WATCHER_CRT_DIR)
+    list(GET WATCHER_CRT_DIR 0 WATCHER_CRT_DIR)
+  endif()
+  foreach(runtime msvcp140.dll vcruntime140.dll vcruntime140_1.dll)
+    if(WATCHER_CRT_DIR AND EXISTS "${WATCHER_CRT_DIR}/${runtime}")
+      install(FILES "${WATCHER_CRT_DIR}/${runtime}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+        CONFIGURATIONS Profile;Release COMPONENT Runtime)
+    else()
+      message(WARNING "No ${runtime} found in ${WATCHER_VC_DIR}/Redist/MSVC")
+    endif()
+  endforeach()
+endif()
 
 # Our own engine (see engine/), in place of the trimmed one media_kit downloads.
 set(WATCHER_ENGINE "${CMAKE_CURRENT_SOURCE_DIR}/../engine/out/windows/libmpv-2.dll")

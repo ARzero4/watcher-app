@@ -35,6 +35,8 @@ const _defaults = <String, Object>{
   'audioLang': 'hin',
   'surround': 'automatic',
   'delays': <String, double>{},
+  // How fast streams arrive here, in bytes a second; 0 until a film has played.
+  'netSpeed': 0.0,
 };
 
 class PlayerPrefs extends ChangeNotifier {

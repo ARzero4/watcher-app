@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show ValueNotifier;
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'access/access_client.dart';
@@ -14,6 +16,7 @@ import 'data/store.dart';
 import 'downloads/downloads.dart';
 import 'player/prefs.dart';
 import 'player/torrents.dart';
+import 'shell/update_check.dart';
 
 class App {
   App._(this.api, this.store, this.imageCache, this.databasePath, this.file);
@@ -27,6 +30,8 @@ class App {
   // True while a signed-in device can't reach Watcher. Downloads keep playing, with no time
   // limit, and the app reconnects by itself.
   final offline = ValueNotifier<bool>(false);
+  // Whether a newer Watcher has been released; looked up at most once a day.
+  final updates = UpdateCheck();
 
   // Open only once the device is signed in: that's when the file is available to it.
   Catalogue get catalogue => _catalogue ??= Catalogue(databasePath);
@@ -37,8 +42,12 @@ class App {
 
   // The account's copy of the list and progress. A failure waits for the next change or start.
   Timer? _pending;
+  bool _sending = false;
+  AppLifecycleListener? _foreground;
+  DateTime _pulled = DateTime(2000);
 
   Future<void> pullSync() async {
+    _pulled = DateTime.now();
     final hosts = await api.send('GET', '/v1/torrent-hosts');
     if (hosts.ok) Torrents.sites = (hosts.data['hosts'] as List? ?? const []).cast<String>();
     final answer = await api.send('GET', '/v1/sync');
@@ -49,17 +58,42 @@ class App {
     store
       ..removeListener(_pushSoon)
       ..addListener(_pushSoon);
+    // Coming back to the app takes in what the other device did meanwhile.
+    _foreground ??= AppLifecycleListener(
+      onResume: () {
+        if (DateTime.now().difference(_pulled) > const Duration(seconds: 30)) {
+          unawaited(pullSync());
+        }
+      },
+    );
     _pushSoon();
   }
 
   void _pushSoon() {
     if (!store.unsent) return;
     _pending?.cancel();
-    _pending = Timer(const Duration(seconds: 3), () async {
-      final sending = store.version;
-      final answer = await api.send('PUT', '/v1/sync', body: store.toSync());
-      if (answer.ok && sending == store.version) store.markSent();
-    });
+    _pending = Timer(const Duration(seconds: 3), _push);
+  }
+
+  // One send at a time, each after taking in the account's latest copy, so the PC and the phone
+  // never overwrite each other. A change made while sending is sent next.
+  Future<void> _push() async {
+    if (_sending) return;
+    _sending = true;
+    try {
+      while (store.unsent) {
+        final latest = await api.send('GET', '/v1/sync');
+        if (!latest.ok) return;
+        store.merge(latest.data);
+        if (!store.unsent) return;
+        final sending = store.version;
+        final answer = await api.send('PUT', '/v1/sync', body: store.toSync());
+        if (!answer.ok) return;
+        if (sending == store.version) store.markSent();
+      }
+    } finally {
+      _sending = false;
+    }
   }
 
   // The Windows uninstaller runs `watcher.exe --uninstall`, so downloaded films and everything
@@ -106,7 +140,13 @@ class App {
     final support = await getApplicationSupportDirectory();
     final cache = Directory('${(await getApplicationCacheDirectory()).path}/images');
     await cache.create(recursive: true);
-    final api = Api(SecureVault(), await ThisDevice.find());
+    final device = await ThisDevice.find();
+    final info = await PackageInfo.fromPlatform();
+    final api = Api(
+      SecureVault(),
+      device,
+      app: '${info.version} ${device?.platform ?? Platform.operatingSystem}',
+    );
     final path = Platform.environment['WATCHER_DB'] ?? '${support.path}/watcher.db';
     final file = CatalogueFile(api, path);
     await file.adoptUpdate();

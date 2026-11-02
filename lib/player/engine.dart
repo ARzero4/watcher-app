@@ -55,6 +55,13 @@ class Engine {
     await set('demuxer-max-back-bytes', '${64 * 1024 * 1024}');
     await set('cache', 'yes');
     await set('network-timeout', '30');
+    // A dropped connection is tried again, also mid-film and after network errors, before the
+    // film is given up on.
+    await set(
+      'stream-lavf-o',
+      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=30',
+    );
+    await set('demuxer-lavf-o', 'seg_max_retry=5');
     await set('hwdec', 'auto-safe');
     await applySound();
     await applyPicture();

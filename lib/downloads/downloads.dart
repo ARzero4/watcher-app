@@ -634,7 +634,17 @@ class Downloads extends ChangeNotifier {
       try {
         var bytes = await _bytes(job, piece.url, piece.from, piece.to, count: true);
         if (piece.key != null) {
-          final key = await (keys[piece.key!] ??= _bytes(job, piece.key!, null, null));
+          // Only a key that arrived is kept: a failed fetch is tried again with the next attempt
+          // instead of failing every piece after it.
+          final fetching = keys[piece.key!] ??= _bytes(job, piece.key!, null, null);
+          final Uint8List key;
+          try {
+            key = await fetching;
+          } on Object {
+            if (identical(keys[piece.key!], fetching)) keys.remove(piece.key!);
+            rethrow;
+          }
+          if (key.length != 16) throw const PlaylistError('The stream’s key isn’t one this can use.');
           bytes = decrypt(bytes, key, piece.iv!);
         }
         return bytes;

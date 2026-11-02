@@ -9,7 +9,7 @@ import '../data/catalogue.dart' show imageUrl, posterUrl;
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
-import '../player/stream_picker.dart';
+import '../player/streams.dart' show watchHref;
 import '../shell/router.dart';
 import 'shelves.dart';
 import 'widgets.dart';
@@ -123,7 +123,7 @@ class FeaturedTitle extends StatelessWidget {
             runSpacing: Space.s3,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              PlayButton(onTap: () => showStreamPicker(context, router, movie, null)),
+              PlayButton(onTap: () => router.go(watchHref(movie.slug, null))),
               LinkButton(
                 label: inList ? 'Remove from my list' : 'Add to my list',
                 onTap: () => app.store.toggleList(movie.slug),

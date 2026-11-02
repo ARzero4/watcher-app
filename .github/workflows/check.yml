@@ -1,4 +1,13 @@
-# Runs the app's tests and the service's tests on every push and pull request.
+# Checks every push and pull request: the app (flutter analyze, flutter test against a local copy
+# of the service), the service's own tests, and the torrent helper (cargo test, RustSec advisories).
+# The release workflow calls this file too (workflow_call) and builds nothing until it passes.
+#
+# This workflow never sees a secret. Its caches (Flutter SDK, pub, cargo) are never restored by
+# the release workflow, which builds without caches, so nothing written here can reach a release.
+#
+# Every action is pinned to a full commit SHA, with its version in the comment. To update one,
+# look up the new tag's commit (gh api repos/<owner>/<repo>/git/ref/tags/<tag>, and for an
+# annotated tag gh api repos/<owner>/<repo>/git/tags/<sha>) and change both.
 name: Check
 
 on:
@@ -6,13 +15,20 @@ on:
     branches: ['**']
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.ref }}
+  # github.workflow is the caller's name when the release workflow runs this file, so a release
+  # and an ordinary push to the same branch never cancel each other.
+  group: check-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: 3.47.9
+  NODE_VERSION: 24
 
 jobs:
   service:
@@ -20,30 +36,86 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 24
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
       - name: node --test
         working-directory: server
-        run: npm test
+        run: node --no-warnings --test test/service.test.js
 
   app:
-    name: App tests
+    name: App (analyze and test)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 24
-      - uses: subosito/flutter-action@v2
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          flutter-version: 3.47.9
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - run: flutter pub get
+      - name: flutter pub get (exactly as locked)
+        run: flutter pub get --enforce-lockfile
+      - name: flutter analyze
+        run: flutter analyze
       # Starts the service code locally with throwaway secrets so the access tests run too;
       # it never contacts the live server.
       - name: flutter test (with a local service)
         run: node tool/test-with-server.mjs flutter
+
+  torrent:
+    name: Torrent helper (test and advisories)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Pinned to a commit, so the toolchain comes from the input rather than the branch name.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10-16 (no tags)
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: torrent
+          prefix-key: check-v0-rust
+      - name: cargo test --release
+        working-directory: torrent
+        run: cargo test --release --locked
+      - name: Install cargo-deny (pinned version, checked against its published SHA-256)
+        env:
+          DENY_VERSION: 0.20.2
+          DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+        run: |
+          name="cargo-deny-$DENY_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSLo "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/$name.tar.gz"
+          echo "$DENY_SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          install -m 755 "$RUNNER_TEMP/$name/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+          cargo deny --version
+      - name: cargo deny check advisories
+        run: |
+          # The config lives here rather than in torrent/deny.toml so this check is self-contained.
+          # Vulnerabilities fail the check anywhere in the tree; "unmaintained" notices only when the
+          # helper depends on that crate directly, since we can't replace crates deeper down.
+          cat > "$RUNNER_TEMP/deny.toml" <<'EOF'
+          [advisories]
+          unmaintained = "workspace"
+          yanked = "warn"
+          ignore = [
+            { id = "RUSTSEC-2026-0293", reason = "ringbuf 0.4.8: the affected code is not reachable from watcher-torrent; drop this once the tree has a fixed ringbuf" },
+          ]
+          EOF
+          cargo deny --manifest-path torrent/Cargo.toml --config "$RUNNER_TEMP/deny.toml" --locked \
+            check advisories

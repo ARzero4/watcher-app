@@ -9,7 +9,8 @@ $Server = Split-Path -Parent $PSScriptRoot
 $App = Split-Path -Parent $Server
 $Art = Join-Path (Split-Path -Parent $App) 'Watcher\public\art'
 $Work = Join-Path $env:TEMP "watcher-deploy-$(Get-Random)"
-$Ssh = @('-i', $Key, '-o', 'IdentitiesOnly=yes')
+# Keep-alives carry the connection through quiet steps, such as certbot's dry run.
+$Ssh = @('-i', $Key, '-o', 'IdentitiesOnly=yes', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=10')
 
 foreach ($needed in @($Key, "$App\dist\watcher.db.gz", "$App\dist\watcher.db.json", $Art)) {
   if (-not (Test-Path $needed)) { throw "Missing: $needed" }

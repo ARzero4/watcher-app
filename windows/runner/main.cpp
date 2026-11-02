@@ -1,9 +1,34 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <shlobj.h>
+#include <wchar.h>
 #include <windows.h>
+
+#include <string>
 
 #include "flutter_window.h"
 #include "utils.h"
+
+// Flutter draws with Impeller by default, and media_kit's video textures still have open
+// issues with it. WATCHER_RENDERER=skia, or an empty file named renderer-skia in Watcher's
+// support folder (%APPDATA%\dev.abhiman\watcher), starts with Skia instead: the fallback for
+// black video or crashes while playing.
+static bool UseSkia() {
+  wchar_t value[16];
+  DWORD length = ::GetEnvironmentVariableW(L"WATCHER_RENDERER", value, 16);
+  if (length > 0 && length < 16 && _wcsicmp(value, L"skia") == 0) {
+    return true;
+  }
+  PWSTR roaming = nullptr;
+  if (FAILED(::SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr,
+                                    &roaming))) {
+    return false;
+  }
+  std::wstring flag(roaming);
+  ::CoTaskMemFree(roaming);
+  flag += L"\\dev.abhiman\\watcher\\renderer-skia";
+  return ::GetFileAttributesW(flag.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
@@ -18,6 +43,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
   flutter::DartProject project(L"data");
+  if (UseSkia()) {
+    project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
+  }
 
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();

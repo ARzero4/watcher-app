@@ -8,10 +8,19 @@
   #define AppVersion "0.0.0"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\build\windows\x64\runner\Release"
+  #define SourceDir AddBackslash(SourcePath) + "..\build\windows\x64\runner\Release"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\dist\windows"
+#endif
+
+; What tool\package-windows.ps1 adds to the build and checks: without the Visual C++ runtime
+; Watcher can't start on a clean PC, and the licence texts must travel with it.
+#if !FileExists(SourceDir + "\vcruntime140.dll") || !FileExists(SourceDir + "\msvcp140.dll") || !FileExists(SourceDir + "\vcruntime140_1.dll")
+  #error The Visual C++ runtime DLLs are missing from SourceDir; package with tool\package-windows.ps1
+#endif
+#if !FileExists(SourceDir + "\licences\ffmpeg.txt")
+  #error The licences folder is missing from SourceDir; package with tool\package-windows.ps1
 #endif
 
 [Setup]
@@ -57,8 +66,14 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [InstallDelete]
 ; Files from an older version that the new one no longer ships.
 Type: filesandordirs; Name: "{app}\data\flutter_assets"
+Type: filesandordirs; Name: "{app}\licences"
+Type: files; Name: "{app}\vulkan-1.dll"
+Type: files; Name: "{app}\vk_swiftshader.dll"
+Type: files; Name: "{app}\zlib.dll"
 
 [Files]
+; Everything in the package, the licences folder and the Visual C++ runtime included. The runtime
+; stays private to Watcher's folder, so it never touches the system's copy.
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
