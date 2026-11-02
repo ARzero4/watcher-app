@@ -1,0 +1,405 @@
+// The filter menu's dropdown, as src/components/Dropdown.jsx: a field that summarises the choice
+// and opens a list in place, or over the page when `floating`. It picks several options, or one
+// with `single`, which closes on choosing. `searchable` adds a box that narrows the list.
+import 'package:flutter/material.dart'
+    show InputBorder, InputDecoration, Material, MaterialType, TextField;
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+import '../android/back.dart';
+import '../data/filters.dart' show Option;
+import '../design/tap.dart';
+import '../design/tokens.dart';
+
+// A phone's rows are big enough for a finger.
+double get _rowHeight => bigTargets ? touchTarget : 38.0;
+const _listHeight = 260.0;
+const _shadow = BoxShadow(
+  color: Color.fromRGBO(0, 0, 0, 0.6),
+  offset: Offset(0, 24),
+  blurRadius: 64,
+);
+
+String count(int n) {
+  final text = '$n';
+  return text.replaceAllMapped(RegExp(r'\B(?=(\d{3})+$)'), (_) => ',');
+}
+
+class Dropdown extends StatefulWidget {
+  const Dropdown({
+    super.key,
+    required this.label,
+    required this.options,
+    required this.chosen,
+    required this.onToggle,
+    this.any = '',
+    this.noun = '',
+    this.searchable = false,
+    this.single = false,
+    this.floating = false,
+    this.fieldHeight = 44,
+    this.fieldMaxWidth,
+    this.panelWidth = 280,
+  });
+
+  final String label, any, noun;
+  final List<Option> options;
+  final List<String> chosen;
+  final ValueChanged<String> onToggle;
+  final bool searchable, single, floating;
+  final double fieldHeight;
+  final double? fieldMaxWidth, panelWidth;
+
+  @override
+  State<Dropdown> createState() => _DropdownState();
+}
+
+class _DropdownState extends State<Dropdown> {
+  final portal = OverlayPortalController();
+  final link = LayerLink();
+  final query = TextEditingController();
+  final list = ScrollController();
+  final region = Object();
+  final keys = FocusNode();
+  bool open = false;
+  int active = 0;
+  // A floating list hangs from the field's right edge, or its left when that would leave the
+  // screen, as on a phone where the field sits at the left.
+  bool fromLeft = false;
+
+  List<Option> get shown {
+    final q = query.text.trim().toLowerCase();
+    if (q.isEmpty) return widget.options;
+    return widget.options.where((o) => o.label.toLowerCase().contains(q)).toList();
+  }
+
+  @override
+  void dispose() {
+    BackSteps.remove(closeOnBack);
+    query.dispose();
+    list.dispose();
+    keys.dispose();
+    super.dispose();
+  }
+
+  // Android's back closes the list before anything else.
+  bool closeOnBack() {
+    if (!open) return false;
+    set(false);
+    return true;
+  }
+
+  void toggle() => set(!open);
+
+  void set(bool value) {
+    if (value == open) return;
+    value ? BackSteps.add(closeOnBack) : BackSteps.remove(closeOnBack);
+    final box = context.findRenderObject() as RenderBox?;
+    if (value && widget.floating && box != null && box.hasSize) {
+      final right = box.localToGlobal(Offset(box.size.width, 0)).dx;
+      fromLeft = right - (widget.panelWidth ?? 0) < 0;
+    }
+    setState(() {
+      open = value;
+      query.clear();
+      final i = shown.indexWhere((o) => widget.chosen.contains(o.value));
+      active = widget.single && i > 0 ? i : 0;
+    });
+    if (widget.floating) value ? portal.show() : portal.hide();
+    if (value) {
+      keys.requestFocus();
+      WidgetsBinding.instance.addPostFrameCallback((_) => reveal());
+    }
+  }
+
+  void reveal() {
+    if (!list.hasClients) return;
+    final top = active * _rowHeight, view = list.position.viewportDimension;
+    if (top < list.offset) list.jumpTo(top);
+    if (top + _rowHeight > list.offset + view) list.jumpTo(top + _rowHeight - view);
+  }
+
+  void choose(String value) {
+    widget.onToggle(value);
+    if (widget.single) set(false);
+  }
+
+  void step(int by, int length) {
+    setState(() => active = (active + by).clamp(0, length - 1 < 0 ? 0 : length - 1));
+    reveal();
+  }
+
+  KeyEventResult onKey(FocusNode _, KeyEvent e) {
+    if (!open || e is KeyUpEvent) return KeyEventResult.ignored;
+    final options = shown;
+    final key = e.logicalKey;
+    if (key == LogicalKeyboardKey.escape) {
+      set(false);
+    } else if (key == LogicalKeyboardKey.arrowDown) {
+      step(1, options.length);
+    } else if (key == LogicalKeyboardKey.arrowUp) {
+      step(-1, options.length);
+    } else if (key == LogicalKeyboardKey.enter && options.isNotEmpty) {
+      choose(options[active.clamp(0, options.length - 1)].value);
+    } else {
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
+  }
+
+  String get summary {
+    final picked = widget.options.where((o) => widget.chosen.contains(o.value)).toList();
+    if (picked.isEmpty) return widget.any;
+    if (widget.single) return picked.first.label;
+    if (picked.length <= 2) return picked.map((o) => o.label).join(', ');
+    return '${picked.length} ${widget.noun}';
+  }
+
+  Widget get field {
+    final any = !widget.options.any((o) => widget.chosen.contains(o.value));
+    return Tap(
+      onTap: toggle,
+      label: widget.label,
+      builder: (_, _) => Container(
+        height: widget.fieldHeight,
+        constraints: BoxConstraints(maxWidth: widget.fieldMaxWidth ?? double.infinity),
+        padding: EdgeInsets.only(left: widget.floating ? Space.s3 : Space.s4, right: Space.s3),
+        decoration: BoxDecoration(
+          color: Tone.control,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: Tone.controlEdge),
+          boxShadow: const [
+            BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.45), offset: Offset(0, 2), blurRadius: 6),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: widget.fieldMaxWidth == null ? MainAxisSize.max : MainAxisSize.min,
+          children: [
+            Flexible(
+              fit: widget.fieldMaxWidth == null ? FlexFit.tight : FlexFit.loose,
+              child: Text(
+                summary,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.ellipsis,
+                style: textStyle(
+                  size: TypeSize.fs15,
+                  height: 1.2,
+                  color: any ? Tone.silver : Tone.print,
+                ),
+              ),
+            ),
+            const SizedBox(width: Space.s2),
+            AnimatedRotation(
+              turns: open ? 0.5 : 0,
+              duration: const Duration(milliseconds: 150),
+              curve: ease,
+              child: CustomPaint(size: const Size.square(16), painter: _Chevron()),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget panel(StateSetter refresh) {
+    final options = shown;
+    return Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: Tone.surface3,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: Tone.controlEdge),
+        boxShadow: const [_shadow],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (widget.searchable)
+            Container(
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: Space.s3),
+              alignment: Alignment.centerLeft,
+              decoration: const BoxDecoration(
+                border: Border(bottom: BorderSide(color: Tone.rule)),
+              ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: TextField(
+                  controller: query,
+                  autofocus: true,
+                  cursorColor: Tone.print,
+                  cursorWidth: 1,
+                  style: textStyle(size: TypeSize.fs15, height: 1.2),
+                  onChanged: (_) => refresh(() => active = 0),
+                  decoration: InputDecoration(
+                    isCollapsed: true,
+                    border: InputBorder.none,
+                    hintText: 'Search ${widget.noun}',
+                    hintStyle: textStyle(size: TypeSize.fs15, height: 1.2, color: Tone.silver),
+                  ),
+                ),
+              ),
+            ),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: _listHeight),
+            child: options.isEmpty
+                ? Padding(
+                    padding: const EdgeInsets.all(Space.s3),
+                    child: Text(
+                      'Nothing matches "${query.text}"',
+                      style: textStyle(size: TypeSize.fs15, color: Tone.silver),
+                    ),
+                  )
+                : ListView.builder(
+                    controller: list,
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.symmetric(vertical: Space.s1),
+                    itemExtent: _rowHeight,
+                    itemCount: options.length,
+                    itemBuilder: (_, i) => _Row(
+                      option: options[i],
+                      active: i == active,
+                      chosen: widget.chosen.contains(options[i].value),
+                      round: widget.single,
+                      onEnter: () => refresh(() => active = i),
+                      onTap: () => choose(options[i].value),
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final body = widget.floating
+        ? OverlayPortal(
+            controller: portal,
+            overlayChildBuilder: (_) => Align(
+              alignment: Alignment.topLeft,
+              child: CompositedTransformFollower(
+                link: link,
+                showWhenUnlinked: false,
+                targetAnchor: fromLeft ? Alignment.bottomLeft : Alignment.bottomRight,
+                followerAnchor: fromLeft ? Alignment.topLeft : Alignment.topRight,
+                offset: const Offset(0, 6),
+                child: TapRegion(
+                  groupId: region,
+                  child: Focus(
+                    onKeyEvent: onKey,
+                    child: SizedBox(
+                      width: widget.panelWidth,
+                      child: StatefulBuilder(builder: (_, refresh) => panel(refresh)),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            child: CompositedTransformTarget(link: link, child: field),
+          )
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              field,
+              if (open) ...[const SizedBox(height: Space.s2), panel(setState)],
+            ],
+          );
+    return TapRegion(
+      groupId: region,
+      onTapOutside: (_) => set(false),
+      child: Focus(focusNode: keys, onKeyEvent: onKey, child: body),
+    );
+  }
+}
+
+class _Row extends StatelessWidget {
+  const _Row({
+    required this.option,
+    required this.active,
+    required this.chosen,
+    required this.round,
+    required this.onEnter,
+    required this.onTap,
+  });
+
+  final Option option;
+  final bool active, chosen, round;
+  final VoidCallback onEnter, onTap;
+
+  @override
+  Widget build(BuildContext context) => MouseRegion(
+    cursor: SystemMouseCursors.click,
+    onEnter: (_) => onEnter(),
+    child: GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: Container(
+        color: active ? Tone.controlHover : null,
+        padding: const EdgeInsets.symmetric(horizontal: Space.s3),
+        child: Row(
+          children: [
+            Container(
+              width: 14,
+              height: 14,
+              padding: const EdgeInsets.all(3),
+              decoration: BoxDecoration(
+                shape: round ? BoxShape.circle : BoxShape.rectangle,
+                borderRadius: round ? null : BorderRadius.circular(2),
+                border: Border.all(color: chosen ? Tone.print : Tone.ruleStrong),
+              ),
+              child: chosen
+                  ? DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: Tone.print,
+                        shape: round ? BoxShape.circle : BoxShape.rectangle,
+                      ),
+                    )
+                  : null,
+            ),
+            const SizedBox(width: Space.s3),
+            Expanded(
+              child: Text(
+                option.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textStyle(size: TypeSize.fs15, height: 1.2),
+              ),
+            ),
+            if (option.count >= 0)
+              Text(
+                count(option.count),
+                style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.2),
+              ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+// lucide's ChevronDown.
+class _Chevron extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final k = size.width / 24;
+    canvas.drawPath(
+      Path()
+        ..moveTo(6 * k, 9 * k)
+        ..lineTo(12 * k, 15 * k)
+        ..lineTo(18 * k, 9 * k),
+      Paint()
+        ..color = Tone.silver
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2 * k
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_Chevron old) => false;
+}

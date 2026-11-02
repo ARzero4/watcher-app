@@ -1,0 +1,120 @@
+// Runs against the real service code, started on this PC by tool/test-with-server.mjs. It
+// never touches the live server.
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:watcher/access/access_client.dart';
+import 'package:watcher/data/catalogue_file.dart';
+
+class MemoryVault implements DeviceVault {
+  String? value;
+
+  @override
+  Future<String?> read() async => value;
+
+  @override
+  Future<void> write(String v) async => value = v;
+
+  @override
+  Future<void> clear() async => value = null;
+}
+
+ThisDevice pc(String id) =>
+    ThisDevice(platform: 'windows', label: 'Test PC', hardware: ThisDevice.hashOf(id));
+
+final env = Platform.environment;
+final address = env['WATCHER_TEST_API'] ?? '';
+final admin = env['WATCHER_TEST_ADMIN'] ?? '';
+final token = env['WATCHER_TEST_TOKEN'] ?? '';
+
+var adminWrites = 0;
+
+Future<Map<String, dynamic>> adminCall(String method, String path, [Object? body]) async {
+  final http = HttpClient();
+  final request = await http.openUrl(method, Uri.parse('$admin/admin/v1$path'));
+  request.headers.set('x-watcher-dashboard-token', token);
+  if (method != 'GET') {
+    final key = 'test-${DateTime.now().microsecondsSinceEpoch}-${adminWrites++}';
+    request.headers.set('idempotency-key', key);
+  }
+  if (body != null) {
+    request.headers.contentType = ContentType.json;
+    request.write(jsonEncode(body));
+  }
+  final response = await request.close();
+  return jsonDecode(await response.transform(utf8.decoder).join()) as Map<String, dynamic>;
+}
+
+Future<String> makeInvite() async => (await adminCall('POST', '/invites', {}))['code'] as String;
+
+void main() {
+  test('a hardware id is hashed, the same way each time', () {
+    expect(ThisDevice.hashOf('ABC-1 '), ThisDevice.hashOf('abc-1'));
+    expect(ThisDevice.hashOf('abc-1'), matches(RegExp(r'^[a-f0-9]{64}$')));
+    expect(ThisDevice.hashOf('abc-1'), isNot(ThisDevice.hashOf('abc-2')));
+  });
+
+  test('no connection counts as a passing fault', () async {
+    final answer = await Api(MemoryVault(), pc('x'), address: 'http://127.0.0.1:1').renew();
+    expect(answer.http, 401); // nothing saved, so nothing to renew
+    final vault = MemoryVault()..value = 'token';
+    final offline = await Api(vault, pc('x'), address: 'http://127.0.0.1:1').renew();
+    expect(offline.http, 0);
+    expect(offline.passing, isTrue);
+    expect(vault.value, 'token');
+  });
+
+  group('with the service', skip: address.isEmpty ? 'needs tool/test-with-server.mjs' : false, () {
+    test('join, restart, a second PC, unlink, wrong password', () async {
+      final vault = MemoryVault();
+      final first = Api(vault, pc('desk'), address: address);
+      final joined = await first.signUp(await makeInvite(), 'Ravi', 'correct horse');
+      expect(joined.ok, isTrue, reason: joined.message);
+      expect(first.username, 'ravi');
+      expect((await first.send('GET', '/v1/me')).data['username'], 'ravi');
+
+      final used = vault.value;
+      final restarted = Api(vault, pc('desk'), address: address);
+      expect((await restarted.renew()).ok, isTrue);
+      expect((await restarted.send('GET', '/v1/me')).ok, isTrue);
+      final stale = Api(MemoryVault()..value = used, pc('desk'), address: address);
+      expect((await stale.renew()).ok, isFalse, reason: 'the old token was replaced');
+
+      final other = Api(MemoryVault(), pc('laptop'), address: address);
+      final refused = await other.signIn('ravi', 'correct horse');
+      expect(refused.code, 'DEVICE_LIMIT');
+      expect(refused.message, contains('another PC'));
+
+      final wrong = await other.signIn('ravi', 'wrong password');
+      expect(wrong.code, 'BAD_CREDENTIALS');
+
+      final people = (await adminCall('GET', '/people?q=ravi'))['items'] as List;
+      final person = people.first as Map<String, dynamic>;
+      final device = (person['devices'] as List).first as Map<String, dynamic>;
+      await adminCall('DELETE', '/people/${person['id']}/devices/${device['id']}');
+      expect((await restarted.send('GET', '/v1/me')).http, 401);
+      expect((await other.signIn('ravi', 'correct horse')).ok, isTrue);
+    });
+
+    test('the catalogue downloads, resumes after a break, and unpacks', () async {
+      final folder = await Directory.systemTemp.createTemp('watcher-cat-');
+      addTearDown(() => folder.delete(recursive: true));
+      final api = Api(MemoryVault(), pc('catalogue'), address: address);
+      expect((await api.signUp(await makeInvite(), 'cat', 'correct horse')).ok, isTrue);
+      final path = '${folder.path}/watcher.db';
+      final file = CatalogueFile(api, path);
+      expect(file.present, isFalse);
+
+      final whole = await File(env['WATCHER_TEST_GZ']!).readAsBytes();
+      await File('$path.gz.part').writeAsBytes(whole.sublist(0, 10));
+      var progress = 0.0;
+      expect(await file.update(onProgress: (d) => progress = d), isNull);
+      expect(progress, 1);
+      expect(file.present, isTrue);
+      expect(await File(path).readAsString(), 'catalogue contents');
+      expect(await File('$path.gz.part').exists(), isFalse);
+      expect(await file.update(), isNull, reason: 'already current');
+    });
+  });
+}

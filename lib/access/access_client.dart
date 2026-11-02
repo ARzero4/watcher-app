@@ -1,0 +1,273 @@
+// The account service at api.abhiman.dev. An account is linked to one PC and one phone, so
+// every sign-in says which device this is.
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart' show MissingPluginException, PlatformException;
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+import 'android_device.dart';
+import 'file_vault.dart';
+
+const apiAddress = 'https://api.abhiman.dev';
+const _renewEarly = Duration(minutes: 2);
+
+// This machine's own ID, from the system. Only a hash leaves the device.
+class ThisDevice {
+  const ThisDevice({required this.platform, required this.label, required this.hardware});
+
+  final String platform, label, hardware;
+
+  Map<String, String> toJson() => {'platform': platform, 'label': label, 'hardware': hardware};
+
+  static String hashOf(String raw) =>
+      sha256.convert(utf8.encode('watcher-device-v1:${raw.trim().toLowerCase()}')).toString();
+
+  static Future<String> _rawId() async {
+    if (Platform.isWindows) {
+      final found = await Process.run('reg', [
+        'query',
+        r'HKLM\SOFTWARE\Microsoft\Cryptography',
+        '/v',
+        'MachineGuid',
+      ]);
+      return RegExp(r'MachineGuid\s+REG_SZ\s+(\S+)').firstMatch('${found.stdout}')?[1] ?? '';
+    }
+    if (Platform.isMacOS) {
+      final found = await Process.run('ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice']);
+      return RegExp(r'"IOPlatformUUID" = "([^"]+)"').firstMatch('${found.stdout}')?[1] ?? '';
+    }
+    if (Platform.isLinux) {
+      for (final path in ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+        final file = File(path);
+        if (await file.exists()) return file.readAsString();
+      }
+    }
+    if (Platform.isAndroid) return AndroidDevice.id();
+    return '';
+  }
+
+  static Future<ThisDevice?> find() async {
+    final raw = await _rawId();
+    if (raw.trim().isEmpty) return null;
+    return ThisDevice(
+      platform: Platform.isWindows
+          ? 'windows'
+          : Platform.isMacOS
+          ? 'mac'
+          : Platform.isAndroid
+          ? 'android'
+          : 'linux',
+      label: Platform.isAndroid ? await AndroidDevice.model() : Platform.localHostname,
+      hardware: hashOf(raw),
+    );
+  }
+}
+
+// Where the renewal token lives, so a restart stays signed in.
+abstract class DeviceVault {
+  Future<String?> read();
+  Future<void> write(String value);
+  Future<void> clear();
+}
+
+class SecureVault implements DeviceVault {
+  // On Linux the keyring is often missing or not running, so a file of our own takes over
+  // (see file_vault.dart). Elsewhere the system's store is the only one.
+  SecureVault({DeviceVault? fallback})
+    : _fallback = fallback ?? (Platform.isLinux ? FileVault.standard() : null);
+
+  static const _storage = FlutterSecureStorage();
+  static const _key = 'watcher-renewal';
+  final DeviceVault? _fallback;
+
+  @override
+  Future<String?> read() async {
+    try {
+      return await _storage.read(key: _key) ?? await _fallback?.read();
+    } on PlatformException {
+      return _fallback?.read();
+    } on MissingPluginException {
+      return _fallback?.read();
+    }
+  }
+
+  @override
+  Future<void> write(String value) async {
+    final fallback = _fallback;
+    if (fallback == null) return _storage.write(key: _key, value: value);
+    try {
+      await _storage.write(key: _key, value: value);
+    } on PlatformException {
+      return fallback.write(value);
+    } on MissingPluginException {
+      return fallback.write(value);
+    }
+    // The keyring has it, so an older copy in the file goes.
+    await fallback.clear();
+  }
+
+  @override
+  Future<void> clear() async {
+    final fallback = _fallback;
+    if (fallback == null) return _storage.delete(key: _key);
+    await fallback.clear();
+    try {
+      await _storage.delete(key: _key);
+    } on PlatformException {
+      // No keyring: the file was the only copy.
+    } on MissingPluginException {
+      // Likewise.
+    }
+  }
+}
+
+class Answer {
+  const Answer({required this.http, this.data = const {}});
+
+  // 0 means no connection.
+  final int http;
+  final Map<String, dynamic> data;
+
+  bool get ok => http >= 200 && http < 300;
+  bool get passing => http == 0 || http == 429 || http >= 500;
+  Map<String, dynamic> get _error => (data['error'] as Map<String, dynamic>?) ?? const {};
+  String? get code => _error['code'] as String?;
+  String get message => http == 0
+      ? 'Can’t reach Watcher. Check your connection and try again.'
+      : (_error['message'] as String?) ?? 'Something went wrong. Try again.';
+}
+
+class Api {
+  Api(this.vault, this.device, {this.address = apiAddress, HttpClient? http})
+    : http = http ?? HttpClient();
+
+  final DeviceVault vault;
+  final ThisDevice? device;
+  final String address;
+  final HttpClient http;
+  String? session;
+  String? username;
+  DateTime? expires;
+
+  bool get signedIn => session != null;
+  Map<String, String> get authHeader => {'authorization': 'Bearer $session'};
+
+  Future<Answer> send(String method, String path, {Map<String, dynamic>? body}) async {
+    try {
+      final request = await http.openUrl(method, Uri.parse('$address$path'));
+      if (session != null) request.headers.set('authorization', 'Bearer $session');
+      if (body != null) {
+        request.headers.contentType = ContentType.json;
+        request.write(jsonEncode(body));
+      }
+      final response = await request.close();
+      final text = await response.transform(utf8.decoder).join();
+      Map<String, dynamic> data = const {};
+      try {
+        final parsed = jsonDecode(text);
+        if (parsed is Map<String, dynamic>) data = parsed;
+      } on FormatException {
+        // An error page. The status says enough.
+      }
+      return Answer(http: response.statusCode, data: data);
+    } on IOException {
+      return const Answer(http: 0);
+    }
+  }
+
+  // A text file from the service, or null if it can't be had.
+  Future<String?> text(String path) async {
+    try {
+      final request = await http.getUrl(Uri.parse('$address$path'));
+      if (session != null) request.headers.set('authorization', 'Bearer $session');
+      final response = await request.close();
+      final body = await response.transform(utf8.decoder).join();
+      return response.statusCode == 200 ? body : null;
+    } on IOException {
+      return null;
+    }
+  }
+
+  Future<Answer> _enter(String path, Map<String, dynamic> body) async {
+    final answer = await send('POST', path, body: body);
+    if (answer.ok) await _keep(answer);
+    return answer;
+  }
+
+  Future<void> _keep(Answer a) async {
+    session = a.data['session'] as String;
+    username = a.data['username'] as String?;
+    expires = DateTime.fromMillisecondsSinceEpoch(a.data['sessionExpiresAt'] as int);
+    await vault.write(a.data['renewal'] as String);
+  }
+
+  Answer get _noDevice => const Answer(
+    http: 400,
+    data: {
+      'error': {'message': 'This device couldn’t be identified.'},
+    },
+  );
+
+  Future<Answer> signUp(String invite, String name, String password) async => device == null
+      ? _noDevice
+      : _enter('/v1/signup', {
+          'invite': invite,
+          'username': name,
+          'password': password,
+          'device': device!.toJson(),
+        });
+
+  Future<Answer> signIn(String name, String password) async => device == null
+      ? _noDevice
+      : _enter('/v1/signin', {'username': name, 'password': password, 'device': device!.toJson()});
+
+  Future<Answer> reset(String name, String code, String password) async => device == null
+      ? _noDevice
+      : _enter('/v1/reset', {
+          'username': name,
+          'code': code,
+          'password': password,
+          'device': device!.toJson(),
+        });
+
+  // Picks up where the last run left off. A refused renewal means signing in again; a
+  // passing fault keeps the token for the next try.
+  Future<Answer> renew() async {
+    final renewal = await vault.read();
+    if (renewal == null || device == null) return const Answer(http: 401);
+    final previous = session;
+    session = null;
+    final answer = await send(
+      'POST',
+      '/v1/renew',
+      body: {'renewal': renewal, 'hardware': device!.hardware},
+    );
+    if (answer.ok) {
+      await _keep(answer);
+    } else if (answer.passing) {
+      session = previous;
+    } else {
+      await forget();
+    }
+    return answer;
+  }
+
+  Duration get renewIn {
+    final left = (expires ?? DateTime.now()).difference(DateTime.now()) - _renewEarly;
+    return left.isNegative ? const Duration(seconds: 30) : left;
+  }
+
+  Future<void> forget() async {
+    session = null;
+    username = null;
+    expires = null;
+    await vault.clear();
+  }
+
+  Future<void> signOut() async {
+    await send('POST', '/v1/signout');
+    await forget();
+  }
+}

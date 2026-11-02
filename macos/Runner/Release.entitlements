@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- No App Sandbox. Watcher is shared outside the App Store, and in the sandbox it could not
+	     start the torrent helper's local server cleanly, hand a video to VLC or IINA (they would
+	     inherit the sandbox), read the hardware id with ioreg, or keep writing to a download
+	     folder chosen in an earlier session. See docs/releases.md. -->
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+	<!-- The keys below only take effect inside the sandbox. They are listed so the app keeps
+	     working if the sandbox is ever turned on: talking to the internet, the torrent helper's
+	     server on 127.0.0.1, and files picked in the open and save panels (file_selector). -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<key>com.apple.security.files.downloads.read-write</key>
+	<true/>
+</dict>
+</plist>

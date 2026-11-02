@@ -1,0 +1,10 @@
+#!/bin/sh
+# Our own libraries (in /opt/mpv) link statically into libmpv.so.2, so builds need each one's own
+# dependencies. The system's (GnuTLS, fontconfig, PulseAudio, ALSA, EGL) stay shared libraries,
+# so they're asked for without --static.
+for arg in "$@"; do
+  case "$arg" in
+    gnutls*|fontconfig*|libpulse*|alsa*|egl*) exec pkg-config "$@" ;;
+  esac
+done
+exec pkg-config --static "$@"

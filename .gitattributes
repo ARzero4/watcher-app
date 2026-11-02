@@ -1,0 +1,6 @@
+# Shell scripts run on Linux and Mac, so they keep Unix line endings. So do the files the
+# engine's Docker builds read.
+*.sh text eol=lf
+engine/*-pkg-config text eol=lf
+*.Dockerfile text eol=lf
+Dockerfile text eol=lf

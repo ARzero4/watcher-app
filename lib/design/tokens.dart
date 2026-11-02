@@ -1,0 +1,85 @@
+// The site's design values (src/styles/tokens.css), kept under the same names.
+import 'dart:math';
+
+import 'package:flutter/widgets.dart';
+
+abstract final class Tone {
+  static const screen = Color(0xFF000000);
+  static const rule = Color(0xFF3A3A38);
+  static const ruleStrong = Color(0xFF4A4A4A);
+  static const silver = Color(0xFFA6A6A0);
+  static const print = Color(0xFFECEAE4);
+
+  static const logoInk = Color(0xFFFFF4E2);
+  static const logoEye = Color(0xFFFFFFFF);
+  static const logoGlow = Color.fromRGBO(255, 226, 178, 0.32);
+
+  static const surface1 = Color(0xFF0C0C0B);
+  static const surface1Glass = Color.fromRGBO(12, 12, 11, 0.82);
+  static const surface2 = Color(0xFF1A1A19);
+  static const surface3 = Color(0xFF222220);
+
+  static const control = Color(0xFF2A2A27);
+  static const controlHover = Color(0xFF34342F);
+  static const controlEdge = Color(0xFF6B6B64);
+  static const onSelected = Color(0xFF0B0B0A);
+  static const onSelectedQuiet = Color(0xFF55554F);
+  static const edgeTop = Color.fromRGBO(255, 255, 255, 0.1);
+  static const edgeSide = Color.fromRGBO(255, 255, 255, 0.05);
+  static const veil = Color.fromRGBO(0, 0, 0, 0.6);
+}
+
+abstract final class Face {
+  static const display = 'Big Shoulders Display';
+  static const text = 'Libre Franklin';
+}
+
+abstract final class TypeSize {
+  static const fs13 = 13.0;
+  static const fs15 = 15.0;
+  static const fs17 = 17.0;
+  static const fs21 = 21.0;
+  static const fs28 = 28.0;
+  static const fs42 = 42.0;
+  static const fs64 = 64.0;
+}
+
+abstract final class Space {
+  static const s1 = 4.0;
+  static const s2 = 8.0;
+  static const s3 = 12.0;
+  static const s4 = 16.0;
+  static const s5 = 20.0;
+  static const s6 = 24.0;
+  static const s8 = 32.0;
+  static const s10 = 40.0;
+  static const s12 = 48.0;
+  static const s16 = 64.0;
+  static const s24 = 96.0;
+}
+
+const ease = Cubic(0.2, 0.7, 0.2, 1);
+
+// --edge and --gutter.
+double edge(double width) => (width * 0.04).clamp(16, 64);
+double gutter(double width) => max(edge(width), (width - 1600) / 2);
+
+// The site's two header breakpoints.
+const headerWraps =
+    1400.0; // the site wraps at 1240, but the app has Downloads and window buttons too
+const phoneWidth = 720.0;
+
+TextStyle textStyle({
+  double size = TypeSize.fs17,
+  int weight = 400,
+  Color color = Tone.print,
+  double height = 1.6,
+}) => TextStyle(
+  fontFamily: Face.text,
+  fontSize: size,
+  fontVariations: [FontVariation.weight(weight.toDouble())],
+  color: color,
+  height: height,
+  leadingDistribution: TextLeadingDistribution.even,
+  decoration: TextDecoration.none,
+);

@@ -1,0 +1,445 @@
+// The parts of the player's settings menu, as src/components/PlayerMenu.jsx: rows that open
+// another list, lists that show what's chosen with a check, and sliders.
+import 'package:flutter/material.dart';
+
+import '../design/tap.dart';
+import '../design/tokens.dart';
+
+const menuHover = Color.fromRGBO(255, 255, 255, 0.08);
+const menuEdge = Tone.edgeSide;
+
+class MenuHead extends StatelessWidget {
+  const MenuHead({super.key, required this.title, this.onBack, this.onClose});
+
+  final String title;
+  final VoidCallback? onBack, onClose;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    constraints: const BoxConstraints(minHeight: 48),
+    padding: EdgeInsets.only(left: onBack == null ? Space.s4 : Space.s1, right: Space.s2),
+    decoration: const BoxDecoration(
+      border: Border(bottom: BorderSide(color: menuEdge)),
+    ),
+    child: Row(
+      children: [
+        if (onBack != null)
+          Tap(
+            onTap: onBack,
+            label: 'Back',
+            ring: 0,
+            builder: (_, hover) => Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                color: hover ? menuHover : null,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: const Icon(Icons.chevron_left, size: 20, color: Tone.print),
+            ),
+          ),
+        const SizedBox(width: Space.s1),
+        Expanded(
+          child: Text(title, style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2)),
+        ),
+        if (onClose != null)
+          Tap(
+            onTap: onClose,
+            ring: 0,
+            builder: (_, hover) => Container(
+              padding: const EdgeInsets.all(Space.s2),
+              decoration: BoxDecoration(
+                color: hover ? menuHover : null,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Text(
+                'Close',
+                style: textStyle(
+                  size: TypeSize.fs13,
+                  weight: 500,
+                  height: 1,
+                  color: hover ? Tone.print : Tone.silver,
+                ),
+              ),
+            ),
+          ),
+      ],
+    ),
+  );
+}
+
+class MenuRow extends StatelessWidget {
+  const MenuRow({
+    super.key,
+    required this.label,
+    required this.onTap,
+    this.value,
+    this.opens = true,
+  });
+
+  final String label;
+  final String? value;
+  final bool opens;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => Tap(
+    onTap: onTap,
+    ring: 0,
+    builder: (_, hover) => Container(
+      constraints: const BoxConstraints(minHeight: 42),
+      padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s2),
+      color: hover ? menuHover : null,
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(label, style: textStyle(size: TypeSize.fs15, height: 1.3)),
+          ),
+          if (value != null) ...[
+            const SizedBox(width: Space.s2),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 170),
+              child: Text(
+                value!,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.3),
+              ),
+            ),
+          ],
+          if (opens) ...[
+            const SizedBox(width: Space.s2),
+            const Icon(Icons.chevron_right, size: 16, color: Tone.silver),
+          ],
+        ],
+      ),
+    ),
+  );
+}
+
+class MenuOption extends StatelessWidget {
+  const MenuOption({
+    super.key,
+    required this.label,
+    required this.chosen,
+    required this.onTap,
+    this.detail,
+    this.tag,
+  });
+
+  final String label;
+  final String? detail, tag;
+  final bool chosen;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Tap(
+    onTap: onTap,
+    ring: 0,
+    builder: (_, hover) => Container(
+      constraints: const BoxConstraints(minHeight: 42),
+      padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s2),
+      color: hover ? menuHover : null,
+      child: Row(
+        children: [
+          SizedBox(
+            width: 20,
+            child: chosen ? const Icon(Icons.check, size: 16, color: Tone.print) : null,
+          ),
+          const SizedBox(width: Space.s2),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text.rich(
+                  TextSpan(
+                    text: label,
+                    style: textStyle(size: TypeSize.fs15, height: 1.3),
+                    children: [
+                      if (tag != null)
+                        TextSpan(
+                          text: '   $tag',
+                          style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.3),
+                        ),
+                    ],
+                  ),
+                ),
+                if (detail != null)
+                  Text(
+                    detail!,
+                    style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class MenuChoice<T> extends StatelessWidget {
+  const MenuChoice({
+    super.key,
+    required this.value,
+    required this.options,
+    required this.onChange,
+    required this.show,
+  });
+
+  final T value;
+  final List<T> options;
+  final ValueChanged<T> onChange;
+  final String Function(T) show;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    children: [
+      for (final o in options)
+        MenuOption(label: show(o), chosen: o == value, onTap: () => onChange(o)),
+    ],
+  );
+}
+
+class MenuSlider extends StatelessWidget {
+  const MenuSlider({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.step,
+    required this.onChange,
+    required this.show,
+  });
+
+  final String label;
+  final double value, min, max, step;
+  final ValueChanged<double> onChange;
+  final String Function(double) show;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Row(
+        children: [
+          Expanded(
+            child: Text(label, style: textStyle(size: TypeSize.fs15, height: 1.3)),
+          ),
+          Text(
+            show(value),
+            style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.3),
+          ),
+        ],
+      ),
+      SliderTheme(
+        data: const SliderThemeData(
+          trackHeight: 2,
+          activeTrackColor: Tone.print,
+          inactiveTrackColor: Tone.ruleStrong,
+          thumbColor: Tone.print,
+          overlayShape: RoundSliderOverlayShape(overlayRadius: 10),
+          thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7),
+          padding: EdgeInsets.symmetric(vertical: Space.s2),
+        ),
+        child: Slider(
+          value: value.clamp(min, max),
+          min: min,
+          max: max,
+          divisions: ((max - min) / step).round(),
+          onChanged: onChange,
+        ),
+      ),
+    ],
+  );
+}
+
+// Two or three short choices side by side, for a setting with few values.
+class MenuSegments<T> extends StatelessWidget {
+  const MenuSegments({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.options,
+    required this.onChange,
+    required this.show,
+  });
+
+  final String label;
+  final T value;
+  final List<T> options;
+  final ValueChanged<T> onChange;
+  final String Function(T) show;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Text(label, style: textStyle(size: TypeSize.fs15, height: 1.3)),
+      const SizedBox(height: Space.s2),
+      Container(
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          border: Border.all(color: Tone.ruleStrong),
+          borderRadius: BorderRadius.circular(6),
+        ),
+        child: Row(
+          children: [
+            for (final o in options)
+              Expanded(
+                child: Tap(
+                  onTap: () => onChange(o),
+                  ring: 0,
+                  builder: (_, hover) => Container(
+                    padding: const EdgeInsets.symmetric(vertical: 7, horizontal: Space.s1),
+                    color: o == value ? Tone.print : null,
+                    alignment: Alignment.center,
+                    child: Text(
+                      show(o),
+                      style: textStyle(
+                        size: TypeSize.fs13,
+                        weight: 500,
+                        height: 1.2,
+                        color: o == value
+                            ? Tone.onSelected
+                            : hover
+                            ? Tone.print
+                            : Tone.silver,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    ],
+  );
+}
+
+class MenuFacts extends StatelessWidget {
+  const MenuFacts({super.key, required this.facts});
+
+  final List<(String, String)> facts;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(Space.s4, Space.s1, Space.s4, Space.s3),
+    child: Column(
+      children: [
+        for (final (term, value) in facts)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: Space.s2),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  term,
+                  style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.3),
+                ),
+                const SizedBox(width: Space.s4),
+                Expanded(
+                  child: Text(
+                    value,
+                    textAlign: TextAlign.right,
+                    style: textStyle(size: TypeSize.fs15, height: 1.3),
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+    ),
+  );
+}
+
+class MenuHelp extends StatelessWidget {
+  const MenuHelp(this.text, {super.key});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s1),
+    child: Text(
+      text,
+      style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.45),
+    ),
+  );
+}
+
+class MenuLink extends StatelessWidget {
+  const MenuLink({super.key, required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => Align(
+    alignment: Alignment.centerLeft,
+    child: Tap(
+      onTap: onTap,
+      builder: (_, hover) => Opacity(
+        opacity: onTap == null ? 0.4 : 1,
+        child: Text(
+          label,
+          style: textStyle(
+            size: TypeSize.fs13,
+            weight: 500,
+            height: 1.3,
+            color: hover ? Tone.print : Tone.silver,
+          ).copyWith(decoration: TextDecoration.underline, decorationColor: Tone.silver),
+        ),
+      ),
+    ),
+  );
+}
+
+class MenuLine extends StatelessWidget {
+  const MenuLine({super.key});
+
+  @override
+  Widget build(BuildContext context) => Container(
+    height: 1,
+    color: menuEdge,
+    margin: const EdgeInsets.symmetric(vertical: Space.s1),
+  );
+}
+
+class MenuButton extends StatelessWidget {
+  const MenuButton({super.key, required this.label, required this.onTap, this.on = false});
+
+  final String label;
+  final VoidCallback onTap;
+  final bool on;
+
+  @override
+  Widget build(BuildContext context) => Tap(
+    onTap: onTap,
+    ring: 0,
+    builder: (_, hover) => Container(
+      padding: const EdgeInsets.symmetric(vertical: Space.s2, horizontal: Space.s1),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: on
+            ? Tone.print
+            : hover
+            ? menuHover
+            : null,
+        border: Border.all(color: on ? Tone.print : Tone.ruleStrong),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        label,
+        textAlign: TextAlign.center,
+        style: textStyle(
+          size: TypeSize.fs13,
+          weight: 500,
+          height: 1.2,
+          color: on ? Tone.onSelected : Tone.print,
+        ),
+      ),
+    ),
+  );
+}

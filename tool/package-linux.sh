@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Builds Watcher for x86_64 Linux and packs it as dist/linux/Watcher-x86_64.AppImage, all inside
+# Docker, so it works the same from Windows (Git Bash), macOS or Linux. See docs/linux.md.
+#
+#   tool/package-linux.sh                    release: dist/linux/Watcher-x86_64.AppImage and
+#                                            dist/linux/bundle/ (the same files, unpacked)
+#   tool/package-linux.sh --preview <dir>    a self-test build (no sign-in, saves pictures to
+#                                            /shots), as <dir>/Watcher-preview-x86_64.AppImage
+#
+# It builds what's missing first: engine/out/linux (our libmpv), dist/linux/torrent (the torrent
+# helper) and the watcher-linux-build image. Delete those to rebuild them.
+set -euo pipefail
+
+if [ -z "${WATCHER_IN_DOCKER:-}" ]; then
+  root=$(cd "$(dirname "$0")/.." && pwd)
+  cd "$root"
+  # Git Bash would rewrite the container's paths; Docker wants the Windows form of ours.
+  export MSYS_NO_PATHCONV=1
+  host() { if pwd -W >/dev/null 2>&1; then (cd "$1" && pwd -W); else (cd "$1" && pwd); fi; }
+  out=dist/linux
+  mode=release
+  if [ "${1:-}" = "--preview" ]; then
+    mode=preview
+    out=${2:?a folder for the preview AppImage}
+  fi
+  mkdir -p "$out" dist/linux
+  [ -f engine/out/linux/libmpv.so.2 ] ||
+    docker build -f engine/linux.Dockerfile --output engine/out/linux engine
+  [ -f dist/linux/torrent/watcher-torrent ] ||
+    docker build -f tool/linux-torrent.Dockerfile --output dist/linux/torrent torrent
+  docker build -q -t watcher-linux-build -f tool/linux-build.Dockerfile tool >/dev/null
+  exec docker run --rm -e WATCHER_IN_DOCKER=1 -e WATCHER_MODE="$mode" \
+    -v "$(host "$root"):/src:ro" -v "$(host "$out"):/out" \
+    -v watcher-linux-pub:/root/.pub-cache \
+    watcher-linux-build bash /src/tool/package-linux.sh
+fi
+
+# ---- Inside watcher-linux-build ----
+mode=${WATCHER_MODE:-release}
+if [ "$mode" = preview ]; then
+  name=Watcher-preview
+  bash /src/tool/linux-build.sh /tmp/bundle \
+    --dart-define=WATCHER_PREVIEW=true --dart-define=WATCHER_SHOTS=/shots
+else
+  name=Watcher
+  bash /src/tool/linux-build.sh /tmp/bundle
+fi
+
+# Libraries a desktop always has (or that must match the system, like GL, glibc, GTK and the
+# sound and TLS stacks) stay out; anything else the app needs goes inside.
+system='^(ld-linux.*|linux-vdso|libc|libm|libdl|libpthread|librt|libresolv|libutil|libanl|libmvec|libnsl|libstdc\+\+|libgcc_s|libGL.*|libEGL.*|libOpenGL|libGLES.*|libdrm.*|libgbm|libwayland-.*|libX.*|libxcb.*|libxkbcommon.*|libgtk-3|libgdk-3|libgdk_pixbuf-2\.0|libglib-2\.0|libgobject-2\.0|libgio-2\.0|libgmodule-2\.0|libgthread-2\.0|libpango.*|libcairo.*|libatk.*|libatspi|libharfbuzz.*|libfontconfig|libfreetype|libfribidi|libpixman-1|libpng16|libz|libexpat|libffi|libmount|libblkid|libselinux|libpcre2-.*|libdbus-1|libsystemd|libuuid|libthai|libdatrie|libgraphite2|libbrotli.*|libbz2|libepoxy|libjpeg|libtiff|libwebp.*|libsharpyuv|libdeflate|libLerc|libjbig|liblzma|libzstd|liblz4|libcap|libgcrypt|libgpg-error|libudev|libasound|libpulse.*|libsndfile|libgnutls|libnettle|libhogweed|libgmp|libp11-kit|libtasn1|libidn2|libunistring|libcloudproviders|libtinysparql.*|libtracker.*|libcolord.*|libxml2|libicu.*|libavahi.*|libcups|libkrb5.*|libk5crypto|libcom_err|libgssapi.*|libkeyutils|libsqlite3)\.so'
+
+app=/tmp/$name.AppDir
+rm -rf "$app"
+cp -a /tmp/bundle "$app"
+elves() {
+  find "$app" -type f \( -name '*.so*' -o -name watcher -o -name watcher-torrent \) |
+    while read -r f; do file -b "$f" | grep -q ELF && echo "$f"; done
+}
+# Each file's own direct dependencies only: what a system library needs is the system's business.
+links() {
+  elves | while read -r f; do
+    needed=" $(readelf -d "$f" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | tr '\n' ' ') "
+    LD_LIBRARY_PATH="$app/lib" ldd "$f" | awk -v n="$needed" 'index(n, " " $1 " ") || /not found/'
+  done
+}
+bundled=()
+for _ in 1 2 3 4; do
+  while read -r lib path; do
+    base=$(basename "$lib")
+    if [[ "$base" =~ $system ]] || [ -e "$app/lib/$base" ]; then continue; fi
+    cp -L "$path" "$app/lib/$base"
+    bundled+=("$base")
+  done < <(links | awk '/=> \//{print $1, $3}' | sort -u)
+done
+missing=$(links | grep 'not found' | sort -u || true)
+[ -z "$missing" ] || { echo "Unresolved libraries: $missing"; exit 1; }
+echo "Bundled from the system: ${bundled[*]:-none}"
+
+# Every library in lib/ looks beside itself first, so nothing from the build machine's paths
+# and no other copy of libmpv on the user's system is picked up.
+for so in "$app"/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$so"; done
+
+cat > "$app/AppRun" <<'EOF'
+#!/bin/sh
+here="$(dirname "$(readlink -f "$0")")"
+exec "$here/watcher" "$@"
+EOF
+chmod +x "$app/AppRun" "$app/watcher"
+[ ! -f "$app/watcher-torrent" ] || chmod +x "$app/watcher-torrent"
+cat > "$app/watcher.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Watcher
+Comment=Films and series
+Exec=watcher
+Icon=watcher
+Categories=AudioVideo;Video;Player;
+StartupWMClass=dev.abhiman.watcher
+Terminal=false
+EOF
+# The same picture as the Windows icon: the largest PNG inside app_icon.ico.
+python3 -I - /src/windows/runner/resources/app_icon.ico "$app/watcher.png" <<'EOF'
+import struct, sys
+data = open(sys.argv[1], 'rb').read()
+count = struct.unpack('<HHH', data[:6])[2]
+best = None
+for i in range(count):
+    w, h, _, _, _, _, size, at = struct.unpack('<BBBBHHII', data[6 + 16 * i:22 + 16 * i])
+    if data[at:at + 4] == b'\x89PNG' and (best is None or (w or 256) > best[0]):
+        best = (w or 256, data[at:at + size])
+open(sys.argv[2], 'wb').write(best[1])
+EOF
+cp "$app/watcher.png" "$app/.DirIcon"
+
+ARCH=x86_64 appimagetool --no-appstream --runtime-file /opt/appimage/runtime-x86_64 \
+  "$app" "/out/$name-x86_64.AppImage"
+if [ "$mode" = release ]; then
+  rm -rf /out/bundle
+  cp -a /tmp/bundle /out/bundle
+  for so in /out/bundle/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$so"; done
+fi
+ls -l "/out/$name-x86_64.AppImage" "$app/lib/libmpv.so.2"

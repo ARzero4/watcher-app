@@ -1,0 +1,27 @@
+# On the VPS, in /opt/watcher. Both ports stay on loopback: nginx reaches the first, and only
+# the SSH tunnel reaches the second.
+services:
+  watcher-api:
+    image: watcher-api:${WATCHER_VERSION:-latest}
+    build: .
+    container_name: watcher-api
+    restart: unless-stopped
+    env_file: api.env
+    ports:
+      - 127.0.0.1:58100:8100
+      - 127.0.0.1:58101:8101
+    volumes:
+      - ./data:/data
+    mem_limit: 512m
+    cpus: 1
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      options:
+        max-size: 10m
+        max-file: '3'

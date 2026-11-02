@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Watcher's mark: the wordmark's two eyes with no letters. The left is the a's eye, sitting
+       low; the right is the e's, sitting high. Shapes and colours follow lib/shell/wordmark.dart:
+       white eyeballs with a black round pupil, and the marquee's warm glow. -->
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff4e2" stop-opacity="0.22"/>
+      <stop offset="0.45" stop-color="#fff4e2" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="glow" x="-60%" y="-40%" width="220%" height="180%">
+      <feGaussianBlur stdDeviation="26"/>
+    </filter>
+  </defs>
+  <rect width="1024" height="1024" rx="228" fill="#000"/>
+  <rect x="3" y="3" width="1018" height="1018" rx="225" fill="none" stroke="url(#rim)" stroke-width="6"/>
+  <g id="eyes">
+    <g fill="#ffe2b2" fill-opacity="0.42" filter="url(#glow)">
+      <ellipse cx="372" cy="527" rx="99" ry="250"/>
+      <ellipse cx="652" cy="445" rx="98" ry="198"/>
+    </g>
+    <g fill="#fff">
+      <ellipse cx="372" cy="527" rx="99" ry="250"/>
+      <ellipse cx="652" cy="445" rx="98" ry="198"/>
+    </g>
+    <g fill="#000">
+      <circle cx="372" cy="527" r="62"/>
+      <circle cx="652" cy="445" r="62"/>
+    </g>
+  </g>
+</svg>

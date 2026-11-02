@@ -1,0 +1,19 @@
+[package]
+name = "watcher-torrent"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+tokio = { version = "1", features = ["full"] }
+
+# Android fetches .torrent files itself (src/android.rs); the same reqwest librqbit already uses.
+[target.'cfg(target_os = "android")'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+opt-level = "s"

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Android's adaptive icon: the eyes alone on a clear layer, small enough for the launcher's
+       mask to crop nothing. The black behind them is the icon's background colour. -->
+  <defs>
+    <filter id="glow" x="-60%" y="-40%" width="220%" height="180%">
+      <feGaussianBlur stdDeviation="26"/>
+    </filter>
+  </defs>
+  <g transform="translate(512 512) scale(0.84) translate(-512 -512)">
+    <g fill="#ffe2b2" fill-opacity="0.42" filter="url(#glow)">
+      <ellipse cx="372" cy="527" rx="99" ry="250"/>
+      <ellipse cx="652" cy="445" rx="98" ry="198"/>
+    </g>
+    <g fill="#fff">
+      <ellipse cx="372" cy="527" rx="99" ry="250"/>
+      <ellipse cx="652" cy="445" rx="98" ry="198"/>
+    </g>
+    <g fill="#000">
+      <circle cx="372" cy="527" r="62"/>
+      <circle cx="652" cy="445" r="62"/>
+    </g>
+  </g>
+</svg>

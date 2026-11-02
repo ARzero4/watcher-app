@@ -1,0 +1,3 @@
+#!/bin/sh
+# Everything links statically into one DLL, so builds need each library's own dependencies.
+exec pkg-config --static "$@"
