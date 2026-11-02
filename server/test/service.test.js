@@ -133,14 +133,37 @@ test('a session opens the service, and disabling stops it straight away', async 
   assert.equal((await signIn('ravi', pc())).status, 200)
 })
 
-test('a renewal needs the same hardware, and works once', async () => {
+const renew = (renewal, hardware = pc().hardware) =>
+  viewer('POST', '/v1/renew', { renewal, hardware }).then(read)
+
+test('a renewal needs the same hardware; a lost reply can be retried, and a copy is caught', async () => {
+  now = 1_000_000_000_000
   const { body } = await signUp()
-  const wrong = await viewer('POST', '/v1/renew', { renewal: body.renewal, hardware: pc('c').hardware })
-  assert.equal(wrong.status, 401)
-  const next = await read(await viewer('POST', '/v1/renew', { renewal: body.renewal, hardware: pc().hardware }))
-  assert.equal(next.status, 200)
-  const reused = await viewer('POST', '/v1/renew', { renewal: body.renewal, hardware: pc().hardware })
-  assert.equal(reused.status, 401)
+  assert.equal((await renew(body.renewal, pc('c').hardware)).status, 401)
+  const lost = await renew(body.renewal) // its answer never reaches the app
+  assert.equal(lost.status, 200)
+  now += 60 * 1000
+  const retry = await renew(body.renewal)
+  assert.equal(retry.status, 200, 'the replaced token works again shortly after')
+  assert.equal((await renew(lost.body.renewal)).status, 401, 'the answer the app never saw is gone')
+  assert.equal(logged('renewal_reuse').length, 0)
+  assert.equal((await viewer('GET', '/v1/me', null, bearer(retry.body.session))).status, 200)
+  const copied = await renew(body.renewal)
+  assert.equal(copied.status, 401, 'once the app uses its new session, the old token is a copy')
+  assert.equal(logged('renewal_reuse').length, 1)
+  assert.equal(logged('renewal_reuse')[0].username, 'ravi')
+  assert.equal((await renew(retry.body.renewal)).status, 401, 'and the device has to sign in again')
+})
+
+test('a replaced renewal token shown after two minutes ends the device’s renewals', async () => {
+  now = 1_000_000_000_000
+  const { body } = await signUp()
+  const next = await renew(body.renewal)
+  now += 2 * 60 * 1000 + 1
+  assert.equal((await renew(body.renewal)).status, 401)
+  assert.equal(logged('renewal_reuse').length, 1)
+  assert.equal((await renew(next.body.renewal)).status, 401)
+  assert.equal((await signIn('ravi', pc())).status, 200, 'signing in again works')
 })
 
 test('a reset code changes the password once and signs other sessions out', async () => {
@@ -725,4 +748,487 @@ test('an approved or trusted torrent reaches the apps, and others are left out',
   torrents.trust('k1', 'Open films', 'Only Creative Commons films')
   found = await gather('movie', 'tt1', { ...deps, now: Date.now() + 86400001 })
   assert.deepEqual(found.streams.map((s) => s.name).sort(), ['Approved', 'Waiting'])
+})
+
+// Batch 5. Add-ons here are given straight to the store, as the admin page would have saved them.
+const PUBLIC = async () => [{ address: '93.184.216.34', family: 4 }]
+const answer = (body, init) => new Response(typeof body === 'string' ? body : JSON.stringify(body), init)
+const later = () => new Promise((resolve) => setTimeout(resolve, 30)) // lets deferred writes land
+const within = (ms, promise) =>
+  Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`still waiting after ${ms}ms`)), ms))])
+const addonAt = (key, host, m) =>
+  ({ key, url: `https://${host}/manifest.json`, manifest: m, enabled: true, addedAt: 0, checkedAt: Date.now(), problem: null })
+const share = (...addons) => s.store.write('watcher:addons', addons)
+const lookUp = (session, query) => viewer('GET', `/v1/streams?${query}`, null, bearer(session)).then(read)
+const film = (id, extra = {}) => ({ id, name: id, version: '1', resources: ['stream'], types: ['movie'], ...extra })
+const serverFile = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
+
+test('a malformed manifest drops only its own add-on, and the add-ons pages still open', async () => {
+  const { body } = await signUp()
+  net.lookup = PUBLIC
+  net.fetch = async (url) => answer({ streams: [{ url: `https://cdn.example/${new URL(url).hostname}.mp4` }] })
+  await share(
+    addonAt('bad1', 'bad1.example', film('Bad one', { idPrefixes: 'tt' })),
+    addonAt('bad2', 'bad2.example', film('Bad two', { resources: [{ name: 'stream', types: { movie: true } }], catalogs: 'x' })),
+    addonAt('bad3', 'bad3.example', null),
+    addonAt('good', 'good.example', film('Good'))
+  )
+  const found = await lookUp(body.session, 'type=movie&id=tt1')
+  assert.equal(found.status, 200)
+  assert.ok(found.body.streams.some((st) => st.addon === 'Good'))
+  assert.equal((await viewer('GET', '/v1/addons', null, bearer(body.session))).status, 200)
+  assert.equal((await admin('GET', '/addons')).status, 200)
+  assert.equal((await lookUp(body.session, 'type=series&name=Show&ep=1:1')).status, 200)
+
+  // A check that finds the manifest broken keeps the one there and says so.
+  net.fetch = async () => answer(film('Good', { version: '2', resources: 'stream' }))
+  const checked = (await read(await admin('POST', '/addons/good/check'))).body
+  assert.ok(checked.lastError)
+  assert.equal((await s.store.read('watcher:addons')).find((a) => a.key === 'good').manifest.version, '1')
+})
+
+test('manifest text is clipped and cleaned, and only the fields used are kept', async () => {
+  net.lookup = PUBLIC
+  const long = 'N'.repeat(500)
+  net.fetch = async () => answer({
+    id: 'x', name: `Evil‮gnp.exe\u0007${long}`, version: 'v'.repeat(200), description: 'd'.repeat(5000),
+    resources: ['stream', 'catalog'], types: ['movie'], secretKey: 'not kept', behaviorHints: { p2p: true, extra: 'x' },
+  })
+  const added = await read(await admin('POST', '/addons', { manifestUrl: 'https://x.example/manifest.json' }))
+  assert.equal(added.status, 201)
+  assert.ok(added.body.name.length <= 100)
+  assert.doesNotMatch(added.body.name, /[‮\u0007]/)
+  const [kept] = await s.store.read('watcher:addons')
+  assert.equal(kept.manifest.secretKey, undefined)
+  assert.ok(kept.manifest.version.length <= 40 && kept.manifest.description.length <= 500)
+  assert.deepEqual(kept.manifest.resources, ['stream'])
+  assert.deepEqual(Object.keys(kept.manifest.behaviorHints).sort(), ['adult', 'configurable', 'configurationRequired', 'p2p'])
+
+  // A name saved before the cleaning is cleaned wherever it's copied.
+  const { body } = await signUp()
+  await share(addonAt('old', 'old.example', film(`Old‮${long}`)))
+  net.fetch = async () => answer({ streams: [{ url: 'https://cdn.example/a.mp4' }, { infoHash: 'a'.repeat(40) }] })
+  await admin('PATCH', '/addons/old', { torrentsTrusted: true, torrentLicence: 'CC' })
+  const found = (await lookUp(body.session, 'type=movie&id=tt1')).body
+  for (const st of found.streams) assert.ok(st.addon.length <= 100 && !st.addon.includes('‮'), st.kind)
+  assert.ok(s.db.prepare('SELECT addon FROM torrents').get().addon.length <= 100)
+  net.fetch = async () => { throw new Error('down') }
+  const failed = (await lookUp(body.session, 'type=movie&id=tt2')).body.failed
+  assert.ok(failed[0].length <= 100 && !failed[0].includes('‮'))
+})
+
+test('subtitle languages are one code each, the totals are capped, and links are fixed', async () => {
+  const { body } = await signUp()
+  net.lookup = PUBLIC
+  const subs = (lang, n) => Array.from({ length: n }, (_, i) => ({ url: `https://subs.example/${lang.trim()}-${i}.srt`, lang }))
+  const letters = (i) => `l${String.fromCharCode(97 + (i % 26))}${String.fromCharCode(97 + Math.floor(i / 26))}`
+  const many = Array.from({ length: 60 }, (_, i) => ({ url: `https://subs.example/s${i}.srt`, lang: letters(i) }))
+  net.fetch = async (url) => url.includes('/subtitles/')
+    ? answer({ subtitles: [...subs('en', 5), ...subs('EN ', 5), ...subs('eng', 5)] })
+    : answer({ streams: [
+      { url: 'https://cdn.example/a.mp4', subtitles: many },
+      { ytId: 'bad id!', externalUrl: 'https://watch.example/x' },
+      { externalUrl: 'http://watch.example/y' },
+    ] })
+  await share(addonAt('both', 'both.example', film('Both', { resources: ['stream', 'subtitles'] })))
+  const found = (await lookUp(body.session, 'type=movie&id=tt1')).body
+  assert.deepEqual([...new Set(found.subtitles.map((x) => x.lang))], ['eng'])
+  assert.equal(found.subtitles.length, 8)
+  assert.equal(found.streams.find((st) => st.kind === 'file').subtitles.length, 20)
+  const links = found.streams.filter((st) => st.kind === 'link').map((st) => st.externalUrl)
+  assert.deepEqual(links.sort(), ['https://watch.example/x', 'https://watch.example/y'])
+  const { languageOf } = await import('../src/addons.js')
+  assert.deepEqual(['fr', 'fra', 'FRE', 'pt-BR', 'de_DE', '<b>', ''].map(languageOf), ['fre', 'fre', 'fre', 'pob', 'ger', null, null])
+})
+
+test('lookups that never answer, redirects and errors don’t hold anything open, and a BOM is fine', async () => {
+  const { fetchSafely } = await import('../src/addons.js')
+  const never = () => new Promise(() => {})
+  await assert.rejects(
+    within(1500, fetchSafely('https://slow.example/x.json', { limit: 100, ms: 50, net: { lookup: never, fetch: async () => answer({}) } })),
+    /too long to answer/
+  )
+  let cancelled = 0
+  const body = () => new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(10)) }, cancel() { cancelled++ } })
+  const hops = {
+    'https://a.example/x.json': () => new Response(body(), { status: 302, headers: { location: 'https://b.example/x.json' } }),
+    'https://b.example/x.json': () => new Response(body(), { status: 500 }),
+  }
+  await assert.rejects(
+    fetchSafely('https://a.example/x.json', { limit: 100, ms: 1000, net: { lookup: PUBLIC, fetch: async (u) => hops[u]() } }),
+    /answered 500/
+  )
+  assert.equal(cancelled, 2)
+
+  net.lookup = PUBLIC
+  net.fetch = async () => answer(`﻿${JSON.stringify(manifest('bom'))}`)
+  assert.equal((await admin('POST', '/addons', { manifestUrl: 'https://bom.example/manifest.json' })).status, 201)
+
+  // A host that never resolves can't hold up the seeking check past its limit.
+  const { body: user } = await signUp()
+  net.lookup = async (host) => (host === 'stuck.example' ? never() : PUBLIC())
+  net.fetch = async () => answer({ streams: [{ url: 'https://stuck.example/a.mp4' }] })
+  await share(addonAt('s1', 'addon.example', film('Stuck')))
+  const found = await within(4500, lookUp(user.session, 'type=movie&id=tt1'))
+  assert.equal(found.body.streams[0].seeks, null)
+  assert.match(serverFile('Dockerfile'), /UV_THREADPOOL_SIZE=16/)
+})
+
+test('streams, subtitles and trackers on a home network are dropped, and only safe headers pass', async () => {
+  const { streamKind, streamHeaders } = await import('../src/addons.js')
+  const { trackersOf } = await import('../src/torrents.js')
+  for (const url of [
+    'http://192.168.1.10/a.mp4', 'http://localhost:8080/a.mp4', 'http://[::ffff:127.0.0.1]/a.mp4', 'http://[::1]/a.mp4',
+    'http://nas.local/a.mp4', 'http://100.64.1.1/a.mp4', 'http://[fd12::1]/a.mp4', 'http://[fe80::1]/a.mp4',
+    'http://10.1.2.3/a.mp4', 'http://127.1/a.mp4', 'http://router/a.mp4', 'http://169.254.169.254/latest',
+  ])
+    assert.equal(streamKind({ url }), null, url)
+  assert.equal(streamKind({ url: 'http://host.example/a.mp4' }), 'file')
+  assert.deepEqual(
+    trackersOf(['tracker:udp://127.1:80', 'tracker:udp://[::1]:6969', 'tracker:http://tracker.local/announce', 'tracker:udp://10.0.0.1:80', 'tracker:udp://t.example:80']),
+    ['udp://t.example:80']
+  )
+  const asked = {
+    'user-agent': 'Player/1.0', origin: 'https://site.example', Cookie: 'a=1', Authorization: 'x',
+    Referer: 'https://site.example/é', 'X-Forwarded-For': '127.0.0.1', Range: 'bytes=0-',
+  }
+  assert.deepEqual(streamHeaders({ behaviorHints: { proxyHeaders: { request: asked } } }), { 'User-Agent': 'Player/1.0', Origin: 'https://site.example' })
+  assert.equal(streamHeaders({ behaviorHints: { proxyHeaders: { request: { Referer: 'r'.repeat(513) } } } }), undefined)
+
+  const { body } = await signUp()
+  net.lookup = PUBLIC
+  net.fetch = async (url) => url.includes('/subtitles/')
+    ? answer({ subtitles: [{ url: 'https://10.0.0.1/a.srt', lang: 'en' }, { url: 'https://subs.example/a.srt', lang: 'en' }] })
+    : answer({ streams: [
+      { url: 'http://192.168.1.10/a.mp4' },
+      { url: 'HTTP://Host.Example/a b.mp4' },
+      { infoHash: 'd'.repeat(40), fileIdx: 100000 },
+      { infoHash: 'e'.repeat(40), fileIdx: 99999 },
+    ] })
+  await share(addonAt('p', 'p.example', film('P', { resources: ['stream', 'subtitles'] })))
+  const found = (await lookUp(body.session, 'type=movie&id=tt1')).body
+  assert.deepEqual(found.streams.map((st) => st.url), ['http://host.example/a%20b.mp4'])
+  assert.equal(found.skippedWhy.private, 1)
+  assert.equal(found.subtitles.length, 1)
+  await admin('PATCH', '/addons/p', { torrentsTrusted: true, torrentLicence: 'CC' })
+  const trusted = (await lookUp(body.session, 'type=movie&id=tt1&fresh=1')).body
+  assert.deepEqual(trusted.streams.filter((st) => st.kind === 'torrent').map((st) => st.fileIdx), [null, 99999])
+})
+
+test('one person’s own add-ons never decide a matched title for anyone else', async () => {
+  const { findByName, ownList } = await import('../src/addons.js')
+  net.lookup = PUBLIC
+  net.fetch = async (url) => answer({ metas: url.includes('own.example') ? [{ id: 'kitsu:999', name: 'Show' }] : [] })
+  const searchable = { types: ['series'], catalogs: [{ type: 'series', id: 'search', extra: [{ name: 'search' }] }] }
+  await s.store.write(ownList('a'), [addonAt('own', 'own.example', film('Own', searchable))])
+  await share()
+  const deps = (who) => ({ store: s.store, net, list: ownList(who), defer: (w) => w.catch(() => {}) })
+  assert.equal(await findByName('series', ['Show'], null, deps('a')), 'kitsu:999')
+  await later()
+  assert.equal(await findByName('series', ['Show'], null, deps('b')), null)
+
+  net.fetch = async () => answer({ metas: [{ id: 'javascript:alert(1)', name: 'Other' }, { id: 'x/../y', name: 'Other' }] })
+  assert.equal(await findByName('series', ['Other'], null, deps('b')), null)
+})
+
+test('only shared add-ons put torrents up for review, with who and where, and trust goes with the add-on', async () => {
+  const { DAILY_ENTRIES, torrentLedger } = await import('../src/torrents.js')
+  const { ownList } = await import('../src/addons.js')
+  const { body } = await signUp()
+  const me = (await read(await admin('GET', '/people'))).body.items[0]
+  const own = 'f'.repeat(40)
+  const ledger = torrentLedger({ db: s.db })
+  ledger.offered({ hash: own, name: 'Film', addon: 'Earlier', type: 'movie' })
+  ledger.decide(own, { decision: 'approved', licence: 'Public domain' })
+  net.lookup = PUBLIC
+  const hashes = Array.from({ length: DAILY_ENTRIES + 5 }, (_, i) => i.toString(16).padStart(40, '0'))
+  net.fetch = async (url) =>
+    answer({ streams: (url.includes('own.example') ? [own] : hashes).map((h) => ({ infoHash: h, name: 'Film' })) })
+  await share(addonAt('shared1', 'shared.example', film('Shared')))
+  await s.store.write(ownList(me.id), [addonAt('own1', 'own.example', film('Own'))])
+
+  const found = (await lookUp(body.session, 'type=movie&id=tt1')).body
+  assert.equal(found.streams.length, 0, 'an approved hash from someone’s own add-on doesn’t play')
+  assert.equal(count('torrents'), DAILY_ENTRIES + 1)
+  assert.equal(s.db.prepare('SELECT seen FROM torrents WHERE hash = ?').get(own).seen, 1, 'nor is it recorded')
+  const detail = (await read(await admin('GET', `/torrents/${hashes[0]}`))).body
+  assert.equal(detail.addonHost, 'shared.example')
+  assert.deepEqual(detail.offeredBy, { id: me.id, username: 'ravi' })
+  assert.equal((await read(await admin('GET', `/torrents/${own}`))).body.offeredBy, null)
+
+  // It never said p2p, but its torrents came up for review, so trust can be offered.
+  const listed = (await read(await admin('GET', '/addons'))).body.items[0]
+  assert.equal(listed.offersTorrents, true)
+  await admin('PATCH', '/addons/shared1', { torrentsTrusted: true, torrentLicence: 'CC' })
+  assert.equal(count('trusted_addons'), 1)
+  await admin('DELETE', '/addons/shared1')
+  assert.equal(count('trusted_addons'), 0)
+  assert.equal(logged('addon_torrents_distrusted').length, 1)
+})
+
+test('an admin edit made while a lookup runs isn’t undone by it', async () => {
+  const { body } = await signUp()
+  net.lookup = PUBLIC
+  let release
+  const held = new Promise((resolve) => { release = resolve })
+  net.fetch = async (url) => {
+    if (url.includes('slow.example')) {
+      await held
+      throw new Error('gone')
+    }
+    return answer({ streams: [] })
+  }
+  await share(addonAt('slow', 'slow.example', manifest('slow')), addonAt('other', 'other.example', manifest('other')))
+  const looking = lookUp(body.session, 'type=movie&id=tt1')
+  await later()
+  assert.equal((await admin('PATCH', '/addons/other', { enabled: false })).status, 200)
+  release()
+  await looking
+  await later()
+  const items = (await read(await admin('GET', '/addons'))).body.items
+  assert.equal(items.find((a) => a.id === 'other').enabled, false)
+  assert.equal(items.find((a) => a.id === 'slow').lastError, 'Stopped answering.')
+})
+
+test('a later anime season plays its own entry, or nothing, with the reason', async () => {
+  const { body } = await signUp()
+  net.lookup = PUBLIC
+  const entries = { Show: 'kitsu:1', 'Show Season 2': 'kitsu:2' }
+  net.fetch = async (url) => {
+    const path = new URL(url).pathname
+    const search = /search=([^/]+)\.json$/.exec(path)
+    if (search) {
+      const name = decodeURIComponent(search[1])
+      return answer({ metas: entries[name] ? [{ id: entries[name], name }] : [] })
+    }
+    const id = /\/stream\/series\/(.+)\.json$/.exec(path)?.[1]
+    if (id) return answer({ streams: [{ url: `https://cdn.example/${id}.mp4` }] })
+    return new Response(null, { status: 206 })
+  }
+  await share(addonAt('anime', 'anime.example', {
+    id: 'a', name: 'Anime', version: '1', resources: ['stream'], types: ['series'], idPrefixes: ['kitsu'],
+    catalogs: [{ type: 'anime', id: 'kitsu-search', extra: [{ name: 'search' }] }],
+  }))
+  const urls = async (ep) => (await lookUp(body.session, `type=series&name=Show&ep=${ep}`)).body.streams.map((st) => st.url)
+  assert.deepEqual(await urls('1:3'), ['https://cdn.example/kitsu:1:3.mp4'])
+  assert.deepEqual(await urls('2:3'), ['https://cdn.example/kitsu:2:3.mp4'])
+  const missing = (await lookUp(body.session, 'type=series&name=Show&ep=3:3')).body
+  assert.deepEqual(missing.streams, [])
+  assert.equal(missing.reason, 'season_not_found')
+  assert.match(missing.message, /Season 3/)
+})
+
+test('sign-in limits count failures by the stored name, with backoff, not a lockout', async () => {
+  now = 1_000_000_000_000
+  await signUp()
+  for (let i = 0; i < 15; i++) assert.equal((await signIn('ravi', pc())).status, 200, `sign-in ${i}`)
+  for (const name of ['ravi', ' Ravi', 'RAVI ', ' ravi ', 'Ravi'])
+    assert.equal((await signIn(name, pc(), 'wrong password')).status, 401)
+  assert.equal((await signIn('ravi', pc())).status, 429, 'five failures in any spelling make the next wait')
+  now += 1000
+  assert.equal((await signIn(' RAVI ', pc())).status, 200, 'a short wait, then it works')
+  assert.equal((await signIn('ravi', pc(), 'wrong password')).status, 401, 'and a success starts the count again')
+  await signIn('x'.repeat(300), pc(), 'wrong password')
+  const names = s.db.prepare("SELECT name FROM limits WHERE name LIKE 'signin%'").all().map((r) => r.name)
+  assert.deepEqual(names.sort(), ['signin-ip:local', 'signin-user:ravi'])
+})
+
+test('X-Real-IP counts only with the secret nginx sends', async () => {
+  const proxySecret = 'p'.repeat(40)
+  s = build({ ...settings(), WATCHER_PROXY_SECRET: proxySecret }, net, clock)
+  const attempt = (headers) =>
+    viewer('POST', '/v1/signin', { username: 'nobody', password: 'wrong password', device: pc() }, headers)
+  await attempt({ 'x-real-ip': '1.2.3.4' })
+  await attempt({ 'x-real-ip': '5.6.7.8', 'x-watcher-proxy': 'wrong' })
+  await attempt({ 'x-real-ip': '9.9.9.9', 'x-watcher-proxy': proxySecret })
+  const rows = s.db.prepare("SELECT name, count FROM limits WHERE name LIKE 'signin-ip:%' ORDER BY name").all()
+  assert.deepEqual(rows.map((r) => [r.name, r.count]), [['signin-ip:9.9.9.9', 1], ['signin-ip:local', 2]])
+})
+
+test('sign-in and reset act on the account as it is once the password hash is done', async () => {
+  await signUp()
+  const user = s.accounts.userBy('username', 'ravi')
+  const signing = s.accounts.signIn({ username: 'ravi', password: 'correct horse', device: pc() })
+  s.accounts.setStatus(user, 'disabled')
+  await assert.rejects(signing, { code: 'DISABLED' })
+  s.accounts.setStatus(user, 'active')
+
+  const { code } = s.accounts.createReset(user)
+  const resetting = s.accounts.reset({ username: 'ravi', code, password: 'a new password', device: pc() })
+  s.accounts.createReset(user) // replaces the code while the new password is hashed
+  await assert.rejects(resetting, { code: 'BAD_CODE' })
+  assert.equal((await signIn('ravi', pc())).status, 200, 'the password is unchanged')
+
+  // A device that can't be linked changes nothing, and the code still works from the right one.
+  const fresh = s.accounts.createReset(user)
+  const refused = await read(await viewer('POST', '/v1/reset', { username: 'ravi', code: fresh.code, password: 'a new password', device: pc('c') }))
+  assert.equal(refused.body.error.code, 'DEVICE_LIMIT')
+  assert.equal((await signIn('ravi', pc())).status, 200)
+  assert.equal(logged('device_refused').length, 1, 'the refusal is still in the activity')
+  assert.equal((await viewer('POST', '/v1/reset', { username: 'ravi', code: fresh.code, password: 'a new password', device: pc() })).status, 200)
+})
+
+test('a sign-up sent again after its reply was lost signs in to the account it made', async () => {
+  const { code } = await invite()
+  const send = (username, password, device = pc()) =>
+    viewer('POST', '/v1/signup', { invite: code, username, password, device }).then(read)
+  assert.equal((await send('ravi', 'correct horse')).status, 201)
+  const again = await send('Ravi', 'correct horse')
+  assert.equal(again.status, 201)
+  assert.equal(again.body.username, 'ravi')
+  assert.ok(again.body.session && again.body.renewal)
+  assert.equal(count('users'), 1)
+  assert.equal((await send('ravi', 'wrong password')).body.error.code, 'BAD_INVITE')
+  assert.equal((await send('sita', 'correct horse', pc('c'))).body.error.code, 'BAD_INVITE')
+  now = Date.now() + 2 * DAY
+  assert.equal((await send('ravi', 'correct horse')).body.error.code, 'BAD_INVITE', 'not after a day')
+})
+
+test('synced data is checked before it’s saved', async () => {
+  const { body } = await signUp()
+  const put = (sync) => viewer('PUT', '/v1/sync', sync, bearer(body.session)).then(read)
+  const good = { list: ['dune'], progress: { dune: { time: 5.5, duration: 9000, updated: 1700000000000 } }, region: 'GB' }
+  assert.equal((await put(good)).status, 200)
+  for (const bad of [
+    { ...good, extra: 1 },
+    { ...good, list: Array(5001).fill('x') },
+    { ...good, list: [5] },
+    { ...good, list: ['x'.repeat(201)] },
+    { ...good, progress: { dune: { time: 'soon' } } },
+    { ...good, progress: { dune: { time: 1, note: 'x' } } },
+    { ...good, progress: { dune: [] } },
+    { ...good, progress: Object.fromEntries(Array.from({ length: 20001 }, (_, i) => [`t${i}`, { time: 1 }])) },
+    { ...good, region: 'India' },
+    [],
+  ]) {
+    const r = await put(bad)
+    assert.equal(r.status, 400, JSON.stringify(bad).slice(0, 60))
+    assert.equal(r.body.error.code, 'BAD_SYNC')
+  }
+  assert.deepEqual((await read(await viewer('GET', '/v1/sync', null, bearer(body.session)))).body, good)
+})
+
+test('each device’s app version reaches the admin, and apps that don’t say still work', async () => {
+  const { body } = await signUp()
+  const device = async () => (await read(await admin('GET', '/people'))).body.items[0].devices[0]
+  assert.equal((await viewer('GET', '/v1/me', null, bearer(body.session))).status, 200)
+  assert.equal((await device()).appVersion, null)
+  assert.equal((await device()).appSeenAt, null)
+  for (const app of ['1.4.0 windows', '<script> windows', 'x'.repeat(100)])
+    assert.equal((await viewer('GET', '/v1/me', null, { ...bearer(body.session), 'x-watcher-app': app })).status, 200)
+  assert.equal((await device()).appVersion, '1.4.0')
+  assert.ok((await device()).appSeenAt)
+  const renewed = await read(await viewer('POST', '/v1/renew', { renewal: body.renewal, hardware: pc().hardware }, { 'x-watcher-app': '1.5.0 windows' }))
+  assert.equal(renewed.status, 200)
+  assert.equal((await device()).appVersion, '1.5.0')
+})
+
+test('an existing database is upgraded to the newest schema without losing anything', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { MIGRATIONS, openDb } = await import('../src/db.js')
+  const path = join(dir, 'old.db')
+  const old = new DatabaseSync(path)
+  old.exec(MIGRATIONS[0])
+  old.prepare("INSERT INTO users (id, username, password, joined_at) VALUES ('u1', 'ravi', 'scrypt$x', 1)").run()
+  old.prepare("INSERT INTO devices (id, user_id, slot, platform, label, hardware, linked_at) VALUES ('d1', 'u1', 'pc', 'windows', 'Desk', 'h', 1)").run()
+  old.prepare("INSERT INTO renewals VALUES ('t', 'd1', 2)").run()
+  old.prepare("INSERT INTO torrents (hash, name, addon, seen, first_at, last_at) VALUES (?, 'Film', 'A', 3, 1, 2)").run('a'.repeat(40))
+  old.close()
+  const { db } = openDb(path)
+  assert.equal(db.prepare('SELECT version FROM schema_version').get().version, MIGRATIONS.length)
+  assert.equal(db.prepare('SELECT username FROM users').get().username, 'ravi')
+  assert.equal(db.prepare('SELECT label FROM devices').get().label, 'Desk')
+  assert.equal(db.prepare('SELECT count(*) n FROM renewals').get().n, 1)
+  assert.equal(db.prepare('SELECT seen FROM torrents').get().seen, 3)
+  const columns = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name)
+  for (const c of ['app_version', 'app_seen_at', 'renewal_previous', 'renewal_rotated_at', 'renewal_session'])
+    assert.ok(columns('devices').includes(c), c)
+  for (const c of ['addon_key', 'addon_host', 'offered_by']) assert.ok(columns('torrents').includes(c), c)
+  db.close()
+  // Opening again changes nothing, and the release before still writes its rows by position.
+  const again = openDb(path).db
+  assert.equal(again.prepare('SELECT count(*) n FROM schema_version').get().n, 1)
+  again.prepare("INSERT INTO renewals VALUES ('t2', 'd1', 3)").run()
+  again.prepare("INSERT INTO resets VALUES ('c', 'u1', 3)").run()
+  again.close()
+})
+
+test('health checks the database and the catalogue, and each request is logged once, without its query', async () => {
+  assert.equal((await viewer('GET', '/v1/health')).status, 503, 'no catalogue file yet')
+  writeFileSync(join(dir, 'catalogue/watcher.db.gz'), 'x')
+  const ok = await viewer('GET', '/v1/health')
+  assert.equal(ok.status, 200)
+  assert.deepEqual(await ok.json(), { ok: true })
+  const { serve } = await import('../src/main.js')
+  const lines = []
+  const server = await serve(s.viewer, 0, '127.0.0.1', (line) => lines.push(line))
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/v1/health?code=SECRET-CODE`, {
+      headers: { authorization: 'Bearer hidden-token' },
+    })
+    await res.text()
+    const id = res.headers.get('x-request-id')
+    assert.match(id, /^[0-9a-f]{12}$/)
+    await later()
+    assert.equal(lines.length, 1)
+    assert.match(lines[0], new RegExp(`^req ${id} GET /v1/health 200 \\d+ms$`))
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+  s.db.close()
+  assert.equal((await viewer('GET', '/v1/health')).status, 503, 'the database is gone')
+})
+
+test('a trusted site is removed whatever its capitals, and local runs stay on loopback', async () => {
+  assert.equal((await admin('DELETE', '/torrent-hosts/Archive.ORG')).status, 200)
+  assert.deepEqual((await read(await admin('GET', '/torrent-hosts'))).body.items.map((h) => h.host), ['download.blender.org'])
+  assert.match(serverFile('src/main.js'), /process\.env\.WATCHER_HOST/)
+  assert.match(readFileSync(new URL('../../tool/test-with-server.mjs', import.meta.url), 'utf8'), /WATCHER_HOST: '127\.0\.0\.1'/)
+})
+
+// The deploy files can only be run on the VPS, so these check what they say.
+test('the image runs as uid 10001 on a pinned Node, built fresh', () => {
+  const docker = serverFile('Dockerfile')
+  assert.match(docker, /^FROM node:24\.\d+\.\d+-alpine$/m)
+  assert.match(docker, /^USER 10001:10001$/m)
+  const deploy = serverFile('deploy/deploy.sh')
+  assert.match(deploy, /^NODE_UID=10001$/m)
+  assert.match(deploy, /if getent passwd "\$NODE_UID"/)
+  assert.ok(deploy.indexOf('getent passwd') < deploy.indexOf("echo '=== files'"), 'checked before anything changes')
+  assert.ok(deploy.indexOf('backup.sh"\n') < deploy.indexOf('chown -R "$NODE_UID'), 'backed up before the owner changes')
+  assert.match(deploy, /docker compose build --pull/)
+})
+
+test('certificates renew over port 80, and nginx reloads after', () => {
+  const site = serverFile('deploy/api.abhiman.dev.conf')
+  const plain = site.slice(site.indexOf('listen 80'), site.indexOf('listen 443'))
+  const acme = plain.indexOf('/.well-known/acme-challenge/')
+  assert.ok(acme > 0 && acme < plain.indexOf('return 301'))
+  assert.match(site, /include \/etc\/nginx\/watcher-proxy\.conf;/)
+  const deploy = serverFile('deploy/deploy.sh')
+  assert.match(deploy, /HOOK=\/etc\/letsencrypt\/renewal-hooks\/deploy\/reload-nginx\.sh/)
+  assert.match(deploy, /nginx -t && systemctl reload nginx/)
+  assert.match(deploy, /if certbot renew --dry-run --cert-name "\$DOMAIN"/)
+})
+
+test('the deploy puts back what fails, and backups can be restored and pulled', () => {
+  const deploy = serverFile('deploy/deploy.sh')
+  assert.match(deploy, /cp -p "\$SITE" "\$SITE\.bak"/)
+  assert.match(deploy, /cp -p "\$SITE\.bak" "\$SITE"/)
+  assert.match(deploy, /docker tag watcher-api:previous "\$IMAGE" && docker compose up -d --no-build --force-recreate/)
+  assert.match(deploy, /deploy-build\.log/)
+  assert.match(deploy, /rm -rf "\$HOME_DIR\/src"/)
+  assert.match(deploy, /grep -qF "\$TUNNEL_KEY" "\$KEYS"/)
+  assert.doesNotMatch(deploy, /> "\$TUNNEL_HOME\/\.ssh\/authorized_keys"/)
+  assert.match(serverFile('deploy/backup.sh'), /docker run --rm --network none/)
+  assert.match(serverFile('deploy/deploy.ps1'), /Everything printed above did happen/)
+  const restore = serverFile('deploy/restore.sh')
+  assert.match(restore, /pre-restore-\$STAMP\.db/)
+  assert.match(restore, /docker compose stop watcher-api/)
+  assert.match(restore, /v1\/health/)
+  const pull = serverFile('deploy/pull-backup.ps1')
+  assert.match(pull, /\$HOME\\Watcher-backups/)
+  assert.match(pull, /\[int\]\$Keep = 30/)
+  assert.match(pull, /\/inheritance:r/)
 })

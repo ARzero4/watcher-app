@@ -32,7 +32,7 @@ try {
   if ($LASTEXITCODE) { throw 'Upload failed' }
 
   & ssh @Ssh $Host_ "tar -xzOf /root/watcher-upload/service.tgz ./deploy/deploy.sh | tr -d '\r' | bash -s"
-  if ($LASTEXITCODE) { throw 'Deployment stopped. Nothing else was changed after the error above.' }
+  if ($LASTEXITCODE) { throw 'Deployment stopped. Everything printed above did happen; nothing after the last line ran.' }
 
   # The dashboard reads the service token from its own .env. Only when that doesn't hold the
   # current one are its settings written to a private file, so the token never appears on screen.

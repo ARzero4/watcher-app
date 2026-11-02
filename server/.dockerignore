@@ -2,4 +2,6 @@ node_modules
 test
 data
 backups
+deploy
 *.env
+*.log

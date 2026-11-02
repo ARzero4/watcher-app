@@ -11,7 +11,13 @@ const MINUTE = 60 * 1000
 const DAY = 24 * 60 * MINUTE
 export const SESSION_MS = 10 * MINUTE
 const RENEWAL_MS = 90 * DAY
+// How long the token a renewal replaced still works, for an app whose reply was lost.
+const RENEWAL_GRACE_MS = 2 * MINUTE
 const RESET_MS = DAY
+// How often a device's app version is written down again while it stays the same.
+const APP_SEEN_MS = 10 * MINUTE
+// How long after an invite is used a lost sign-up reply can still be recovered.
+const SIGN_UP_RETRY_MS = DAY
 const INVITE_DAYS = 14
 const MAX_INVITE_DAYS = 90
 const PASSWORD_MIN = 10
@@ -66,9 +72,15 @@ async function samePassword(password, stored) {
 // Takes as long as a real check, so a timing can't reveal whether a username exists.
 const DUMMY = await hashPassword(randomBytes(16).toString('hex'))
 
-function checkUsername(value) {
+// A username as it's stored, or null when it can't be one. Limits count by this too.
+export function usernameOf(value) {
   const name = String(value ?? '').trim().toLowerCase()
-  if (!USERNAME.test(name))
+  return USERNAME.test(name) ? name : null
+}
+
+function checkUsername(value) {
+  const name = usernameOf(value)
+  if (!name)
     throw new AccountError(
       400,
       'BAD_USERNAME',
@@ -98,6 +110,43 @@ export function checkText(value, limit, name) {
   return value
 }
 
+const SYNC = { list: 5000, progress: 20000, key: 200 }
+const PROGRESS_FIELDS = new Set(['time', 'duration', 'updated'])
+const isPlain = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+const badSync = (part) => new AccountError(400, 'BAD_SYNC', `That ${part} couldn’t be saved.`)
+
+// What an app saves on the account: My list, watch progress and the chosen country, each
+// checked, so one broken app can't fill the account or break its other device. A part that's
+// left out is saved empty, as before.
+function checkSync(sync) {
+  if (!isPlain(sync) || Object.keys(sync).some((k) => !['list', 'progress', 'region'].includes(k)))
+    throw badSync('synced data')
+  const list = sync.list ?? []
+  if (
+    !Array.isArray(list) ||
+    list.length > SYNC.list ||
+    !list.every((s) => typeof s === 'string' && s.length > 0 && s.length <= SYNC.key)
+  )
+    throw badSync('list')
+  const progress = sync.progress ?? {}
+  if (!isPlain(progress) || Object.keys(progress).length > SYNC.progress) throw badSync('progress')
+  for (const [key, entry] of Object.entries(progress)) {
+    if (!key || key.length > SYNC.key || !isPlain(entry)) throw badSync('progress')
+    for (const [field, n] of Object.entries(entry))
+      if (!PROGRESS_FIELDS.has(field) || typeof n !== 'number' || !Number.isFinite(n) || n < 0)
+        throw badSync('progress')
+  }
+  const region = sync.region ?? 'IN'
+  if (typeof region !== 'string' || !/^[A-Z]{2}$/.test(region)) throw badSync('country')
+  return { list, progress, region }
+}
+
+// The app's version from its `x-watcher-app: <version> <platform>` header, or null.
+export function appVersionOf(header) {
+  const match = /^([0-9A-Za-z.+-]{1,32}) [a-z]{1,16}$/.exec(String(header ?? '').trim())
+  return match ? match[1] : null
+}
+
 export function signSession(payload, secret) {
   const body = base64(Buffer.from(JSON.stringify(payload)))
   return `${body}.${base64(createHmac('sha256', secret).update(body).digest())}`
@@ -125,6 +174,25 @@ export function accounts({ db, secret, clock = Date.now }) {
       .run(clock(), type, user?.id ?? null, user?.username ?? null, detail)
   const hardwareKey = (hardware) => createHmac('sha256', secret).update(hardware).digest('hex')
   const userBy = (column, value) => db.prepare(`SELECT * FROM users WHERE ${column} = ?`).get(value)
+  const signedOut = () => new AccountError(401, 'SIGNED_OUT', 'Please sign in again.')
+  const disabled = () => new AccountError(403, 'DISABLED', 'This account has been disabled.')
+  const sameHardware = (row, hardware) =>
+    HARDWARE.test(hardware ?? '') && row.hardware === hardwareKey(hardware)
+
+  // Runs `work` as one write, so nothing it checked can change before it acts. A refusal can
+  // carry `record`, activity kept even though the rest is undone.
+  function inWrite(work) {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = work()
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      db.exec('ROLLBACK')
+      error.record?.()
+      throw error
+    }
+  }
 
   // Links the device if its slot is free. Another device in the slot is refused.
   function link(user, device) {
@@ -133,14 +201,15 @@ export function accounts({ db, secret, clock = Date.now }) {
       .prepare('SELECT * FROM devices WHERE user_id = ? AND slot = ?')
       .get(user.id, device.slot)
     if (held && held.hardware !== hardware) {
-      log('device_refused', user, `${device.platform}: ${device.label}`)
-      throw new AccountError(
+      const error = new AccountError(
         403,
         'DEVICE_LIMIT',
         device.slot === 'pc'
           ? 'This account is linked to another PC. Ask the admin to move it.'
           : 'This account is linked to another phone. Ask the admin to move it.'
       )
+      error.record = () => log('device_refused', user, `${device.platform}: ${device.label}`)
+      throw error
     }
     if (held) {
       db.prepare('UPDATE devices SET platform = ?, label = ?, last_seen_at = ? WHERE id = ?').run(
@@ -159,38 +228,101 @@ export function accounts({ db, secret, clock = Date.now }) {
     return id
   }
 
-  function issue(user, deviceId) {
+  // Notes the app version a device runs, from the header the apps send. Older apps send none.
+  function noteApp(deviceId, app, known) {
+    const version = appVersionOf(app)
+    if (!version) return
+    if (known && version === known.app_version && clock() - known.app_seen_at < APP_SEEN_MS) return
+    db.prepare('UPDATE devices SET app_version = ?, app_seen_at = ? WHERE id = ?').run(
+      version,
+      clock(),
+      deviceId
+    )
+  }
+
+  // Ends a device's renewals, including the token its last renewal replaced.
+  function endRenewals(column, value) {
+    const devices = column === 'user_id' ? 'SELECT id FROM devices WHERE user_id = ?' : '?'
+    db.prepare(`DELETE FROM renewals WHERE device_id IN (${devices})`).run(value)
+    db.prepare(
+      `UPDATE devices SET renewal_previous = NULL, renewal_session = NULL WHERE ${column} = ?`
+    ).run(value)
+  }
+
+  // A session and a renewal. One renewal lives per device, so a second copy of it stops
+  // working. `replaced` is the token a renewal replaced: it still works for RENEWAL_GRACE_MS
+  // after `replaced.at`, in case the answer was lost, until the app uses the new session.
+  function issue(user, deviceId, replaced = null) {
     const now = clock()
     const renewal = base64(randomBytes(32))
-    // One live renewal per device, so a second copy of it stops working.
+    const nonce = base64(randomBytes(9))
     db.prepare('DELETE FROM renewals WHERE device_id = ?').run(deviceId)
     db.prepare('INSERT INTO renewals VALUES (?,?,?)').run(sha(renewal), deviceId, now + RENEWAL_MS)
+    db.prepare(
+      'UPDATE devices SET renewal_previous = ?, renewal_rotated_at = ?, renewal_session = ? WHERE id = ?'
+    ).run(replaced?.token ?? null, replaced?.at ?? null, replaced ? nonce : null, deviceId)
     db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, user.id)
     return {
-      session: signSession({ u: user.id, d: deviceId, e: now + SESSION_MS }, secret),
+      session: signSession({ u: user.id, d: deviceId, e: now + SESSION_MS, n: nonce }, secret),
       sessionExpiresAt: now + SESSION_MS,
       renewal,
       username: user.username,
     }
   }
 
+  async function signIn({ username, password, device }, app) {
+    const hardware = checkDevice(device)
+    const name = usernameOf(username)
+    const user = name ? userBy('username', name) : null
+    const matches =
+      typeof password === 'string' &&
+      password.length <= PASSWORD_MAX &&
+      (await samePassword(password, user?.password ?? DUMMY))
+    if (!user || !matches) {
+      if (user) log('sign_in_refused', user, 'wrong password')
+      throw refused()
+    }
+    // Checked again now the slow hash is done: the account may have changed meanwhile.
+    return inWrite(() => {
+      const current = userBy('id', user.id)
+      if (!current || current.password !== user.password) throw refused()
+      if (current.status !== 'active') {
+        const error = disabled()
+        error.record = () => log('sign_in_refused', current, 'disabled')
+        throw error
+      }
+      const deviceId = link(current, hardware)
+      noteApp(deviceId, app)
+      log('sign_in', current, `${hardware.platform}: ${hardware.label}`)
+      return issue(current, deviceId)
+    })
+  }
+
   return {
-    async signUp({ invite, username, password, device }) {
+    async signUp({ invite, username, password, device }, app) {
       const name = checkUsername(username)
       const pass = checkPassword(password)
       const hardware = checkDevice(device)
       const row = db.prepare('SELECT * FROM invites WHERE code = ?').get(codeHash(invite))
+      // The same sign-up again soon after, most likely because its answer was lost: the invite
+      // made this very account, so this signs in to it instead.
+      if (row?.used_by && row.used_at > clock() - SIGN_UP_RETRY_MS) {
+        const made = userBy('id', row.used_by)
+        if (made?.username === name && (await samePassword(pass, made.password)))
+          return signIn({ username: name, password: pass, device }, app)
+      }
       if (!row || row.used_by || row.used_at || row.revoked_at || row.expires_at <= clock())
         throw new AccountError(400, 'BAD_INVITE', 'That invite code isn’t valid. Ask for a new one.')
-      if (userBy('username', name))
-        throw new AccountError(409, 'USERNAME_TAKEN', 'That username is taken.')
+      const taken = () => new AccountError(409, 'USERNAME_TAKEN', 'That username is taken.')
+      if (userBy('username', name)) throw taken()
       const hashed = await hashPassword(pass)
       const user = { id: randomUUID(), username: name }
-      db.exec('BEGIN IMMEDIATE')
-      try {
-        // Re-checked inside the write, so one invite can't make two accounts at once.
-        const used = db
-          .prepare('UPDATE invites SET used_by = ?, used_at = ? WHERE id = ? AND used_at IS NULL')
+      // Re-checked inside the write, so one invite or name can't make two accounts at once.
+      return inWrite(() => {
+        if (userBy('username', name)) throw taken()
+        const used = db.prepare(
+          'UPDATE invites SET used_by = ?, used_at = ? WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL'
+        )
         db.prepare('INSERT INTO users (id, username, password, joined_at) VALUES (?,?,?,?)').run(
           user.id,
           name,
@@ -200,102 +332,115 @@ export function accounts({ db, secret, clock = Date.now }) {
         if (Number(used.run(user.id, clock(), row.id).changes) !== 1)
           throw new AccountError(400, 'BAD_INVITE', 'That invite code has just been used.')
         const deviceId = link(user, hardware)
+        noteApp(deviceId, app)
         log('invite_used', user, row.label)
-        const answer = issue(user, deviceId)
-        db.exec('COMMIT')
-        return answer
-      } catch (error) {
-        db.exec('ROLLBACK')
-        throw error
-      }
+        return issue(user, deviceId)
+      })
     },
 
-    async signIn({ username, password, device }) {
-      const hardware = checkDevice(device)
-      const name = String(username ?? '').trim().toLowerCase()
-      const user = USERNAME.test(name) ? userBy('username', name) : null
-      const matches =
-        typeof password === 'string' &&
-        password.length <= PASSWORD_MAX &&
-        (await samePassword(password, user?.password ?? DUMMY))
-      if (!user || !matches) {
-        if (user) log('sign_in_refused', user, 'wrong password')
-        throw refused()
-      }
-      if (user.status !== 'active') {
-        log('sign_in_refused', user, 'disabled')
-        throw new AccountError(403, 'DISABLED', 'This account has been disabled.')
-      }
-      const deviceId = link(user, hardware)
-      log('sign_in', user, `${hardware.platform}: ${hardware.label}`)
-      return issue(user, deviceId)
-    },
+    signIn,
 
-    // A fresh session for a device still linked and still holding its current renewal.
-    renew({ renewal, hardware }) {
-      const row = db
-        .prepare(
-          `SELECT r.expires_at, d.id device_id, d.hardware, u.*
-           FROM renewals r JOIN devices d ON d.id = r.device_id JOIN users u ON u.id = d.user_id
-           WHERE r.token = ?`
-        )
-        .get(sha(String(renewal ?? '')))
-      if (
-        !row ||
-        row.expires_at <= clock() ||
-        !HARDWARE.test(hardware ?? '') ||
-        row.hardware !== hardwareKey(hardware)
-      )
-        throw new AccountError(401, 'SIGNED_OUT', 'Please sign in again.')
-      if (row.status !== 'active')
-        throw new AccountError(403, 'DISABLED', 'This account has been disabled.')
-      db.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?').run(clock(), row.device_id)
-      return issue(row, row.device_id)
+    // A fresh session for a device still linked and still holding its current renewal, or the
+    // one that renewal replaced, shortly after and before the app used what replaced it. That
+    // one later means a copy is in someone else's hands: the device's renewals end, and the
+    // admin sees `renewal_reuse`.
+    renew({ renewal, hardware }, app) {
+      const token = sha(String(renewal ?? ''))
+      return inWrite(() => {
+        const row = db
+          .prepare(
+            `SELECT r.expires_at, d.id device_id, d.hardware, u.*
+             FROM renewals r JOIN devices d ON d.id = r.device_id JOIN users u ON u.id = d.user_id
+             WHERE r.token = ?`
+          )
+          .get(token)
+        const old = row
+          ? null
+          : db
+              .prepare(
+                `SELECT d.id device_id, d.hardware, d.platform, d.label, d.renewal_rotated_at,
+                   d.renewal_session, u.*
+                 FROM devices d JOIN users u ON u.id = d.user_id WHERE d.renewal_previous = ?`
+              )
+              .get(token)
+        if (old && !(old.renewal_session && clock() - old.renewal_rotated_at <= RENEWAL_GRACE_MS)) {
+          const error = signedOut()
+          error.record = () => {
+            endRenewals('id', old.device_id)
+            log('renewal_reuse', old, `${old.platform}: ${old.label}`)
+          }
+          throw error
+        }
+        const found = row ?? old
+        if (!found || (row && row.expires_at <= clock()) || !sameHardware(found, hardware))
+          throw signedOut()
+        if (found.status !== 'active') throw disabled()
+        db.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?').run(clock(), found.device_id)
+        noteApp(found.device_id, app)
+        // A retry keeps the first rotation's time, so retries can't stretch the grace.
+        return issue(found, found.device_id, {
+          token,
+          at: row ? clock() : old.renewal_rotated_at,
+        })
+      })
     },
 
     signOut({ deviceId }) {
-      db.prepare('DELETE FROM renewals WHERE device_id = ?').run(deviceId)
+      endRenewals('id', deviceId)
     },
 
-    async reset({ username, code, password, device }) {
+    async reset({ username, code, password, device }, app) {
       const pass = checkPassword(password)
       const hardware = checkDevice(device)
-      const user = userBy('username', String(username ?? '').trim().toLowerCase())
+      const user = userBy('username', usernameOf(username))
       const row = db.prepare('SELECT * FROM resets WHERE code = ?').get(codeHash(code))
-      if (!user || !row || row.user_id !== user.id || row.expires_at <= clock())
-        throw new AccountError(400, 'BAD_CODE', 'That reset code isn’t valid. Ask for a new one.')
-      if (user.status !== 'active')
-        throw new AccountError(403, 'DISABLED', 'This account has been disabled.')
+      const badCode = () =>
+        new AccountError(400, 'BAD_CODE', 'That reset code isn’t valid. Ask for a new one.')
+      if (!user || !row || row.user_id !== user.id || row.expires_at <= clock()) throw badCode()
+      if (user.status !== 'active') throw disabled()
       const hashed = await hashPassword(pass)
-      db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashed, user.id)
-      db.prepare('DELETE FROM resets WHERE user_id = ?').run(user.id)
-      // Anything signed in with the old password has to sign in again.
-      db.prepare(
-        'DELETE FROM renewals WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?)'
-      ).run(user.id)
-      log('password_reset', user)
-      return issue(user, link(user, hardware))
+      // Checked again now the slow hash is done: the code may have been used or replaced, or the
+      // account disabled, meanwhile. The device is linked before anything changes, so a refused
+      // one leaves the password and the code as they were.
+      return inWrite(() => {
+        const spent = db
+          .prepare('DELETE FROM resets WHERE code = ? AND user_id = ? AND expires_at > ? RETURNING code')
+          .get(row.code, user.id, clock())
+        if (!spent) throw badCode()
+        const current = userBy('id', user.id)
+        if (current?.status !== 'active') throw disabled()
+        const deviceId = link(current, hardware)
+        db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashed, user.id)
+        db.prepare('DELETE FROM resets WHERE user_id = ?').run(user.id)
+        // Anything signed in with the old password has to sign in again.
+        endRenewals('user_id', user.id)
+        noteApp(deviceId, app)
+        log('password_reset', current)
+        return issue(current, deviceId)
+      })
     },
 
     // The account behind a session, checked against the database, so disabling or unlinking
     // works straight away, without waiting for the session to run out.
-    who(token) {
+    who(token, app) {
       const payload = verifySession(token, secret, clock())
       if (!payload) return null
       const user = userBy('id', payload.u)
       const device = db
-        .prepare('SELECT id FROM devices WHERE id = ? AND user_id = ?')
+        .prepare('SELECT id, renewal_session, app_version, app_seen_at FROM devices WHERE id = ? AND user_id = ?')
         .get(payload.d, payload.u)
-      return user?.status === 'active' && device ? { user, deviceId: device.id } : null
+      if (user?.status !== 'active' || !device) return null
+      // The app is using the session from its last renewal, so it got that answer, and the
+      // token that renewal replaced no longer counts as a retry.
+      if (device.renewal_session && payload.n === device.renewal_session)
+        db.prepare('UPDATE devices SET renewal_session = NULL WHERE id = ?').run(device.id)
+      noteApp(device.id, app, device)
+      return { user, deviceId: device.id }
     },
 
     readSync: (user) => JSON.parse(user.sync),
     writeSync(user, sync) {
-      const value = {
-        list: Array.isArray(sync?.list) ? sync.list.filter((s) => typeof s === 'string') : [],
-        progress: sync?.progress && typeof sync.progress === 'object' ? sync.progress : {},
-        region: typeof sync?.region === 'string' ? sync.region.slice(0, 2) : 'IN',
-      }
+      const value = checkSync(sync)
       db.prepare('UPDATE users SET sync = ? WHERE id = ?').run(JSON.stringify(value), user.id)
       return value
     },
@@ -334,10 +479,7 @@ export function accounts({ db, secret, clock = Date.now }) {
     },
     setStatus(user, status, reason) {
       db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, user.id)
-      if (status === 'disabled')
-        db.prepare(
-          'DELETE FROM renewals WHERE device_id IN (SELECT id FROM devices WHERE user_id = ?)'
-        ).run(user.id)
+      if (status === 'disabled') endRenewals('user_id', user.id)
       log(status === 'active' ? 'account_enabled' : 'account_disabled', user, reason ?? null)
     },
     unlink(user, deviceId) {

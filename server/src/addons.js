@@ -7,7 +7,10 @@ import { isHash, trackersOf } from './torrents.js'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
+import { isLocalHost, isPrivateAddress } from './hosts.js'
 import { textToVtt } from './vtt.js'
+
+export { isPrivateAddress }
 
 const REDIRECTS = 3
 const MANIFEST_BYTES = 512 * 1024
@@ -19,7 +22,14 @@ const MAX_CACHE_SECONDS = 60 * 60
 const EMPTY_CACHE_SECONDS = 60 // an add-on with nothing yet may be still searching
 const MAX_STREAMS = 50 // from each add-on
 const MAX_SUBTITLES = 8 // for each language
+const MAX_STREAM_SUBTITLES = 20 // carried by one stream
+const MAX_ANSWER_SUBTITLES = 200 // beside the streams, from all the add-ons together
+const MAX_FILE_IDX = 100000
+const MAX_LIST = 50 // types, id prefixes, resources and catalogues kept from a manifest
 const TEXT = 200
+const NAME = 100
+const VERSION = 40
+const DESCRIPTION = 500
 const USED = ['stream', 'subtitles']
 const PROBES = 6 // streams checked for seeking on each lookup, best first
 const PROBE_MS = 2500
@@ -30,6 +40,10 @@ const CINEMETA = 'https://v3-cinemeta.strem.io/manifest.json'
 const MAX_SEARCHES = 12
 const FOUND_SECONDS = 24 * 60 * 60
 const NOT_FOUND_SECONDS = 60 * 60
+// IMDb's ids, and the "kitsu:123" kind other catalogues use.
+const TITLE_ID = /^tt\d+$|^[a-z]+:\d+$/
+// The only request headers a stream may ask the apps to send, by their usual spelling.
+const HEADERS = { 'user-agent': 'User-Agent', referer: 'Referer', origin: 'Origin' }
 
 // Add-ons from Stremio's own catalogue that are legal to use here. All of them install
 // themselves on a new site, and any the admin later removes can be added back in one
@@ -65,55 +79,27 @@ const answerKey = (addon, resource, type, id) =>
 // A problem to show the admin, as opposed to a fault in this code.
 export class AddonError extends Error {}
 
-// IPv4 as a number, or null.
-function ipv4(address) {
-  const parts = address.split('.').map(Number)
-  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return null
-  return parts.reduce((n, p) => n * 256 + p, 0)
-}
-const inRange = (n, base, bits) => {
-  const size = 2 ** (32 - bits)
-  return n >= ipv4(base) && n < ipv4(base) + size
-}
-const PRIVATE_V4 = [
-  ['0.0.0.0', 8],
-  ['10.0.0.0', 8],
-  ['100.64.0.0', 10],
-  ['127.0.0.0', 8],
-  ['169.254.0.0', 16],
-  ['172.16.0.0', 12],
-  ['192.0.0.0', 24],
-  ['192.168.0.0', 16],
-  ['198.18.0.0', 15],
-  ['224.0.0.0', 4],
-  ['240.0.0.0', 4],
-]
+// Rejects once `signal` aborts, for work that can't itself be stopped, such as a DNS lookup.
+const deadline = (signal) =>
+  new Promise((_, reject) => {
+    const stop = () => reject(new AddonError('The add-on took too long to answer.'))
+    if (signal.aborted) stop()
+    else signal.addEventListener('abort', stop, { once: true })
+  })
 
-export function isPrivateAddress(address) {
-  const v4 = ipv4(address)
-  if (v4 !== null) return PRIVATE_V4.some(([base, bits]) => inRange(v4, base, bits))
-  const lower = address.toLowerCase()
-  const mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/)
-  if (mapped) return isPrivateAddress(mapped[1])
-  // Refuses the forms of a mapped address written in hex, too.
-  return (
-    lower === '::' ||
-    lower === '::1' ||
-    lower.startsWith('::ffff:') ||
-    /^f[cd]/.test(lower) ||
-    /^fe[89ab]/.test(lower) ||
-    lower.startsWith('ff')
-  )
-}
-
-async function checkHost(url, lookup) {
+async function checkHost(url, lookup, signal) {
   if (url.protocol !== 'https:' || url.username || url.password)
     throw new AddonError('Only plain https addresses work.')
   const host = url.hostname.replace(/^\[|\]$/g, '')
-  const found = isIP(host) ? [{ address: host }] : await lookup(host, { all: true })
+  const found = isIP(host)
+    ? [{ address: host }]
+    : await Promise.race([lookup(host, { all: true }), deadline(signal)])
   if (!found.length || found.some((f) => isPrivateAddress(f.address)))
     throw new AddonError('That address points somewhere private.')
 }
+
+// Lets a body go without reading it, so its connection is closed rather than left waiting.
+const drop = (res) => res.body?.cancel().catch(() => {})
 
 // A response's body as bytes, stopping as soon as it passes `limit`.
 async function readBytes(res, limit) {
@@ -139,9 +125,10 @@ async function follow(address, { ms, net = {}, headers }) {
   const signal = AbortSignal.timeout(ms)
   let url = new URL(address)
   for (let hop = 0; hop <= REDIRECTS; hop++) {
-    await checkHost(url, lookup)
+    await checkHost(url, lookup, signal)
     const res = await get(url.href, { redirect: 'manual', signal, headers })
     if (res.status < 300 || res.status >= 400) return res
+    await drop(res)
     const next = res.headers.get('location')
     if (!next) throw new AddonError('The add-on answered with a broken redirect.')
     url = new URL(next, url)
@@ -151,7 +138,10 @@ async function follow(address, { ms, net = {}, headers }) {
 
 export async function fetchSafely(address, { limit, ms, net }) {
   const res = await follow(address, { ms, net })
-  if (!res.ok) throw new AddonError(`The add-on answered ${res.status}.`)
+  if (!res.ok) {
+    await drop(res)
+    throw new AddonError(`The add-on answered ${res.status}.`)
+  }
   return readBytes(res, limit)
 }
 
@@ -160,15 +150,16 @@ export async function fetchSafely(address, { limit, ms, net }) {
 async function canSeek(address, net) {
   try {
     const res = await follow(address, { ms: PROBE_MS, net, headers: { Range: 'bytes=0-0' } })
-    await res.body?.cancel()
+    await drop(res)
     return res.status === 206 ? true : res.status === 200 ? false : null
   } catch {
     return null
   }
 }
 
+// Some add-ons start their JSON with a byte-order mark, which JSON.parse refuses.
 const fetchJson = async (address, options) =>
-  JSON.parse((await fetchSafely(address, options)).toString('utf8'))
+  JSON.parse((await fetchSafely(address, options)).toString('utf8').replace(/^﻿/, ''))
 
 // The address of a manifest from what was pasted. `stremio://` is Stremio's install
 // link for the same address.
@@ -189,18 +180,77 @@ export function manifestAddress(input) {
 
 const isText = (v) => typeof v === 'string' && v.length > 0
 const nameOf = (r) => (typeof r === 'string' ? r : r?.name)
+const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
 
-function checkManifest(m) {
-  if (!m || typeof m !== 'object') throw new AddonError('That isn’t a manifest.')
-  if (!isText(m.id) || !isText(m.name) || !isText(m.version))
-    throw new AddonError('The manifest has no id, name or version.')
-  if (!Array.isArray(m.resources) || !Array.isArray(m.types))
+// Control characters, and those that reorder text, which can make one name read as another.
+const HIDDEN = /[\p{Cc}؜‎‏‪-‮⁦-⁩]/gu
+// Text from an add-on, on one line and at most `limit` characters.
+export function plainText(v, limit) {
+  if (!isText(v)) return undefined
+  const text = v.slice(0, limit * 4).replace(HIDDEN, ' ').replace(/\s+/g, ' ').trim()
+  return Array.from(text).slice(0, limit).join('') || undefined
+}
+// An add-on's name wherever it's shown. Stored manifests from before names were cleaned too.
+export const addonName = (a) => plainText(a?.manifest?.name, NAME) ?? 'Add-on'
+// A list of short strings, where an add-on may have written one string on its own.
+const strings = (v, limit = 60) =>
+  (typeof v === 'string' ? [v] : Array.isArray(v) ? v : [])
+    .filter((s) => isText(s) && s.length <= limit)
+    .slice(0, MAX_LIST)
+
+// Only the manifest fields Watcher reads, each in the shape it expects. Never throws, so a
+// manifest stored before this check still reads, at worst as one that offers nothing.
+function normaliseManifest(m) {
+  if (!isObject(m)) return null
+  const hints = isObject(m.behaviorHints) ? m.behaviorHints : {}
+  const resource = (r) => {
+    const name = nameOf(r)
+    if (!USED.includes(name)) return null
+    if (typeof r === 'string') return name
+    return {
+      name,
+      ...(r.types !== undefined && { types: strings(r.types) }),
+      ...(r.idPrefixes !== undefined && { idPrefixes: strings(r.idPrefixes) }),
+    }
+  }
+  const searchable = (c) =>
+    isObject(c) &&
+    isText(c.type) &&
+    isText(c.id) &&
+    ((Array.isArray(c.extra) && c.extra.some((e) => e?.name === 'search')) ||
+      (Array.isArray(c.extraSupported) && c.extraSupported.includes('search')))
+  return {
+    id: isText(m.id) ? m.id.slice(0, TEXT) : undefined,
+    name: plainText(m.name, NAME),
+    version: plainText(m.version, VERSION),
+    description: plainText(m.description, DESCRIPTION),
+    resources: (Array.isArray(m.resources) ? m.resources : []).map(resource).filter(Boolean).slice(0, MAX_LIST),
+    types: strings(m.types),
+    ...(m.idPrefixes !== undefined && { idPrefixes: strings(m.idPrefixes) }),
+    catalogs: (Array.isArray(m.catalogs) ? m.catalogs : [])
+      .filter(searchable)
+      .slice(0, MAX_LIST)
+      .map((c) => ({ type: c.type.slice(0, 60), id: c.id.slice(0, TEXT), extra: [{ name: 'search' }] })),
+    behaviorHints: {
+      p2p: Boolean(hints.p2p),
+      adult: Boolean(hints.adult),
+      configurable: Boolean(hints.configurable),
+      configurationRequired: Boolean(hints.configurationRequired),
+    },
+  }
+}
+
+function checkManifest(raw) {
+  const m = normaliseManifest(raw)
+  if (!m) throw new AddonError('That isn’t a manifest.')
+  if (!m.id || !m.name || !m.version) throw new AddonError('The manifest has no id, name or version.')
+  if (!Array.isArray(raw.resources) || !(m.types.length || m.resources.some((r) => r.types?.length)))
     throw new AddonError('The manifest lists no resources or types.')
-  if (m.behaviorHints?.configurationRequired)
+  if (m.behaviorHints.configurationRequired)
     throw new AddonError(
       'This add-on needs setting up first. Open its /configure page, then paste the address it gives you.'
     )
-  if (!m.resources.some((r) => USED.includes(nameOf(r))))
+  if (!m.resources.length)
     throw new AddonError('It offers no streams or subtitles, so Watcher has no use for it.')
   return m
 }
@@ -208,9 +258,9 @@ function checkManifest(m) {
 // Stremio's own rule for whether an add-on should be asked: a resource may narrow
 // the manifest's `types` and `idPrefixes`, and with no prefixes every id matches.
 export function supports(manifest, resource, type, id) {
-  const entry = manifest.resources.find((r) => nameOf(r) === resource)
+  const entry = (manifest?.resources ?? []).find((r) => nameOf(r) === resource)
   if (!entry) return false
-  const types = entry.types ?? manifest.types
+  const types = entry.types ?? manifest.types ?? []
   const prefixes = entry.idPrefixes ?? manifest.idPrefixes
   return types.includes(type) && (!prefixes?.length || prefixes.some((p) => id.startsWith(p)))
 }
@@ -237,7 +287,30 @@ export function catalogAddress(manifest, type, id, name) {
   return url.href
 }
 
-export const readAddons = async (store, list = ADDONS_KEY) => (await store.read(list)) ?? []
+// Stored add-ons, each with its manifest in the shape the code expects.
+const tidyAddons = (stored) =>
+  (Array.isArray(stored) ? stored : [])
+    .filter((a) => isObject(a) && isText(a.key) && isText(a.url))
+    .map((a) => ({
+      ...a,
+      manifest: normaliseManifest(a.manifest) ?? normaliseManifest({}),
+    }))
+
+export const readAddons = async (store, list = ADDONS_KEY) => tidyAddons(await store.read(list))
+
+// Changes a list in one step, so a lookup or an edit running at the same time can't write back
+// what it read before. `change` returns the new list, or undefined to leave it as it is.
+const updateAddons = (store, list, change) =>
+  store.update(list, (stored) => change(tidyAddons(stored)))
+
+// Sets only the given fields of one add-on, if it's still there.
+const patchAddon = (store, list, key, fields) =>
+  updateAddons(store, list, (addons) => {
+    const at = addons.findIndex((a) => a.key === key)
+    if (at < 0) return undefined
+    addons[at] = { ...addons[at], ...fields }
+    return addons
+  })
 
 // A device's own add-ons, which only that device uses.
 export const ownList = (device) => `watcher:device-addons:${device}`
@@ -250,8 +323,14 @@ export async function ensureDefaults(deps) {
   const site = { ...deps, list: undefined, limit: undefined }
   for (const url of wanted) await addAddon(url, site).catch(() => {})
 }
-const saveAddons = (store, addons, list = ADDONS_KEY) => store.write(list, addons)
 const keyOf = (address) => createHash('sha256').update(address).digest('hex').slice(0, 16)
+export const hostOf = (address) => {
+  try {
+    return new URL(address).hostname
+  } catch {
+    return null
+  }
+}
 
 function warnings(m) {
   const list = []
@@ -267,8 +346,8 @@ export const describeAddons = (addons) =>
   addons.map((a) => ({
     key: a.key,
     url: a.url,
-    name: a.manifest.name,
-    version: a.manifest.version,
+    name: addonName(a),
+    version: a.manifest.version ?? '',
     description: a.manifest.description ?? '',
     offers: USED.filter((r) => a.manifest.resources.some((e) => nameOf(e) === r)),
     warnings: warnings(a.manifest),
@@ -293,7 +372,7 @@ export const describeRecommended = (addons) =>
 
 // Adds an add-on, or replaces the one with the same manifest id (a new setup of the
 // same add-on has a new address).
-export async function addAddon(input, { store, net, now, list, limit }) {
+export async function addAddon(input, { store, net, now, list = ADDONS_KEY, limit }) {
   const url = manifestAddress(input)
   let manifest
   try {
@@ -313,111 +392,123 @@ export async function addAddon(input, { store, net, now, list, limit }) {
     checkedAt: now,
     problem: null,
   }
-  const addons = await readAddons(store, list)
-  const at = addons.findIndex((a) => a.manifest.id === manifest.id || a.key === addon.key)
-  if (at < 0 && limit && addons.length >= limit)
-    throw new AddonError(`You can have up to ${limit} add-ons. Remove one first.`)
-  if (at >= 0) addons[at] = addon
-  else addons.push(addon)
-  await saveAddons(store, addons, list)
+  let full = false
+  await updateAddons(store, list, (addons) => {
+    const at = addons.findIndex((a) => a.manifest.id === manifest.id || a.key === addon.key)
+    if (at < 0 && limit && addons.length >= limit) {
+      full = true
+      return undefined
+    }
+    if (at >= 0) addons[at] = addon
+    else addons.push(addon)
+    return addons
+  })
+  if (full) throw new AddonError(`You can have up to ${limit} add-ons. Remove one first.`)
   return addon
 }
 
 // Turns add-ons on or off, or removes them.
-export async function changeAddons(keys, change, { store, list }) {
-  const addons = await readAddons(store, list)
+export async function changeAddons(keys, change, { store, list = ADDONS_KEY }) {
   const chosen = new Set(keys)
-  const next =
+  await updateAddons(store, list, (addons) =>
     change === 'remove'
       ? addons.filter((a) => !chosen.has(a.key))
       : addons.map((a) => (chosen.has(a.key) ? { ...a, enabled: change === 'on' } : a))
-  await saveAddons(store, next, list)
+  )
 }
 
 // Moves an add-on up (-1) or down (1). The order is the order viewers see streams in.
 export async function moveAddon(key, by, { store }) {
-  const addons = await readAddons(store)
-  const from = addons.findIndex((a) => a.key === key)
-  const to = from + by
-  if (from < 0 || to < 0 || to >= addons.length) return
-  ;[addons[from], addons[to]] = [addons[to], addons[from]]
-  await saveAddons(store, addons)
+  await updateAddons(store, ADDONS_KEY, (addons) => {
+    const from = addons.findIndex((a) => a.key === key)
+    const to = from + by
+    if (from < 0 || to < 0 || to >= addons.length) return undefined
+    ;[addons[from], addons[to]] = [addons[to], addons[from]]
+    return addons
+  })
 }
 
-// Looks at an add-on now: its manifest, then a real question, skipping the cache.
-export async function checkAddon(key, { store, net, now, list }) {
-  const addons = await readAddons(store, list)
-  const addon = addons.find((a) => a.key === key)
+// Looks at an add-on now: its manifest, then a real question, skipping the cache. A manifest
+// that no longer passes is kept as it was, with the problem shown.
+export async function checkAddon(key, { store, net, now, list = ADDONS_KEY }) {
+  const addon = (await readAddons(store, list)).find((a) => a.key === key)
   if (!addon) throw new AddonError('That add-on is gone.')
-  addon.checkedAt = now
+  const fields = { checkedAt: now, problem: null }
   try {
-    addon.manifest = checkManifest(
+    const manifest = checkManifest(
       await fetchJson(addon.url, { limit: MANIFEST_BYTES, ms: MANIFEST_MS, net })
     )
-    const resource = USED.find((r) => supports(addon.manifest, r, 'movie', TRIAL_ID))
+    fields.manifest = manifest
+    const resource = USED.find((r) => supports(manifest, r, 'movie', TRIAL_ID))
     if (resource) {
       const address = resourceAddress(addon, resource, 'movie', TRIAL_ID)
       await fetchJson(address, { limit: ANSWER_BYTES, ms: ANSWER_MS, net })
     }
-    addon.problem = null
   } catch (error) {
-    addon.problem = error instanceof AddonError ? error.message : 'Stopped answering.'
+    fields.problem = error instanceof AddonError ? error.message : 'Stopped answering.'
   }
-  await saveAddons(store, addons, list)
-  return addon.problem
+  await patchAddon(store, list, key, fields)
+  return fields.problem
 }
 
 // Refetches manifests that haven't been looked at for a day, so a new version needs
-// nothing done. A failed look keeps what's there and tries again the next day.
+// nothing done. A failed look, or a manifest that no longer passes, keeps what's there and
+// tries again the next day. Each is marked as checked first, so lookups at the same time
+// don't all fetch it.
 export async function refreshAddons({ store, net, now }) {
-  const addons = await readAddons(store)
-  const due = addons.filter((a) => now - a.checkedAt > RECHECK_MS)
-  if (!due.length) return
+  const due = (await readAddons(store)).filter((a) => now - a.checkedAt > RECHECK_MS)
   await Promise.all(
     due.map(async (a) => {
-      a.checkedAt = now
+      await patchAddon(store, ADDONS_KEY, a.key, { checkedAt: now })
       try {
-        a.manifest = checkManifest(
+        const manifest = checkManifest(
           await fetchJson(a.url, { limit: MANIFEST_BYTES, ms: MANIFEST_MS, net })
         )
+        await patchAddon(store, ADDONS_KEY, a.key, { manifest })
       } catch {
         // kept as it was
       }
     })
   )
-  await saveAddons(store, addons)
 }
 
 const clip = (v) => (isText(v) ? v.slice(0, TEXT) : undefined)
-const httpsOnly = (v) => {
+
+// An address the apps may fetch or open: the scheme allowed, no private host, normalised.
+function addressOf(v, schemes) {
   if (!isText(v)) return null
   try {
-    return new URL(v).protocol === 'https:' ? v : null
+    const url = new URL(v)
+    return schemes.includes(url.protocol) && !isLocalHost(url.hostname) ? url.href : null
   } catch {
     return null
   }
 }
+const httpsOnly = (v) => addressOf(v, ['https:'])
+// Plain http plays too: the apps' player reads it, which a web page couldn't.
+const webAddress = (v) => addressOf(v, ['https:', 'http:'])
+// A link the apps open in a browser, which they do only for https. Plain http is moved up.
+const linkAddress = (v) => {
+  const href = webAddress(v)
+  return href ? href.replace(/^http:/, 'https:') : null
+}
+const youTube = (id) => typeof id === 'string' && /^[\w-]{6,20}$/.test(id)
 const pathOf = (address) => new URL(address).pathname.toLowerCase()
 
-const webAddress = (v) => {
-  if (!isText(v)) return null
-  try {
-    return ['https:', 'http:'].includes(new URL(v).protocol) ? v : null
-  } catch {
-    return null
-  }
-}
-
-// The request headers a stream says it needs, which the apps' player sends. Only plain
-// names and single-line values, as the player takes them as one comma-separated list.
+// The request headers a stream says it needs, which the apps' player sends: only User-Agent,
+// Referer and Origin, with visible ASCII values on one line and no commas, as the player takes
+// them as one comma-separated list.
 export function streamHeaders(s) {
   const asked = s?.behaviorHints?.proxyHeaders?.request
-  if (!asked || typeof asked !== 'object') return undefined
-  const kept = Object.entries(asked)
-    .filter(([k, v]) => /^[A-Za-z0-9-]{1,64}$/.test(k) && isText(v) && v.length <= 512)
-    .filter(([, v]) => !/[\r\n,]/.test(v))
-    .slice(0, 8)
-  return kept.length ? Object.fromEntries(kept) : undefined
+  if (!isObject(asked)) return undefined
+  const kept = {}
+  for (const [name, value] of Object.entries(asked)) {
+    const header = HEADERS[name.toLowerCase()]
+    if (!header || header in kept || !isText(value) || value.length > 512) continue
+    if (/^[\x20-\x7e]+$/.test(value) && !value.includes(',') && value.trim())
+      kept[header] = value.trim()
+  }
+  return Object.keys(kept).length ? kept : undefined
 }
 
 // How the apps can use a stream object: 'file', 'hls' and 'dash' play in the app, and 'link'
@@ -425,12 +516,12 @@ export function streamHeaders(s) {
 // http and sends the headers a stream needs, which a web page couldn't.
 export function streamKind(s) {
   if (!s || typeof s !== 'object') return null
-  if (webAddress(s.url)) {
-    if (/\.m3u8($|[?#&/])/i.test(s.url)) return 'hls'
-    return /\.mpd($|[?#&/])/i.test(s.url) ? 'dash' : 'file'
+  const url = webAddress(s.url)
+  if (url) {
+    if (/\.m3u8($|[?#&/])/i.test(url)) return 'hls'
+    return /\.mpd($|[?#&/])/i.test(url) ? 'dash' : 'file'
   }
-  if (typeof s.ytId === 'string' && /^[\w-]{6,20}$/.test(s.ytId)) return 'link'
-  if (httpsOnly(s.externalUrl) || /^http:/i.test(s.externalUrl ?? '')) return 'link'
+  if (youTube(s.ytId) || linkAddress(s.externalUrl)) return 'link'
   return null
 }
 
@@ -451,6 +542,14 @@ function whySkipped(s) {
   if (s?.infoHash) return 'torrent'
   if (s?.nzbUrl || s?.rarUrls || s?.zipUrls || s?.['7zipUrls'] || s?.tgzUrls || s?.tarUrls)
     return 'download'
+  const named = [s?.url, s?.externalUrl].find(isText)
+  if (named && addressOf(named, ['https:', 'http:']) === null) {
+    try {
+      if (isLocalHost(new URL(named).hostname)) return 'private'
+    } catch {
+      // not an address at all
+    }
+  }
   return 'other'
 }
 
@@ -458,17 +557,20 @@ function whySkipped(s) {
 function cleanStream(s, addon) {
   const kind = streamKind(s)
   if (!kind) return null
-  const external = s.ytId ? `https://www.youtube.com/watch?v=${s.ytId}` : s.externalUrl
+  const link =
+    kind === 'link'
+      ? { externalUrl: youTube(s.ytId) ? `https://www.youtube.com/watch?v=${s.ytId}` : linkAddress(s.externalUrl) }
+      : { url: webAddress(s.url) }
   return {
     name: clip(s.name),
     title: clip(s.title),
     description: clip(s.description),
-    ...(kind === 'link' ? { externalUrl: external } : { url: s.url }),
+    ...link,
     behaviorHints: { bingeGroup: clip(s.behaviorHints?.bingeGroup) },
     ...(kind === 'link' ? {} : { headers: streamHeaders(s) }),
     kind,
     uncertain: kind === 'file' && uncertain(s),
-    addon: addon.manifest.name,
+    addon: addonName(addon),
   }
 }
 
@@ -487,24 +589,51 @@ export function readSubtitleHref(params, secret) {
   return given.length === expected.length && timingSafeEqual(given, expected) ? address : null
 }
 
-function cleanSubtitles(list, secret) {
-  const perLanguage = {}
+// Two-letter codes, and the other three-letter spelling of some, as the three-letter codes
+// subtitle add-ons mostly use, so "en", "EN " and "eng" are one language.
+const LANGUAGES = {
+  af: 'afr', ar: 'ara', bg: 'bul', bn: 'ben', ca: 'cat', cs: 'cze', da: 'dan', de: 'ger',
+  el: 'gre', en: 'eng', es: 'spa', et: 'est', eu: 'baq', fa: 'per', fi: 'fin', fr: 'fre',
+  gl: 'glg', gu: 'guj', he: 'heb', hi: 'hin', hr: 'hrv', hu: 'hun', hy: 'arm', id: 'ind',
+  is: 'ice', it: 'ita', ja: 'jpn', ka: 'geo', km: 'khm', kn: 'kan', ko: 'kor', lt: 'lit',
+  lv: 'lav', mk: 'mac', ml: 'mal', mr: 'mar', ms: 'may', my: 'bur', nb: 'nor', ne: 'nep',
+  nl: 'dut', no: 'nor', pa: 'pan', pl: 'pol', pt: 'por', ro: 'rum', ru: 'rus', si: 'sin',
+  sk: 'slo', sl: 'slv', sq: 'alb', sr: 'srp', sv: 'swe', sw: 'swa', ta: 'tam', te: 'tel',
+  th: 'tha', tl: 'tgl', tr: 'tur', uk: 'ukr', ur: 'urd', vi: 'vie', zh: 'chi',
+  ces: 'cze', deu: 'ger', ell: 'gre', eus: 'baq', fas: 'per', fra: 'fre', hye: 'arm',
+  isl: 'ice', kat: 'geo', mkd: 'mac', msa: 'may', mya: 'bur', nld: 'dut', ron: 'rum',
+  slk: 'slo', sqi: 'alb', zho: 'chi', 'pt-br': 'pob',
+}
+export function languageOf(v) {
+  if (!isText(v)) return null
+  const code = v.trim().toLowerCase().replace('_', '-').slice(0, 12)
+  if (!/^[a-z]{2,3}(-[a-z0-9]{2,8})?$/.test(code)) return null
+  return LANGUAGES[code] ?? LANGUAGES[code.split('-')[0]] ?? code.split('-')[0]
+}
+
+// Subtitles the apps can fetch, with at most MAX_SUBTITLES for each language and `room.left`
+// in all. `room` is shared by everything that counts towards one cap.
+function cleanSubtitles(list, secret, room) {
   const kept = []
   for (const s of Array.isArray(list) ? list : []) {
+    if (room.left <= 0) break
     const url = httpsOnly(s?.url)
-    if (!url || !isText(s.lang)) continue
-    perLanguage[s.lang] = (perLanguage[s.lang] ?? 0) + 1
-    if (perLanguage[s.lang] > MAX_SUBTITLES) continue
+    const lang = languageOf(s?.lang)
+    if (!url || !lang) continue
+    room.languages[lang] = (room.languages[lang] ?? 0) + 1
+    if (room.languages[lang] > MAX_SUBTITLES) continue
+    room.left--
     kept.push({
       id: String(s.id ?? url).slice(0, TEXT),
       url: subtitleHref(url, secret),
-      lang: s.lang.slice(0, 12),
+      lang,
       label: clip(s.label),
       release: clip(s.subtitleFileName ?? s.movieReleaseName),
     })
   }
   return kept
 }
+const roomFor = (left) => ({ languages: {}, left })
 
 // One add-on's answer: from the cache if there is one, else from the add-on. `null`
 // in the cache can't be told from nothing there, so answers are stored in `{ value }`.
@@ -526,34 +655,42 @@ async function ask(addon, resource, type, id, cached, deps) {
 }
 
 // Marks the first few plain files with whether they can seek, so those that can come
-// first. HLS and DASH always can.
+// first. HLS and DASH always can. Nothing waits past PROBE_MS: a host still being asked
+// then counts as unknown.
 async function markSeeking(streams, deps) {
   const files = streams.filter((s) => s.kind === 'file').slice(0, PROBES)
   if (!files.length) return
   const keys = files.map((s) => `watcher:seek:${keyOf(s.url)}`)
   const known = await deps.store.readMany(keys)
+  let timer
+  const late = new Promise((resolve) => {
+    timer = setTimeout(resolve, PROBE_MS, undefined)
+  })
   await Promise.all(
     files.map(async (s, i) => {
-      s.seeks = known[i]?.value ?? (await canSeek(s.url, deps.net))
-      if (!known[i] && s.seeks !== null)
-        deps.defer(deps.store.write(keys[i], { value: s.seeks }, PROBE_CACHE_SECONDS))
+      if (known[i]) return void (s.seeks = known[i].value)
+      const seeks = await Promise.race([canSeek(s.url, deps.net), late])
+      s.seeks = seeks ?? null
+      if (seeks !== undefined && seeks !== null)
+        deps.defer(deps.store.write(keys[i], { value: seeks }, PROBE_CACHE_SECONDS))
     })
   )
+  clearTimeout(timer)
 }
 
 // Add-ons whose catalogues can be searched, by Stremio's `extra` field (or its older
-// `extraSupported`), and Cinemeta, Stremio's own, which needs no installing and gives
-// IMDb ids, as every add-on here understands those.
+// `extraSupported`), which normaliseManifest folds together. One add-on with an odd
+// manifest is passed over, not allowed to stop the search.
 function searchers(addons, type) {
-  const list = [{ url: CINEMETA, catalogs: [{ type, id: 'top' }] }]
+  const list = []
   for (const a of addons) {
-    if (!a.enabled) continue
-    const catalogs = (a.manifest.catalogs ?? []).filter(
-      (c) =>
-        [type, 'anime'].includes(c.type) &&
-        (c.extra?.some((e) => e.name === 'search') || c.extraSupported?.includes('search'))
-    )
-    if (catalogs.length) list.push({ url: a.url, catalogs })
+    try {
+      if (!a.enabled) continue
+      const catalogs = a.manifest.catalogs.filter((c) => [type, 'anime'].includes(c.type))
+      if (catalogs.length) list.push({ url: a.url, catalogs })
+    } catch {
+      // skipped
+    }
   }
   return list
 }
@@ -573,15 +710,21 @@ function sameTitle(meta, names, year) {
 }
 
 // Looks a title up by name. Gives the id add-ons know it by, preferring IMDb's, or null.
+// Cinemeta, Stremio's own, needs no installing and gives IMDb ids, as every add-on here
+// understands those. The shared cache comes only from it and the shared add-ons. Someone
+// whose own add-ons can search gets a cache of their own, so their add-ons decide nothing
+// for anyone else.
 export async function findByName(type, names, year, deps) {
-  const key = `watcher:found:${keyOf([type, year, ...names].join('|'))}`
+  const own = deps.list ? searchers(await readAddons(deps.store, deps.list), type) : []
+  const scope = own.length ? deps.list : 'shared'
+  const key = `watcher:found:${keyOf([scope, type, year, ...names].join('|'))}`
   const known = await deps.store.read(key)
   if (known && !deps.fresh) return known.id
-  const addons = [
-    ...(await readAddons(deps.store)),
-    ...(deps.list ? await readAddons(deps.store, deps.list) : []),
+  const everyone = [
+    { url: CINEMETA, catalogs: [{ type, id: 'top' }] },
+    ...searchers(await readAddons(deps.store), type),
   ]
-  const asks = searchers(addons, type).flatMap(({ url, catalogs }) =>
+  const asks = [...everyone, ...own].flatMap(({ url, catalogs }) =>
     catalogs.flatMap((c) => names.map((name) => catalogAddress(url, c.type, c.id, name)))
   )
   const found = await Promise.allSettled(
@@ -590,16 +733,58 @@ export async function findByName(type, names, year, deps) {
       .map((address) => fetchJson(address, { limit: ANSWER_BYTES, ms: ANSWER_MS, net: deps.net }))
   )
   const ids = found
-    .flatMap((r) => (r.status === 'fulfilled' ? (r.value?.metas ?? []) : []))
-    .filter((meta) => sameTitle(meta, names, year) && isText(meta.id))
+    .flatMap((r) => (r.status === 'fulfilled' && Array.isArray(r.value?.metas) ? r.value.metas : []))
+    .filter((meta) => isText(meta?.id) && TITLE_ID.test(meta.id) && sameTitle(meta, names, year))
     .map((meta) => meta.id)
   const id = ids.find((m) => /^tt\d+$/.test(m)) ?? ids[0] ?? null
   deps.defer(deps.store.write(key, { id }, id ? FOUND_SECONDS : NOT_FOUND_SECONDS))
   return id
 }
 
-// Every enabled add-on that supports this id, asked at once. One failing costs only
-// its own answers. The add-ons' first failure or recovery is noted for the admin page.
+// A torrent from an add-on, as a stream the apps play, if the admin allows it. Only shared
+// add-ons, which the admin installs, put torrents up for review. A torrent from someone's own
+// add-on is never recorded, and plays only when the admin trusts that exact add-on.
+function torrentStream(s, addon, shared, type, id, deps) {
+  if (!deps.torrents) return null
+  const fileIdx =
+    Number.isInteger(s.fileIdx) && s.fileIdx >= 0 && s.fileIdx < MAX_FILE_IDX ? s.fileIdx : null
+  const trust = deps.torrents.trustOf(addon.key)
+  const said = shared
+    ? deps.torrents.offered({
+        hash: s.infoHash,
+        name: [s.name, s.title ?? s.description].filter(isText).join(' ').replace(/\s+/g, ' '),
+        addon: addonName(addon),
+        addonKey: addon.key,
+        addonHost: hostOf(addon.url),
+        offeredBy: deps.user ?? null,
+        type,
+        videoId: id,
+        fileIdx,
+        sources: s.sources,
+      })
+    : deps.torrents.decisionOf(s.infoHash)
+  const approved = shared && said?.decision === 'approved'
+  if (!approved && !(trust && said?.decision !== 'rejected')) return null
+  const hash = s.infoHash.toLowerCase()
+  const trackers = trackersOf(s.sources)
+  return {
+    name: clip(s.name),
+    title: clip(s.title),
+    description: clip(s.description),
+    url: `magnet:?xt=urn:btih:${hash}${trackers.map((t) => `&tr=${encodeURIComponent(t)}`).join('')}`,
+    fileIdx,
+    licence: approved ? said.licence : trust.licence,
+    behaviorHints: { bingeGroup: clip(s.behaviorHints?.bingeGroup) },
+    kind: 'torrent',
+    uncertain: false,
+    addon: addonName(addon),
+    subtitles: [],
+  }
+}
+
+// Every enabled add-on that supports this id, asked at once. One failing, or answering
+// something odd, costs only its own answers. The add-ons' first failure or recovery is
+// noted for the admin page.
 export async function gather(type, id, deps) {
   // A new service installs its add-ons on the first look, so that one finds streams too.
   let addons = await readAddons(deps.store)
@@ -610,14 +795,17 @@ export async function gather(type, id, deps) {
   const own = deps.list ? await readAddons(deps.store, deps.list) : []
   // Only a shared add-on can be trusted with torrents: the admin installs those.
   const shared = new Set(addons.map((a) => a.key))
-  const jobs = [...addons, ...own.filter((o) => !addons.some((a) => a.key === o.key))]
-    .filter((a) => a.enabled)
-    .flatMap((addon) =>
-      USED.filter((r) => supports(addon.manifest, r, type, id)).map((resource) => ({
-        addon,
-        resource,
-      }))
-    )
+  const failed = new Set()
+  const jobs = []
+  for (const addon of [...addons, ...own.filter((o) => !shared.has(o.key))]) {
+    if (!addon.enabled) continue
+    try {
+      for (const resource of USED)
+        if (supports(addon.manifest, resource, type, id)) jobs.push({ addon, resource })
+    } catch {
+      failed.add(addon)
+    }
+  }
   const cached = jobs.length
     ? await deps.store.readMany(jobs.map((j) => answerKey(j.addon, j.resource, type, id)))
     : []
@@ -627,71 +815,53 @@ export async function gather(type, id, deps) {
 
   const streams = []
   const subtitles = []
-  const failed = new Set()
+  const answerRoom = roomFor(MAX_ANSWER_SUBTITLES)
   let skipped = 0
   const skippedWhy = {}
   settled.forEach((result, i) => {
     const { addon, resource } = jobs[i]
     if (result.status === 'rejected') return failed.add(addon)
-    if (resource === 'subtitles')
-      return subtitles.push(...cleanSubtitles(result.value, deps.secret))
-    let taken = 0
-    for (const s of result.value) {
-      // A torrent plays only once the admin has approved it, with the licence that makes it
-      // legal. Until then it waits in the admin's list and is left out.
-      if (isHash(s?.infoHash) && !s.url) {
-        const said = deps.torrents?.offered({
-          hash: s.infoHash,
-          name: [s.name, s.title ?? s.description].filter(isText).join(' ').replace(/\s+/g, ' '),
-          addon: addon.manifest.name,
-          type,
-          videoId: id,
-          fileIdx: s.fileIdx,
-          sources: s.sources,
-        })
-        const trusted = shared.has(addon.key) ? deps.torrents?.trustOf(addon.key) : null
-        const allowed = said?.decision === 'approved' || (trusted && said?.decision !== 'rejected')
-        if (allowed && taken < MAX_STREAMS) {
-          const hash = s.infoHash.toLowerCase()
-          const trackers = trackersOf(s.sources)
-          streams.push({
-            name: clip(s.name),
-            title: clip(s.title),
-            description: clip(s.description),
-            url: `magnet:?xt=urn:btih:${hash}${trackers.map((t) => `&tr=${encodeURIComponent(t)}`).join('')}`,
-            fileIdx: Number.isInteger(s.fileIdx) ? s.fileIdx : null,
-            licence: said.decision === 'approved' ? said.licence : trusted.licence,
-            behaviorHints: { bingeGroup: clip(s.behaviorHints?.bingeGroup) },
-            kind: 'torrent',
-            uncertain: false,
-            addon: addon.manifest.name,
-            subtitles: [],
-          })
-          taken++
-          continue
+    // Kept apart until the whole answer has been read, so a fault drops all of this add-on's.
+    const found = []
+    const left = {}
+    try {
+      if (resource === 'subtitles') {
+        subtitles.push(...cleanSubtitles(result.value, deps.secret, answerRoom))
+        return
+      }
+      for (const s of result.value) {
+        const room = found.length < MAX_STREAMS
+        // A torrent plays only once the admin has approved it, with the licence that makes it
+        // legal. Until then it waits in the admin's list and is left out.
+        const torrent =
+          room && isHash(s?.infoHash) && !s.url
+            ? torrentStream(s, addon, shared.has(addon.key), type, id, deps)
+            : null
+        const clean = torrent ?? (room ? cleanStream(s, addon) : null)
+        if (!clean) {
+          const why = room ? whySkipped(s) : 'other'
+          left[why] = (left[why] ?? 0) + 1
+        } else if (![...streams, ...found].some((o) => o.url && o.url === clean.url)) {
+          found.push(torrent ?? { ...clean, subtitles: cleanSubtitles(s.subtitles, deps.secret, roomFor(MAX_STREAM_SUBTITLES)) })
         }
       }
-      const clean = taken < MAX_STREAMS ? cleanStream(s, addon) : null
-      if (!clean) {
-        skipped++
-        const why = taken < MAX_STREAMS ? whySkipped(s) : 'other'
-        skippedWhy[why] = (skippedWhy[why] ?? 0) + 1
-      } else if (!streams.some((o) => o.url && o.url === clean.url)) {
-        streams.push({ ...clean, subtitles: cleanSubtitles(s.subtitles, deps.secret) })
-        taken++
-      }
+    } catch {
+      return failed.add(addon)
+    }
+    streams.push(...found)
+    for (const [why, n] of Object.entries(left)) {
+      skipped += n
+      skippedWhy[why] = (skippedWhy[why] ?? 0) + n
     }
   })
 
   const worked = new Set(
-    jobs.filter((_, i) => settled[i].status === 'fulfilled').map((j) => j.addon)
+    jobs.filter((_, i) => settled[i].status === 'fulfilled' && !failed.has(jobs[i].addon)).map((j) => j.addon)
   )
-  const changed = addons.filter(
-    (a) => (failed.has(a) && !a.problem) || (worked.has(a) && !failed.has(a) && a.problem)
-  )
-  if (changed.length) {
-    for (const a of changed) a.problem = failed.has(a) ? 'Stopped answering.' : null
-    deps.defer(saveAddons(deps.store, addons))
+  for (const a of addons) {
+    if (failed.has(a) && !a.problem)
+      deps.defer(patchAddon(deps.store, ADDONS_KEY, a.key, { problem: 'Stopped answering.' }))
+    else if (worked.has(a) && a.problem) deps.defer(patchAddon(deps.store, ADDONS_KEY, a.key, { problem: null }))
   }
   await markSeeking(streams, deps)
   deps.defer(refreshAddons(deps))
@@ -700,7 +870,7 @@ export async function gather(type, id, deps) {
     subtitles,
     skipped,
     skippedWhy,
-    failed: [...failed].map((a) => a.manifest.name),
+    failed: [...failed].map(addonName),
   }
 }
 

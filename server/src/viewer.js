@@ -1,10 +1,11 @@
 // What the apps ask of the service, at api.abhiman.dev. Everything but signing in needs a
 // session, and video never passes through here: streams only say where a video is.
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { createReadStream, promises as fs } from 'node:fs'
 import { join, normalize, sep } from 'node:path'
 import { Readable } from 'node:stream'
 
-import { AccountError, SESSION_MS } from './accounts.js'
+import { AccountError, SESSION_MS, usernameOf } from './accounts.js'
 import {
   addAddon,
   AddonError,
@@ -25,7 +26,13 @@ const VIDEO = /^tt\d{1,10}(:\d{1,5}:\d{1,6})?$/
 const EPISODE = /^\d{1,5}:\d{1,6}$/
 const NAMES = { count: 4, length: 200 }
 const NO_STREAMS = { streams: [], subtitles: [], skipped: 0, skippedWhy: {}, failed: [] }
-const SIGN_IN_LIMIT = { count: 10, seconds: 15 * 60 }
+// Failed sign-ins and resets: the first few are free, and each after that doubles the wait
+// before the next try, from a second up to 15 minutes. They're forgotten an hour after the
+// latest. An address gets more, as friends can share one.
+const BACKOFF = { user: 5, address: 20, seconds: 60 * 60, longest: 15 * 60 * 1000 }
+const FAILURES = ['BAD_CREDENTIALS', 'BAD_CODE']
+const waitAfter = (count, free) =>
+  count < free ? 0 : Math.min(1000 * 2 ** (count - free), BACKOFF.longest)
 const SIGN_UP_LIMIT = { count: 10, seconds: 60 * 60 }
 const API_LIMIT = { count: 120, seconds: 60 }
 const MAX_OWN_ADDONS = 10
@@ -95,39 +102,99 @@ async function byName(type, names, params, deps) {
   if (!fit) return NO_STREAMS
   const found = await findByName(type, names, year, deps)
   if (!found) return NO_STREAMS
-  const episode = ep.split(':')[1]
-  // IMDb ids carry a season; other ids, like Kitsu's, only number episodes.
-  const video = !ep ? found : found.startsWith('tt') ? `${found}:${ep}` : `${found}:${episode}`
-  return gather(type, video, { ...deps, fresh: params.get('fresh') === '1' })
+  const look = (video) => gather(type, video, { ...deps, fresh: params.get('fresh') === '1' })
+  if (!ep) return look(found)
+  const [season, episode] = ep.split(':')
+  // IMDb ids carry a season. Other ids, like Kitsu's, only number episodes, and there a later
+  // season is a title of its own, with a name of its own.
+  if (found.startsWith('tt')) return look(`${found}:${ep}`)
+  if (Number(season) <= 1) return look(`${found}:${episode}`)
+  const later = await findByName(type, seasonNames(names, Number(season)), null, deps)
+  if (!later)
+    return {
+      ...NO_STREAMS,
+      reason: 'season_not_found',
+      message: `Season ${Number(season)} couldn’t be found, so nothing is offered rather than season 1.`,
+    }
+  return look(later.startsWith('tt') ? `${later}:${ep}` : `${later}:${episode}`)
 }
 
-export function viewerApi({ accounts, store, config, net, clock = Date.now, torrents }) {
-  const over = async (name, limit) => (await store.hit(name, limit.seconds)) > limit.count
-  const addressOf = (request) => request.headers.get('x-real-ip') ?? 'local'
+// How catalogues name a later season: "Title Season 2" and "Title 2nd Season".
+function seasonNames(names, season) {
+  const ordinal = (n) => {
+    const tens = n % 100
+    const end = tens >= 11 && tens <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'
+    return `${n}${end}`
+  }
+  return names.slice(0, 2).flatMap((name) => [`${name} Season ${season}`, `${name} ${ordinal(season)} Season`])
+}
 
-  // Before any slow password work, so a flood costs almost nothing.
-  async function guard(request, name, limit, username) {
-    if (await over(`${name}-ip:${addressOf(request)}`, limit)) throw busy()
-    if (username && (await over(`${name}-user:${String(username).toLowerCase()}`, limit)))
-      throw busy()
+const digest = (text) => createHash('sha256').update(text).digest()
+
+export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents }) {
+  const over = async (name, limit) => (await store.hit(name, limit.seconds)) > limit.count
+  // The viewer's address. Only nginx can say it, and it sends the proxy secret alongside, as
+  // anything else on the VPS could set X-Real-IP. Without the secret, every request is `local`.
+  const proxy = config.proxySecret ? digest(config.proxySecret) : null
+  const addressOf = (request) => {
+    const given = request.headers.get('x-watcher-proxy')
+    if (!proxy || !given || !timingSafeEqual(digest(given), proxy)) return 'local'
+    return (request.headers.get('x-real-ip') ?? 'local').slice(0, 64)
+  }
+  const appOf = (request) => request.headers.get('x-watcher-app')
+
+  // Before any slow password work, so a flood costs almost nothing. Only failures count, so a
+  // friend who mistypes waits seconds, not a quarter of an hour, and someone guessing gets very
+  // few tries an hour. The name is counted as it's stored, so spaces or capitals can't get a
+  // fresh count, and a name that can't exist isn't counted at all.
+  async function attempt(request, name, username, work) {
+    const user = usernameOf(username)
+    const counts = [
+      [`${name}-ip:${addressOf(request)}`, BACKOFF.address],
+      ...(user ? [[`${name}-user:${user}`, BACKOFF.user]] : []),
+    ]
+    for (const [key, free] of counts) {
+      const { count, last } = await store.failures(key, BACKOFF.seconds)
+      if (clock() - last < waitAfter(count, free)) throw busy()
+    }
+    try {
+      const result = await work()
+      if (user) await store.forgive(`${name}-user:${user}`)
+      return result
+    } catch (error) {
+      if (error instanceof AccountError && FAILURES.includes(error.code))
+        for (const [key] of counts) await store.fail(key, BACKOFF.seconds)
+      throw error
+    }
+  }
+
+  // Answers 503 when the database or the catalogue file isn't there, so Docker and the
+  // deploy see a service that can't do its job.
+  async function health() {
+    try {
+      db.prepare('SELECT 1').get()
+      if (!(await fs.stat(join(config.catalogue, 'watcher.db.gz'))).isFile()) throw new Error()
+      return json({ ok: true })
+    } catch {
+      return json({ ok: false }, 503)
+    }
   }
 
   const routes = {
     'POST /v1/signup': async (request) => {
       const body = await readBody(request)
-      await guard(request, 'signup', SIGN_UP_LIMIT)
-      return json(await accounts.signUp(body), 201)
+      if (await over(`signup-ip:${addressOf(request)}`, SIGN_UP_LIMIT)) throw busy()
+      return json(await accounts.signUp(body, appOf(request)), 201)
     },
     'POST /v1/signin': async (request) => {
       const body = await readBody(request)
-      await guard(request, 'signin', SIGN_IN_LIMIT, body.username)
-      return json(await accounts.signIn(body))
+      return json(await attempt(request, 'signin', body.username, () => accounts.signIn(body, appOf(request))))
     },
-    'POST /v1/renew': async (request) => json(accounts.renew(await readBody(request))),
+    'POST /v1/renew': async (request) =>
+      json(accounts.renew(await readBody(request), appOf(request))),
     'POST /v1/reset': async (request) => {
       const body = await readBody(request)
-      await guard(request, 'reset', SIGN_IN_LIMIT, body.username)
-      return json(await accounts.reset(body))
+      return json(await attempt(request, 'reset', body.username, () => accounts.reset(body, appOf(request))))
     },
   }
 
@@ -215,12 +282,12 @@ export function viewerApi({ accounts, store, config, net, clock = Date.now, torr
     const { pathname } = new URL(request.url)
     const route = `${request.method} ${pathname}`
     try {
-      if (route === 'GET /v1/health') return json({ ok: true })
+      if (route === 'GET /v1/health') return await health()
       if (routes[route]) return await routes[route](request)
       const isArt = request.method === 'GET' && pathname.startsWith('/art/')
       if (!signedIn[route] && !isArt) return fail(404, 'NOT_FOUND', 'Not found.')
       const bearer = /^Bearer (.+)$/.exec(request.headers.get('authorization') ?? '')?.[1]
-      const me = accounts.who(bearer)
+      const me = accounts.who(bearer, appOf(request))
       if (!me) return fail(401, 'SIGNED_OUT', 'Please sign in again.')
       if (isArt) return await art(request, pathname)
       if (await over(`api:${me.user.id}`, API_LIMIT)) throw busy()
@@ -228,6 +295,7 @@ export function viewerApi({ accounts, store, config, net, clock = Date.now, torr
         store,
         secret: config.secret,
         list: ownList(me.user.id),
+        user: me.user.id,
         net,
         torrents,
         now: clock(),

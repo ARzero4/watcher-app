@@ -5,7 +5,15 @@ import { join } from 'node:path'
 import { createHash, timingSafeEqual } from 'node:crypto'
 
 import { AccountError, checkText } from './accounts.js'
-import { addAddon, AddonError, changeAddons, checkAddon, moveAddon, readAddons } from './addons.js'
+import {
+  addAddon,
+  addonName,
+  AddonError,
+  changeAddons,
+  checkAddon,
+  moveAddon,
+  readAddons,
+} from './addons.js'
 import { idempotency } from './idempotency.js'
 import { fail, json, readBody } from './viewer.js'
 
@@ -37,6 +45,9 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
       label: d.label,
       linkedAt: iso(d.linked_at),
       lastSeenAt: iso(d.last_seen_at),
+      // From the x-watcher-app header, which apps before it never sent: null for those.
+      appVersion: d.app_version ?? null,
+      appSeenAt: iso(d.app_seen_at),
     }))
   const person = (u) => ({
     id: u.id,
@@ -72,16 +83,23 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
     const trust = torrents.trustOf(a.key)
     return {
       id: a.key,
-      name: a.manifest.name,
+      name: addonName(a),
       manifestUrl: a.url,
       enabled: a.enabled,
       position: i + 1,
       lastCheckedAt: iso(a.checkedAt),
       lastError: a.problem ?? null,
-      offersTorrents: Boolean(a.manifest.behaviorHints?.p2p),
+      // Said by its manifest, or shown by torrents it has put up for review.
+      offersTorrents: Boolean(a.manifest.behaviorHints?.p2p) || torrents.hasOffered(a.key),
       torrentsTrusted: Boolean(trust),
       torrentLicence: trust?.licence ?? null,
     }
+  }
+  // Trust belongs to one add-on at one address, so it goes when that add-on does, including
+  // when a new setup of it replaces the old address.
+  const dropTrustOfGone = (before, after) => {
+    const kept = new Set(after.map((a) => a.key))
+    for (const a of before) if (!kept.has(a.key)) torrents.distrust(a.key, addonName(a))
   }
   const version = async () => {
     const text = await fs.readFile(join(config.catalogue, 'watcher.db.json'), 'utf8').catch(() => null)
@@ -211,7 +229,9 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
     ['GET', /^\/addons$/, async () => json({ items: (await readAddons(store)).map(addon) })],
     ['POST', /^\/addons$/, async (request) => {
       const { manifestUrl } = await readBody(request)
+      const before = await readAddons(store)
       const added = await addAddon(manifestUrl, deps())
+      dropTrustOfGone(before, await readAddons(store))
       return json(await needAddon(added.key), 201)
     }],
     ['PATCH', /^\/addons\/([\w-]+)$/, async (request, [id]) => {
@@ -234,7 +254,9 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
     }],
     ['DELETE', /^\/addons\/([\w-]+)$/, async (_, [id]) => {
       await needAddon(id)
+      const before = await readAddons(store)
       await changeAddons([id], 'remove', { store })
+      dropTrustOfGone(before, await readAddons(store))
       return json({ ok: true })
     }],
     // Torrents the add-ons offered, by decision: pending, approved or rejected.
@@ -250,7 +272,7 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
     ['GET', /^\/torrent-hosts$/, async () => json({ items: torrents.hosts() })],
     ['POST', /^\/torrent-hosts$/, async (request) =>
       json(torrents.addHost(await readBody(request)), 201)],
-    ['DELETE', /^\/torrent-hosts\/([a-z0-9.-]+)$/, async (_, [host]) => {
+    ['DELETE', /^\/torrent-hosts\/([a-z0-9.-]+)$/i, async (_, [host]) => {
       torrents.removeHost(host)
       return json({ ok: true })
     }],
