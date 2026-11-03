@@ -3,7 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:watcher/shell/about_page.dart';
+import 'package:watcher/shell/settings_page.dart';
 import 'package:watcher/shell/licences.dart';
 
 void main() {
@@ -58,23 +58,26 @@ void main() {
     expect(all, contains('librqbit 9.1.0'));
   });
 
-  testWidgets('the about page credits the data and opens the licences', (tester) async {
+  testWidgets('the credits head the licences, not Settings', (tester) async {
     tester.view.physicalSize = const Size(1280, 1600);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
-      const MaterialApp(home: SingleChildScrollView(child: AboutPage(version: '1.2.3'))),
+      const MaterialApp(home: SingleChildScrollView(child: AboutCard(version: '1.2.3'))),
     );
     expect(find.textContaining('Version 1.2.3'), findsOneWidget);
-    expect(find.textContaining('GNU Lesser General Public License'), findsOneWidget);
-    expect(find.text('Information courtesy of IMDb (www.imdb.com). Used with permission.'), findsOneWidget);
-    expect(find.textContaining('not endorsed or certified by TMDB'), findsOneWidget);
-    expect(find.textContaining('anime offline database'), findsOneWidget);
+    // Settings itself stays clear; the notices head the Licences page.
+    expect(find.textContaining('GNU Lesser General Public License'), findsNothing);
 
     await tester.tap(find.text('Licences').last);
     // The licence page keeps a spinner going while it reads, so it never settles in a test.
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
     expect(find.byType(LicensePage), findsOneWidget);
+    expect(credits, contains('GNU Lesser General Public License'));
+    expect(credits, contains('Information courtesy of IMDb (www.imdb.com). Used with permission.'));
+    expect(credits, contains('not endorsed or certified by TMDB'));
+    expect(credits, contains('anime offline database'));
+    expect(find.textContaining('Information courtesy of IMDb'), findsOneWidget);
   });
 }

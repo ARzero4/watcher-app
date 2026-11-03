@@ -116,17 +116,21 @@ class _AddonsPageState extends State<AddonsPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _Paste(controller: url, onSubmit: submit),
-                      ),
-                      const SizedBox(width: Space.s3),
-                      FilterButton(
-                        label: busy ? 'Adding…' : 'Add',
-                        onTap: busy || url.text.trim().isEmpty ? null : submit,
-                      ),
-                    ],
+                  // The button stands as tall as the box, whatever the text size.
+                  IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          child: _Paste(controller: url, onSubmit: submit),
+                        ),
+                        const SizedBox(width: Space.s3),
+                        _Add(
+                          label: busy ? 'Adding…' : 'Add',
+                          onTap: busy || url.text.trim().isEmpty ? null : submit,
+                        ),
+                      ],
+                    ),
                   ),
                   if (problem.isNotEmpty) ...[
                     const SizedBox(height: Space.s4),
@@ -254,6 +258,35 @@ class _PasteState extends State<_Paste> {
           hintText: 'https://…/manifest.json',
           hintStyle: textStyle(height: 1.3, color: Tone.silver),
         ),
+      ),
+    ),
+  );
+}
+
+// A FilterButton that takes the height it's given, to stand beside the address box.
+class _Add extends StatelessWidget {
+  const _Add({required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => Tap(
+    onTap: onTap,
+    builder: (_, hover) => AnimatedContainer(
+      duration: const Duration(milliseconds: 150),
+      curve: ease,
+      constraints: const BoxConstraints(minHeight: 40),
+      padding: const EdgeInsets.symmetric(horizontal: Space.s4),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: Tone.control,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: hover && onTap != null ? Tone.print : Tone.controlEdge),
+      ),
+      child: Opacity(
+        opacity: onTap == null ? 0.5 : 1,
+        child: Text(label, style: textStyle(size: TypeSize.fs15, weight: 500, height: 1.2)),
       ),
     ),
   );

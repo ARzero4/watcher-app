@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/data/catalogue.dart' as data;
+import 'package:watcher/player/net_speed.dart';
 import 'package:watcher/player/prefs.dart';
+import 'package:watcher/player/stream_info.dart';
 import 'package:watcher/player/streams.dart';
 
 Stream stream(
@@ -33,6 +35,128 @@ void main() {
     expect(playOrder(list, null, null).map((s) => s.url), ['c', 'd', 'b', 'a']);
     expect(playOrder(list, null, 'x').first.url, 'd');
     expect(playOrder(list, streamKey('a'), 'x').first.url, 'a');
+  });
+
+  test('odd add-on values are left out rather than breaking the stream', () async {
+    final odd = Stream({
+      'url': 'https://example.invalid/film.mkv',
+      'fileIdx': 2.0,
+      'headers': {'Referer': 'https://example.invalid', 'X-Count': 3, 'Bad\nName': 'x'},
+    });
+    expect(odd.fileIdx, 2);
+    expect(Stream({'url': 'u', 'fileIdx': 1e30}).fileIdx, isNull);
+    expect(Stream({'url': 'u', 'fileIdx': 'three'}).fileIdx, isNull);
+    expect(odd.headers.keys, ['Referer', 'Bad\nName']);
+    // A header the request refuses answers "can't tell" at once instead of never.
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((r) => r.response.close());
+    final local = Stream({
+      'url': 'http://127.0.0.1:${server.port}/film.mkv',
+      'headers': {'Bad\nName': 'x'},
+    });
+    expect(await checkStream(local, limit: const Duration(seconds: 2)), isNull);
+  });
+
+  test('a size the add-on left out comes from the host, or from a number it sent', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      request.response
+        ..statusCode = 206
+        ..headers.set(HttpHeaders.contentRangeHeader, 'bytes 0-0/2500000000');
+      await request.response.close();
+    });
+    final plain = Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'});
+    expect(StreamInfo.of(plain).size, isNull);
+    expect(await checkStream(plain), isTrue);
+    expect(StreamInfo.of(plain).size, '2.5 GB');
+    final hinted = Stream({
+      'url': 'u',
+      'title': '💾 9 GB',
+      'behaviorHints': {'videoSize': 1400000000},
+    });
+    expect(StreamInfo.of(hinted).size, '1.4 GB');
+    expect(bitrateOf(StreamInfo.of(hinted), 100), '1.9 Mbps');
+  });
+
+  test('the connection is timed against a host, and only a faster reading raises it', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    final piece = List<int>.filled(64 * 1024, 7);
+    server.listen((request) async {
+      request.response.statusCode = 206;
+      for (var i = 0; i < 48; i++) {
+        request.response.add(piece);
+        await request.response.flush();
+      }
+      await request.response.close();
+    });
+    final dir = Directory.systemTemp.createTempSync('watcher-speed');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final speed = NetSpeed(PlayerPrefs(File('${dir.path}/player.json')));
+    expect(speed.label, isNull);
+    await speed.test([
+      Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'}),
+      Stream({'url': 'magnet:?xt=1', 'kind': 'torrent'}),
+    ]);
+    final measured = speed.value!;
+    expect(measured, greaterThan(0));
+    expect(speed.label, startsWith('Speed: '));
+    expect(speed.label, endsWith(' Mbps'));
+    speed.saw(measured / 2);
+    expect(speed.value, measured);
+    speed.saw(measured * 2);
+    expect(speed.value, measured * 2);
+    // Carried over to the next start.
+    expect(NetSpeed(PlayerPrefs(File('${dir.path}/player.json'))).value, isNotNull);
+  });
+
+  test('a test alongside a film never lowers the speed, and a failed one waits too', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    var asked = 0;
+    server.listen((request) async {
+      asked++;
+      request.response.statusCode = 206;
+      for (var i = 0; i < 24; i++) {
+        request.response.add(List<int>.filled(64 * 1024, 7));
+        await request.response.flush();
+      }
+      await request.response.close();
+    });
+    final dir = Directory.systemTemp.createTempSync('watcher-speed');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final prefs = PlayerPrefs(File('${dir.path}/player.json'))..set({'netSpeed': 1e12});
+    final speed = NetSpeed(prefs);
+    final host = [Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'})];
+    await speed.test(host, alongside: true);
+    expect(asked, greaterThan(0));
+    expect(speed.value, 1e12, reason: 'the film shared the line, so the reading was low');
+    // Within the wait, nothing is asked again.
+    final before = asked;
+    await speed.test(host, alongside: true);
+    expect(asked, before);
+    // A host that doesn't answer: the test fails, and still waits before the next.
+    final dead = NetSpeed(prefs);
+    final silent = [Stream({'url': 'http://127.0.0.1:1/film.mkv'})];
+    await dead.test(silent);
+    await dead.test(host);
+    expect(asked, before, reason: 'a failed test waits like a good one');
+  });
+
+  test('player settings keep only what was chosen', () {
+    final dir = Directory.systemTemp.createTempSync('watcher-prefs');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final file = File('${dir.path}/player.json')
+      ..writeAsStringSync('{"volume": 1.0, "speed": 1.5, "skip": 10}');
+    final prefs = PlayerPrefs(file);
+    expect(prefs.number('speed'), 1.5);
+    prefs.set({'skip': 30});
+    prefs.set({'speed': 1.0});
+    // Old copies saved every default; those, and a setting put back, follow the default again.
+    expect(file.readAsStringSync(), '{"skip":30}');
+    expect(PlayerPrefs(file).get<int>('skip'), 30);
   });
 
   test('every stream is checked at once, and only a clear no rules one out', () async {
@@ -122,5 +246,24 @@ void main() {
     expect(equaliser(const [3, 0, 0, 0, 0]), 'lavfi=[equalizer=f=60:t=o:w=1.5:g=3]');
     expect(presetName(const [-3, -1, 4, 3, 0]), 'Voices');
     expect(presetName(const [1, 1, 1, 1, 1]), 'Custom');
+  });
+
+  test('the best fit fills a screen of nearly the same shape and shows the rest whole', () {
+    String fit(double w, double h, double sw, double sh, [String aspect = '']) => bestFit(
+      aspect: aspect,
+      width: w,
+      height: h,
+      screenWidth: sw,
+      screenHeight: sh,
+    );
+    // A 16:9 film on a 16:10 laptop, and on a 20:9 phone held sideways.
+    expect(fit(1920, 1080, 1440, 900), 'cover');
+    expect(fit(1920, 1080, 2400, 1080), 'contain');
+    // A 2.39:1 film on a 16:9 screen, and anything on a phone held upright.
+    expect(fit(1920, 804, 1920, 1080), 'contain');
+    expect(fit(1920, 1080, 412, 880), 'contain');
+    // A forced ratio counts, not the file's.
+    expect(fit(1920, 1080, 1920, 1080, '4:3'), 'contain');
+    expect(fit(0, 0, 1920, 1080), 'contain');
   });
 }

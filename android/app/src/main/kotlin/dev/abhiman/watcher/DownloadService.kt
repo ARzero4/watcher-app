@@ -19,17 +19,44 @@ import android.os.PowerManager
 class DownloadService : Service() {
     companion object {
         private const val CHANNEL = "downloads"
+        // Set on the notification's tap, so the app opens on Downloads (MainActivity).
+        const val OPEN_DOWNLOADS = "dev.abhiman.watcher.OPEN_DOWNLOADS"
         private const val ID = 4107
         private var running = false
+        // Asked to start, but Android hasn't handed the service its start yet.
+        private var starting = false
+        // Told to stop in that gap. Stopping it then would break Android's promise that a
+        // foreground service shows its notification, so the service stops itself once started.
+        private var stopAsked = false
+        // Whether anything is downloading now, or the queue only waits (for Wi-Fi, say). Waiting
+        // keeps the service, so Android lets it carry on once it can, but not the locks.
+        private var busy = true
+        private var instance: DownloadService? = null
 
-        fun show(context: Context, active: Boolean, title: String, text: String, progress: Int) {
+        fun show(
+            context: Context,
+            active: Boolean,
+            title: String,
+            text: String,
+            progress: Int,
+            busy: Boolean,
+        ) {
             if (!active) {
                 if (running) context.stopService(Intent(context, DownloadService::class.java))
+                else if (starting) stopAsked = true
                 return
             }
+            this.busy = busy
             if (running) {
-                // Already in the foreground: only the notification changes.
+                // Already in the foreground: the notification changes, and the locks follow
+                // whether anything downloads.
+                instance?.hold()
                 manager(context).notify(ID, build(context, title, text, progress))
+                return
+            }
+            if (starting) {
+                // On its way: it stays, and the next update after it starts shows this one.
+                stopAsked = false
                 return
             }
             val intent = Intent(context, DownloadService::class.java)
@@ -37,12 +64,14 @@ class DownloadService : Service() {
                 .putExtra("text", text)
                 .putExtra("progress", progress)
             try {
+                starting = true
                 if (Build.VERSION.SDK_INT >= 26) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
             } catch (e: Exception) {
+                starting = false
                 // Android refuses a new foreground service from the background. The downloads
                 // carry on while the app is open, and the next update tries again.
             }
@@ -62,7 +91,8 @@ class DownloadService : Service() {
                 context,
                 0,
                 Intent(context, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(OPEN_DOWNLOADS, true),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             @Suppress("DEPRECATION")
@@ -71,15 +101,16 @@ class DownloadService : Service() {
             } else {
                 Notification.Builder(context)
             }
-            return b.setSmallIcon(android.R.drawable.stat_sys_download)
+            b.setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentTitle(title.ifEmpty { "Downloading" })
                 .setContentText(text)
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
-                .setProgress(100, progress.coerceIn(0, 100), progress < 0)
-                .build()
+            // -1 is a bar with no end known yet; below that, no bar, as nothing is moving.
+            if (progress >= -1) b.setProgress(100, progress.coerceIn(0, 100), progress < 0)
+            return b.build()
         }
     }
 
@@ -89,6 +120,7 @@ class DownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        starting = false
         val n = build(
             this,
             intent?.getStringExtra("title") ?: "",
@@ -101,17 +133,31 @@ class DownloadService : Service() {
             } else {
                 startForeground(ID, n)
             }
-            running = true
         } catch (e: Exception) {
+            stopAsked = false
             stopSelf()
             return START_NOT_STICKY
         }
+        // The downloads finished, or were stopped, while it was starting: it goes straight away
+        // rather than holding the locks for hours with nothing to do.
+        if (stopAsked) {
+            stopAsked = false
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        running = true
+        instance = this
         hold()
         return START_NOT_STICKY
     }
 
-    // The screen going off mustn't stop the connection.
+    // The screen going off mustn't stop the connection. Nothing is held while the queue only
+    // waits.
     private fun hold() {
+        if (!busy) {
+            release()
+            return
+        }
         if (wake == null) {
             wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "watcher:downloads")
@@ -130,12 +176,25 @@ class DownloadService : Service() {
         stopSelf()
     }
 
-    override fun onDestroy() {
-        running = false
+    // Swiped away from recent apps: the app's Dart goes with its screen, so the downloads have
+    // stopped and the notification would only stand still.
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun release() {
         wake?.let { if (it.isHeld) it.release() }
         wifi?.let { if (it.isHeld) it.release() }
         wake = null
         wifi = null
+    }
+
+    override fun onDestroy() {
+        running = false
+        stopAsked = false
+        if (instance === this) instance = null
+        release()
         super.onDestroy()
     }
 }

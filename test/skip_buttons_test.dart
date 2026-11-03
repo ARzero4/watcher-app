@@ -1,0 +1,79 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:watcher/player/segments.dart';
+
+void main() {
+  test('chapters named for the intro, recap and credits give their times', () {
+    const json = '[{"title":"Previously on","time":0},{"title":"Opening Credits","time":62.5},'
+        '{"title":"Chapter 2","time":150},{"title":"End Credits","time":2500}]';
+    final t = chapterTimes(json, 2600);
+    expect(t.recap, (start: 0.0, end: 62.5));
+    expect(t.intro, (start: 62.5, end: 150.0));
+    expect(t.credits, (start: 2500.0, end: 2600.0));
+  });
+
+  test('OP and ED count only as a whole name, and odd lists give nothing', () {
+    final anime = chapterTimes(
+      '[{"title":"Prologue","time":0},{"title":"OP","time":90},{"title":"Part A","time":180},'
+      '{"title":"ED 1","time":1300},{"title":"Preview","time":1390}]',
+      1420,
+    );
+    expect(anime.intro, (start: 90.0, end: 180.0));
+    expect(anime.credits, (start: 1300.0, end: 1390.0));
+    final named = chapterTimes('[{"title":"Ed\'s story","time":0},{"title":"Top","time":60}]', 100);
+    expect(named.credits, isNull);
+    expect(named.intro, isNull);
+    expect(chapterTimes('', 100).intro, isNull);
+    expect(chapterTimes('{"x":1}', 100).intro, isNull);
+    // Untitled chapters, and a part with no length, count for nothing.
+    expect(chapterTimes('[{"time":0},{"title":"Intro","time":50},{"time":50}]', 100).intro, isNull);
+  });
+
+  test('the chapters win over the catalogue, part by part', () {
+    const chapters = SkipTimes(intro: (start: 10, end: 70));
+    const listed = SkipTimes(intro: (start: 0, end: 60), credits: (start: 1200, end: 1300));
+    final both = chapters.or(listed);
+    expect(both.intro, (start: 10.0, end: 70.0));
+    expect(both.credits, (start: 1200.0, end: 1300.0));
+    expect(SkipTimes.none.or(null).intro, isNull);
+  });
+
+  test('skip shows inside the intro, next from the credits or near the end', () {
+    const t = SkipTimes(intro: (start: 30, end: 90), credits: (start: 1200, end: 1300));
+    expect(skipAt(t, 20), isNull);
+    expect(skipAt(t, 30)?.kind, 'intro');
+    expect(skipAt(t, 89.5), isNull, reason: 'too little left to be worth skipping');
+    expect(nextAt(t, 1199, 1300), isNull);
+    expect(nextAt(t, 1200, 1300)?.kind, 'credits');
+    expect(nextAt(SkipTimes.none, 1260, 1300), isNull);
+    expect(nextAt(SkipTimes.none, 1275, 1300)?.start, 1270);
+    expect(nextAt(SkipTimes.none, 20, 40), isNull, reason: 'a clip too short to have an end');
+  });
+
+  test('a button shows once for its part, until the viewer goes back before it', () {
+    const t = SkipTimes(intro: (start: 30, end: 90));
+    final b = SkipButtons();
+    expect(b.follow(t, 10, 1300, hasNext: true), isFalse);
+    expect(b.follow(t, 31, 1300, hasNext: true), isTrue);
+    final offer = b.skip!;
+    expect(b.shown(offer, controls: false), offer);
+    // Its time ran out with the controls showing: it stays until they hide.
+    b.expire(offer, controls: true);
+    expect(b.shown(offer, controls: true), offer);
+    b.controlsHidden();
+    expect(b.shown(offer, controls: true), isNull);
+    b.follow(t, 50, 1300, hasNext: true);
+    expect(b.shown(b.skip, controls: false), isNull);
+    // Back before the intro: it can show again.
+    b.follow(t, 5, 1300, hasNext: true);
+    b.follow(t, 31, 1300, hasNext: true);
+    expect(b.shown(b.skip, controls: false), offer);
+    b.used(offer);
+    expect(b.shown(b.skip, controls: true), isNull);
+    // No next episode, no Next button.
+    b.follow(t, 1290, 1300, hasNext: false);
+    expect(b.next, isNull);
+    b.follow(t, 1290, 1300, hasNext: true);
+    expect(b.next, isNotNull);
+    expect(b.clear(), isTrue);
+  });
+}

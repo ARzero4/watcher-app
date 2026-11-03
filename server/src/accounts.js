@@ -240,18 +240,22 @@ export function accounts({ db, secret, clock = Date.now }) {
     )
   }
 
-  // Ends a device's renewals, including the token its last renewal replaced.
+  // Ends a device's renewals, including the token its last renewal replaced, and its sessions
+  // too: '' matches no session, where NULL is a device from before sessions were noted.
   function endRenewals(column, value) {
     const devices = column === 'user_id' ? 'SELECT id FROM devices WHERE user_id = ?' : '?'
     db.prepare(`DELETE FROM renewals WHERE device_id IN (${devices})`).run(value)
     db.prepare(
-      `UPDATE devices SET renewal_previous = NULL, renewal_session = NULL WHERE ${column} = ?`
+      `UPDATE devices SET renewal_previous = NULL, renewal_session = NULL, session_nonce = '',
+         session_previous = NULL WHERE ${column} = ?`
     ).run(value)
   }
 
   // A session and a renewal. One renewal lives per device, so a second copy of it stops
   // working. `replaced` is the token a renewal replaced: it still works for RENEWAL_GRACE_MS
-  // after `replaced.at`, in case the answer was lost, until the app uses the new session.
+  // after `replaced.at`, in case the answer was lost, until the app uses the new session. The
+  // device keeps this session's nonce and the one before, so requests the app sent just before
+  // renewing still go through, and nothing older does.
   function issue(user, deviceId, replaced = null) {
     const now = clock()
     const renewal = base64(randomBytes(32))
@@ -259,8 +263,9 @@ export function accounts({ db, secret, clock = Date.now }) {
     db.prepare('DELETE FROM renewals WHERE device_id = ?').run(deviceId)
     db.prepare('INSERT INTO renewals VALUES (?,?,?)').run(sha(renewal), deviceId, now + RENEWAL_MS)
     db.prepare(
-      'UPDATE devices SET renewal_previous = ?, renewal_rotated_at = ?, renewal_session = ? WHERE id = ?'
-    ).run(replaced?.token ?? null, replaced?.at ?? null, replaced ? nonce : null, deviceId)
+      `UPDATE devices SET renewal_previous = ?, renewal_rotated_at = ?, renewal_session = ?,
+         session_previous = session_nonce, session_nonce = ? WHERE id = ?`
+    ).run(replaced?.token ?? null, replaced?.at ?? null, replaced ? nonce : null, nonce, deviceId)
     db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, user.id)
     return {
       session: signSession({ u: user.id, d: deviceId, e: now + SESSION_MS, n: nonce }, secret),
@@ -420,16 +425,24 @@ export function accounts({ db, secret, clock = Date.now }) {
       })
     },
 
-    // The account behind a session, checked against the database, so disabling or unlinking
-    // works straight away, without waiting for the session to run out.
+    // The account behind a session, checked against the database, so disabling, unlinking,
+    // signing out and a new password work straight away, without waiting for it to run out.
     who(token, app) {
       const payload = verifySession(token, secret, clock())
       if (!payload) return null
       const user = userBy('id', payload.u)
       const device = db
-        .prepare('SELECT id, renewal_session, app_version, app_seen_at FROM devices WHERE id = ? AND user_id = ?')
+        .prepare(
+          `SELECT id, renewal_session, session_nonce, session_previous, app_version, app_seen_at
+           FROM devices WHERE id = ? AND user_id = ?`
+        )
         .get(payload.d, payload.u)
       if (user?.status !== 'active' || !device) return null
+      // Only the device's current session, or the one its last renewal replaced: signing out or
+      // a new password ends the rest now. A device not seen since sessions were noted has none
+      // on record, and its session runs out as before.
+      const noted = device.session_nonce !== null
+      if (noted && payload.n !== device.session_nonce && payload.n !== device.session_previous) return null
       // The app is using the session from its last renewal, so it got that answer, and the
       // token that renewal replaced no longer counts as a retry.
       if (device.renewal_session && payload.n === device.renewal_session)

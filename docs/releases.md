@@ -1,8 +1,61 @@
 # Releases
 
-Watcher's source lives in the private repository `ARzero4/watcher-app`. Finished apps are
-published to the public repository `ARzero4/watcher-releases`, which holds nothing but releases.
-Friends download from there, and the app checks there once a day for a newer version.
+## Updates (how friends get a new version)
+
+Since 1.0.1, Watcher updates itself from Watcher's own service; nothing goes through GitHub.
+
+1. Raise `version:` in `pubspec.yaml`, both parts (`1.0.1+2` to `1.0.2+3`), and the same
+   x.y.z as `appVersion` in `lib/shell/update_check.dart`; a test checks they match. Android
+   needs the number after `+` to rise.
+2. Build the packages into `dist\final` as `Watcher-<version>-android.apk`,
+   `-windows-setup.exe`, `-windows-portable.zip` and `-linux-x86_64.AppImage`. The Windows
+   files must be signed with Watcher's certificate, or the apps refuse them.
+3. Run, with a line on what changed:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tool\publish-update.ps1 -Notes "Faster streams."
+   ```
+
+   It uploads them to `/opt/watcher/data/releases` on the VPS, checks each arrived whole,
+   switches `latest.json` over last, and keeps only this version and the one before.
+
+The service hands `GET /v1/update` (what's newest) and `GET /v1/update/file?name=` (only the
+files `latest.json` lists) to signed-in devices. Each app asks at start, every 6 hours and when
+it comes back to the foreground, downloads its own package in the background (a phone only on
+Wi-Fi, unless the viewer taps Update), checks its size and SHA-256, and then:
+
+| System | Install |
+| --- | --- |
+| Android | Android's own installer. It asks once to allow installs from Watcher, then to confirm; from Android 12 an app that installed itself updates without asking. The APK must be signed with Watcher's release key. |
+| Windows, installed | The setup runs silently once Watcher closes, keeping the folder and choices, then Watcher opens again. It must be signed by Watcher's certificate (`windowsSigner`). |
+| Windows, unzipped | The zip is unpacked, its `watcher.exe` must be signed by Watcher's certificate, and the files are copied over the old ones once Watcher closes. |
+| Linux | The new AppImage replaces the old file and opens. A copy that isn't an AppImage can't update. |
+| macOS | The disk image opens for the viewer to drag Watcher across. |
+
+The first time, friends still install 1.0.1 by hand, as 1.0.0 can't update itself.
+
+## Share links (how a friend gets Watcher the first time)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tool\share-link.ps1                   # 15 downloads, 30 days
+powershell -ExecutionPolicy Bypass -File tool\share-link.ps1 -Downloads 5 -Days 7 -Label "Ravi"
+powershell -ExecutionPolicy Bypass -File tool\share-link.ps1 -List             # every link and its count
+powershell -ExecutionPolicy Bypass -File tool\share-link.ps1 -Off <id>         # turn one off
+```
+
+The link, `https://api.abhiman.dev/v1/get/<code>`, opens a page of whatever was last published
+with `publish-update.ps1`: Windows (installer and portable), Android, Linux, and Mac once there
+is a Mac package. The code is 32 random characters that nothing lists or links to, and the
+service keeps only its hash. The page and files ask not to be indexed, cached or referred, and
+one address can open links at most 60 times an hour. Each download started counts; carrying on
+an interrupted one doesn't. A used-up link says so; a wrong, ended or turned-off one answers as
+if it never existed. Friends still need an invite code to make an account.
+
+## GitHub releases (not used now)
+
+Watcher's source lives in the private repository `ARzero4/watcher-app`. The workflow below can
+publish finished apps to the public repository `ARzero4/watcher-releases`; Watcher is shared
+privately instead, so it isn't used.
 
 Pushing a tag such as `v1.2.0` runs `.github/workflows/release.yml`, which:
 
@@ -269,3 +322,17 @@ share a test build.
   changing any of them, run `powershell -ExecutionPolicy Bypass -File tool\make-icons.ps1`. It
   rewrites the Windows `.ico` (which the Linux AppImage also takes its icon from), the Mac icon
   set, the Android launcher icons and `brand/watcher.png`.
+
+## Catalogue updates (no app update needed)
+
+The catalogue (titles, episodes, skip times) is a file of its own, `watcher.db`, separate from the app. To put new title data out:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tool\update-catalogue.ps1
+```
+
+It rebuilds the site's title data from MoviePedia's collected files (read only), fetches more skip times for up to an hour, builds `dist\watcher.db.gz`, and swaps it in on the service with no deploy. If nothing changed it stops before uploading. Devices look for a newer catalogue at start, every 6 hours while open, when coming back to the app, and in Settings; a new one is used from the next start, or at once from Settings.
+
+`format` in `watcher.db.json` is the catalogue's shape. Added tables or fields keep it; a change older apps would misread raises it in `tool/build-db.mjs`, and those apps keep their catalogue until updated.
+
+To go back to the previous catalogue, on the VPS: `cd /opt/watcher/data/catalogue && mv watcher.db.gz.previous watcher.db.gz && mv watcher.db.json.previous watcher.db.json`.

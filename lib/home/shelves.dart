@@ -46,9 +46,9 @@ class _MovingShelvesState extends State<MovingShelves> {
     while (trails.length < widget.shelves.length) {
       trails.add(Trail());
     }
-    final gap = width <= phoneWidth ? Space.s16 : Space.s24;
+    final gap = width <= phoneWidth ? Space.s8 : Space.s24;
     final w = cardWidth(width);
-    final shelfHeight = shelfHeadHeight + conveyorHeight(w);
+    final shelfHeight = shelfHeadHeight(width) + conveyorHeight(w);
     return Stack(
       clipBehavior: Clip.none,
       children: [

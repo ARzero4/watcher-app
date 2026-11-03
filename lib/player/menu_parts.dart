@@ -9,9 +9,11 @@ const menuHover = Color.fromRGBO(255, 255, 255, 0.08);
 const menuEdge = Tone.edgeSide;
 
 class MenuHead extends StatelessWidget {
-  const MenuHead({super.key, required this.title, this.onBack, this.onClose});
+  const MenuHead({super.key, required this.title, this.note, this.onBack, this.onClose});
 
   final String title;
+  // A short fact beside the title, such as the connection's speed.
+  final String? note;
   final VoidCallback? onBack, onClose;
 
   @override
@@ -42,25 +44,27 @@ class MenuHead extends StatelessWidget {
         Expanded(
           child: Text(title, style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2)),
         ),
+        if (note != null)
+          Padding(
+            padding: const EdgeInsets.only(right: Space.s2),
+            child: Text(
+              note!,
+              style: textStyle(size: TypeSize.fs13, weight: 500, color: Tone.silver, height: 1.2),
+            ),
+          ),
+        // A button with an edge of its own, so it reads as one and not as a word in the heading.
         if (onClose != null)
           Tap(
             onTap: onClose,
-            ring: 0,
+            ring: 2,
             builder: (_, hover) => Container(
-              padding: const EdgeInsets.all(Space.s2),
+              padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s2),
               decoration: BoxDecoration(
                 color: hover ? menuHover : null,
+                border: Border.all(color: hover ? Tone.print : Tone.ruleStrong),
                 borderRadius: BorderRadius.circular(6),
               ),
-              child: Text(
-                'Close',
-                style: textStyle(
-                  size: TypeSize.fs13,
-                  weight: 500,
-                  height: 1,
-                  color: hover ? Tone.print : Tone.silver,
-                ),
-              ),
+              child: Text('Close', style: textStyle(size: TypeSize.fs13, weight: 600, height: 1)),
             ),
           ),
       ],

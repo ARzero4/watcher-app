@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream/promises'
 import { accounts as makeAccounts } from './accounts.js'
 import { adminApi } from './admin.js'
 import { openDb } from './db.js'
+import { shareLinks } from './shares.js'
 import { torrentLedger } from './torrents.js'
 import { viewerApi } from './viewer.js'
 
@@ -26,15 +27,20 @@ export function build(env, net, clock = Date.now) {
     version: env.WATCHER_VERSION ?? 'dev',
     catalogue: env.WATCHER_CATALOGUE ?? '/data/catalogue',
     art: env.WATCHER_ART ?? '/data/art',
+    // The newest apps, for the apps to update themselves: tool/publish-update.ps1 puts them here.
+    releases: env.WATCHER_RELEASES ?? '/data/releases',
+    // Where friends open a share link.
+    publicUrl: env.WATCHER_PUBLIC_URL ?? 'https://api.abhiman.dev',
     // nginx sends it with each request, so X-Real-IP is believed only from nginx.
     proxySecret: (env.WATCHER_PROXY_SECRET ?? '').length >= MIN_SECRET ? env.WATCHER_PROXY_SECRET : '',
   }
   const { db, store } = openDb(env.WATCHER_DB ?? '/data/watcher-server.db', clock)
   const accounts = makeAccounts({ db, secret, clock })
   const torrents = torrentLedger({ db, clock })
+  const shares = shareLinks({ db, clock })
   return {
-    viewer: viewerApi({ db, accounts, store, config, net, clock, torrents }),
-    admin: adminApi({ db, accounts, store, config, net, clock, torrents }),
+    viewer: viewerApi({ db, accounts, store, config, net, clock, torrents, shares }),
+    admin: adminApi({ db, accounts, store, config, net, clock, torrents, shares }),
     store,
     db,
     accounts,
@@ -42,9 +48,31 @@ export function build(env, net, clock = Date.now) {
 }
 
 // One line for each request: its id, method, path, status and time taken. Never the query,
-// headers or body, which can hold codes, tokens and add-on addresses.
-const logLine = (id, method, path, status, ms) =>
-  `req ${id} ${method} ${path.replace(/[^\x21-\x7e]/g, '?').slice(0, 200)} ${status} ${ms}ms`
+// headers or body, which can hold codes, tokens and add-on addresses. A share link's code is in
+// its path, so that part is left out too.
+export const logLine = (id, method, path, status, ms) =>
+  `req ${id} ${method} ${path
+    .replace(/^\/v1\/get\/[^/]+/, '/v1/get/<code>')
+    .replace(/[^\x21-\x7e]/g, '?')
+    .slice(0, 200)} ${status} ${ms}ms`
+
+const pathOf = (url) => {
+  try {
+    return new URL(url ?? '/', 'http://service').pathname
+  } catch {
+    return '?'
+  }
+}
+
+// The hourly tidy-up. One that fails (a busy or full disk, say) is noted and tried again next
+// hour, rather than taking the service down with it.
+export function tidyUp(store, log = console.error) {
+  try {
+    store.tidy()
+  } catch (error) {
+    log(`tidy-up failed: ${error?.message}`)
+  }
+}
 
 // Node's server, speaking the same Request and Response as the handlers.
 export function serve(handle, port, host = '0.0.0.0', log = console.log) {
@@ -53,30 +81,36 @@ export function serve(handle, port, host = '0.0.0.0', log = console.log) {
     const started = performance.now()
     res.setHeader('x-request-id', id)
     res.once('close', () => {
-      const path = new URL(req.url ?? '/', 'http://service').pathname
-      log(logLine(id, req.method, path, res.statusCode, Math.round(performance.now() - started)))
+      log(logLine(id, req.method, pathOf(req.url), res.statusCode, Math.round(performance.now() - started)))
     })
-    const chunks = []
-    let size = 0
-    for await (const chunk of req) {
-      size += chunk.length
-      if (size > MAX_REQUEST) return res.writeHead(413).end()
-      chunks.push(chunk)
+    try {
+      const chunks = []
+      let size = 0
+      for await (const chunk of req) {
+        size += chunk.length
+        if (size > MAX_REQUEST) return res.writeHead(413).end()
+        chunks.push(chunk)
+      }
+      const hasBody = !['GET', 'HEAD'].includes(req.method)
+      const headers = new Headers()
+      for (const [name, value] of Object.entries(req.headers))
+        if (value != null) headers.set(name, Array.isArray(value) ? value.join(', ') : value)
+      const answer = await handle(
+        new Request(`http://service${req.url}`, {
+          method: req.method,
+          headers,
+          body: hasBody ? Buffer.concat(chunks) : undefined,
+        })
+      )
+      res.writeHead(answer.status, Object.fromEntries(answer.headers))
+      if (!answer.body) return res.end()
+      await pipeline(Readable.fromWeb(answer.body), res).catch(() => res.destroy())
+    } catch {
+      // A body cut off part-way, or a request Node takes but a Request can't be (TRACE, say):
+      // a plain 400, or the connection dropped if an answer had begun, never the process.
+      if (res.headersSent || res.destroyed) res.destroy()
+      else res.writeHead(400).end()
     }
-    const hasBody = !['GET', 'HEAD'].includes(req.method)
-    const headers = new Headers()
-    for (const [name, value] of Object.entries(req.headers))
-      if (value != null) headers.set(name, Array.isArray(value) ? value.join(', ') : value)
-    const answer = await handle(
-      new Request(`http://service${req.url}`, {
-        method: req.method,
-        headers,
-        body: hasBody ? Buffer.concat(chunks) : undefined,
-      })
-    )
-    res.writeHead(answer.status, Object.fromEntries(answer.headers))
-    if (!answer.body) return res.end()
-    await pipeline(Readable.fromWeb(answer.body), res).catch(() => res.destroy())
   })
   return new Promise((resolve) => server.listen(port, host, () => resolve(server)))
 }
@@ -88,6 +122,6 @@ if (process.argv[1]?.endsWith('main.js')) {
   const host = process.env.WATCHER_HOST || '0.0.0.0'
   await serve(viewer, Number(process.env.WATCHER_PORT ?? 8100), host)
   await serve(admin, Number(process.env.WATCHER_ADMIN_PORT ?? 8101), host)
-  setInterval(() => store.tidy(), TIDY_MS).unref()
+  setInterval(() => tidyUp(store), TIDY_MS).unref()
   console.log('watcher-api is listening')
 }

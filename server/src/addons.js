@@ -6,7 +6,10 @@
 import { isHash, trackersOf } from './torrents.js'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { lookup as dnsLookup } from 'node:dns/promises'
+import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
+import { pipeline, Readable } from 'node:stream'
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import { isLocalHost, isPrivateAddress } from './hosts.js'
 import { textToVtt } from './vtt.js'
 
@@ -98,6 +101,56 @@ async function checkHost(url, lookup, signal) {
     throw new AddonError('That address points somewhere private.')
 }
 
+// The lookup a connection itself makes, in Node's callback form. A name can answer with a public
+// address when checkHost asks and a private one a moment later (DNS rebinding), so every address
+// is checked again here, the one time that decides where the connection goes.
+export const guardedLookup = (lookup) => (hostname, options, callback) => {
+  const asked = typeof options === 'object' && options ? options : { family: options || 0 }
+  lookup(hostname, { ...asked, all: true }).then(
+    (found) => {
+      if (!found.length || found.some((f) => isPrivateAddress(f.address)))
+        return callback(new AddonError('That address points somewhere private.'))
+      if (asked.all) callback(null, found)
+      else callback(null, found[0].address, found[0].family)
+    },
+    (error) => callback(error)
+  )
+}
+
+const DECODERS = { gzip: createGunzip, 'x-gzip': createGunzip, deflate: createInflate, br: createBrotliDecompress }
+
+// One request, by Node's https with the guarded lookup, answered as fetch would. Redirects aren't
+// followed here: follow() does that, checking each.
+function connect(href, { signal, headers = {}, lookup }) {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      href,
+      { headers: { 'accept-encoding': 'gzip, deflate, br', ...headers }, lookup: guardedLookup(lookup), signal },
+      (res) => {
+        const answer = new Headers()
+        for (let i = 0; i < res.rawHeaders.length; i += 2) answer.append(res.rawHeaders[i], res.rawHeaders[i + 1])
+        const decode = DECODERS[(res.headers['content-encoding'] ?? '').trim().toLowerCase()]
+        let body = res
+        if (decode) {
+          body = pipeline(res, decode(), () => {})
+          answer.delete('content-encoding')
+          answer.delete('content-length')
+        }
+        const empty = [204, 205, 304].includes(res.statusCode)
+        if (empty) res.resume()
+        try {
+          resolve(new Response(empty ? null : Readable.toWeb(body), { status: res.statusCode, headers: answer }))
+        } catch (error) {
+          res.destroy()
+          reject(error)
+        }
+      }
+    )
+    req.on('error', reject)
+    req.end()
+  })
+}
+
 // Lets a body go without reading it, so its connection is closed rather than left waiting.
 const drop = (res) => res.body?.cancel().catch(() => {})
 
@@ -118,10 +171,11 @@ async function readBytes(res, limit) {
   }
 }
 
-// Fetches `address`, checking the host again at every redirect.
+// Fetches `address`, checking the host again at every redirect, and again as each connection is
+// made. Tests give their own fetch in `net`, which never connects anywhere.
 async function follow(address, { ms, net = {}, headers }) {
-  const get = net.fetch ?? fetch
   const lookup = net.lookup ?? dnsLookup
+  const get = net.fetch ?? ((href, options) => connect(href, { ...options, lookup }))
   const signal = AbortSignal.timeout(ms)
   let url = new URL(address)
   for (let hop = 0; hop <= REDIRECTS; hop++) {
@@ -417,13 +471,16 @@ export async function changeAddons(keys, change, { store, list = ADDONS_KEY }) {
   )
 }
 
-// Moves an add-on up (-1) or down (1). The order is the order viewers see streams in.
-export async function moveAddon(key, by, { store }) {
+// Moves an add-on to a place in the list, counted from 1, in one step; the order is the order
+// viewers see streams in. A place past either end means that end, so a huge number can't keep
+// the service busy.
+export async function placeAddon(key, position, { store }) {
   await updateAddons(store, ADDONS_KEY, (addons) => {
     const from = addons.findIndex((a) => a.key === key)
-    const to = from + by
-    if (from < 0 || to < 0 || to >= addons.length) return undefined
-    ;[addons[from], addons[to]] = [addons[to], addons[from]]
+    const to = Math.min(Math.max(position, 1), addons.length) - 1
+    if (from < 0 || from === to) return undefined
+    const [moved] = addons.splice(from, 1)
+    addons.splice(to, 0, moved)
     return addons
   })
 }

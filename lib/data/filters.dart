@@ -30,10 +30,28 @@ const _viewing = {
 const _types = {'movie': 'Movies', 'series': 'Series', 'anime': 'Anime'};
 
 bool _viewingTest(String value, Title m, Store s) => switch (value) {
-  'not-started' => !s.started(m.slug),
-  'in-progress' => s.started(m.slug),
+  'not-started' => !_started(s).contains(m.slug),
+  'in-progress' => _started(s).contains(m.slug),
   _ => s.list.contains(m.slug),
 };
+
+// The titles with a place to resume from, worked out once for each change to the store rather
+// than by looking through all progress for every title in the catalogue.
+Store? _startedOf;
+int _startedAt = -1;
+Set<String> _startedSlugs = const {};
+
+Set<String> _started(Store s) {
+  if (!identical(s, _startedOf) || s.version != _startedAt) {
+    _startedOf = s;
+    _startedAt = s.version;
+    _startedSlugs = {
+      for (final k in s.progress.keys)
+        if (s.resumeOf(k) != null) k.split('/').first,
+    };
+  }
+  return _startedSlugs;
+}
 
 typedef FilterState = Map<String, List<String>>;
 
@@ -265,13 +283,77 @@ const kindTypes = {'movies': 'movie', 'series': 'series', 'anime': 'anime'};
 const kindLabels = {'movies': 'Movies', 'series': 'Series', 'anime': 'Anime'};
 const browsePaths = {'/all', '/movies', '/series', '/anime'};
 
+// The kind a list shows: its own, or on All the one type chosen alone, which makes All behave
+// like that kind's page (its columns, its programmes, its opening shelves on a phone).
+String kindOf(String kind, Map<String, String> params) {
+  if (kind != 'all') return kind;
+  final type = params['type'] ?? '';
+  for (final e in kindTypes.entries) {
+    if (e.value == type) return e.key;
+  }
+  return kind;
+}
+
+// All with nothing but one type chosen: that kind's opening view, as a phone's chips show it.
+bool opensKind(Map<String, String> params) => params.length == 1 && kindOf('all', params) != 'all';
+
+// A phone has one list, the search page, and Movies, Series and Anime are its chips: /movies
+// and the rest become All with that type chosen, keeping whatever else the address asked for.
+Uri phoneAddress(Uri uri) {
+  final type = kindTypes[uri.path.length > 1 ? uri.path.substring(1) : ''];
+  if (type == null) return uri;
+  return Uri(
+    path: '/all',
+    queryParameters: {
+      'type': type,
+      for (final e in uri.queryParameters.entries)
+        if (e.key != 'type') e.key: e.value,
+    },
+  );
+}
+
+// Search goes by words, in any order: each word typed has to be somewhere in the title, the
+// names (cast and crew) or the year, so "knight dark" finds The Dark Knight and "nolan batman"
+// finds Nolan's Batman films. A word can also run across a title's spaces and hyphens.
+final _wordGap = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
+// Each title with its spaces and marks taken out, so "spiderman" finds Spider-Man.
+final _joined = Expando<String>();
+
 List<Title> search(String query, String programme, List<Title> list) {
   final q = fold(query.trim());
   if (q.isEmpty && programme.isEmpty) return list;
+  final words = q.split(_wordGap).where((w) => w.isNotEmpty).toList();
+  bool has(Title m, String w) =>
+      m.fold.contains(w) ||
+      m.credits.contains(w) ||
+      (m.year != null && '${m.year}' == w) ||
+      (_joined[m] ??= m.fold.replaceAll(_wordGap, '')).contains(w);
   return list.where((m) {
     if (programme.isNotEmpty && m.programme != programme) return false;
-    return q.isEmpty || m.fold.contains(q) || '${m.year}' == q || m.credits.contains(q);
+    if (q.isEmpty) return true;
+    // Only marks, such as "&": matched as typed.
+    if (words.isEmpty) return m.fold.contains(q) || m.credits.contains(q);
+    return words.every((w) => has(m, w));
   }).toList();
+}
+
+// How well a title's name answers a search, best first: a name that is or starts with what was
+// typed, then one with every word typed at the start of its words, then the rest (names in the
+// cast, a year, or the letters inside a word, as "Cloverfield" holds "love").
+int searchTier(Title m, String query) {
+  final q = fold(query.trim());
+  if (q.isEmpty) return 0;
+  if (m.fold.startsWith(q)) return 0;
+  final words = q.split(_wordGap).where((w) => w.isNotEmpty);
+  if (words.isNotEmpty && words.every((w) => _atWordStart(m.fold, w))) return 1;
+  return 2;
+}
+
+bool _atWordStart(String text, String word) {
+  for (var i = text.indexOf(word); i >= 0; i = text.indexOf(word, i + 1)) {
+    if (i == 0 || _wordGap.hasMatch(text[i - 1])) return true;
+  }
+  return false;
 }
 
 class Browsed {
@@ -311,7 +393,9 @@ Browsed browse(
   if (key == _lastKey) return _last!;
   final q = params['q'] ?? '';
   final wanted = params['programme'] ?? '';
-  final programme = kind == 'movies' && programmes.containsKey(wanted) ? wanted : '';
+  final programme = kindOf(kind, params) == 'movies' && programmes.containsKey(wanted)
+      ? wanted
+      : '';
   final type = kindTypes[kind];
   final pool = type == null ? rows : rows.where((m) => m.type == type).toList();
   final found = search(q, programme, pool);
@@ -321,8 +405,14 @@ Browsed browse(
   final active = _activeFilters(kind, state);
   final by = _sorts.firstWhere((s) => s.value == sort).compare;
   final tie = _sorts[1].compare;
+  // A search in the usual order puts names that answer it first, popular first within each.
+  final tiers = q.trim().isEmpty || sort != defaultSort
+      ? null
+      : {for (final m in found) m: searchTier(m, q)};
   final results = [..._filterList(found, active, store)]
     ..sort((a, b) {
+      final t = tiers == null ? 0 : tiers[a]! - tiers[b]!;
+      if (t != 0) return t;
       final c = by(a, b);
       return c != 0 ? c : tie(a, b);
     });

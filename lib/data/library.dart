@@ -1,5 +1,6 @@
 // The whole catalogue in memory, as the site's useIndex: only loaded once a search, a filter
 // or a full list asks for it. The rows are read away from the screen, so nothing stutters.
+import 'dart:async';
 import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
@@ -28,7 +29,7 @@ class Library extends ChangeNotifier {
   Library(this.path, this.catalogue);
 
   final String path;
-  final Catalogue catalogue;
+  Catalogue catalogue;
   List<Title>? rows;
   Map<String, Title> bySlug = const {};
   String? _ranked;
@@ -36,30 +37,59 @@ class Library extends ChangeNotifier {
   // Changes when the rows or their order do, so anything worked out from them is redone.
   int version = 0;
 
-  Future<void> load(String region) => _loading ??= _load(region);
+  // The country asked for last: one chosen while the catalogue is still loading is the one it's
+  // ranked by when it arrives.
+  String? _wanted;
 
-  Future<void> _load(String region) async {
+  // Goes up with each swap, so rows read from the catalogue before are dropped when they arrive.
+  int _generation = 0;
+
+  // A newer catalogue took over while the app is open: everything is read again from it.
+  void swap(Catalogue next) {
+    final loaded = rows != null || _loading != null;
+    _generation++;
+    catalogue = next;
+    rows = null;
+    bySlug = const {};
+    _ranked = null;
+    _loading = null;
+    version++;
+    notifyListeners();
+    if (loaded) unawaited(load(_wanted ?? ''));
+  }
+
+  Future<void> load(String region) {
+    _wanted = region;
+    return _loading ??= _load();
+  }
+
+  Future<void> _load() async {
     final path = this.path;
+    final generation = _generation;
     final list = await Isolate.run(() => Catalogue.readAll(path));
+    if (generation != _generation) return;
     rows = list;
     bySlug = {for (final m in list) m.slug: m};
-    rank(region);
+    rank(_wanted ?? '');
   }
 
   // Order the catalogue by popularity in a country. A country with no ranking keeps the
   // global order.
   void rank(String region) {
+    _wanted = region;
     final list = rows;
-    if (list == null || region == _ranked) return;
+    if (list == null || region == _ranked || catalogue.closed) return;
     _ranked = region;
     final order = catalogue.rankOf(region);
-    if (order == null) {
-      for (final (i, m) in list.indexed) {
-        m.rank = i;
-      }
-    } else {
+    // Everything starts in the global order, after the ranked titles, so nothing keeps a place
+    // from the country before.
+    final ranked = order?.length ?? 0;
+    for (final (i, m) in list.indexed) {
+      m.rank = ranked + i;
+    }
+    if (order != null) {
       for (final (i, position) in order.indexed) {
-        list[position].rank = i;
+        if (position < list.length) list[position].rank = i;
       }
     }
     version++;

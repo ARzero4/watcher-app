@@ -10,8 +10,18 @@ import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 
-// .film-title: long titles step down in size so they never run past three lines.
+// .film-title: long titles step down in size so they never run past three lines. A phone's
+// are a size of their own, 32 to 44 before the display size, rather than the computer's least.
 double filmTitleSize(int length, double width) {
+  if (width <= phoneWidth) {
+    return length <= 12
+        ? 44
+        : length <= 20
+        ? 40
+        : length <= 30
+        ? 36
+        : 32;
+  }
   final (low, vw, high) = length <= 12
       ? (64.0, 0.095, 160.0)
       : length <= 20
@@ -32,13 +42,15 @@ class Balanced extends StatelessWidget {
   final TextStyle style;
   final TextAlign align;
 
-  double _longestWord(TextStyle s) {
+  // Measured at the phone's own text size, as the text is drawn at it.
+  double _longestWord(TextStyle s, TextScaler scale) {
     var widest = 0.0;
     for (final word in text.split(RegExp(r'\s+'))) {
       if (word.isEmpty) continue;
       final p = TextPainter(
         text: TextSpan(text: word, style: s),
         textDirection: TextDirection.ltr,
+        textScaler: scale,
       )..layout();
       widest = max(widest, p.width);
     }
@@ -48,8 +60,9 @@ class Balanced extends StatelessWidget {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (_, box) {
+      final scale = MediaQuery.textScalerOf(context);
       var style = this.style;
-      var longest = _longestWord(style);
+      var longest = _longestWord(style, scale);
       if (longest > box.maxWidth && longest > 0 && style.fontSize != null) {
         final size = style.fontSize! * box.maxWidth / longest * 0.98;
         style = style.copyWith(
@@ -58,11 +71,12 @@ class Balanced extends StatelessWidget {
               ? null
               : style.letterSpacing! * size / this.style.fontSize!,
         );
-        longest = _longestWord(style);
+        longest = _longestWord(style, scale);
       }
       TextPainter lay(double width) => TextPainter(
         text: TextSpan(text: text, style: style),
         textDirection: TextDirection.ltr,
+        textScaler: scale,
       )..layout(maxWidth: width);
       final lines = lay(box.maxWidth).computeLineMetrics().length;
       var low = min(longest, box.maxWidth), high = box.maxWidth;
@@ -195,6 +209,66 @@ class _Line extends CustomPainter {
 
   @override
   bool shouldRepaint(_Line old) => old.color != color;
+}
+
+// Text cut to a few lines, with "More" under it when there's more to read.
+class MoreText extends StatefulWidget {
+  const MoreText(this.text, {super.key, required this.style, this.lines = 3});
+
+  final String text;
+  final TextStyle style;
+  final int lines;
+
+  @override
+  State<MoreText> createState() => _MoreTextState();
+}
+
+class _MoreTextState extends State<MoreText> {
+  bool open = false;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final whole = Text(widget.text, style: widget.style);
+      if (open) return whole;
+      final painter = TextPainter(
+        text: TextSpan(text: widget.text, style: widget.style),
+        maxLines: widget.lines,
+        textDirection: TextDirection.ltr,
+        textScaler: MediaQuery.textScalerOf(context),
+      )..layout(maxWidth: box.maxWidth);
+      final cut = painter.didExceedMaxLines;
+      painter.dispose();
+      if (!cut) return whole;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            widget.text,
+            style: widget.style,
+            maxLines: widget.lines,
+            overflow: TextOverflow.ellipsis,
+          ),
+          Tap(
+            onTap: () => setState(() => open = true),
+            builder: (_, hover) => Padding(
+              padding: const EdgeInsets.symmetric(vertical: Space.s1),
+              child: Text(
+                'More',
+                style: widget.style.copyWith(
+                  color: Tone.print,
+                  fontVariations: const [FontVariation.weight(600)],
+                  decoration: TextDecoration.underline,
+                  decorationColor: hover ? Tone.print : Tone.ruleStrong,
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    },
+  );
 }
 
 // A film's card set in type, until the catalogue has its art.
@@ -410,7 +484,7 @@ class CardShelf extends StatelessWidget {
         ),
       );
     } else {
-      final w = width <= phoneWidth ? width * 0.42 : max(150.0, width * 0.22);
+      final w = width <= phoneWidth ? width * 0.3 : max(150.0, width * 0.22);
       row = ScrollConfiguration(
         behavior: ScrollConfiguration.of(context)
             .copyWith(dragDevices: PointerDeviceKind.values.toSet()),
@@ -441,7 +515,7 @@ class CardShelf extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: EdgeInsets.only(left: g, right: g, bottom: Space.s8),
+          padding: EdgeInsets.only(left: g, right: g, bottom: shelfHeadGap(width)),
           child: ShelfHeading(title: title),
         ),
         row,
@@ -449,6 +523,9 @@ class CardShelf extends StatelessWidget {
     );
   }
 }
+
+// The space under a shelf's heading: less on a phone, where the shelves sit closer too.
+double shelfHeadGap(double width) => width <= phoneWidth ? Space.s3 : Space.s8;
 
 // The shelf's heading, a link where it has somewhere to go.
 class ShelfHeading extends StatelessWidget {

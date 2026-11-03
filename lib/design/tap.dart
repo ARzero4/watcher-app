@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 import '../android/host.dart';
+import 'display_size.dart';
 import 'tokens.dart';
 
 // Touch: nothing hovers, so hover styling never shows and nothing waits for a pointer to rest.
@@ -47,6 +48,14 @@ class TouchWatch extends StatelessWidget {
   );
 }
 
+// Whether the keyboard is typing into a text box, whose own keys come before any shortcut.
+// The box's focus sits inside its EditableText, so that's looked for above it too.
+bool typingInBox() {
+  final focused = FocusManager.instance.primaryFocus?.context;
+  return focused?.widget is EditableText ||
+      focused?.findAncestorWidgetOfExactType<EditableText>() != null;
+}
+
 class Tap extends StatefulWidget {
   const Tap({
     super.key,
@@ -79,10 +88,12 @@ class _TapState extends State<Tap> {
       foregroundPainter: focus ? _Ring(widget.ring) : null,
       child: widget.builder(context, hover && !touch),
     );
+    // A label stands for what's drawn, so a screen reader doesn't read the text inside as well.
     return Semantics(
       button: true,
       enabled: onTap != null,
       label: widget.label,
+      excludeSemantics: widget.label != null,
       child: FocusableActionDetector(
         enabled: onTap != null,
         mouseCursor: onTap == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
@@ -111,12 +122,18 @@ class MinTarget extends SingleChildRenderObjectWidget {
 
   final double size;
 
+  // Drawn smaller than designed, a target still takes the same room under a finger.
+  double _least(BuildContext context) {
+    MediaQuery.maybeDevicePixelRatioOf(context);
+    return size / math.min(1, displayScale);
+  }
+
   @override
-  RenderObject createRenderObject(BuildContext context) => RenderMinTarget(size);
+  RenderObject createRenderObject(BuildContext context) => RenderMinTarget(_least(context));
 
   @override
   void updateRenderObject(BuildContext context, RenderMinTarget renderObject) =>
-      renderObject.minSize = size;
+      renderObject.minSize = _least(context);
 }
 
 class RenderMinTarget extends RenderShiftedBox {

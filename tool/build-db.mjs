@@ -1,6 +1,7 @@
 // Builds the app's catalogue, watcher.db, from Watcher's own public/data. Shelves point at
 // titles by their index position, so each title is stored once.
-//   node tool/build-db.mjs <path to Watcher> <output folder>
+//   node tool/build-db.mjs <path to Watcher> <output folder> [skip times cache]
+// The skip times (intros, recaps, end credits) come from tool/build-segments.mjs's cache.
 import { createHash } from 'node:crypto'
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -9,7 +10,7 @@ import { pipeline } from 'node:stream/promises'
 import { pathToFileURL } from 'node:url'
 import { createGzip } from 'node:zlib'
 
-const [site, out] = process.argv.slice(2)
+const [site, out, segmentsFile = join(import.meta.dirname, 'cache', 'segments.json')] = process.argv.slice(2)
 const data = join(site, 'public/data')
 const { titleSlug } = await import(pathToFileURL(join(site, 'src/lib/titleSlug.js')).href)
 const read = (...path) => JSON.parse(readFileSync(join(data, ...path), 'utf8'))
@@ -32,6 +33,12 @@ db.exec(`
   CREATE TABLE episodes (slug TEXT PRIMARY KEY, seasons TEXT NOT NULL) WITHOUT ROWID;
   CREATE TABLE ranks (region TEXT PRIMARY KEY, positions TEXT NOT NULL) WITHOUT ROWID;
   CREATE TABLE pages (key TEXT PRIMARY KEY, page TEXT NOT NULL) WITHOUT ROWID;
+  CREATE TABLE segments (
+    slug TEXT NOT NULL, season INTEGER NOT NULL, episode INTEGER NOT NULL,
+    intro_start REAL, intro_end REAL, recap_start REAL, recap_end REAL,
+    credits_start REAL, credits_end REAL,
+    PRIMARY KEY (slug, season, episode)
+  ) WITHOUT ROWID;
 `)
 
 const { genres, rows } = read('index.json')
@@ -109,14 +116,49 @@ for (const name of readdirSync(join(data, 'episodes')))
   for (const [slug, seasons] of Object.entries(read('episodes', name))) addEpisodes.run(slug, JSON.stringify(seasons))
 db.exec('COMMIT')
 
-const version = createHash('sha256').update(readFileSync(join(data, 'index.json'))).digest('hex').slice(0, 12)
+// Skip times, by IMDb id in the cache, stored by each show that has that id.
+const segmentsText = existsSync(segmentsFile) ? readFileSync(segmentsFile, 'utf8') : '{"episodes":{}}'
+const slugsOf = new Map()
+for (const { slug, record } of db.prepare('SELECT slug, record FROM details').all()) {
+  const imdb = JSON.parse(record).tconst
+  if (imdb) slugsOf.set(imdb, [...(slugsOf.get(imdb) ?? []), slug])
+}
+const addSegment = db.prepare('INSERT OR REPLACE INTO segments VALUES (?,?,?,?,?,?,?,?,?)')
+// Community times are sometimes plainly wrong (an eight-minute "recap" at the start of a pilot);
+// a skip that long would jump past the story, so such a part is left out.
+const longest = { intro: 180, recap: 240 }
+const sane = (part, name) => (part && part[1] != null && part[1] - part[0] > longest[name] ? null : part)
+db.exec('BEGIN')
+for (const [key, t] of Object.entries(JSON.parse(segmentsText).episodes ?? {})) {
+  const [imdb, season, episode] = key.split(':')
+  const intro = sane(t.intro, 'intro'), recap = sane(t.recap, 'recap')
+  if (!intro && !recap && !t.credits) continue
+  for (const slug of slugsOf.get(imdb) ?? [])
+    addSegment.run(slug, Number(season), Number(episode),
+      intro?.[0] ?? null, intro?.[1] ?? null, recap?.[0] ?? null, recap?.[1] ?? null,
+      t.credits?.[0] ?? null, t.credits?.[1] ?? null)
+}
+db.exec('COMMIT')
+
+// New skip times make a new catalogue too, so devices take them in.
+const version = createHash('sha256')
+  .update(readFileSync(join(data, 'index.json')))
+  // Only the times themselves: when they were fetched doesn't make a new catalogue.
+  .update(JSON.stringify(Object.entries(JSON.parse(segmentsText).episodes ?? {}).sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([key, t]) => [key, t.intro ?? null, t.recap ?? null, t.credits ?? null])))
+  .digest('hex')
+  .slice(0, 12)
+// The catalogue's shape. Adding a table or a field an older app ignores keeps it; a change an
+// older app would misread raises it, and those apps keep the catalogue they have until updated.
+const FORMAT = 1
 db.prepare('INSERT INTO meta VALUES (?,?)').run('version', version)
+db.prepare('INSERT INTO meta VALUES (?,?)').run('format', String(FORMAT))
 db.exec('VACUUM')
 const count = (t) => db.prepare(`SELECT count(*) n FROM ${t}`).get().n
 const size = (t) => db.prepare('SELECT sum(pgsize) n FROM dbstat WHERE name LIKE ?').get(`%${t}%`)?.n
-console.log({ titles: count('titles'), details: count('details'), episodes: count('episodes'), pages: count('pages'), ranks: count('ranks'), lostShelfRows: lost })
+console.log({ titles: count('titles'), details: count('details'), episodes: count('episodes'), pages: count('pages'), ranks: count('ranks'), segments: count('segments'), lostShelfRows: lost })
 db.close()
 
 await pipeline(createReadStream(file), createGzip({ level: 9 }), createWriteStream(`${file}.gz`))
-writeFileSync(join(out, 'watcher.db.json'), JSON.stringify({ version, bytes: statSync(`${file}.gz`).size }))
+writeFileSync(join(out, 'watcher.db.json'), JSON.stringify({ version, format: FORMAT, bytes: statSync(`${file}.gz`).size }))
 console.log('version', version, 'db', Math.round(statSync(file).size / 1048576), 'MB, gz', Math.round(statSync(`${file}.gz`).size / 1048576), 'MB')

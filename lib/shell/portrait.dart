@@ -24,6 +24,11 @@ final _size = Size(
   double.parse(_env['WATCHER_WIDTH'] ?? '1280'),
   double.parse(_env['WATCHER_HEIGHT'] ?? '720'),
 );
+// "top,bottom": a phone's status bar and gesture bar, for a computer to picture a phone with
+// its safe area and large-text setting (WATCHER_TEXT, such as 1.3).
+final _insets = (_env['WATCHER_INSETS'] ?? '').split(',').map(double.tryParse).toList();
+final portraitPhone = shots.isNotEmpty && _insets.length == 2;
+final _text = double.tryParse(_env['WATCHER_TEXT'] ?? '') ?? 1;
 
 Widget portraitFrame(BuildContext context, Widget? child) {
   if (shots.isEmpty) return child!;
@@ -42,7 +47,17 @@ Widget portraitFrame(BuildContext context, Widget? child) {
     minHeight: _size.height,
     maxHeight: _size.height,
     child: MediaQuery(
-      data: MediaQuery.of(context).copyWith(size: _size, devicePixelRatio: 1),
+      data: MediaQuery.of(context).copyWith(
+        size: _size,
+        devicePixelRatio: 1,
+        textScaler: TextScaler.linear(_text),
+        padding: portraitPhone
+            ? EdgeInsets.only(top: _insets[0] ?? 0, bottom: _insets[1] ?? 0)
+            : null,
+        viewPadding: portraitPhone
+            ? EdgeInsets.only(top: _insets[0] ?? 0, bottom: _insets[1] ?? 0)
+            : null,
+      ),
       child: RepaintBoundary(key: _key, child: child),
     ),
   );

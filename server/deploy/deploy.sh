@@ -41,7 +41,11 @@ roll_back() {
   local owner
   owner=$(docker run --rm --network none --entrypoint sh watcher-api:previous -c 'echo "$(id -u):$(id -g)"')
   chown -R "$owner" "$HOME_DIR/data"
-  docker tag watcher-api:previous "$IMAGE" && docker compose up -d --no-build --force-recreate 2>&1 | tail -4
+  # pipefail makes compose's own failure count, not tail's success.
+  if ! { docker tag watcher-api:previous "$IMAGE" && docker compose up -d --no-build --force-recreate 2>&1 | tail -4; }; then
+    echo 'the previous version could not be started either'
+    exit 1
+  fi
   if healthy; then
     echo 'rolled back: the previous version is running and answering'
   else
@@ -120,7 +124,10 @@ if ! docker compose build --pull > "$HOME_DIR/deploy-build.log" 2>&1; then
 fi
 chmod 600 "$HOME_DIR/deploy-build.log"
 chown -R "$NODE_UID:$NODE_UID" "$HOME_DIR/data"
-docker compose up -d --no-build 2>&1 | tail -4
+if ! docker compose up -d --no-build 2>&1 | tail -4; then
+  echo 'the new version could not be started, so the previous one goes back'
+  roll_back
+fi
 if healthy; then
   curl -sf --max-time 3 http://127.0.0.1:58100/v1/health; echo
 else

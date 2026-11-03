@@ -18,7 +18,18 @@ class NetPicture extends ImageProvider<NetPicture> {
 
   final String url;
 
-  static final _http = HttpClient();
+  // A picture host that stops answering mustn't leave a frame waiting for ever.
+  static final _http = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 15)
+    ..idleTimeout = const Duration(seconds: 15);
+  static const _wait = Duration(seconds: 30);
+  // One download per picture at a time: the same poster at two sizes is two images to Flutter,
+  // but one file here.
+  static final _fetching = <String, Future<Uint8List>>{};
+  static var _parts = 0;
+  // The cache is kept under a size, oldest first, once each run.
+  static Future<void>? _trimmed;
+  static const _cacheLimit = 300 * 1024 * 1024;
 
   @override
   Future<NetPicture> obtainKey(ImageConfiguration configuration) =>
@@ -29,22 +40,75 @@ class NetPicture extends ImageProvider<NetPicture> {
       MultiFrameImageStreamCompleter(codec: _load(decode), scale: 1);
 
   Future<ui.Codec> _load(ImageDecoderCallback decode) async {
+    _trimmed ??= Future<void>.delayed(const Duration(seconds: 20), () => _trim(app.imageCache));
     final name = sha1.convert(utf8.encode(url)).toString();
     final file = File('${app.imageCache.path}/$name');
-    Uint8List bytes;
+    final Uint8List bytes;
     if (await file.exists()) {
       bytes = await file.readAsBytes();
     } else {
-      final request = await _http.getUrl(Uri.parse(url));
-      if (url.startsWith(app.api.address)) {
-        request.headers.set('authorization', app.api.authHeader['authorization']!);
-      }
-      final response = await request.close();
-      if (response.statusCode != 200) throw StateError('$url answered ${response.statusCode}');
-      bytes = await consolidateHttpClientResponseBytes(response);
-      await file.writeAsBytes(bytes);
+      bytes = await (_fetching[url] ??= _fetch(file).whenComplete(() => _fetching.remove(url)));
     }
     return decode(await ui.ImmutableBuffer.fromUint8List(bytes));
+  }
+
+  Future<Uint8List> _fetch(File file) async {
+    final request = await _http.getUrl(Uri.parse(url));
+    if (url.startsWith(app.api.address)) {
+      request.headers.set('authorization', app.api.authHeader['authorization']!);
+    }
+    try {
+      final response = await request.close().timeout(_wait);
+      if (response.statusCode != 200) {
+        // Read off, so the connection is free for the next picture.
+        await response.drain<void>().catchError((_) {});
+        throw StateError('$url answered ${response.statusCode}');
+      }
+      final bytes = await consolidateHttpClientResponseBytes(response).timeout(_wait);
+      // Saved whole or not at all: half a picture would be shown broken from then on. Each
+      // download writes a part of its own, so none is renamed while another still writes it.
+      final part = File('${file.path}.${pid}_${_parts++}.part');
+      try {
+        await part.writeAsBytes(bytes, flush: true);
+        await part.rename(file.path);
+      } on FileSystemException {
+        // Shown anyway, and saved another time.
+        await part.delete().catchError((Object _) => part);
+      }
+      return bytes;
+    } on TimeoutException {
+      request.abort();
+      rethrow;
+    }
+  }
+
+  // Keeps the saved pictures under [_cacheLimit], removing the oldest first, and clears parts
+  // left by a download that never finished.
+  static Future<void> _trim(Directory folder) async {
+    try {
+      final old = DateTime.now().subtract(const Duration(hours: 1));
+      final kept = <(File, FileStat)>[];
+      var total = 0;
+      await for (final f in folder.list()) {
+        if (f is! File) continue;
+        final stat = await f.stat();
+        if (!f.path.endsWith('.part')) {
+          kept.add((f, stat));
+          total += stat.size;
+        } else if (stat.modified.isBefore(old)) {
+          await f.delete().catchError((Object _) => f);
+        }
+      }
+      if (total <= _cacheLimit) return;
+      kept.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
+      for (final (f, stat) in kept) {
+        if (total <= _cacheLimit * 0.8) break;
+        await f.delete().catchError((Object _) => f);
+        total -= stat.size;
+      }
+    } on FileSystemException {
+      // Tried again next run.
+    }
   }
 
   @override

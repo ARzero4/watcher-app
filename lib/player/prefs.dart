@@ -1,13 +1,15 @@
 // The player's settings, remembered on this device, as src/lib/playerPrefs.js.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import '../data/safe_write.dart';
 import 'audio.dart';
 
 const pictureDefaults = <String, Object>{
-  'fit': 'contain',
+  'fit': 'auto',
   'aspect': '',
   'zoom': 1.0,
   'rotate': 0,
@@ -37,21 +39,42 @@ const _defaults = <String, Object>{
   'delays': <String, double>{},
   // How fast streams arrive here, in bytes a second; 0 until a film has played.
   'netSpeed': 0.0,
+  // The player moves between copies as the connection's speed allows, until one is chosen.
+  'qualityAuto': true,
+  // On a phone: per kind of copy ("HEVC 10"), the height at which it dropped frames.
+  'tooHeavy': <String, int>{},
+  // Skip intro, Skip recap and Next episode, when their times are known.
+  'skipButtons': true,
+  // On a phone: the chip's decoder draws straight onto the screen, for phones too weak for the
+  // usual drawing. Brightness, contrast and copies the chip can't decode don't show then.
+  'directToScreen': false,
 };
 
 class PlayerPrefs extends ChangeNotifier {
   PlayerPrefs(this.file) {
     try {
-      values.addAll((jsonDecode(file.readAsStringSync()) as Map).cast<String, Object?>());
+      final found = (jsonDecode(file.readAsStringSync()) as Map).cast<String, Object?>();
+      // Older copies saved every setting; one still at its default follows the default again.
+      for (final e in found.entries) {
+        if (_defaults.containsKey(e.key) && jsonEncode(e.value) == jsonEncode(_defaults[e.key])) {
+          continue;
+        }
+        _chosen[e.key] = e.value;
+      }
+      values.addAll(_chosen);
     } on FileSystemException {
       // Nothing saved yet.
     } on FormatException {
       // A damaged file: start again rather than refuse to play.
+    } on TypeError {
+      // As above.
     }
   }
 
   final File file;
   final Map<String, Object?> values = {..._defaults};
+  // Only what was chosen is saved, so a better default later reaches everything left alone.
+  final Map<String, Object?> _chosen = {};
 
   T get<T>(String key) => values[key] as T;
   double number(String key) => (values[key] as num).toDouble();
@@ -64,7 +87,15 @@ class PlayerPrefs extends ChangeNotifier {
 
   void set(Map<String, Object?> patch) {
     values.addAll(patch);
-    file.writeAsStringSync(jsonEncode(values));
+    for (final e in patch.entries) {
+      // Set back to the default, a setting follows the default again.
+      if (_defaults.containsKey(e.key) && jsonEncode(e.value) == jsonEncode(_defaults[e.key])) {
+        _chosen.remove(e.key);
+      } else {
+        _chosen[e.key] = e.value;
+      }
+    }
+    writeSafely(file, jsonEncode(_chosen));
     notifyListeners();
   }
 
@@ -97,6 +128,29 @@ int level(double value) => ((value - 1) * 100).round().clamp(-100, 100);
     }
   }
   return (x, y);
+}
+
+// The automatic fit: a picture close to the screen's shape fills it, losing a sliver at the
+// edges rather than showing thin black bars; one far from it, such as a wide film on a phone,
+// shows whole. `aspect` is a forced ratio, empty for the film's own.
+const fillsWithin = 0.12;
+
+String bestFit({
+  required String aspect,
+  required double width,
+  required double height,
+  required double screenWidth,
+  required double screenHeight,
+}) {
+  if (width <= 0 || height <= 0 || screenWidth <= 0 || screenHeight <= 0) return 'contain';
+  var picture = width / height;
+  if (aspect.isNotEmpty) {
+    final [a, b] = aspect.split(':').map(double.parse).toList();
+    picture = a / b;
+  }
+  final screen = screenWidth / screenHeight;
+  final lost = 1 - min(picture, screen) / max(picture, screen);
+  return lost <= fillsWithin ? 'cover' : 'contain';
 }
 
 const bands = [(60, 'Bass'), (230, 'Low'), (910, 'Mid'), (3600, 'High'), (14000, 'Air')];

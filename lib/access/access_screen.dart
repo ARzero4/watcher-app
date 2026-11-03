@@ -89,22 +89,31 @@ class _AccessScreenState extends State<AccessScreen> {
     });
     final api = widget.api;
     final who = name.text.trim();
-    final answer = await switch (mode) {
-      Mode.signIn => api.signIn(who, password.text),
-      Mode.join => api.signUp(code.text.trim(), who, password.text),
-      Mode.reset => api.reset(who, code.text.trim(), password.text),
-    };
+    String message;
+    try {
+      final answer = await switch (mode) {
+        Mode.signIn => api.signIn(who, password.text),
+        Mode.join => api.signUp(code.text.trim(), who, password.text),
+        Mode.reset => api.reset(who, code.text.trim(), password.text),
+      };
+      if (!mounted) return;
+      if (answer.ok) return widget.onSignedIn();
+      message = answer.message;
+    } on Object {
+      // Never a button that stays dead: whatever went wrong, the form can be sent again.
+      message = 'Something went wrong. Try again.';
+    }
     if (!mounted) return;
-    if (answer.ok) return widget.onSignedIn();
     setState(() {
       sending = false;
-      problem = answer.message;
+      problem = message;
     });
   }
 
   @override
   Widget build(BuildContext context) {
-    final side = edge(MediaQuery.sizeOf(context).width);
+    final width = MediaQuery.sizeOf(context).width;
+    final side = edge(width);
     // Centred in the window, and scrolls when the window is too short for the form.
     return LayoutBuilder(
       builder: (_, box) => SingleChildScrollView(
@@ -165,6 +174,8 @@ class _AccessScreenState extends State<AccessScreen> {
                   _Done(
                     label: sending ? 'One moment…' : _actions[mode]!,
                     onTap: sending || !ready ? null : submit,
+                    // Across the screen on a phone, under the thumb.
+                    wide: width <= phoneWidth,
                   ),
                   const SizedBox(height: Space.s5),
                   if (mode != Mode.signIn)
@@ -323,10 +334,11 @@ class _Eye extends CustomPainter {
 }
 
 class _Done extends StatelessWidget {
-  const _Done({required this.label, required this.onTap});
+  const _Done({required this.label, required this.onTap, this.wide = false});
 
   final String label;
   final VoidCallback? onTap;
+  final bool wide;
 
   @override
   Widget build(BuildContext context) => MouseRegion(
@@ -337,6 +349,7 @@ class _Done extends StatelessWidget {
         opacity: onTap == null ? 0.5 : 1,
         child: Container(
           height: 44,
+          width: wide ? double.infinity : null,
           padding: const EdgeInsets.symmetric(horizontal: Space.s6),
           decoration: BoxDecoration(color: Tone.print, borderRadius: BorderRadius.circular(2)),
           child: Center(

@@ -2,6 +2,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/access/access_client.dart';
 import 'package:watcher/access/file_vault.dart';
@@ -78,6 +79,21 @@ void main() {
       expect(mode.toRadixString(8), '600');
     });
   }
+
+  test('the file is read before the keyring, as only a newer token is ever left in it', () async {
+    const channel = MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    // A keyring that still holds an older token.
+    messenger.setMockMethodCallHandler(
+      channel,
+      (call) async => call.method == 'read' ? 'older' : null,
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await vaultOn('machine-a').write(token);
+    expect(await SecureVault(fallback: vaultOn('machine-a')).read(), token);
+    await vaultOn('machine-a').clear();
+    expect(await SecureVault(fallback: vaultOn('machine-a')).read(), 'older');
+  });
 
   // In tests the keyring plugin is absent, as on a Linux machine without one.
   test('SecureVault falls back to the file when the keyring fails', () async {

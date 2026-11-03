@@ -1,18 +1,20 @@
 // The player's settings panel, as src/components/PlayerTools.jsx. mpv handles sound and picture
 // itself, so what needed a special path in a browser here is one setting.
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart' show AudioTrack;
 
 import '../app.dart';
 import '../design/tap.dart';
-import '../downloads/downloads.dart';
 import '../design/tokens.dart';
 import '../title/title_page.dart' show formatClock;
 import 'audio.dart';
+import 'decoders.dart';
 import 'menu_parts.dart';
 import 'prefs.dart';
 import 'stream_info.dart';
@@ -66,7 +68,12 @@ const menuParent = {
   'info': 'more',
   'keys': 'more',
 };
-const _fits = {'contain': 'Whole picture', 'cover': 'Crop to fill', 'fill': 'Stretch'};
+const _fits = {
+  'auto': 'Best for this screen',
+  'contain': 'Whole picture',
+  'cover': 'Crop to fill',
+  'fill': 'Stretch',
+};
 const _speeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 const _skips = [5, 10, 30, 60];
 const _sleeps = [0, 15, 30, 60, 90];
@@ -85,30 +92,46 @@ const _keys = [
   ('M', 'Mute'),
   ('P', 'Picture in picture'),
   ('Left, Right', 'Skip back or forward'),
+  ('J and L', 'Skip 10 seconds'),
   ('Shift + Left, Right', 'Skip 3 seconds'),
   ('Ctrl + Left, Right', 'Skip 1 minute'),
+  ('0 to 9', 'Jump to that tenth of the film'),
+  ('Home, End', 'Start or end'),
   ('Up, Down', 'Volume'),
-  ('[ and ]', 'Slower or faster'),
+  ('[ and ], < and >', 'Slower or faster'),
   ('=', 'Normal speed'),
-  ('E and W', 'Next or previous frame'),
-  ('V', 'Subtitles on or off'),
+  (', and .', 'Previous or next frame'),
+  ('C or V', 'Subtitles on or off'),
   ('G and H', 'Subtitles earlier or later'),
   ('A', 'Aspect ratio'),
   ('Z', 'Zoom'),
-  ('L', 'Loop between two points'),
+  ('B', 'Loop between two points'),
+  ('S', 'Skip intro or recap, when offered'),
   ('N', 'Next episode'),
   ('T', 'Show the time'),
+  ('Media keys', 'Play, pause, skip, next episode'),
   ('?', 'This list'),
   ('Esc', 'Close, then leave the player'),
 ];
 
 String _percent(double v) => '${(v * 100).round()}%';
 
+String? _detail(List<String> parts) => parts.isEmpty ? null : parts.join(', ');
+
+// Whether a copy needs more than this connection brings in, by the same margin "Best for you"
+// counts as stopping to buffer.
+bool tooFast(StreamInfo i, Viewing v) {
+  final speed = v.speed, minutes = v.minutes, bytes = i.bytes;
+  if (speed == null || minutes == null || minutes <= 0 || bytes == null) return false;
+  return bytes / (minutes * 60) > speed * 0.85;
+}
+
+// "Hindi, 5.1" or "Stereo": the track's name or language, and its speakers. The format (aac, eac3)
+// says nothing to most people, so it shows only to tell two otherwise alike tracks apart.
 String _audioLabel(dynamic t) {
   final words = [
     t.title ?? (t.language == null ? null : languageName(t.language as String)),
-    t.codec,
-    t.channels,
+    speakersName(t.channelscount as int?, t.channels as String?),
   ].nonNulls.join(', ');
   return words.isEmpty ? 'Track ${t.id}' : words;
 }
@@ -129,7 +152,12 @@ class _PlayerMenuState extends State<PlayerMenu> {
   WatchPageState get page => widget.page;
   PlayerPrefs get prefs => page.prefs;
 
-  void open(String view) => page.refresh(() => page.tab = view);
+  void open(String view) {
+    // The quality list shows how fast this connection is, measured against these hosts.
+    if (view == 'stream') app.netSpeed.keepTesting(page, () => page.order);
+    page.refresh(() => page.tab = view);
+  }
+
   void close() => page.refresh(() => page.tab = '');
   void change(Map<String, Object?> patch) => prefs.set(patch);
   void changeSound(Map<String, Object?> patch) {
@@ -149,12 +177,29 @@ class _PlayerMenuState extends State<PlayerMenu> {
     super.dispose();
   }
 
+  // The sound track playing now, whether chosen here or by the player itself.
+  AudioTrack? get playingAudio {
+    final tracks = page.audioTracks;
+    final chosen = page.player.state.track.audio;
+    return tracks.where((t) => t.id == page.playingAudio).firstOrNull ??
+        tracks.where((t) => t.id == chosen.id).firstOrNull;
+  }
+
+  // "Auto (1080p)", or the copy chosen by hand ("4K HDR"). Where the copy's name says nothing,
+  // the picture playing says it.
+  String streamQuality(Stream stream) {
+    final state = page.player.state;
+    final info = StreamInfo.of(stream);
+    final now = info.playingQuality(state.width, state.height);
+    if (page.autoQuality) return now == null ? 'Auto' : 'Auto ($now)';
+    return now ?? info.quality;
+  }
+
   Widget get mainList {
     final p = prefs;
     final speed = p.number('speed');
-    final tracks = page.audioTracks;
     final videos = page.videoTracks;
-    final current = page.player.state.track.audio;
+    final current = playingAudio;
     final stream = page.stream;
     final chosen = page.chosen;
     return Column(
@@ -174,7 +219,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
           ),
         MenuRow(
           label: 'Audio',
-          value: current.id == 'auto' || tracks.length < 2 ? 'Default' : _audioLabel(current),
+          value: current == null ? 'Default' : _audioLabel(current),
           onTap: () => open('audio'),
         ),
         MenuRow(
@@ -185,7 +230,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
         if (page.order.length > 1)
           MenuRow(
             label: 'Quality',
-            value: stream == null ? null : StreamInfo.of(stream).quality,
+            value: stream == null ? null : streamQuality(stream),
             onTap: () => open('stream'),
           ),
         if (page.seasons.isNotEmpty) MenuRow(label: 'Episodes', onTap: () => open('episodes')),
@@ -200,21 +245,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
         // A phone can't hand a stream to another player by path.
         if (stream != null && !Platform.isAndroid && !Platform.isIOS)
           MenuRow(label: 'Open in another player', onTap: () => open('outside')),
-        if (stream != null && Downloads.canSave(stream) && stream.addon != 'This device')
-          MenuRow(
-            label: app.downloads.has(stream.url) ? 'Saving to this device' : 'Download',
-            opens: false,
-            onTap: () async {
-              await app.downloads.add(
-                slug: page.widget.slug,
-                title: page.movie!.title,
-                stream: stream,
-                ep: page.ep,
-                year: page.movie!.year,
-              );
-              page.flash('Added to Downloads');
-            },
-          ),
         MenuRow(label: 'More', onTap: () => open('more')),
       ],
     );
@@ -223,13 +253,16 @@ class _PlayerMenuState extends State<PlayerMenu> {
   Widget get audioList {
     final tracks = page.audioTracks;
     if (tracks.length < 2) return const MenuHelp('This stream has one sound track.');
-    final current = page.player.state.track.audio;
+    final current = playingAudio;
     return Column(
       children: [
         for (final t in tracks)
           MenuOption(
             label: _audioLabel(t),
-            chosen: t.id == current.id,
+            detail: tracks.where((o) => _audioLabel(o) == _audioLabel(t)).length > 1
+                ? t.codec?.toUpperCase()
+                : null,
+            chosen: t.id == current?.id,
             onTap: () {
               page.player.setAudioTrack(t);
               if (t.language != null) change({'audioLang': t.language});
@@ -257,69 +290,70 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  // Every stream that answered its check, sharpest first, by quality and size alone. Those that
-  // didn't answer are left out; any still being checked show up as they answer.
+  // Every stream that answered its check, highest bitrate first. Those that didn't answer are
+  // left out; any still being checked show up as they answer.
   Widget get streamList {
     final viewing = page.viewing;
-    final shown = [
-      for (final (i, s) in page.order.indexed)
-        if (i == page.at || (page.answered.containsKey(s.url) && page.answered[s.url] != false))
-          (i, s, StreamInfo.of(s)),
-    ]..sort((a, b) {
-        // The one playing comes first among its equals, so a duplicate never hides it.
-        if (a.$1 == page.at) return -1;
-        if (b.$1 == page.at) return 1;
-        final sharper = (b.$3.height ?? 0) - (a.$3.height ?? 0);
-        return sharper != 0 ? sharper : bestScore(a.$3, viewing) - bestScore(b.$3, viewing);
-      });
+    final shown =
+        [
+          for (final (i, s) in page.order.indexed)
+            // Only what plays: it answered its check and hasn't failed to start since. The one
+            // playing always shows, even when another add-on's copy at the same address failed
+            // (the same torrent is often offered twice).
+            if (i == page.at ||
+                (!page.broken.contains(s.url) &&
+                    page.answered.containsKey(s.url) &&
+                    page.answered[s.url] != false))
+              (i, s, StreamInfo.of(s)),
+        ]..sort((a, b) {
+          // The one playing comes first among its equals, so a duplicate never hides it.
+          if (a.$1 == page.at) return -1;
+          if (b.$1 == page.at) return 1;
+          final order = byBitrate(a.$3, b.$3);
+          return order != 0 ? order : bestScore(a.$3, viewing) - bestScore(b.$3, viewing);
+        });
     // The same file offered by several add-ons is listed once; the others stay behind it in the
     // player's order, in case the one listed stops answering.
     final seen = <String>{};
     shown.retainWhere((e) => seen.add(sameStream(e.$2, e.$3)));
     shown.sort((a, b) {
-      final sharper = (b.$3.height ?? 0) - (a.$3.height ?? 0);
-      return sharper != 0 ? sharper : bestScore(a.$3, viewing) - bestScore(b.$3, viewing);
+      final order = byBitrate(a.$3, b.$3);
+      return order != 0 ? order : bestScore(a.$3, viewing) - bestScore(b.$3, viewing);
     });
     final waiting = page.order.where((s) => !page.answered.containsKey(s.url)).length;
+    final auto = page.autoQuality;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        MenuOption(
+          label: 'Auto',
+          detail: 'Moves to the sharpest copy your speed can play without pausing',
+          chosen: auto,
+          onTap: page.chooseAuto,
+        ),
+        const MenuLine(),
         for (final (i, s, info) in shown)
-          Row(
-            children: [
-              Expanded(
-                child: MenuOption(
-                  label: s.addon == 'This device' ? 'On this device' : info.quality,
-                  detail: info.size,
-                  chosen: i == page.at,
-                  onTap: () => page.choose(i),
-                ),
-              ),
-              if (Downloads.canSave(s) && s.addon != 'This device')
-                Padding(
-                  padding: const EdgeInsets.only(right: Space.s4),
-                  child: FilterButton(
-                    label: app.downloads.has(s.url) ? 'Downloading' : 'Download',
-                    onTap: app.downloads.has(s.url) ? null : () => save(s),
-                  ),
-                ),
-            ],
+          MenuOption(
+            label: s.addon == 'This device' ? 'On this device' : info.quality,
+            tag: auto && i == page.at
+                ? 'Playing'
+                : !(viewing.decodes?.call(info) ?? true)
+                ? 'May stutter on this phone'
+                : s.addon != 'This device' && tooFast(info, viewing)
+                ? 'May pause to load'
+                : null,
+            detail: _detail([
+              ?bitrateOf(info, viewing.minutes),
+              ?info.size,
+              // Only languages the stream's name says, each in one word.
+              for (final l in info.languages) ?languageLabels[l],
+            ]),
+            chosen: !auto && i == page.at,
+            onTap: () => page.choose(i),
           ),
         if (waiting > 0) MenuHelp('Checking $waiting more…'),
       ],
     );
-  }
-
-  Future<void> save(Stream s) async {
-    await app.downloads.add(
-      slug: page.widget.slug,
-      title: page.movie!.title,
-      stream: s,
-      ep: page.ep,
-      year: page.movie!.year,
-    );
-    page.flash('Added to Downloads');
-    if (mounted) setState(() {});
   }
 
   Widget get episodeList {
@@ -659,6 +693,38 @@ class _PlayerMenuState extends State<PlayerMenu> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         MenuRow(label: 'Skip by', value: '${prefs.get<num>('skip')} s', onTap: () => open('skip')),
+        MenuRow(
+          label: 'Skip intro and next episode',
+          value: prefs.get<bool>('skipButtons') ? 'On' : 'Off',
+          opens: false,
+          onTap: () => change({'skipButtons': !prefs.get<bool>('skipButtons')}),
+        ),
+        // Copies this phone dropped frames on are left out for a few days; this tries them again
+        // at once, after a phone that was hot or busy has cooled down.
+        if (Platform.isAndroid)
+          MenuRow(
+            label: 'Forget copies that stuttered',
+            opens: false,
+            onTap: () {
+              Decoders.forget(prefs);
+              page.flash('They’ll be tried again');
+            },
+          ),
+        if (Platform.isAndroid)
+          MenuRow(
+            label: 'Direct to screen (weak phones)',
+            value: prefs.get<bool>('directToScreen') ? 'On' : 'Off',
+            opens: false,
+            onTap: () {
+              final on = !prefs.get<bool>('directToScreen');
+              change({'directToScreen': on});
+              page.flash(
+                on
+                    ? 'From the next film. Brightness and contrast won’t apply'
+                    : 'From the next film',
+              );
+            },
+          ),
         Padding(
           padding: const EdgeInsets.only(left: Space.s4),
           child: Row(
@@ -824,13 +890,14 @@ class _PlayerMenuState extends State<PlayerMenu> {
           child: Material(
             type: MaterialType.transparency,
             child: ListenableBuilder(
-              listenable: prefs,
+              listenable: Listenable.merge([prefs, app.netSpeed]),
               builder: (_, _) => Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   MenuHead(
                     title: _titles[page.tab] ?? '',
+                    note: page.tab == 'stream' ? app.netSpeed.label : null,
                     onBack: parent == null ? null : () => open(parent),
                     onClose: close,
                   ),

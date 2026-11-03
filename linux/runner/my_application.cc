@@ -1,6 +1,8 @@
 #include "my_application.h"
 
 #include <flutter_linux/flutter_linux.h>
+#include <signal.h>
+#include <sys/types.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
 #endif
@@ -43,6 +45,12 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  // Opened again while already open: the window there comes forward instead of a second one.
+  GList* open = gtk_application_get_windows(GTK_APPLICATION(application));
+  if (open != nullptr) {
+    gtk_window_present(GTK_WINDOW(open->data));
+    return;
+  }
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 
@@ -102,6 +110,22 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
+// After the AppImage replaced itself, the new copy is started by the old one with
+// "--after-update <pid>": it waits for that one to close first (30 seconds at most), or it would
+// find it still open and hand itself over to it.
+static void wait_for_updater(gchar** arguments) {
+  for (gchar** a = arguments; *a != nullptr; a++) {
+    if (g_strcmp0(*a, "--after-update") != 0 || a[1] == nullptr) {
+      continue;
+    }
+    const pid_t old = static_cast<pid_t>(g_ascii_strtoll(a[1], nullptr, 10));
+    for (int waited = 0; old > 0 && waited < 300 && kill(old, 0) == 0; waited++) {
+      g_usleep(100000);
+    }
+    return;
+  }
+}
+
 // Implements GApplication::local_command_line.
 static gboolean my_application_local_command_line(GApplication* application,
                                                   gchar*** arguments,
@@ -109,6 +133,7 @@ static gboolean my_application_local_command_line(GApplication* application,
   MyApplication* self = MY_APPLICATION(application);
   // Strip out the first argument as it is the binary name.
   self->dart_entrypoint_arguments = g_strdupv(*arguments + 1);
+  wait_for_updater(*arguments);
 
   g_autoptr(GError) error = nullptr;
   if (!g_application_register(application, nullptr, &error)) {
@@ -166,7 +191,17 @@ MyApplication* my_application_new() {
   // the application to be recognized beyond its binary name.
   g_set_prgname(APPLICATION_ID);
 
+  // One Watcher at a time, as on Windows: two would write the same lists and downloads over
+  // each other. Opening it again brings the open one forward (activate, above). The
+  // self-picturing development runs (WATCHER_TOUR) don't count.
+#if GLIB_CHECK_VERSION(2, 74, 0)
+  GApplicationFlags one = G_APPLICATION_DEFAULT_FLAGS;
+#else
+  GApplicationFlags one = G_APPLICATION_FLAGS_NONE;
+#endif
+  GApplicationFlags flags =
+      g_getenv("WATCHER_TOUR") != nullptr ? G_APPLICATION_NON_UNIQUE : one;
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID, "flags",
-                                     G_APPLICATION_NON_UNIQUE, nullptr));
+                                     flags, nullptr));
 }

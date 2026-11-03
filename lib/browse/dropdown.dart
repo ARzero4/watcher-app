@@ -1,8 +1,18 @@
 // The filter menu's dropdown, as src/components/Dropdown.jsx: a field that summarises the choice
 // and opens a list in place, or over the page when `floating`. It picks several options, or one
 // with `single`, which closes on choosing. `searchable` adds a box that narrows the list.
+import 'dart:async';
+
 import 'package:flutter/material.dart'
-    show Icon, Icons, InputBorder, InputDecoration, Material, MaterialType, TextField;
+    show
+        Icon,
+        Icons,
+        InputBorder,
+        InputDecoration,
+        Material,
+        MaterialType,
+        TextField,
+        showModalBottomSheet;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -89,7 +99,44 @@ class _DropdownState extends State<Dropdown> {
     return true;
   }
 
-  void toggle() => set(!open);
+  void toggle() {
+    if (MediaQuery.sizeOf(context).width <= phoneWidth) {
+      unawaited(openSheet());
+    } else {
+      set(!open);
+    }
+  }
+
+  // A phone picks from a sheet along the bottom, as its own apps do, rather than from a list
+  // hanging off the field. It's a page of its own, so Back closes it before the panel under it.
+  Future<void> openSheet() async {
+    if (open) return;
+    setState(() => open = true);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Tone.surface2,
+      barrierColor: Tone.veil,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(12)),
+      ),
+      builder: (_) => _Sheet(
+        label: widget.label,
+        noun: widget.noun,
+        options: widget.options,
+        chosen: widget.chosen,
+        single: widget.single,
+        searchable: widget.searchable,
+        // The field's latest choice handler: the page under the sheet redraws as choices
+        // are made, and an older one would forget the ones before.
+        onToggle: (value) {
+          if (mounted) widget.onToggle(value);
+        },
+      ),
+    );
+    if (mounted) setState(() => open = false);
+  }
 
   void set(bool value) {
     if (value == open) return;
@@ -312,6 +359,127 @@ class _DropdownState extends State<Dropdown> {
       groupId: region,
       onTapOutside: (_) => set(false),
       child: Focus(focusNode: keys, onKeyEvent: onKey, child: body),
+    );
+  }
+}
+
+// The list as a sheet along a phone's bottom. One choice closes it; several are ticked as
+// they're made. A box to narrow a long list waits to be tapped rather than raising the keyboard
+// over the list straight away.
+class _Sheet extends StatefulWidget {
+  const _Sheet({
+    required this.label,
+    required this.noun,
+    required this.options,
+    required this.chosen,
+    required this.single,
+    required this.searchable,
+    required this.onToggle,
+  });
+
+  final String label, noun;
+  final List<Option> options;
+  final List<String> chosen;
+  final bool single, searchable;
+  final ValueChanged<String> onToggle;
+
+  @override
+  State<_Sheet> createState() => _SheetState();
+}
+
+class _SheetState extends State<_Sheet> {
+  late final chosen = {...widget.chosen};
+  final query = TextEditingController();
+
+  @override
+  void dispose() {
+    query.dispose();
+    super.dispose();
+  }
+
+  void pick(String value) {
+    widget.onToggle(value);
+    if (widget.single) return Navigator.of(context).pop();
+    setState(() => chosen.contains(value) ? chosen.remove(value) : chosen.add(value));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final q = query.text.trim().toLowerCase();
+    final options = q.isEmpty
+        ? widget.options
+        : widget.options.where((o) => o.label.toLowerCase().contains(q)).toList();
+    final style = textStyle(size: TypeSize.fs15, height: 1.2);
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.75),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(Space.s6, Space.s5, Space.s6, Space.s3),
+              child: Text(
+                widget.label,
+                style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
+              ),
+            ),
+            if (widget.searchable)
+              Container(
+                height: touchTarget,
+                margin: const EdgeInsets.fromLTRB(Space.s6, 0, Space.s6, Space.s2),
+                padding: const EdgeInsets.symmetric(horizontal: Space.s3),
+                alignment: Alignment.centerLeft,
+                decoration: BoxDecoration(
+                  color: Tone.control,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: Tone.controlEdge),
+                ),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: TextField(
+                    controller: query,
+                    cursorColor: Tone.print,
+                    cursorWidth: 1,
+                    style: style,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      isCollapsed: true,
+                      border: InputBorder.none,
+                      hintText: 'Search ${widget.noun}',
+                      hintStyle: style.copyWith(color: Tone.silver),
+                    ),
+                  ),
+                ),
+              ),
+            Flexible(
+              child: options.isEmpty
+                  ? Padding(
+                      padding: const EdgeInsets.fromLTRB(Space.s6, Space.s3, Space.s6, Space.s6),
+                      child: Text(
+                        'Nothing matches "${query.text}"',
+                        style: style.copyWith(color: Tone.silver),
+                      ),
+                    )
+                  : ListView.builder(
+                      shrinkWrap: true,
+                      padding: const EdgeInsets.fromLTRB(Space.s3, 0, Space.s3, Space.s4),
+                      itemExtent: touchTarget,
+                      itemCount: options.length,
+                      itemBuilder: (_, i) => _Row(
+                        option: options[i],
+                        active: false,
+                        chosen: chosen.contains(options[i].value),
+                        round: widget.single,
+                        onEnter: () {},
+                        onTap: () => pick(options[i].value),
+                      ),
+                    ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

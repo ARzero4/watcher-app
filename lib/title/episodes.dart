@@ -8,6 +8,7 @@ import '../data/filters.dart' show Option;
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
+import '../downloads/save_best.dart' show SaveButton;
 
 const _page = 100;
 const _stills = 'https://image.tmdb.org/t/p/w300/';
@@ -17,18 +18,42 @@ String seasonLabel(int season, bool only) =>
     season != 0 ? 'Season $season' : (only ? 'All episodes' : 'Other');
 
 class Episodes extends StatefulWidget {
-  const Episodes({super.key, required this.seasons, required this.onPlay});
+  const Episodes({
+    super.key,
+    required this.seasons,
+    required this.onPlay,
+    this.onSave,
+    this.onSaveSeason,
+    this.remember,
+    this.watching,
+  });
 
   final List<data.Season> seasons;
+  // What the season chosen is kept under while Watcher runs, so coming back from an episode
+  // shows the same season.
+  final String? remember;
+  // The season being watched, which the list opens on when none was chosen.
+  final int? watching;
   final void Function(int season, int number) onPlay;
+  // Saves one episode to this device; it says how that went.
+  final Future<String> Function(int season, int number)? onSave;
+  // Saves every episode of a season, in one quality chosen once.
+  final Future<String> Function(int season)? onSaveSeason;
 
   @override
   State<Episodes> createState() => _EpisodesState();
 }
 
 class _EpisodesState extends State<Episodes> {
-  int? chosen;
+  static final _chosen = <String, int>{};
+  late int? chosen = _chosen[widget.remember] ?? widget.watching;
   int shown = _page;
+
+  void choose(int season) => setState(() {
+    chosen = season;
+    shown = _page;
+    if (widget.remember != null) _chosen[widget.remember!] = season;
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -41,35 +66,52 @@ class _EpisodesState extends State<Episodes> {
     // Images line up in a column, so a season with any keeps the space on every row.
     final pictured = episodes.any((e) => e.still != null);
     final narrow = MediaQuery.sizeOf(context).width <= 600;
+    // Beside the season picker, saying it saves the whole season.
+    final saveSeason = season.number != 0 && widget.onSaveSeason != null
+        ? SaveButton(
+            key: ValueKey('save-season-${season.number}'),
+            label: 'Download season',
+            onSave: () => widget.onSaveSeason!(season.number),
+          )
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // The season, and saving all of it, first; the episodes' heading under them.
+        // Side by side, or one above the other when large text needs the room.
+        if (!only || saveSeason != null) ...[
+          Wrap(
+            spacing: Space.s3,
+            runSpacing: Space.s3,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (!only)
+                SizedBox(
+                  width: narrow ? 150 : 176,
+                  child: Dropdown(
+                    label: 'Season',
+                    single: true,
+                    floating: true,
+                    panelWidth: 176,
+                    options: [
+                      for (final s in seasons)
+                        Option('${s.number}', seasonLabel(s.number, only), s.episodes.length),
+                    ],
+                    chosen: ['${season.number}'],
+                    onToggle: (value) => choose(int.parse(value)),
+                  ),
+                ),
+              ?saveSeason,
+            ],
+          ),
+          const SizedBox(height: Space.s6),
+        ],
         Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             Text('Episodes', style: textStyle(size: 22, weight: 600, height: 1.2)),
             const SizedBox(width: Space.s4),
-            if (only)
-              Text(count(episodes.length), style: textStyle(color: Tone.silver))
-            else
-              SizedBox(
-                width: 176,
-                child: Dropdown(
-                  label: 'Season',
-                  single: true,
-                  floating: true,
-                  panelWidth: 176,
-                  options: [
-                    for (final s in seasons)
-                      Option('${s.number}', seasonLabel(s.number, only), s.episodes.length),
-                  ],
-                  chosen: ['${season.number}'],
-                  onToggle: (value) => setState(() {
-                    chosen = int.parse(value);
-                    shown = _page;
-                  }),
-                ),
-              ),
+            Text(count(episodes.length), style: textStyle(color: Tone.silver)),
           ],
         ),
         const SizedBox(height: Space.s6),
@@ -90,6 +132,9 @@ class _EpisodesState extends State<Episodes> {
             narrow: narrow,
             onTap: season.number != 0 && e.number != null
                 ? () => widget.onPlay(season.number, e.number!)
+                : null,
+            onSave: season.number != 0 && e.number != null && widget.onSave != null
+                ? () => widget.onSave!(season.number, e.number!)
                 : null,
           ),
         if (episodes.length > shown) ...[
@@ -118,11 +163,13 @@ class _Row extends StatelessWidget {
     required this.timed,
     required this.narrow,
     required this.onTap,
+    this.onSave,
   });
 
   final data.Episode episode;
   final bool pictured, timed, narrow;
   final VoidCallback? onTap;
+  final Future<String> Function()? onSave;
 
   @override
   Widget build(BuildContext context) {
@@ -134,10 +181,10 @@ class _Row extends StatelessWidget {
         : 'Untitled episode';
     final meta = [if (e.year != null) '${e.year}', if (timed) '${e.runtime} min'].join(', ');
     final number = SizedBox(
-      width: narrow ? null : 34,
+      width: 34,
       child: Text(
         e.number == null ? '' : '${e.number}',
-        textAlign: narrow ? TextAlign.left : TextAlign.right,
+        textAlign: TextAlign.right,
         style: textStyle(color: Tone.silver),
       ),
     );
@@ -159,11 +206,22 @@ class _Row extends StatelessWidget {
       onTap: onTap,
       ring: 0,
       builder: (_, hover) {
-        final title = Text(
-          name,
-          style: textStyle(weight: 500).copyWith(
-            decoration: hover && onTap != null ? TextDecoration.underline : TextDecoration.none,
-            decorationColor: Tone.print,
+        final style = textStyle(weight: 500).copyWith(
+          decoration: hover && onTap != null ? TextDecoration.underline : TextDecoration.none,
+          decorationColor: Tone.print,
+        );
+        final title = Text(name, style: style);
+        // On a phone the number leads the name on its line: "1. Pilot".
+        final numbered = Text.rich(
+          TextSpan(
+            children: [
+              if (e.number != null)
+                TextSpan(
+                  text: '${e.number}. ',
+                  style: textStyle(weight: 500, color: Tone.silver),
+                ),
+              TextSpan(text: name, style: style),
+            ],
           ),
         );
         final when = Text(
@@ -184,9 +242,10 @@ class _Row extends StatelessWidget {
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [if (e.number != null) number, title, if (meta.isNotEmpty) when],
+                        children: [numbered, if (meta.isNotEmpty) when],
                       ),
                     ),
+                    if (onSave != null) SaveButton(onSave: onSave!, compact: true),
                   ],
                 )
               : Row(
@@ -197,6 +256,10 @@ class _Row extends StatelessWidget {
                     Expanded(child: title),
                     const SizedBox(width: Space.s4),
                     when,
+                    if (onSave != null) ...[
+                      const SizedBox(width: Space.s3),
+                      SaveButton(onSave: onSave!, compact: true),
+                    ],
                   ],
                 ),
         );

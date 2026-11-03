@@ -1,5 +1,7 @@
 // One index page per kind (/movies, /series, /anime) plus /all, as src/pages/Browse.jsx. Its
 // filters are chosen from the menu in the header.
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 
 import '../app.dart';
@@ -12,6 +14,7 @@ import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/shelves.dart';
 import '../home/widgets.dart';
+import '../shell/header.dart' show phoneBarAction;
 import '../shell/router.dart';
 import 'dropdown.dart';
 
@@ -35,32 +38,104 @@ String _census(Map<String, int> counts) {
       : parts.first;
 }
 
-// .index-page's heading, its intro, and what's under them.
-class PageHeading extends StatelessWidget {
-  const PageHeading({super.key, required this.title, this.intro, this.bottom = Space.s8});
+// .index-page's heading, its intro, and what's under them. On a phone the bar already names the
+// page, so the heading leaves its title out and puts its button in the bar; just the intro is
+// left, as one small line, and only if it says something.
+class PageHeading extends StatefulWidget {
+  const PageHeading({
+    super.key,
+    required this.title,
+    this.intro,
+    this.bottom = Space.s8,
+    this.action,
+    this.phoneTitle = false,
+  });
 
   final String title;
   final Widget? intro;
   final double bottom;
+  // A button across from the title, on the other side.
+  final Widget? action;
+  // Keeps the title on a phone too, for a page the bar doesn't name.
+  final bool phoneTitle;
+
+  @override
+  State<PageHeading> createState() => _PageHeadingState();
+}
+
+class _PageHeadingState extends State<PageHeading> {
+  // The button this heading put in a phone's bar.
+  Widget? lent;
+
+  bool get phone => MediaQuery.sizeOf(context).width <= phoneWidth;
+
+  // The bar is outside the page, so it hears about the button once the frame is drawn.
+  void lend() {
+    final action = phone && !widget.phoneTitle ? widget.action : null;
+    if (action == lent) return;
+    lent = action;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && lent == action) phoneBarAction.value = action;
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    lend();
+  }
+
+  @override
+  void didUpdateWidget(PageHeading old) {
+    super.didUpdateWidget(old);
+    lend();
+  }
+
+  @override
+  void dispose() {
+    final mine = lent;
+    if (mine != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (phoneBarAction.value == mine) phoneBarAction.value = null;
+      });
+    }
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
     final g = gutter(width);
+    final intro = widget.intro;
+    if (phone && !widget.phoneTitle) {
+      final said = intro is! Intro || intro.text.isNotEmpty || intro.action != null;
+      if (intro == null || !said) return const SizedBox(height: Space.s3);
+      return Padding(
+        padding: EdgeInsets.fromLTRB(g, Space.s3, g, min(widget.bottom, Space.s6)),
+        child: intro,
+      );
+    }
     final size = width <= phoneWidth ? 32.0 : 40.0;
     return Padding(
-      padding: EdgeInsets.fromLTRB(g, Space.s8, g, bottom),
+      padding: EdgeInsets.fromLTRB(g, Space.s8, g, widget.bottom),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
-            title,
-            style: textStyle(
-              size: size,
-              weight: 700,
-              height: 1.05,
-            ).copyWith(letterSpacing: size * -0.015),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  widget.title,
+                  style: textStyle(
+                    size: size,
+                    weight: 700,
+                    height: 1.05,
+                  ).copyWith(letterSpacing: size * -0.015),
+                ),
+              ),
+              if (widget.action != null) ...[const SizedBox(width: Space.s4), widget.action!],
+            ],
           ),
           if (intro != null) ...[
             const SizedBox(height: Space.s8 - Space.s4),
@@ -83,23 +158,30 @@ class Intro extends StatelessWidget {
   final VoidCallback? onAction;
 
   @override
-  Widget build(BuildContext context) => Wrap(
-    crossAxisAlignment: WrapCrossAlignment.center,
-    children: [
-      Text(text.isEmpty ? '' : '$text ', style: textStyle(color: Tone.silver)),
-      if (action != null)
-        Tap(
-          onTap: onAction,
-          builder: (_, hover) => Text(
-            action!,
-            style: textStyle(weight: 500).copyWith(
-              decoration: TextDecoration.underline,
-              decorationColor: hover ? Tone.print : Tone.ruleStrong,
+  Widget build(BuildContext context) {
+    // A phone's intro is a small line under the bar.
+    final size = MediaQuery.sizeOf(context).width <= phoneWidth ? TypeSize.fs15 : TypeSize.fs17;
+    return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text(
+          text.isEmpty ? '' : '$text ',
+          style: textStyle(size: size, color: Tone.silver),
+        ),
+        if (action != null)
+          Tap(
+            onTap: onAction,
+            builder: (_, hover) => Text(
+              action!,
+              style: textStyle(size: size, weight: 500).copyWith(
+                decoration: TextDecoration.underline,
+                decorationColor: hover ? Tone.print : Tone.ruleStrong,
+              ),
             ),
           ),
-        ),
-    ],
-  );
+      ],
+    );
+  }
 }
 
 class BrowsePage extends StatefulWidget {
@@ -113,8 +195,10 @@ class BrowsePage extends StatefulWidget {
 }
 
 class _BrowsePageState extends State<BrowsePage> {
-  // A page's opening shelves, kept once read.
-  static final _openings = <String, data.Opening?>{};
+  // A page's opening shelves, kept once read, and the catalogue they were read from. A newer
+  // catalogue taking over empties them.
+  static final _openings = <String, data.Opening>{};
+  static int _openingsFrom = 0;
   bool failed = false;
 
   @override
@@ -142,28 +226,46 @@ class _BrowsePageState extends State<BrowsePage> {
     });
   }
 
-  data.Opening? openingFor(String key) => _openings.putIfAbsent(key, () {
-    return app.catalogue.opening(widget.kind, app.store.region);
-  });
+  // Nothing found isn't kept, so the next visit asks again.
+  data.Opening? openingFor(String kind) {
+    if (_openingsFrom != app.catalogueChanged.value) {
+      _openings.clear();
+      _openingsFrom = app.catalogueChanged.value;
+    }
+    final key = '${app.store.region}-$kind';
+    final kept = _openings[key];
+    if (kept != null) return kept;
+    final read = app.catalogue.opening(kind, app.store.region);
+    if (read != null) _openings[key] = read;
+    return read;
+  }
 
   Widget box(Widget child) => SliverToBoxAdapter(child: child);
 
   @override
   Widget build(BuildContext context) {
-    final kind = widget.kind, router = widget.router;
+    final router = widget.router;
     final params = router.here.queryParameters;
     final region = app.store.region;
+    final phone = MediaQuery.sizeOf(context).width <= phoneWidth;
+    // On All, one type chosen alone makes the page that kind's: a phone's chips open search
+    // that way, and it shows what the kind's own page would.
+    final kind = kindOf(widget.kind, params);
     final label = kindLabels[kind] ?? 'All titles';
     final q = params['q'] ?? '';
-    final opens = params.isEmpty;
-    final opening = opens ? openingFor('$region-$kind') : null;
+    final opens = params.isEmpty || (phone && widget.kind == 'all' && opensKind(params));
+    final opening = opens ? openingFor(kind) : null;
+    // This page's address with more chosen, keeping the type that makes it this kind.
+    String href(Map<String, String> more) => widget.kind == kind
+        ? Uri(path: '/$kind', queryParameters: more).toString()
+        : Uri(path: '/all', queryParameters: {'type': kindTypes[kind]!, ...more}).toString();
 
     if (opening != null && opening.shelves.isNotEmpty) {
       final shelves = [
         for (final s in opening.shelves)
           data.Shelf(
             title: genreLabel(s.title),
-            href: '/$kind?genre=${slugOf(s.title)}',
+            href: href({'genre': slugOf(s.title)}),
             rows: s.rows,
           ),
       ];
@@ -180,7 +282,7 @@ class _BrowsePageState extends State<BrowsePage> {
                   ? '${_census(opening.counts)}.'
                   : '${count(opening.counts[kind] ?? 0)} ${_nouns[kind]}.',
               action: 'Full list',
-              onAction: () => router.go('/$kind?list=1'),
+              onAction: () => router.go(href({'list': '1'})),
             ),
           ),
         ),
@@ -207,18 +309,30 @@ class _BrowsePageState extends State<BrowsePage> {
       );
     }
 
-    final view = browse(kind, params, app.store, rows, app.library.version);
-    final address = '$kind?$params';
+    final view = browse(widget.kind, params, app.store, rows, app.library.version);
+    final address = '${widget.kind}?$params';
     final shown = _shownBefore[address] ?? _page;
-    void clear() => router.go(filterHref(kind, params, noFilters(), defaultSort), replace: true);
+    // Clearing the filters on search keeps the chip, which is a filter only in the address.
+    void clear() => router.go(
+      filterHref(widget.kind, params, {
+        ...noFilters(),
+        if (phone && kind != widget.kind) 'type': [kindTypes[kind]!],
+      }, defaultSort),
+      replace: true,
+    );
 
+    // A phone's chip is the type filter, lit in the bar, so it isn't counted as one here.
+    final chip = phone && widget.kind == 'all' ? view.active['type']!.length : 0;
+    final filtered = view.chosen > chip || view.sort != defaultSort;
     String intro = '';
-    if (view.filtered) {
+    if (filtered) {
       intro =
           '${count(view.results.length)} of ${count(view.found.length)}. ${describe(view.active, view.sort, view.found)}';
     } else if (q.isNotEmpty) {
-      intro = view.found.isEmpty
+      intro = view.results.isEmpty
           ? ''
+          : phone
+          ? '${count(view.results.length)} found'
           : '${count(view.found.length)} found, popular in ${regionName(region)} first.';
     } else if (view.programme.isNotEmpty) {
       intro = programmes[view.programme]!.$2;
@@ -231,7 +345,7 @@ class _BrowsePageState extends State<BrowsePage> {
 
     final empty = view.pool.isEmpty && _empties.containsKey(kind)
         ? _empties[kind]!
-        : view.filtered
+        : filtered
         ? 'Nothing matches these filters.'
         : q.isNotEmpty
         ? 'Nothing matches "$q". Try a title, a director or a year.'
@@ -239,21 +353,25 @@ class _BrowsePageState extends State<BrowsePage> {
 
     final g = gutter(MediaQuery.sizeOf(context).width);
     final list = view.results.take(shown).toList();
+    final more = view.results.length > shown;
     return SliverMainAxisGroup(
       slivers: [
         box(
           PageHeading(
             title: heading,
-            intro: intro.isEmpty && !view.filtered
+            intro: intro.isEmpty && !filtered
                 ? null
-                : Intro(intro, action: view.filtered ? 'Clear filters' : null, onAction: clear),
+                : Intro(intro, action: filtered ? 'Clear filters' : null, onAction: clear),
           ),
         ),
         IndexSliver(movies: list, kind: kind, empty: empty, router: router),
         SliverToBoxAdapter(
+          // A phone keeps no empty footer above its tabs.
           child: Padding(
-            padding: EdgeInsets.fromLTRB(g, Space.s8, g, Space.s24),
-            child: view.results.length > shown
+            padding: phone
+                ? EdgeInsets.fromLTRB(g, more ? Space.s6 : 0, g, more ? Space.s6 : 0)
+                : EdgeInsets.fromLTRB(g, Space.s8, g, Space.s24),
+            child: more
                 ? Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
@@ -423,11 +541,13 @@ class IndexRow extends StatelessWidget {
           decoration: const BoxDecoration(
             border: Border(bottom: BorderSide(color: Tone.rule)),
           ),
+          // A phone stacks the row, so a narrow screen or large text doesn't squeeze the names
+          // into a column one word wide.
           child: phone
               ? Row(
                   children: [
                     _Thumb(movie: m),
-                    const SizedBox(width: Space.s5),
+                    const SizedBox(width: Space.s4),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -436,18 +556,19 @@ class IndexRow extends StatelessWidget {
                           if (names.isNotEmpty)
                             Text(
                               names,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: textStyle(size: TypeSize.fs15, color: Tone.silver),
                             ),
+                          Text(
+                            [
+                              if (m.year != null) '${m.year}',
+                              if (m.extent.isNotEmpty) m.extent,
+                            ].join(', '),
+                            style: length,
+                          ),
                         ],
                       ),
-                    ),
-                    const SizedBox(width: Space.s5),
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        year,
-                        Text(m.extent, style: length),
-                      ],
                     ),
                   ],
                 )

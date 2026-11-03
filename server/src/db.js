@@ -104,6 +104,21 @@ export const MIGRATIONS = [
    ALTER TABLE torrents ADD COLUMN addon_host TEXT;
    ALTER TABLE torrents ADD COLUMN offered_by TEXT;
    CREATE INDEX IF NOT EXISTS torrents_addon ON torrents (addon_key, first_at);`,
+  // Private download links for friends (src/shares.js).
+  `CREATE TABLE IF NOT EXISTS share_links (
+     id TEXT PRIMARY KEY,
+     hash TEXT NOT NULL UNIQUE,
+     label TEXT NOT NULL,
+     max_downloads INTEGER NOT NULL,
+     downloads INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL,
+     expires_at INTEGER NOT NULL,
+     revoked_at INTEGER
+   );`,
+  // The session each device holds now, and the one before it (src/accounts.js), so signing out
+  // or a new password ends a session at once rather than when it runs out.
+  `ALTER TABLE devices ADD COLUMN session_nonce TEXT;
+   ALTER TABLE devices ADD COLUMN session_previous TEXT;`,
 ]
 
 // Brings a database up to the newest version, one migration at a time, each with its version.

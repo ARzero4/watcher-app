@@ -14,6 +14,7 @@ import 'data/catalogue_file.dart';
 import 'data/library.dart';
 import 'data/store.dart';
 import 'downloads/downloads.dart';
+import 'player/net_speed.dart';
 import 'player/prefs.dart';
 import 'player/torrents.dart';
 import 'shell/update_check.dart';
@@ -30,21 +31,59 @@ class App {
   // True while a signed-in device can't reach Watcher. Downloads keep playing, with no time
   // limit, and the app reconnects by itself.
   final offline = ValueNotifier<bool>(false);
-  // Whether a newer Watcher has been released; looked up at most once a day.
-  final updates = UpdateCheck();
+  // Watcher updating itself from the service: found, fetched in the background and installed
+  // with a tap. A phone fetches on its own only on Wi-Fi.
+  late final Updater updates = Updater(
+    source: ServiceUpdates(
+      (path) async {
+        final answer = await api.send('GET', path);
+        return answer.ok ? answer.data : null;
+      },
+      (path, headers) => api.open(path, headers: headers),
+    ),
+  )..mayFetchAlone = () => !Platform.isAndroid || downloads.onWifi;
 
   // Open only once the device is signed in: that's when the file is available to it.
   Catalogue get catalogue => _catalogue ??= Catalogue(databasePath);
   late final Library library = Library(databasePath, catalogue);
+
+  // Counts newer catalogues taken over while the app is open, so pages read them again.
+  final catalogueChanged = ValueNotifier<int>(0);
+  // What the last look for a newer catalogue in Settings came to. Kept here, as taking one over
+  // rebuilds the page and with it the row that asked.
+  final catalogueNote = ValueNotifier<String?>(null);
+
+  // Puts a downloaded catalogue in place now rather than at the next start. False if the file
+  // couldn't be swapped (another program holding it); then it waits for the next start.
+  Future<bool> useNewCatalogue() async {
+    if (!file.ready) return false;
+    // Closed, swapped and opened again with no pause between: a page drawn in a pause would
+    // open the old file again and hold it, and the library would rank from a closed one.
+    _catalogue?.close();
+    _catalogue = null;
+    file.adoptUpdateSync();
+    library.swap(catalogue);
+    catalogueChanged.value++;
+    return !file.ready;
+  }
+
   late final Downloads downloads = Downloads(File('${store.file.parent.path}/downloads.json'))
-    ..language = playerPrefs.get<String>('audioLang');
-  late final PlayerPrefs playerPrefs = PlayerPrefs(File('${store.file.parent.path}/player.json'));
+    ..language = playerPrefs.get<String>('audioLang')
+    // A running download shows how fast the connection can go.
+    ..addListener(() => netSpeed.saw(downloads.speed));
+  late final PlayerPrefs playerPrefs = PlayerPrefs(File('${store.file.parent.path}/player.json'))
+    // Downloads planned from now on keep the sound language chosen in the player.
+    ..addListener(() => downloads.language = playerPrefs.get<String>('audioLang'));
+  late final NetSpeed netSpeed = NetSpeed(playerPrefs);
 
   // The account's copy of the list and progress. A failure waits for the next change or start.
   Timer? _pending;
   bool _sending = false;
+  // Asked to send now while a send was under way: the change it was waiting for goes too.
+  bool _flush = false;
   AppLifecycleListener? _foreground;
   DateTime _pulled = DateTime(2000);
+  DateTime _pushed = DateTime(2000);
 
   Future<void> pullSync() async {
     _pulled = DateTime.now();
@@ -63,36 +102,89 @@ class App {
       onResume: () {
         if (DateTime.now().difference(_pulled) > const Duration(seconds: 30)) {
           unawaited(pullSync());
+          updates.again();
+        }
+        final away = _hidden;
+        _hidden = null;
+        if (away != null && DateTime.now().difference(away) > const Duration(minutes: 30)) {
+          lookForCatalogue();
         }
       },
+      // Leaving the app sends what's waiting: it may not come back for a long time.
+      onHide: () {
+        _hidden ??= DateTime.now();
+        flushSync();
+      },
     );
+    _catalogueTimer ??= Timer.periodic(const Duration(hours: 6), (_) => lookForCatalogue());
     _pushSoon();
+  }
+
+  // A newer catalogue is looked for every few hours while the app is open, and on coming back
+  // after a while away. It downloads quietly and is used from the next start, as at sign-in.
+  Timer? _catalogueTimer;
+  DateTime? _hidden;
+
+  void lookForCatalogue() {
+    // Not before the first copy (the start screen fetches that), not twice for one waiting
+    // to take over, and not while Watcher can't be reached.
+    if (!file.present || file.ready || offline.value) return;
+    unawaited(file.update());
   }
 
   void _pushSoon() {
     if (!store.unsent) return;
+    // Progress alone keeps an earlier wait rather than starting it again, so a film that
+    // saves its place every few seconds still reaches the account about once a minute.
+    if (store.onlyProgress && (_pending?.isActive ?? false)) return;
     _pending?.cancel();
-    _pending = Timer(const Duration(seconds: 3), _push);
+    _pending = Timer(
+      syncDelay(
+        onlyProgress: store.onlyProgress,
+        sinceLastSend: DateTime.now().difference(_pushed),
+      ),
+      _push,
+    );
+  }
+
+  // Sends any change the account hasn't got yet now, rather than when its wait ends. The player
+  // calls it when a film is paused and when it closes; leaving the app does too.
+  void flushSync() {
+    if (_foreground == null || !store.unsent) return;
+    _pending?.cancel();
+    if (_sending) {
+      _flush = true;
+      return;
+    }
+    unawaited(_push());
   }
 
   // One send at a time, each after taking in the account's latest copy, so the PC and the phone
-  // never overwrite each other. A change made while sending is sent next.
+  // never overwrite each other. A change made while sending is sent next, or, when it's only
+  // progress, when its wait ends.
   Future<void> _push() async {
     if (_sending) return;
     _sending = true;
+    var sent = false;
     try {
       while (store.unsent) {
+        _pushed = DateTime.now();
         final latest = await api.send('GET', '/v1/sync');
         if (!latest.ok) return;
         store.merge(latest.data);
-        if (!store.unsent) return;
+        if (!store.unsent) break;
         final sending = store.version;
         final answer = await api.send('PUT', '/v1/sync', body: store.toSync());
         if (!answer.ok) return;
         if (sending == store.version) store.markSent();
+        sent = true;
+        if (store.onlyProgress && !_flush) break;
+        _flush = false;
       }
     } finally {
       _sending = false;
+      _flush = false;
+      if (sent) _pushSoon();
     }
   }
 

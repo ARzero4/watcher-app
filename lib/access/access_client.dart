@@ -85,12 +85,16 @@ class SecureVault implements DeviceVault {
 
   @override
   Future<String?> read() async {
+    // The file first: a save the keyring took deletes it, so a file that's there was written
+    // after the keyring's copy (the keyring failed that time) and holds the newest token.
+    final saved = await _fallback?.read();
+    if (saved != null) return saved;
     try {
-      return await _storage.read(key: _key) ?? await _fallback?.read();
+      return await _storage.read(key: _key);
     } on PlatformException {
-      return _fallback?.read();
+      return null;
     } on MissingPluginException {
-      return _fallback?.read();
+      return null;
     }
   }
 
@@ -105,8 +109,10 @@ class SecureVault implements DeviceVault {
     } on MissingPluginException {
       return fallback.write(value);
     }
-    // The keyring has it, so an older copy in the file goes.
+    // The keyring has it, so an older copy in the file goes. One that won't go would be read
+    // first next time, so it gets the new token too.
     await fallback.clear();
+    if (await fallback.read() != null) await fallback.write(value);
   }
 
   @override
@@ -221,11 +227,42 @@ class Api {
     }
   }
 
+  // A file from the service, signed in, to read as it arrives. A session that ran out (the
+  // computer slept through a renewal) is renewed and the request made once more, as send does.
+  Future<HttpClientResponse> open(String path, {Map<String, String> headers = const {}}) async {
+    Future<HttpClientResponse> once() async {
+      final request = await http.getUrl(Uri.parse('$address$path'));
+      _sign(request);
+      headers.forEach(request.headers.set);
+      return request.close().timeout(_wait);
+    }
+
+    final response = await once();
+    if (response.statusCode != 401 || session == null) return response;
+    await response.drain<void>().catchError((Object _) {});
+    await renew();
+    return once();
+  }
+
   Future<Answer> _enter(String path, Map<String, dynamic> body) async {
     final answer = await send('POST', path, body: body);
-    if (answer.ok) await _keep(answer);
+    if (!answer.ok) return answer;
+    try {
+      await _keep(answer);
+    } on Object {
+      return _unsaved;
+    }
     return answer;
   }
+
+  // The sign-in worked but this device couldn't keep it (no keyring and no machine ID, a full
+  // disk), so it would be lost at the next start.
+  static const _unsaved = Answer(
+    http: 400,
+    data: {
+      'error': {'message': 'This device couldn’t save your sign-in. Free up some space and try again.'},
+    },
+  );
 
   Future<void> _keep(Answer a) async {
     // The new token is saved before anything uses the session, so a crash can't leave the
@@ -282,7 +319,12 @@ class Api {
       'hardware': device!.hardware,
     });
     if (answer.ok) {
-      await _keep(answer);
+      try {
+        await _keep(answer);
+      } on Object {
+        // Not saved: a passing fault, tried again later, rather than an error for the caller.
+        return const Answer(http: 0);
+      }
     } else if (!answer.passing) {
       await forget();
     }

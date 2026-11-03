@@ -31,6 +31,307 @@ Effort: **S** = under 2 hours, **M** = up to 2 days, **L** = more.
 - **`server/deploy/status.sh`** gives a read-only health report before and after a deploy.
 - **The dashboard is safe from CVE-2025-55182:** Next 16.2.12 and React 19.2.4 are newer than the fixed releases.
 
+## Done since (2 Nov, later)
+
+An audit against the code found most of batch 1 and much of batch 7 already in. These were done after it:
+
+- **Batch 1:**
+  - J12, N22, J16: the catalogue download is shared by every caller; a locked file at the swap leaves the old copy; a full disk says so and deletes half-made files.
+  - N23, J14, F10: settings, downloads and the window place are written beside the old copy and swapped in. Player settings save only what was chosen, so defaults can change later.
+- **Batch 2:**
+  - N9, N10: any failure in a stream check answers, and odd `fileIdx` or header values are ignored.
+  - J4: the downloaded copy stays first. J15: "Downloaded" for a finished download.
+  - C3, C5: the next episode keeps fullscreen, fullscreen toggles one at a time, and held keys don't repeat toggles.
+  - C9: the engine ignores calls once closed. F56: typing in the menu isn't taken as shortcuts.
+  - Phones open a film fullscreen and sideways, and each film starts on the best fit for the screen.
+- **Batch 3:**
+  - C2, C12: a stopped job opens nothing new, a resumed one waits for the old one to settle, and two taps add one download.
+  - N16–N19, F68: the size probe no longer reads the whole film; a part must come back as the part asked for; an unknown total means one whole fetch; web pages and errors are refused.
+  - N20, F69, F72: a finished film isn't failed by its pieces folder, and each download has its own pieces folder (removing one now deletes it).
+- **Batch 4:**
+  - A10: a helper that exits is forgotten, and its output is read to the end.
+  - F7, F108: ranges are answered as asked, and a request the player drops stops waiting.
+  - S13, S15: the token goes on the helper's input, and its folder is the app's own cache, kept to this account.
+- **Batch 6, S14:** the Linux vault folder is closed to other users.
+- **Batch 9:**
+  - F140: one Watcher at a time on Windows.
+  - F144: the window opens where it was left.
+- **Batch 10:**
+  - J7, C6: lists rank by the latest country.
+  - C11: failed poster requests are read off, and posters are saved whole.
+
+**Still open, without a phone, VPS or decision:**
+- J2: store the stream with progress.
+- F20, F125, J13: a catalogue format number.
+- N12–N14: playlist limits.
+- F70, F77, F78: downloads.
+- F3: close finished torrents. N21: torrent file names.
+- F58, F59: subtitles. U2.1: Dolby Vision detection.
+- F129: TLS checks. S1, app part.
+- F121, F17, F133, and the batch 9 and 10 remainder.
+
+## Bug audit (3 Nov)
+
+A read-through of the whole codebase in four parts found 41 bugs. One more report was a false alarm: the new copy after a Windows update does wait for the old one, in `windows/runner/main.cpp`. They're fixed in this order, worst first; each batch ends with tests and a build.
+
+**Batch A: streaming (`fast_lane.dart`, `watch_page.dart`, `net_speed.dart`, `torrents.dart`)**
+1. Parts fetched ahead for an Auto switch stay pinned forever when the switch doesn't happen, so memory grows over a film (out of memory on phones). Unpin and drop them on failure, and before each new try.
+2. A reader still flushing when its source closes calls `read()` on the closed source and waits forever, holding 30–100 MB. `read()` refuses on a closed source.
+3. `wrap()` closes every other source after its own await, so a slow, stale call can kill the stream now playing. Only the caller that wins (`run == loads`) closes the previous source.
+4. `errorCheck` isn't tied to the load it was armed for, so an old error can skip a new, good copy. Tie it to `loads` and cancel it in `load()`.
+5. A wait time left over from before a reconnect makes Auto step down for no reason. Reset `waitingSince` in `load()`.
+6. The speed test reads up to 24–36 MB a run (about 1 GB an hour on mobile data with Auto). Stop at a total across connections.
+7. mpv's `cache-speed` now measures the local proxy, which inflates the saved speed. Count only network bytes.
+8. A torrent helper that fails to start leaves an endless spinner. Catch it and don't keep the failure.
+9. The subtitle chosen on one copy is re-picked by track number on another, and can throw. Match by language and clear embedded picks on a switch.
+10. `drops` never resets, so four separate drops in a long film skip a good copy. Reset it after a stretch of good playback.
+11. C or V with no subtitles wipes the saved subtitle language. Do nothing when there are none.
+12. `adapt()` can run after the page is gone and throw. Check `mounted` first.
+
+**Batch B: sync, downloads, updates, catalogue**
+1. Sync traffic: progress saved every 5 s pushes a GET and a PUT every 5 s while anything plays. Push progress at most once a minute, plus on pause, finish and leaving the player.
+2. Torrent season packs: every episode shares one magnet, so "already in Downloads" skips episodes 2 to N. Key downloads by URL, `fileIdx` and episode.
+3. HLS/DASH downloads change extension after the clash check, so two can write one file, or overwrite a kept file. Choose the extension when the download is added.
+4. Remove deletes files before the stopped job closes them; on Windows they stay behind. Wait for the job to settle first.
+5. An update whose `.part` is complete but wasn't renamed is stuck (416) until a newer version. Check it and rename or delete it.
+6. Update and catalogue downloads have no read timeout, so a stalled phone connection hangs them until restart. Add an idle timeout.
+7. Catalogue switch gaps: queries during the swap hit a closed database, the old file can be reopened mid-swap, and a stale load can overwrite new rows. Adopt before reopening, and drop stale loads.
+8. A leftover catalogue `.part` from an older version can be resumed or used as the new one. Tie the part to its version.
+9. The download sound language is read once, and a resumed HLS/DASH can mix two tracks. Save the chosen track with the download.
+10. "Keep the files" on a show also keeps unfinished episodes' partial files. Delete those anyway.
+11. DASH `r="-1"` drops segments, so saved films come out truncated. Work out the repeat count.
+
+**Batch C: app and native**
+1. Android back in the player goes to the previous page (Home, Downloads), not the film page; the on-screen arrow does go to the film page. Make them match.
+2. Android self-update: the install status is lost if Watcher was closed, refusals never reach the app ("installing…" forever), and a failed copy leaks the session. Handle the status in `onCreate` as well, send failures to Dart, and abandon the session on errors.
+3. Browse shelves stay on the old catalogue after Settings → Catalogue updates it. Clear their cache when the catalogue changes.
+4. The shell never removes its catalogue listener or disposes its controllers. Add `dispose`.
+5. Leaving the player while fullscreen is still opening leaves the window fullscreen and on top. Check the shared fullscreen state on close.
+6. The Android download service can keep running, holding its locks, if downloads end while it's starting. Always stop it when inactive.
+7. On a narrow Mac window the phone header sits under the window buttons. Pad it past them.
+8. The catalogue's "Updated" message is lost because the page rebuilds. Keep it in app state.
+
+**Batch D: server, torrent helper, scripts (then one deploy)**
+1. A share link's download limit can be bypassed with a Range header. Resumes need a token given with a counted download, and nothing is served past the limit.
+2. Parallel sign-ins can beat the wait between wrong passwords. Count the attempt before the password check.
+3. A failed `docker compose up` stops the deploy without rolling back. Roll back on that failure too.
+4. Share codes appear in the container's request log. Log `/v1/get/<code>` instead.
+5. An empty file answers 500. Answer it properly, and send `Content-Range` with 416.
+6. Malformed subtitle files answer 500 (and can throw in the app). Skip lines that don't parse.
+7. The torrent helper's site check can be fooled with `?` or `#` in the URL. Parse the URL properly.
+8. Torrents opened during a session are never stopped, so earlier films keep downloading and uploading. Stop the previous torrent on a new open.
+9. The restore script's undo note forgets the `.db-wal` file. The server crashes on an aborted upload or an odd method from loopback. Name both files in the note, and catch both errors.
+
+## 1.0.6: second audit, phone decoding, skip buttons (3 Nov)
+
+A second read-through in four parts, merged with the phone playback work and two new buttons. Each part is fixed by one person at a time in its own files; the release is built once all are in.
+
+**Phone decoding (done, needs a phone to confirm)**
+- The phone tells Watcher which codecs, sizes and ten-bit colour its chip decodes (`decoders.dart`, `MainActivity.kt` `decoders`). Copies it can't decode drop down "Best for you" and Auto never moves to them.
+- mpv on Android: the chip's decoder straight to the graphics (`hwdec=mediacodec,mediacodec-copy`), mpv's `fast` profile, and frames dropped to keep the picture with the sound.
+- Frames dropping for 10 s: what the player was decoding is noted as too heavy for 3 days, and Auto moves to a plainly lighter copy.
+- More connections on a phone (10 at once, test with 6).
+- Also done: "Forget copies that stuttered" and "Direct to screen (weak phones)" in the player's More menu (the second is off by default, starts from the next film, and leaves out brightness and contrast); "May stutter on this phone" in the Quality list; Auto stays at or below the screen's height on a phone.
+
+**Skip intro and Next episode buttons (new)**
+- Where the times come from, first found wins:
+  1. The film file's own chapters (mpv `chapter-list`): titles like Intro, Opening, OP, Recap, Credits, Ending, ED, Outro.
+  2. The catalogue's own `segments` table, so nothing is looked up while a film plays. `tool/build-segments.mjs` fills a cache (`tool/cache/segments.json`) from IntroDB (free to read, no key, by each show's IMDb id): each show is asked about once, by its first episode, and only shows IntroDB knows get every episode asked for. One request at a time with a pause; it carries on where it stopped. Shows it didn't know are asked again after a month, known ones every two weeks. `build-db.mjs` puts the cache in `watcher.db`, and new times make a new catalogue version, so devices take them in with a catalogue update.
+- **Skip intro** (and Skip recap) shows from the segment's start, bottom right, above the controls. The button fills left to right in a lighter tone over 8 seconds, then goes; it stays while the controls are shown. A tap jumps to the segment's end. Can be turned off in the player's settings.
+- **Next episode** shows when the credits start (or 30 s before the end when nothing is known), same button and fill, 10 seconds. A tap goes to the next episode; when the fill runs out it hides, and the existing up-next countdown still runs at the very end. Only when there is a next episode.
+- Both answer the keyboard (S, N) and a TV remote's select when shown.
+
+**Catalogue updates without duplicate data (new)**
+- `tool/update-catalogue.ps1` builds and swaps in a new catalogue with no app update or deploy, and uploads nothing when nothing changed. Devices check at start, every 6 hours, on return and in Settings; a `format` number keeps older apps safe.
+- Skip times: only new episodes are asked about; an episode with no times is asked again after a month, known times after six months, a show IntroDB doesn't know after two months. The catalogue version counts only the times, so a run that finds nothing new makes no new catalogue.
+- Next: devices download only what changed. Today a new catalogue is about 55 MB whole. Build a patch from the previous version (for example zstd's `--patch-from`, or a table of changed rows), keep the last few versions on the service, and fall back to the whole file when a device is too far behind.
+- New titles depend on MoviePedia's collection, which today runs only by hand and fetches every title each time. A prompt for the MoviePedia session asks it to check and make it collect only new and changed titles.
+
+**Service and torrent helper**
+1. Add-on fetches can be steered to private addresses by a name that resolves differently the second time (DNS rebinding). Connect through a lookup that checks every address.
+2. One counted share download can be stretched into a day of full downloads (two range parsers, and any request in the first 60 s). One strict parser; one follow-on request per download.
+3. nginx's error log can hold share codes and add-on addresses. Log only critical errors for this site.
+4. Moving an add-on to a huge position freezes the service. Clamp it.
+5. An error in the hourly tidy-up crashes the service. Catch and log it.
+6. `share-link.ps1` puts the service token on curl's command line. Pass it on stdin.
+7. Torrent helper: the approved-site check is skipped by redirects. Check every hop and refuse plain http.
+8. Torrent helper on Android: a .torrent with no length is read whole before the 16 MB check. Stop at 16 MB.
+9. Torrent helper: no limit on a request line, no read timeout, token compared in variable time. Limit, time out, compare in constant time.
+10. Signing out and resetting a password leave session tokens working for up to 10 minutes. End them at once.
+11. Torrent downloads and torrent playback delete each other, and episodes from one season pack save each other's file. The helper keys films by torrent and file (`/film/{id}/{file}`); `open(..., keep: true)` for downloads isn't deleted by playback; `close()` when a download ends.
+- Also: HEAD and If-Range on share downloads; 502 for add-on subtitle failures; refuse publishing a version that isn't higher; restore.sh integrity check.
+
+**Data, downloads and updates**
+1. A ranged download that ends short is marked done with zeros inside. Carry on from where it stopped; check every part before finishing.
+2. The Windows update check accepts a tampered setup (thumbprint only). Require a valid signature too.
+3. The portable update checks only `watcher.exe`. Check every exe and dll in it.
+4. An update name from the service can reach outside the updates folder and delete settings. Accept only a plain file name.
+5. Linux: an old sign-in token can be read from the keyring after a newer one went to the file. Read the file first.
+6. A full disk or a missing download folder is shown as "The host stopped answering" after a minute of retries. Say what happened, don't retry.
+7. A single-file DASH track is held in memory whole (GBs). Save it to a file in ranges.
+8. HLS and DASH pieces from a different plan are joined on resume. Note the plan; start over if it changed.
+9. HLS pieces resolve against the address before a redirect. Use the final one.
+10. A web page in place of an HLS or DASH piece is saved as video. Refuse it.
+11. Android: queued downloads start on mobile data at launch, before Wi-Fi is known. Wait for the first answer.
+12. The Download button spins forever when adding fails. Reset it and say why.
+13. Sign-in hangs with a dead button if saving the token fails. Say why.
+14. A region changed on one device can be undone by the other. Date it like the list.
+15. The updater can start a new download over an install already tapped. Read the state again after the check.
+16. A damaged downloads.json or watcher.json stops the app opening. Skip the bad item.
+17. One old file that can't be deleted blocks updates. Skip it.
+18. Folder names like `..`, `CON` or ending in a dot on Windows. Clean them.
+19. Searching "null" matches every title with no year.
+- Also: clear old update files; hash on a background isolate; renew the session for file fetches; unique download ids; replace a failed copy when re-added; faster "started" lookups; keep the catalogue part when unpacking fails; retry a failed library load.
+
+**Player**
+1. The speed test every 3 minutes while a film plays shares the line with the film and lowers the saved speed, so Auto stays low (and costs about 240 MB an hour on mobile data). While the fast lane is bringing a film in, use what it brings; keep the higher reading; a failed test waits like a good one.
+2. An error from the old copy during a switch can mark the new copy broken. Arm the check only once the new copy is opened.
+3. A host dropped once (Wi-Fi to mobile) is never tried again for that film. Try again after a while.
+4. Mirrors are looked for again on every reconnect, and the same mirror can be added twice. Once per film, no repeats.
+5. Fast lane parts are allocated when queued (up to about 120 MB on a phone). Allocate when fetched.
+6. A switch fetches only the last 4 MB ahead; a bigger MP4 index still makes it wait. Fetch the index's real size.
+7. `hwdec` on Android emulators: keep software decoding there.
+
+**Shell, screens and native**
+1. Android Back on Home closes the app's engine and kills running downloads; the notification freezes and locks stay held. Send the app to the back instead; stop the service when the task is removed.
+2. Downloads waiting for Wi-Fi never resume in the background (the service stops when nothing is active). Keep it while anything is queued, with "Waiting for Wi-Fi".
+3. Linux allows two copies at once, which corrupts lists and downloads. One copy, like Windows.
+4. Linux fullscreen doesn't work on Wayland. Use real fullscreen there.
+5. Back and forward keys stop working after using a text box. Listen for them app-wide.
+6. Moving shelves leave an empty band when the window grows. Add cards to fill the width.
+7. The saved window place is wrong across monitors with different scaling. Save physical pixels and the monitor.
+8. "Try again" on Browse never retries (the failed load is kept).
+9. Pictures can hang forever, and two first loads of one picture at different sizes break each other. Time out, share one download, unique part files.
+10. Uninstalling while Watcher is open leaves files behind. The installer waits for Watcher to close.
+11. Any Android app can send Watcher a fake install status. Check a per-session token.
+12. On a cold start, an install failure message is lost before the app is ready. Keep it until asked.
+13. Screen readers hear labels twice.
+14. The fullscreen player sits inside the phone's safe area, off-centre past the camera cutout.
+15. The phone filter sheet and the country sheet are covered by the keyboard.
+16. Android Back with phone search open leaves the page instead of closing search.
+17. Holding Alt+Left skips several pages.
+18. Tablets can get stuck in portrait at startup. Decide after the first frame.
+19. Error messages are cut off in Settings. Allow a few lines.
+20. On Linux (X11, outside GNOME) the window can't be resized by its edges. Add edge handles.
+- Also: moving shelves stop drawing when off-screen or with reduced motion; a size cap on the picture cache; no Android backup of the sign-in token; pause a shelf while a card in it has focus; series show "Resume"; save before the desktop window closes; hide the phone bar above the keyboard; the header rebuilds only when the download count changes; 48 px tap targets on phone chips.
+
+## Phone UI (3 Nov)
+
+**Status: built (not packaged), all tests pass; needs a phone check.** Added on request: an adjustable Display size (Settings, Smaller / Recommended / Larger / Largest; recommended 85% for phones under 380 px wide, 90% for other phones, 100% elsewhere). Volume boost tops out at 200%, the player's existing limit, not 400%.
+
+A review of every phone screen in three ways: pictures at 360×780, 412×915 and 412×915 with large text, a trace of every phone flow through the code, and two reports from use. Pictures are in the session scratchpad (`phone-shots`). Fixed in the order below; each batch ends with tests and fresh pictures at the three sizes.
+
+### Batch P1: search and the chips (the two reported bugs and what they come from)
+
+On a phone, search becomes a place of its own: `/all` is always the search page, and the chips are filters on it.
+1. **Movies, Series and Anime chips open search with that filter on.** Movies → `/all?type=movie`, Series → `/all?type=series`, Anime → `/all?type=anime`, showing the same shelves the Movies page shows today, with the keyboard down. Typing adds `&q=`, filters add as now. On the search page the three chips sit under the box: tapping the lit one removes it, another swaps it (replacing, so history doesn't pile up). Back goes Home. Old `/movies?…` addresses on a phone go to the matching `/all?type=…` (Home's shelf headings use them). `BrowsePage` treats `/all` with one `type` as that kind (opening shelves, columns, programmes). (`header.dart` `_chips`, `browse_page.dart`, `filters.dart`)
+2. **The Search tab is lit whenever search is open**, empty or not; Home is lit only on Home. Whether search is open comes from the address, not a private flag, so the bar and the tab can't disagree. (`header.dart:468`)
+3. Closing search on `/all` goes back where it came from, not to an "All" page with no tab lit.
+4. Coming back to results doesn't bring the keyboard up; only the Search tab with an empty box focuses it.
+5. Filter button beside the search box, so search and filters combine; a clear (×) in the box; the keyboard's Search key closes the keyboard; scrolling results closes it too.
+6. The Search tab always searches everything (keeping a chip if one is on), and comes back to the last search rather than an empty one.
+7. New results and new filters start at the top, not at the old scroll position.
+8. Results: titles that start with or equal the words come before cast-name matches and matches inside words ("Cloverfield" for "love"). (`filters.dart`)
+9. Results show one small "519 found" line, not a "Results for …" heading under a box that already says it.
+
+### Batch P2: space at the top and between things
+
+The screen is small; nothing gets a row of its own unless it says something.
+1. **Title pages:** the picture starts at the very top, under the status bar, with a see-through bar holding only a Back arrow in a small dark circle; the bar turns solid once the picture scrolls away. No wordmark, no 24 px grey band (the poster's glow showing through the page's top padding). Saves about 100 px. (`title_page.dart:157`, `header.dart:309-319`, `main.dart` safe area)
+2. **Home:** the featured picture also starts at the top, with the wordmark and chips over a soft gradient; Play and My list right under the title; the overview cut to 2–3 lines with "More". Today Play is below the fold at 360 px and with large text.
+3. **Other pages (My list, Downloads, Settings, Add-ons, search):** the page name sits in the bar ("Downloads"), the big heading goes, and tab pages have no Back arrow (Back already goes Home). Downloads' settings become an icon in that bar. Saves 80–100 px a page.
+4. The wordmark only on Home.
+5. Gaps on phone: 24–32 px between sections and shelves (now 64), 12 px under shelf headings (now 32), 12–16 px between a picture and its title (now 24), no 96 px padding above the tab bar, no empty list footer, no empty intro line in Settings (91 px of nothing).
+6. The kind pages' big "Movies" heading under the lit Movies chip goes; the count and "Full list" become one small line.
+7. The bars reach the screen edges: the tab bar's colour under the gesture bar (now a 48 px black strip), the top bar's under the status bar.
+8. Narrow computer window: the window buttons sit at the end of the bar's own row, not on a staggered row above it with 152 px kept empty.
+
+### Batch P3: where you land and what's lit
+
+1. A title page lights the tab it was opened from (My list, Downloads, Search…); Settings' icon is filled on Add-ons too.
+2. Tapping the lit tab scrolls to the top; on Search it focuses the box.
+3. Back from the player returns to where Play was pressed (Downloads, Home's featured title), not to a title page never opened.
+4. Back from a refined list (a genre shelf, Full list) returns to that list, not Home.
+5. The season chosen stays after watching an episode (or opens on the season being watched).
+6. The downloads notification opens Downloads.
+
+### Batch P4: phone patterns instead of computer ones
+
+1. Season picker, Sort, Decade and Country: bottom sheets, not dropdowns; Country in the filter sheet doesn't pop the keyboard up; Back closes the open list first, not the whole sheet.
+2. Episodes: the season picker and "Download season" (saying what it saves) under the "Episodes" heading as asked earlier, "1. Pilot" on one line.
+3. The overview on title pages cut to about 3 lines with "More".
+4. Downloads: tap a row to play; remove with a swipe or an edit mode; "Downloading" and "Downloaded" as separate groups; Pause all / Resume all only when they'd do something.
+5. Moving shelves stop while a finger is on them, not only on mouse hover.
+6. Filter sheet grows with large text instead of leaving the page dimmed above it; chips 48 px tall.
+7. The 1 px grey line where the title page's blurred backdrop ends goes.
+
+### Batch P5: words
+
+- Downloads empty: one full stop, says Download is on the title page, and a button to find something.
+- Settings: "Version 1.0.6" once; no "…." when the catalogue version is unknown; "Boost 4×, 3 at once" said plainly.
+- Player: no "0:00 /" while loading; quality "Auto (1080p)"; sound "Stereo" rather than "aac, stereo"; Close as a real button.
+- Add-ons: the Add button as tall as the box beside it. Sign in: a full-width button.
+
+### Batch P6: volume past 100%
+
+1. When the volume is already at 100% and the viewer asks for more (mouse wheel up, the Up arrow key, the volume-up gesture or slider on a phone, the phone's volume-up button with the phone's own volume at its top), Watcher turns on volume boost by itself and raises it a step at a time (125%, 150%, 175%, 200%, the boost's top), showing "Volume 125%" in the same place the volume shows now. (`watch_page.dart` `setVolume`, `onWheel`, the Up key; `engine.dart` `applyVolume`)
+2. Turning the volume down takes the boost down first, back to 100%, and only then lowers the volume.
+3. Boost turned on this way lasts for this film; the next film starts at 100%, so a quiet film's boost never blasts a loud one. Boost set by hand in the player's settings stays as it does now.
+4. On a phone, the volume-up button is caught only while the player is open and the phone's volume is already at its top; otherwise it works as normal. Boosted sound is limited the way the existing boost is (no clipping beyond what the boost already allows).
+
+### Checked only on a real phone
+
+The pictures are drawn on Windows, so a phone's own sizes for tap targets, picture-in-picture, rotation and the Wi-Fi setting don't show; nor does whether the three chips fit at 360 px with large text (the lit one must scroll into view). Each batch gets an APK to try.
+
+## Streaming speed
+
+The goal: a film starts at once and never stops to load when the line is fast enough. These are ranked by how much they help for the work they take.
+
+**Done (2 Nov, night):**
+- **P1 Fast lane** (`lib/player/fast_lane.dart`):
+  - Web files go through a small server on 127.0.0.1 that fetches 4 MB parts from the host, 4 at once, as a boosted download does, so a host that caps each connection still fills the line.
+  - Parts are handed over as their bytes arrive. A jump (a seek, or the player reading the file's index at its end) starts at the exact byte, at once, even with every connection busy.
+  - A dropped part carries on from the byte it reached. A host that refuses several connections gets fewer. A host that won't give parts of a file plays directly.
+  - Proven on a host capped at 1 MB/s per connection: about 4 MB/s, and the film plays with sound and picture.
+- **P2 Read-ahead on disk:** the player keeps up to 1 GB ahead (512 MB on a phone) in a temporary file instead of 128 MB in memory, so it keeps pulling at full speed instead of only as fast as the film plays. A build that can't use a file keeps 256 MB (128 MB on a phone) in memory.
+- **P3 Speed and Auto quality:**
+  - "Speed: 42 Mbps" is shown beside both quality lists, from a short test against the hosts on offer, the player and running downloads.
+  - Auto moves to a lighter copy when the film keeps pausing to load, and to a sharper one when the speed has room.
+
+**Next, highest gain first:**
+1. **P4 Start before Play** (about 1 day). Find and check the streams while the film's page is open, open a connection to the best host, and fetch its first parts, so Play starts at once. The same applies to the next episode in the last minutes of one.
+2. **P5 Several hosts at once** (about 2 days). The same file is often offered by more than one add-on (the quality list already joins them). The fast lane fetches parts from all of them, adding their speeds. When one host fails mid-film, the others carry on with no pause and no reload.
+3. **P6 Keep Wi-Fi awake on phones** (about half a day). While a film plays, take Android's high-performance Wi-Fi lock and a wake lock, so power saving doesn't slow the phone's Wi-Fi mid-film.
+4. **P7 Fast lane that tunes itself** (about 1 day):
+   - Add connections while the total speed keeps rising, up to 8, and stop when it doesn't.
+   - Use smaller first parts after a jump and larger ones later.
+   - Show the lane in the player's Info panel: connections, speed, how far ahead it is.
+5. **P8 Fast lane for HLS and DASH** (about 2 days). The player fetches those one segment at a time; fetch the next few segments ahead in parallel.
+6. **P9 Pausing to load, done better** (about half a day). After a stall, wait until a few seconds are loaded before playing again (`cache-pause-wait`), so one slow moment isn't many short stops. Open known containers with a smaller probe, so the first picture comes sooner.
+7. **P10 Torrents** (about 2 days, in the Rust helper):
+   - Start the helper and its DHT when the app opens, not at Play.
+   - Keep the session between films.
+   - Ask for pieces near the playing point first, with a window ahead.
+   - Allow more peers, and map a port by UPnP so more peers can connect.
+8. **P11 Decoding** (about 1 day, test on each system): use zero-copy hardware decoding where it's safe (Windows d3d11va, Android mediacodec) instead of the copying kind, so high-bitrate 4K doesn't drop frames on weak machines.
+9. **P12 Service** (one deploy): watcher-api asks the add-ons in parallel, sends the first answers without waiting for the slowest, and caches answers for a few minutes, so the stream list arrives sooner.
+10. **P13 Settings** (about half a day): in Settings, Playback, connections per stream (1 to 8), the read-ahead size, and the fast lane on or off, for a host that misbehaves.
+
+**Done (3 Nov): Auto when the film is stuck.** Before, Auto only ever stepped down to a smaller copy, fetched part of it before switching (which a stuck line never finished), left torrents alone, and asked the add-ons once. Now, after about 12 seconds stuck, it moves at once: to the same picture from another host when the line has room (the host was slow), otherwise to the sharpest lighter copy the line carries. It doesn't go back to a host that got stuck, works from torrents too, and when nothing else is left asks the add-ons again. While a film plays on Auto, the add-ons are asked for new copies every 15 minutes, and copies that failed their first check are checked again. With a copy chosen by hand, it says the copy stopped loading instead of moving.
+
+**Research (3 Nov): pulling more of the line**, best value first:
+1. **Fast lane off the drawing thread.** Every byte of the film passes through the app's main thread twice (from the host, then to the player), the same thread that draws the screen. On a phone that caps the speed and can make the picture stutter. Move it to a background isolate, or into the Rust helper, which already has a fast HTTP client (about 2 days).
+2. **Wi-Fi at full power while a film plays** (P6). Downloads already hold Android's high-performance Wi-Fi lock; playback doesn't, so power saving can slow Wi-Fi mid-film (half a day).
+3. **Start before Play, and the next episode ahead** (P4). Media3's experience: preload only the next item, and share the speed reading so the preload doesn't starve the film playing.
+4. **Torrents by deadline.** Ask for the pieces just ahead of the playing point from several peers at once, and the first pieces first, rather than plain in-order fetching (P10).
+5. **Fewer, longer pauses** (P9): `cache-pause-wait`, so one slow moment isn't many short stops.
+6. **HTTP/3 on Android (Cronet)**, for hosts behind Cloudflare and others that offer it; it copes better with lossy mobile links. Adds about 8 MB, or uses Play Services' copy. Measure first.
+7. **Wi-Fi and mobile data together**, as an opt-in setting: Android lets an app hold the mobile network while on Wi-Fi and send some connections over it, so parts come over both. Uses the person's mobile data, and some phones drop it (about 2 days).
+- Not worth it: much bigger socket buffers (on phones they cause long delays rather than speed), or more than about 10–12 connections (extra connections help mainly at the start; beyond that, losses grow).
+- First, measure: put the lane's connections, speed and how far ahead it is in the player's Info panel (P7's last part), and compare with a speed test on the same phone. Often the host, not the app, is the limit.
+
+**Can't be helped from the app:** a host slower than the film's bitrate even with several connections, and a line slower than the lightest copy. Auto and the "May pause to load" note cover those.
+
 ## Decisions only you can make
 
 These steps are blocked until you decide.

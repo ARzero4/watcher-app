@@ -4,30 +4,53 @@
 // The PC and the phone each send their whole copy, so nothing is ever just deleted: a title
 // that's finished or cleared keeps a marker with duration 0, and My list keeps a dated entry
 // for each title added or removed (`#list/<slug>`). When the two copies meet, the newer entry
-// wins, so a removal on one device isn't undone by the other. Both kinds fit the account's
+// wins, so a removal on one device isn't undone by the other. The country is dated the same way
+// (`#region`), so an older choice can't undo a newer one. Every kind fits the account's
 // format, which takes only time, duration and updated for each entry.
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import 'safe_write.dart';
+
 const _listMark = '#list/';
+const _regionMark = '#region';
 // Markers older than this are dropped: by then both devices have seen them.
 const _keepMarks = Duration(days: 120);
+
+// How long a change waits before it's sent to the account. A change to My list or the country
+// goes in a few seconds; watch progress, saved every few seconds while a film plays, goes at most
+// once a minute (sooner when the film is paused or closed, which sends at once).
+const syncSoon = Duration(seconds: 3);
+const syncProgressEvery = Duration(minutes: 1);
+
+Duration syncDelay({required bool onlyProgress, required Duration sinceLastSend}) {
+  if (!onlyProgress) return syncSoon;
+  final left = syncProgressEvery - sinceLastSend;
+  return left > syncSoon ? left : syncSoon;
+}
 
 class Store extends ChangeNotifier {
   Store(this.file) {
     try {
-      final data = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
-      progress = (data['progress'] as Map<String, dynamic>? ?? {}).cast();
-      list = (data['list'] as List? ?? const []).cast<String>();
-      region = data['region'] as String? ?? region;
-      unsent = data['unsent'] as bool? ?? false;
-      owner = data['owner'] as String?;
-    } on FileSystemException {
-      // Nothing saved yet.
-    } on FormatException {
-      // A damaged file: start again rather than refuse to open.
+      final data = jsonDecode(file.readAsStringSync());
+      if (data is! Map) return;
+      // Taken a piece at a time: anything damaged is skipped, and the rest kept.
+      final saved = data['progress'];
+      if (saved is Map) {
+        progress = {
+          for (final e in saved.entries)
+            if (e.key is String && e.value is Map) e.key as String: (e.value as Map).cast<String, dynamic>(),
+        };
+      }
+      final listed = data['list'];
+      if (listed is List) list = listed.whereType<String>().toList();
+      if (data['region'] case final String r) region = r;
+      if (data['unsent'] case final bool u) unsent = u;
+      if (data['owner'] case final String o) owner = o;
+    } on Object {
+      // Nothing saved yet, or a damaged file: start again rather than refuse to open.
     }
   }
 
@@ -42,6 +65,11 @@ class Store extends ChangeNotifier {
 
   // Changes the account's copy hasn't got yet.
   bool unsent = false;
+  // Whether any of them is more than watch progress, which a playing film saves every few
+  // seconds and so can wait a while to be sent. Not kept on disk: the first merge after a start
+  // works it out again.
+  bool _urgent = false;
+  bool get onlyProgress => unsent && !_urgent;
 
   static int get _now => DateTime.now().millisecondsSinceEpoch;
 
@@ -53,17 +81,12 @@ class Store extends ChangeNotifier {
       'unsent': unsent,
       'owner': owner,
     });
-    // Written beside the old copy and swapped in, so a crash or a full disk can't leave half a file.
-    try {
-      final next = File('${file.path}.new')..writeAsStringSync(json, flush: true);
-      next.renameSync(file.path);
-    } on FileSystemException {
-      // Kept in memory; the next change tries again.
-    }
+    writeSafely(file, json);
   }
 
-  void _save({bool sent = false}) {
+  void _save({bool sent = false, bool urgent = true}) {
     unsent = !sent;
+    _urgent = !sent && (_urgent || urgent);
     _write();
     version++;
     notifyListeners();
@@ -87,6 +110,7 @@ class Store extends ChangeNotifier {
 
   void markSent() {
     unsent = false;
+    _urgent = false;
     _write();
   }
 
@@ -114,17 +138,25 @@ class Store extends ChangeNotifier {
         next[e.key] = (e.value as Map).cast<String, dynamic>();
       }
     }
-    final theirList = (saved['list'] as List? ?? const []).cast<String>();
+    final theirList = (saved['list'] as List? ?? const []).whereType<String>().toList();
     final theirRegion = saved['region'] as String? ?? region;
     final fresh = unsent;
     progress = next;
     list = _applyListMarks(fresh ? {...list, ...theirList}.toList() : theirList);
-    if (!fresh) region = theirRegion;
+    // The country: the newer dated choice wins, so one kept here while other changes waited to
+    // be sent can't undo a newer choice on the other device.
+    final chosen = _regionOf(progress[_regionMark]);
+    if (fresh) {
+      if (chosen != null) region = chosen;
+    } else {
+      region = theirRegion;
+      // An app from before dated choices changed it: dated now, so it isn't undone later.
+      if (chosen != null && chosen != theirRegion) _markRegion();
+    }
     _prune();
     // Anything only this device had still has to reach the account.
-    final same =
-        _sameProgress(progress, theirs) && listEquals(list, theirList) && region == theirRegion;
-    _save(sent: same);
+    final sameList = listEquals(list, theirList) && region == theirRegion;
+    _save(sent: sameList && _sameProgress(progress, theirs), urgent: !sameList);
   }
 
   static bool _sameProgress(Map<String, dynamic> a, Map<String, dynamic> b) {
@@ -156,6 +188,7 @@ class Store extends ChangeNotifier {
     final oldest = _now - _keepMarks.inMilliseconds;
     progress.removeWhere(
       (k, v) =>
+          k != _regionMark &&
           v is Map &&
           ((v['duration'] as num?) ?? 0) == 0 &&
           ((v['updated'] as num?) ?? 0) < oldest,
@@ -181,7 +214,23 @@ class Store extends ChangeNotifier {
   void setRegion(String code) {
     if (code == region) return;
     region = code;
+    _markRegion();
     _save();
+  }
+
+  // The country is dated like My list: an entry `#region` whose time holds the code's two
+  // letters as one number ("IN" is 73 × 256 + 78), as the account takes only numbers.
+  void _markRegion() {
+    if (!RegExp(r'^[A-Z]{2}$').hasMatch(region)) return;
+    _mark(_regionMark, time: (region.codeUnitAt(0) * 256 + region.codeUnitAt(1)).toDouble());
+  }
+
+  static String? _regionOf(Object? entry) {
+    final time = entry is Map ? entry['time'] : null;
+    if (time is! num) return null;
+    final n = time.toInt();
+    final code = String.fromCharCodes([n ~/ 256, n % 256]);
+    return RegExp(r'^[A-Z]{2}$').hasMatch(code) ? code : null;
   }
 
   // `next` is the following episode's key: once this one is finished, the series continues
@@ -206,7 +255,7 @@ class Store extends ChangeNotifier {
     } else {
       return;
     }
-    _save();
+    _save(urgent: false);
   }
 
   // An episode is saved as `slug/season:episode`; a series shows once, at the latest.

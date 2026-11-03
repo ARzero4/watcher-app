@@ -8,14 +8,13 @@ publish = false
 anyhow = "1"
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
 tokio = { version = "1", features = ["full"] }
+# .torrent files are fetched here, not by librqbit, so every redirect can be checked; the same
+# reqwest librqbit already uses.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 # Windows shows Watcher's name and icon for the helper (build.rs).
 [build-dependencies]
 winresource = "0.1"
-
-# Android fetches .torrent files itself (src/android.rs); the same reqwest librqbit already uses.
-[target.'cfg(target_os = "android")'.dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 [profile.release]
 strip = true

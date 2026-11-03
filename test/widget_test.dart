@@ -42,6 +42,23 @@ void main() {
     return Store(File('${folder.path}/watcher.json'));
   }
 
+  test('search goes by words in any order, across title, names and year', () {
+    final knight = film('The Dark Knight', year: 2008, who: 'Christopher Nolan');
+    final spider = film('Spider-Man: No Way Home', year: 2021, who: 'Jon Watts');
+    final amelie = film('Amélie', year: 2001, who: 'Jean-Pierre Jeunet');
+    final all = [knight, spider, amelie];
+    expect(search('knight dark', '', all), [knight]);
+    expect(search('the dark knight', '', all), [knight]);
+    expect(search('nolan knight', '', all), [knight]);
+    expect(search('dark 2008', '', all), [knight]);
+    expect(search('dark 2009', '', all), isEmpty);
+    expect(search('man spider home', '', all), [spider]);
+    expect(search('spiderman nowayhome', '', all), [spider]);
+    expect(search('darkknight', '', all), [knight]);
+    expect(search('AMELIE jeunet', '', all), [amelie]);
+    expect(search('  ', '', all), all);
+  });
+
   test('folding and filing match the site', () {
     expect(fold('Amélie'), 'amelie');
     expect(fold('Plain'), 'plain');
@@ -131,6 +148,32 @@ void main() {
     expect(pc.continueWatching, isEmpty);
   });
 
+  test('progress waits to be sent; a list or country change goes soon', () {
+    final store = memoryStore();
+    store.saveProgress('a', 100, 1000);
+    expect(store.unsent, isTrue);
+    expect(store.onlyProgress, isTrue);
+    // A playing film saves every few seconds, but reaches the account about once a minute.
+    expect(syncDelay(onlyProgress: true, sinceLastSend: const Duration(seconds: 5)),
+        const Duration(seconds: 55));
+    expect(syncDelay(onlyProgress: true, sinceLastSend: const Duration(minutes: 5)), syncSoon);
+    store.toggleList('b');
+    expect(store.onlyProgress, isFalse);
+    expect(syncDelay(onlyProgress: false, sinceLastSend: Duration.zero), syncSoon);
+    // More progress after a list change doesn't make the list change wait.
+    store.saveProgress('a', 200, 1000);
+    expect(store.onlyProgress, isFalse);
+    store.markSent();
+    expect(store.onlyProgress, isFalse);
+    store.saveProgress('a', 300, 1000);
+    expect(store.onlyProgress, isTrue);
+    // Taking in the account's copy keeps progress-only changes waiting.
+    store.merge({'list': ['b'], 'region': 'IN', 'progress': {}});
+    expect(store.onlyProgress, isTrue);
+    store.setRegion('US');
+    expect(store.onlyProgress, isFalse);
+  });
+
   test('finishing an episode keeps the series going at the next one', () {
     final store = memoryStore();
     store.saveProgress('show/1:3', 1300, 1400, next: 'show/1:4');
@@ -149,17 +192,82 @@ void main() {
     expect(store.owner, 'bob');
   });
 
-  test('history behaves like the site', () {
+  test('Back steps back within a place, then goes Home, then out', () {
     final r = AppRouter();
+    expect(r.canGoBack, isFalse);
     r.go('/movies');
     r.go('/list');
-    r.back();
-    expect(r.path, '/movies');
     r.go('/anime');
-    expect(r.canGoForward, isFalse);
-    r.go('/series', replace: true);
+    // The way between top-level places is forgotten.
+    r.back();
+    expect(r.path, '/');
+    expect(r.canGoBack, isFalse);
+    r.go('/series');
+    r.go('/title/a');
+    r.go('/watch/a');
+    r.go('/title/b');
+    r.go('/watch/b');
+    // The player goes back to its title, and a title to the place it came from: the films
+    // watched and the pages passed on the way are skipped.
+    r.back();
+    expect(r.path, '/title/b');
+    r.back();
+    expect(r.path, '/series');
+    r.forward();
+    expect(r.path, '/title/b');
+    r.back();
+    r.back();
+    expect(r.path, '/');
+    expect(r.canGoBack, isFalse);
+    // From Home, a title and its player step back the same way.
+    r.go('/title/c');
+    r.go('/watch/c');
+    r.back();
+    r.back();
+    expect(r.path, '/');
+    // A refined list replaces itself.
+    r.go('/settings');
+    r.go('/addons');
+    r.back();
+    expect(r.path, '/settings');
+    r.go('/movies?genre=Drama');
+    r.go('/movies?genre=Crime', replace: true);
+    r.back();
+    expect(r.path, '/');
+  });
+
+  test('Leaving the player never leads back into it', () {
+    final r = AppRouter();
+    r.go('/movies');
+    r.go('/title/a');
+    r.go('/watch/a');
+    // The player's own Back arrow, then Back again: out, not round in a loop.
+    r.leavePlayer('/title/a');
+    expect(r.path, '/title/a');
+    r.forward();
+    expect(r.path, '/title/a');
     r.back();
     expect(r.path, '/movies');
+    // A player opened from Home, as its featured title's Play does, leaves to Home, not to a
+    // title page never opened.
+    r.go('/');
+    r.go('/watch/b');
+    r.leavePlayer('/title/b');
+    expect(r.path, '/');
+    r.forward();
+    expect(r.path, '/');
+    // And one opened from Downloads leaves to Downloads.
+    r.go('/downloads');
+    r.go('/watch/b');
+    r.leavePlayer('/title/b');
+    expect(r.path, '/downloads');
+    // The phone's Back from the player, then Forward: the player stays closed.
+    r.go('/title/b');
+    r.go('/watch/b');
+    r.back();
+    expect(r.path, '/title/b');
+    r.forward();
+    expect(r.path, '/title/b');
   });
 
   test('sound settings', () {

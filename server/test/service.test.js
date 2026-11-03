@@ -20,6 +20,7 @@ const settings = () => ({
   WATCHER_DB: join(dir, 'server.db'),
   WATCHER_CATALOGUE: join(dir, 'catalogue'),
   WATCHER_ART: join(dir, 'art'),
+  WATCHER_RELEASES: join(dir, 'releases'),
 })
 const viewer = (method, path, body, headers = {}) =>
   s.viewer(new Request(`http://service${path}`, {
@@ -51,6 +52,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'watcher-'))
   mkdirSync(join(dir, 'catalogue'))
   mkdirSync(join(dir, 'art/anime'), { recursive: true })
+  mkdirSync(join(dir, 'releases'))
   now = null
   net = { fetch: async () => { throw new Error('no network in tests') } }
   s = build(settings(), net, clock)
@@ -210,6 +212,135 @@ test('the catalogue and art need a session, and paths can’t escape', async () 
   assert.equal(await part.text(), 'cdef')
   assert.equal(await (await viewer('GET', '/art/anime/x.webp', null, h)).text(), 'img')
   assert.equal((await viewer('GET', '/art/../catalogue/watcher.db.webp', null, h)).status, 404)
+})
+
+test('apps update from what was published, and only from the files it lists', async () => {
+  const { body } = await signUp()
+  const h = bearer(body.session)
+  assert.equal((await viewer('GET', '/v1/update')).status, 401)
+  assert.equal((await viewer('GET', '/v1/update', null, h)).status, 404, 'nothing published yet')
+  const apk = 'Watcher-1.0.2-android.apk'
+  writeFileSync(join(dir, 'releases', apk), 'apkbytes')
+  writeFileSync(join(dir, 'releases', 'secret.txt'), 'no')
+  writeFileSync(join(dir, 'releases/latest.json'), JSON.stringify({
+    version: '1.0.2',
+    notes: 'Faster streams.',
+    files: {
+      android: { name: apk, sha256: 'a'.repeat(64), size: 8 },
+      linux: { name: '../server.db', sha256: 'b'.repeat(64), size: 1 },
+      windows: { name: 'secret.txt', sha256: 'c'.repeat(64), size: 2 },
+    },
+  }))
+  const latest = await read(await viewer('GET', '/v1/update', null, h))
+  assert.equal(latest.body.version, '1.0.2')
+  assert.deepEqual(Object.keys(latest.body.files), ['android'], 'odd names are left out')
+  const file = (name, extra = {}) =>
+    viewer('GET', `/v1/update/file?name=${encodeURIComponent(name)}`, null, { ...h, ...extra })
+  assert.equal(await (await file(apk)).text(), 'apkbytes')
+  const part = await file(apk, { range: 'bytes=3-' })
+  assert.equal(part.status, 206)
+  assert.equal(await part.text(), 'bytes')
+  for (const name of ['secret.txt', '../server.db', 'latest.json', 'Watcher-9.9.9-android.apk'])
+    assert.equal((await file(name)).status, 404, name)
+  assert.equal((await viewer('GET', `/v1/update/file?name=${apk}`)).status, 401)
+})
+
+test('a private share link gives the newest apps a set number of times, then stops', async () => {
+  const apk = 'Watcher-1.0.2-android.apk'
+  const linux = 'Watcher-1.0.2-linux-x86_64.AppImage'
+  writeFileSync(join(dir, 'releases', apk), 'apkbytes')
+  writeFileSync(join(dir, 'releases', linux), 'linuxbytes')
+  writeFileSync(join(dir, 'releases/latest.json'), JSON.stringify({
+    version: '1.0.2',
+    files: {
+      android: { name: apk, sha256: 'a'.repeat(64), size: 8 },
+      linux: { name: linux, sha256: 'b'.repeat(64), size: 10 },
+    },
+  }))
+  const made = await read(await admin('POST', '/share-links', { label: 'friends', maxDownloads: 3 }))
+  assert.equal(made.status, 201)
+  assert.match(made.body.url, /^https:\/\/api\.abhiman\.dev\/v1\/get\/[A-Za-z0-9_-]{32}$/)
+  const path = new URL(made.body.url).pathname
+  // Never listed with its code, and the code isn't kept.
+  const listed = await read(await admin('GET', '/share-links'))
+  assert.equal(listed.body.items.length, 1)
+  assert.ok(!JSON.stringify(listed.body).includes(path.split('/').pop()))
+  assert.ok(!JSON.stringify(readdirSync(dir)).includes('share'))
+
+  const opened = await viewer('GET', path)
+  assert.equal(opened.status, 200)
+  assert.match(opened.headers.get('x-robots-tag'), /noindex/)
+  assert.equal(opened.headers.get('cache-control'), 'no-store')
+  const html = await opened.text()
+  assert.match(html, /<h1>Download<\/h1>/)
+  assert.match(html, /Android/)
+  assert.match(html, /Linux/)
+  assert.doesNotMatch(html, /Mac/)
+  assert.match(html, /<b>3<\/b> of 3 downloads left/)
+
+  const get = (name, headers = {}) => viewer('GET', `${path}/${encodeURIComponent(name)}`, null, headers)
+  const left = async () => /<b>(\d+)<\/b> of 3/.exec(await (await viewer('GET', path)).text())?.[1]
+  now = Date.now()
+  // A download is counted, then sent on to the same file with a resume mark.
+  const first = await get(apk)
+  assert.equal(first.status, 302)
+  const marked = first.headers.get('location')
+  assert.match(marked, new RegExp(`^${path}/Watcher-1\\.0\\.2-android\\.apk\\?r=[0-9a-z]+\\.[A-Za-z0-9_-]+$`))
+  assert.match(first.headers.get('x-robots-tag'), /noindex/)
+  const followed = await viewer('GET', marked)
+  assert.equal(await followed.text(), 'apkbytes')
+  assert.match(followed.headers.get('content-disposition'), /attachment; filename="Watcher-1\.0\.2-android\.apk"/)
+  assert.equal(await left(), '2')
+  // Carrying it on with its mark doesn't count; asking for part of a file without one does.
+  const resumed = await viewer('GET', marked, null, { range: 'bytes=3-' })
+  assert.equal(resumed.status, 206)
+  assert.equal(await resumed.text(), 'bytes')
+  assert.equal(await left(), '2')
+  assert.equal((await get(apk, { range: 'bytes=3-' })).status, 302)
+  assert.equal(await left(), '1')
+  // A mark is for its own file and link, and can't be made up.
+  const mark = new URL(marked, 'http://service').searchParams.get('r')
+  assert.equal((await viewer('GET', `${path}/${linux}?r=${mark}`, null, { range: 'bytes=1-' })).status, 302)
+  assert.equal(await left(), undefined, 'none left')
+  assert.match(await (await viewer('GET', path)).text(), /used 3 times/)
+  // Used up: nothing new, however it's asked for, but the counted download can still be carried on.
+  assert.equal((await get(apk)).status, 410, 'three downloads, then no more')
+  assert.equal((await get(apk, { range: 'bytes=1-' })).status, 410)
+  assert.equal((await viewer('GET', `${path}/${apk}?r=${mark.split('.')[0]}.${'A'.repeat(43)}`, null, { range: 'bytes=1-' })).status, 410)
+  assert.equal((await viewer('GET', `${path}/${apk}?r=nonsense`, null, { range: 'bytes=1-' })).status, 410)
+  assert.equal(await (await viewer('GET', marked, null, { range: 'bytes=7-' })).text(), 's')
+  // The whole file again with the mark counts once the redirect is long followed, and a mark lasts a day.
+  now += 2 * 60 * 1000
+  assert.equal((await viewer('GET', marked)).status, 410)
+  assert.equal((await viewer('GET', marked, null, { range: 'bytes=7-' })).status, 206)
+  now += DAY
+  assert.equal((await viewer('GET', marked, null, { range: 'bytes=7-' })).status, 410)
+  now = null
+  // Only the files published, and only with a real code.
+  assert.equal((await get('latest.json')).status, 404)
+  assert.equal((await get('../server.db')).status, 404)
+  assert.equal((await viewer('GET', `/v1/get/${'x'.repeat(32)}`)).status, 404)
+  assert.equal((await viewer('GET', '/v1/get/short')).status, 404)
+
+  // Turned off, it answers as if it never existed; out of days, the same.
+  const other = await read(await admin('POST', '/share-links', { days: 1 }))
+  const otherPath = new URL(other.body.url).pathname
+  assert.equal((await viewer('GET', otherPath)).status, 200)
+  assert.equal((await read(await admin('DELETE', `/share-links/${other.body.link.id}`))).body.open, false)
+  assert.equal((await viewer('GET', otherPath)).status, 404)
+  const third = await read(await admin('POST', '/share-links', { days: 1 }))
+  now = Date.now() + 2 * DAY
+  assert.equal((await viewer('GET', new URL(third.body.url).pathname)).status, 404)
+  // Limits on what a link can be made with.
+  assert.equal((await admin('POST', '/share-links', { maxDownloads: 0 })).status, 400)
+  assert.equal((await admin('POST', '/share-links', { days: 9999 })).status, 400)
+  assert.equal((await viewer('POST', '/share-links', { maxDownloads: 15 })).status, 404, 'not on the public side')
+  // Opening a working link never runs into the limit on tries; wrong codes do.
+  for (let i = 0; i < 70; i++) assert.equal((await viewer('GET', path)).status, 200)
+  let refused = 0
+  for (let i = 0; i < 70; i++) if ((await viewer('GET', `/v1/get/${'y'.repeat(32)}`)).status === 429) refused++
+  assert.ok(refused > 0, 'guessing is slowed')
+  assert.equal((await viewer('GET', path)).status, 200, 'and the real link still opens')
 })
 
 test('the admin API needs the token, and viewers can’t reach it', async () => {
@@ -1231,4 +1362,250 @@ test('the deploy puts back what fails, and backups can be restored and pulled', 
   assert.match(pull, /\$HOME\\Watcher-backups/)
   assert.match(pull, /\[int\]\$Keep = 30/)
   assert.match(pull, /\/inheritance:r/)
+})
+
+test('an empty file is sent as nothing, and a range it can’t have says how long the file is', async () => {
+  const { body } = await signUp()
+  const h = bearer(body.session)
+  writeFileSync(join(dir, 'catalogue/watcher.db.gz'), '')
+  const whole = await viewer('GET', '/v1/catalogue/file', null, h)
+  assert.equal(whole.status, 200)
+  assert.equal(whole.headers.get('content-length'), '0')
+  assert.equal(await whole.text(), '')
+  const ranged = await viewer('GET', '/v1/catalogue/file', null, { ...h, range: 'bytes=0-' })
+  assert.equal(ranged.status, 416)
+  assert.equal(ranged.headers.get('content-range'), 'bytes */0')
+  writeFileSync(join(dir, 'catalogue/watcher.db.gz'), 'abc')
+  const past = await viewer('GET', '/v1/catalogue/file', null, { ...h, range: 'bytes=9-' })
+  assert.equal(past.status, 416)
+  assert.equal(past.headers.get('content-range'), 'bytes */3')
+})
+
+test('ASS lines that can’t be read are left out, and nothing makes the converter throw', async () => {
+  const { textToVtt } = await import('../src/vtt.js')
+  const ass = (...lines) => ['[Script Info]', '[Events]', 'Format: Layer, Start, End, Style, Text', ...lines].join('\n')
+  assert.equal(
+    textToVtt(ass('Dialogue: 0,0:00:01.50,0:00:03.00,Default,Hello, there\\Nfriend', 'Dialogue: 0,0:01', 'Dialogue: 0,1:2,0:00:04.00,Default,Bad time', 'Dialogue: short')),
+    'WEBVTT\n\n00:00:01.500 --> 00:00:03.000\nHello, there\nfriend\n'
+  )
+  assert.equal(textToVtt(ass('Dialogue: 0,0:01')), null)
+  assert.equal(textToVtt('[Script Info]\nFormat: Start, Text\nDialogue: 0:00:01.00,Hi'), null, 'no End field')
+  assert.equal(textToVtt(null), null)
+})
+
+test('a share link’s code never reaches the log', async () => {
+  const { logLine } = await import('../src/main.js')
+  const code = 'S'.repeat(32)
+  assert.equal(logLine('id', 'GET', `/v1/get/${code}`, 200, 1), 'req id GET /v1/get/<code> 200 1ms')
+  assert.equal(
+    logLine('id', 'GET', `/v1/get/${code}/Watcher-1.0.2-android.apk`, 302, 1),
+    'req id GET /v1/get/<code>/Watcher-1.0.2-android.apk 302 1ms'
+  )
+  assert.equal(logLine('id', 'GET', '/v1/health', 200, 1), 'req id GET /v1/health 200 1ms')
+})
+
+test('a request that can’t be made into one, or is cut off, is answered or dropped, never fatal', async () => {
+  const { serve } = await import('../src/main.js')
+  const { request: send } = await import('node:http')
+  const { connect } = await import('node:net')
+  const lines = []
+  const server = await serve(s.viewer, 0, '127.0.0.1', (line) => lines.push(line))
+  const port = server.address().port
+  try {
+    const status = await new Promise((resolve, reject) =>
+      send({ host: '127.0.0.1', port, method: 'TRACE', path: '/v1/health' }, (res) => {
+        res.resume()
+        resolve(res.statusCode)
+      }).on('error', reject).end()
+    )
+    assert.equal(status, 400)
+    // A body promised and never finished.
+    await new Promise((resolve) => {
+      const socket = connect(port, '127.0.0.1', () => {
+        socket.write('POST /v1/signin HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"user')
+        setTimeout(() => socket.destroy(), 30)
+      })
+      socket.on('close', resolve)
+      socket.on('error', () => {})
+    })
+    await later()
+    const res = await fetch(`http://127.0.0.1:${port}/v1/health`)
+    await res.text()
+    assert.equal(res.status, 503, 'still answering')
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+})
+
+test('sign-in tries sent all at once get no more guesses than one at a time', async () => {
+  await signUp()
+  const tries = await Promise.all(Array.from({ length: 30 }, () => signIn('ravi', pc(), 'wrong password')))
+  const guessed = tries.filter((t) => t.status === 401).length
+  assert.ok(guessed <= 5, `${guessed} guesses`)
+  assert.equal(tries.filter((t) => t.status === 429).length, 30 - guessed)
+})
+
+test('a name that turns private between the check and the connection is refused', async () => {
+  const { fetchSafely, guardedLookup } = await import('../src/addons.js')
+  // Public when checked, then 127.0.0.1 when the connection asks: refused before connecting.
+  let asked = 0
+  const rebinding = async () => [{ address: asked++ ? '127.0.0.1' : '93.184.216.34', family: 4 }]
+  await assert.rejects(
+    fetchSafely('https://rebind.example/x.json', { limit: 100, ms: 2000, net: { lookup: rebinding } }),
+    /somewhere private/
+  )
+  assert.equal(asked, 2)
+  // Every address a name gives is checked, in both of the forms Node asks for.
+  const ask = (lookup, options) =>
+    new Promise((resolve) => guardedLookup(lookup)('a.example', options, (error, ...found) => resolve({ error, found })))
+  const mixed = async () => [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.1', family: 4 }]
+  assert.match((await ask(mixed, { all: true })).error.message, /somewhere private/)
+  assert.match((await ask(async () => [], {})).error.message, /somewhere private/)
+  assert.deepEqual((await ask(PUBLIC, {})).found, ['93.184.216.34', 4])
+  assert.deepEqual((await ask(PUBLIC, { all: true })).found, [[{ address: '93.184.216.34', family: 4 }]])
+})
+
+test('one counted share download is one download: one follow-on, then only resumes', async () => {
+  const apk = 'Watcher-1.0.2-android.apk'
+  writeFileSync(join(dir, 'releases', apk), 'apkbytes')
+  writeFileSync(join(dir, 'releases/latest.json'), JSON.stringify({
+    version: '1.0.2',
+    files: { android: { name: apk, sha256: 'a'.repeat(64), size: 8 } },
+  }))
+  const made = await read(await admin('POST', '/share-links', { maxDownloads: 2 }))
+  const path = new URL(made.body.url).pathname
+  const left = async () => /<b>(\d+)<\/b> of 2/.exec(await (await viewer('GET', path)).text())?.[1]
+  now = Date.now()
+  // HEAD says what a download would be, and counts nothing.
+  const head = await viewer('HEAD', `${path}/${apk}`)
+  assert.equal(head.status, 200)
+  assert.equal(head.headers.get('content-length'), '8')
+  assert.ok(head.headers.get('last-modified'))
+  assert.equal(await head.text(), '')
+  assert.equal((await viewer('HEAD', path)).status, 200)
+  assert.equal(await left(), '2')
+
+  const marked = (await viewer('GET', `${path}/${apk}`)).headers.get('location')
+  assert.equal(await left(), '1')
+  const followed = await viewer('GET', marked)
+  assert.equal(await followed.text(), 'apkbytes')
+  const stamp = followed.headers.get('last-modified')
+  // The follow-on is taken once; asking whole again, or in several ranges at once, is a new download.
+  assert.equal((await viewer('GET', marked)).status, 302)
+  assert.match(await (await viewer('GET', path)).text(), /used 2 times/)
+  for (const range of ['bytes=1-0,0-', 'bytes=0-', 'bytes=x-', 'bytes=1-2,3-'])
+    assert.equal((await viewer('GET', marked, null, { range })).status, 410, range)
+  // A resume of the same file is sent as asked; a resume of a file published since is not.
+  const resumed = await viewer('GET', marked, null, { range: 'bytes=3-', 'if-range': stamp })
+  assert.equal(resumed.status, 206)
+  assert.equal(await resumed.text(), 'bytes')
+  now += 60 * 60 * 1000
+  assert.equal((await viewer('GET', marked, null, { range: 'bytes=3-' })).status, 206)
+  assert.equal((await viewer('GET', marked)).status, 410, 'never whole after the follow-on')
+  assert.equal((await viewer('GET', marked, null, { range: 'bytes=3-', 'if-range': 'Thu, 01 Jan 1970 00:00:00 GMT' })).status, 410)
+  // Used up, HEAD answers as a download would: gone, unless it carries a mark.
+  assert.equal((await viewer('HEAD', `${path}/${apk}`)).status, 410)
+  assert.equal((await viewer('HEAD', marked)).status, 200)
+})
+
+test('a ranged file answers If-Range: the part while unchanged, the whole file once it changed', async () => {
+  const { body } = await signUp()
+  writeFileSync(join(dir, 'catalogue/watcher.db.gz'), 'abcdef')
+  const h = bearer(body.session)
+  const whole = await viewer('GET', '/v1/catalogue/file', null, h)
+  const stamp = whole.headers.get('last-modified')
+  assert.equal(new Date(stamp).toUTCString(), stamp)
+  const same = await viewer('GET', '/v1/catalogue/file', null, { ...h, range: 'bytes=2-', 'if-range': stamp })
+  assert.equal(same.status, 206)
+  const changed = await viewer('GET', '/v1/catalogue/file', null, { ...h, range: 'bytes=2-', 'if-range': 'Thu, 01 Jan 1970 00:00:00 GMT' })
+  assert.equal(changed.status, 200)
+  assert.equal(await changed.text(), 'abcdef')
+})
+
+test('a subtitle site that fails is a 502, not the service’s fault', async () => {
+  const { body } = await signUp()
+  net.lookup = PUBLIC
+  net.fetch = async (url) => url.includes('/subtitles/')
+    ? answer({ subtitles: [{ url: 'https://subs.example/a.srt', lang: 'en' }] })
+    : answer({ streams: [] })
+  await share(addonAt('p', 'p.example', film('P', { resources: ['stream', 'subtitles'] })))
+  const found = (await lookUp(body.session, 'type=movie&id=tt1')).body
+  // The apps turn the /api/subtitle the add-on code writes into /v1/subtitle, as here.
+  const href = found.subtitles[0].url.replace(/^\/api\//, '/v1/')
+  assert.match(href, /^\/v1\/subtitle\?/)
+  for (const failing of [async () => { throw new TypeError('fetch failed') }, async () => answer('', { status: 500 })]) {
+    net.fetch = failing
+    const r = await read(await viewer('GET', href, null, bearer(body.session)))
+    assert.equal(r.status, 502)
+    assert.equal(r.body.error.code, 'SUBTITLE_SITE')
+  }
+})
+
+test('an add-on moved to any position lands at the nearest end in one step', async () => {
+  net.fetch = async (url) => new Response(JSON.stringify(manifest(url)))
+  for (const host of ['1.1.1.1', '1.1.1.2', '1.1.1.3'])
+    assert.equal((await admin('POST', '/addons', { manifestUrl: `https://${host}/manifest.json` })).status, 201)
+  const list = async () => (await read(await admin('GET', '/addons'))).body.items.map((x) => x.id)
+  const [a, b, c] = await list()
+  const started = Date.now()
+  assert.equal((await admin('PATCH', `/addons/${a}`, { position: Number.MAX_SAFE_INTEGER })).status, 200)
+  assert.ok(Date.now() - started < 1000)
+  assert.deepEqual(await list(), [b, c, a])
+  await admin('PATCH', `/addons/${a}`, { position: -1e9 })
+  assert.deepEqual(await list(), [a, b, c])
+  await admin('PATCH', `/addons/${c}`, { position: 2 })
+  assert.deepEqual(await list(), [a, c, b])
+})
+
+test('the hourly tidy-up notes a failure instead of throwing', async () => {
+  const { tidyUp } = await import('../src/main.js')
+  const lines = []
+  tidyUp({ tidy: () => { throw new Error('disk I/O error') } }, (line) => lines.push(line))
+  assert.deepEqual(lines, ['tidy-up failed: disk I/O error'])
+  tidyUp(s.store, (line) => lines.push(line))
+  assert.equal(lines.length, 1)
+})
+
+test('signing out and a new password end sessions at once; a renewal keeps the one before', async () => {
+  const me = (session) => viewer('GET', '/v1/me', null, bearer(session)).then((r) => r.status)
+  const { body } = await signUp()
+  assert.equal(await me(body.session), 200)
+  assert.equal((await viewer('POST', '/v1/signout', null, bearer(body.session))).status, 200)
+  assert.equal(await me(body.session), 401, 'signed out')
+
+  const first = (await signIn('ravi', pc())).body
+  const second = await renew(first.renewal)
+  assert.equal(await me(first.session), 200, 'a request sent just before renewing still works')
+  assert.equal(await me(second.body.session), 200)
+  const third = await renew(second.body.renewal)
+  assert.equal(await me(first.session), 401, 'but not two renewals back')
+  assert.equal(await me(third.body.session), 200)
+
+  const phoneIn = (await signIn('ravi', phone())).body
+  const { body: people } = await read(await admin('GET', '/people'))
+  const { body: made } = await read(await admin('POST', `/people/${people.items[0].id}/reset-code`))
+  const reset = await read(await viewer('POST', '/v1/reset', { username: 'ravi', code: made.code, password: 'a new password', device: pc() }))
+  assert.equal(reset.status, 200)
+  assert.equal(await me(third.body.session), 401, 'the old password’s sessions end')
+  assert.equal(await me(phoneIn.session), 401, 'on every device')
+  assert.equal(await me(reset.body.session), 200)
+
+  // A device last seen before sessions were noted keeps its session until it runs out.
+  s.db.prepare('UPDATE devices SET session_nonce = NULL, session_previous = NULL').run()
+  assert.equal(await me(phoneIn.session), 200)
+})
+
+test('nginx keeps only critical errors, and the tools keep tokens and bad backups out', () => {
+  assert.match(serverFile('deploy/api.abhiman.dev.conf'), /error_log \/var\/log\/nginx\/watcher-api\.error\.log crit;/)
+  const share = readFileSync(new URL('../../tool/share-link.ps1', import.meta.url), 'utf8')
+  assert.match(share, /printf 'x-watcher-dashboard-token: %s\\n' "`\$token" \|/)
+  assert.match(share, /-H @- \\/)
+  assert.doesNotMatch(share, /-H "x-watcher-dashboard-token/)
+  const publish = readFileSync(new URL('../../tool/publish-update.ps1', import.meta.url), 'utf8')
+  assert.match(publish, /\[version\]\$Version -le \[version\]\$Out/)
+  assert.ok(publish.indexOf('latest.json 2>/dev/null') < publish.indexOf('& scp'))
+  const restore = serverFile('deploy/restore.sh')
+  assert.ok(restore.indexOf('PRAGMA integrity_check') > 0)
+  assert.ok(restore.indexOf('PRAGMA integrity_check') < restore.indexOf('docker compose stop watcher-api'))
 })

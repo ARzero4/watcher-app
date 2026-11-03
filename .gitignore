@@ -70,3 +70,6 @@ engine/out/linux/
 dist/linux/bundle/
 dist/linux/torrent/
 dist/linux/*.AppImage
+
+# IntroDB skip times fetched by tool/build-segments.mjs
+tool/cache/

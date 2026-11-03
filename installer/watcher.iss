@@ -80,8 +80,27 @@ Name: "{autodesktop}\Watcher"; Filename: "{app}\watcher.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\watcher.exe"; Description: "{cm:LaunchProgram,Watcher}"; Flags: nowait postinstall skipifsilent
+; Watcher updating itself runs this installer silently: it opens again once the update is in.
+Filename: "{app}\watcher.exe"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM watcher-torrent.exe"; Flags: runhidden; RunOnceId: "StopTorrentHelper"
 ; Downloaded films and Watcher's own data go with the app, as they do on a phone.
 Filename: "{app}\watcher.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveFilmsAndData"
+
+[Code]
+// Uninstalling while Watcher is open would leave behind the files it holds. It waits until
+// Watcher is closed (the mutex windows\runner\main.cpp holds while it runs), or stops if asked
+// to. Setup itself doesn't ask: Watcher updating itself starts it just as it closes, and the
+// installer closes anything still open (CloseApplications) before it replaces files.
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  while CheckForMutexes('Local\dev.abhiman.watcher') do
+    if SuppressibleMsgBox('Watcher is open. Close it, then choose OK to uninstall it.',
+        mbError, MB_OKCANCEL, IDCANCEL) <> IDOK then
+    begin
+      Result := False;
+      Exit;
+    end;
+end;

@@ -1,119 +1,354 @@
-import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/shell/update_check.dart';
 
-/// Stands in for GitHub: counts calls and answers with whatever the test sets.
-class FakeGitHub {
-  int calls = 0;
-  int status = 200;
-  String tag = 'v1.0.0';
-  String page = 'https://github.com/ARzero4/watcher-releases/releases/tag/v1.0.0';
-  bool fail = false;
-  Uri? asked;
+/// Stands in for the service: what it says is newest, and the package's bytes.
+class FakeService implements UpdateSource {
+  String version = '1.0.2';
+  List<int> bytes = List.generate(5000, (i) => i % 251);
+  // Bytes the next fetch stops after, as a dropped connection would.
+  int? dropAfter;
+  bool damaged = false;
+  int fetches = 0;
 
-  Future<({int status, String body})> call(Uri uri) async {
-    calls++;
-    asked = uri;
-    if (fail) throw const SocketException('offline');
-    return (status: status, body: jsonEncode({'tag_name': tag, 'html_url': page}));
+  String get name => 'Watcher-$version-android.apk';
+
+  @override
+  Future<Map<String, dynamic>?> latest() async => {
+    'version': version,
+    'notes': 'Faster.',
+    'files': {
+      'android': {'name': name, 'sha256': sha256.convert(bytes).toString(), 'size': bytes.length},
+    },
+  };
+
+  @override
+  Future<void> fetch(String name, File to, void Function(int have) progress) async {
+    fetches++;
+    final have = to.existsSync() ? to.lengthSync() : 0;
+    var rest = bytes.sublist(have);
+    if (damaged) rest = rest.map((b) => (b + 1) % 256).toList();
+    final drop = dropAfter;
+    if (drop != null) {
+      dropAfter = null;
+      to.writeAsBytesSync(rest.sublist(0, drop), mode: FileMode.append);
+      throw const HttpException('dropped');
+    }
+    to.writeAsBytesSync(rest, mode: FileMode.append);
+    progress(bytes.length);
   }
+}
+
+/// Offers a package under a given name.
+class _Named extends FakeService {
+  _Named(this.file);
+
+  final String file;
+
+  @override
+  String get name => file;
+}
+
+/// The service, answering only when told to.
+class _Slow implements UpdateSource {
+  _Slow(this.inner);
+
+  final FakeService inner;
+  Completer<void>? gate;
+
+  @override
+  Future<Map<String, dynamic>?> latest() async {
+    await gate?.future;
+    return inner.latest();
+  }
+
+  @override
+  Future<void> fetch(String name, File to, void Function(int have) progress) =>
+      inner.fetch(name, to, progress);
 }
 
 void main() {
   late Directory dir;
-  late FakeGitHub github;
-  var now = DateTime.utc(2026, 11, 2, 9);
+  late FakeService service;
+  final installed = <String>[];
 
-  UpdateCheck check({String current = '1.0.0'}) => UpdateCheck(
-    stateFile: File('${dir.path}/update-check.json'),
-    fetch: github.call,
+  Updater updater({String current = '1.0.1', String? kind = 'android'}) => Updater(
+    source: service,
     current: current,
-    now: () => now,
+    kind: kind,
+    folder: Directory('${dir.path}/updates'),
+    install: (file) async {
+      installed.add(file.uri.pathSegments.last);
+      return const Installed('Android is installing the update.', waiting: true);
+    },
   );
 
   setUp(() {
     dir = Directory.systemTemp.createTempSync('watcher-update-');
-    github = FakeGitHub();
-    now = DateTime.utc(2026, 11, 2, 9);
+    service = FakeService();
+    installed.clear();
   });
   tearDown(() => dir.deleteSync(recursive: true));
 
-  test('a newer release gives a notice with its version and page', () async {
-    github
-      ..tag = 'v1.2.0'
-      ..page = 'https://github.com/ARzero4/watcher-releases/releases/tag/v1.2.0';
-    final c = check();
-    final notice = await c.run();
-    expect(github.asked.toString(), latestRelease);
-    expect(notice?.version, '1.2.0');
-    expect(notice?.page.toString(), 'https://github.com/ARzero4/watcher-releases/releases/tag/v1.2.0');
-    expect(c.available.value, notice);
+  test('a newer version is fetched, checked whole, and installed with a tap', () async {
+    final u = updater();
+    await u.check();
+    await u.download();
+    expect(u.state.value.stage, UpdateStage.ready);
+    expect(u.state.value.update?.version, '1.0.2');
+    await u.install();
+    expect(installed, ['Watcher-1.0.2-android.apk']);
+    expect(u.state.value.stage, UpdateStage.waiting);
   });
 
-  test('the same or an older release gives no notice', () async {
-    github.tag = 'v1.0.0';
-    expect(await check().run(), isNull);
-    now = now.add(const Duration(days: 2));
-    github.tag = 'v0.9.5';
-    expect(await check().run(), isNull);
+  test('the same or an older version is left alone, and so is a copy that can’t update', () async {
+    service.version = '1.0.1';
+    final same = updater();
+    await same.check();
+    expect(same.state.value.stage, UpdateStage.none);
+    service.version = '1.0.0';
+    await same.check();
+    expect(same.state.value.stage, UpdateStage.none);
+    service.version = '2.0.0';
+    final dev = updater(kind: null);
+    await dev.check();
+    expect(dev.state.value.stage, UpdateStage.none);
+    // A version with no package for this system: nothing to offer.
+    final linux = updater(kind: 'linux');
+    await linux.check();
+    expect(linux.state.value.stage, UpdateStage.none);
   });
 
-  test('asks at most once a day, and keeps the notice from the last answer', () async {
-    github.tag = 'v1.1.0';
-    expect((await check().run())?.version, '1.1.0');
-    now = now.add(const Duration(hours: 23));
-    github.tag = 'v1.5.0';
-    expect((await check().run())?.version, '1.1.0'); // a restart the same day: no new question
-    expect(github.calls, 1);
-    now = now.add(const Duration(hours: 2));
-    expect((await check().run())?.version, '1.5.0');
-    expect(github.calls, 2);
+  test('a dropped download carries on from where it stopped', () async {
+    service.dropAfter = 1200;
+    final u = updater();
+    await u.check();
+    await u.download();
+    expect(u.state.value.stage, UpdateStage.failed);
+    await u.download();
+    expect(u.state.value.stage, UpdateStage.ready);
+    expect(service.fetches, 2);
+    final saved = File('${dir.path}/updates/${service.name}').readAsBytesSync();
+    expect(saved, service.bytes);
   });
 
-  test('a failed attempt also counts, and never throws', () async {
-    github.fail = true;
-    expect(await check().run(), isNull);
-    github.fail = false;
-    github.tag = 'v2.0.0';
-    expect(await check().run(), isNull);
-    expect(github.calls, 1);
-    now = now.add(const Duration(days: 1));
-    expect((await check().run())?.version, '2.0.0');
+  test('a damaged download is never installed', () async {
+    service.damaged = true;
+    final u = updater();
+    await u.check();
+    await u.download();
+    expect(u.state.value.stage, UpdateStage.failed);
+    expect(u.state.value.message, contains('damaged'));
+    await u.install();
+    expect(installed, isEmpty);
+    expect(File('${dir.path}/updates/${service.name}').existsSync(), isFalse);
   });
 
-  test('a GitHub error keeps the previous answer', () async {
-    github.tag = 'v1.1.0';
-    await check().run();
-    now = now.add(const Duration(days: 1));
-    github.status = 403; // rate limited
-    expect((await check().run())?.version, '1.1.0');
+  test('on mobile data a phone waits for a tap, then fetches and installs', () async {
+    final u = updater()..mayFetchAlone = () => false;
+    await u.check();
+    expect(u.state.value.stage, UpdateStage.found);
+    expect(service.fetches, 0);
+    await u.install();
+    expect(service.fetches, 1);
+    expect(installed, ['Watcher-1.0.2-android.apk']);
   });
 
-  test('a broken state file is ignored', () async {
-    File('${dir.path}/update-check.json').writeAsStringSync('{not json');
-    github.tag = 'v1.0.1';
-    expect((await check().run())?.version, '1.0.1');
+  test('a newer version replaces the package of an older one', () async {
+    final u = updater();
+    await u.check();
+    await u.download();
+    service.version = '1.0.3';
+    service.bytes = List.generate(4000, (i) => i % 7);
+    await u.check();
+    await u.download();
+    expect(u.state.value.update?.version, '1.0.3');
+    final left = Directory('${dir.path}/updates').listSync().map((f) => f.uri.pathSegments.last);
+    expect(left, ['Watcher-1.0.3-android.apk']);
   });
 
-  test('only links to our own releases page', () async {
-    github
-      ..tag = 'v1.3.0'
-      ..page = 'https://example.com/not-us';
-    expect((await check().run())?.page.toString(), releasesPage);
+  test('"Not now" hides the notice but keeps the update', () async {
+    final u = updater();
+    await u.check();
+    await u.download();
+    u.dismiss();
+    expect(u.state.value.hidden, isTrue);
+    expect(u.state.value.stage, UpdateStage.ready);
+    await u.install();
+    expect(installed, hasLength(1));
   });
 
-  test('dismissing hides that version until a newer one appears', () async {
-    github.tag = 'v1.1.0';
-    final c = check();
-    await c.run();
-    await c.dismiss();
-    expect(c.available.value, isNull);
-    expect(await check().run(), isNull);
-    now = now.add(const Duration(days: 1));
-    github.tag = 'v1.2.0';
-    expect((await check().run())?.version, '1.2.0');
+  test('an unzipped copy swaps its files in, keeping the old ones aside until it restarts', () {
+    final from = Directory('${dir.path}/new/Watcher')..createSync(recursive: true);
+    final into = Directory('${dir.path}/app')..createSync();
+    File('${from.path}/watcher.exe').writeAsStringSync('new exe');
+    Directory('${from.path}/data').createSync();
+    File('${from.path}/data/app.so').writeAsStringSync('new code');
+    File('${from.path}/data/added.txt').writeAsStringSync('new file');
+    File('${into.path}/watcher.exe').writeAsStringSync('old exe');
+    Directory('${into.path}/data').createSync();
+    File('${into.path}/data/app.so').writeAsStringSync('old code');
+    File('${into.path}/films.json').writeAsStringSync('mine');
+    expect(swapInto(from, into.path), isTrue);
+    expect(File('${into.path}/watcher.exe').readAsStringSync(), 'new exe');
+    expect(File('${into.path}/watcher.exe.old').readAsStringSync(), 'old exe');
+    expect(File('${into.path}/data/app.so').readAsStringSync(), 'new code');
+    expect(File('${into.path}/data/added.txt').readAsStringSync(), 'new file');
+    expect(File('${into.path}/films.json').readAsStringSync(), 'mine', reason: 'nothing else touched');
+  });
+
+  test('a package already downloaded is kept at the next start, not fetched again', () async {
+    final first = updater();
+    await first.check();
+    await first.download();
+    expect(service.fetches, 1);
+    // Watcher closed without updating, and opened again: a new updater, the same folder, given
+    // with the other kind of slash, as Windows may.
+    final again = Updater(
+      source: service,
+      current: '1.0.1',
+      kind: 'android',
+      folder: Directory([dir.path, 'updates'].join(Platform.pathSeparator)),
+      install: (file) async => const Installed('', waiting: true),
+    );
+    await again.check();
+    await again.download();
+    expect(again.state.value.stage, UpdateStage.ready);
+    expect(service.fetches, 1, reason: 'the finished download was used, not fetched again');
+  });
+
+  test('a whole download that was never put in place is checked, not asked for again', () async {
+    final u = updater()..mayFetchAlone = () => false;
+    await u.check();
+    // Closed while it was checked last time: the part is full size, under its .part name.
+    Directory('${dir.path}/updates').createSync();
+    File('${dir.path}/updates/${service.name}.part').writeAsBytesSync(service.bytes);
+    await u.download();
+    expect(u.state.value.stage, UpdateStage.ready);
+    expect(service.fetches, 0);
+    expect(File('${dir.path}/updates/${service.name}').readAsBytesSync(), service.bytes);
+    // A full-size part that isn't the package is fetched again from the start.
+    final v = updater()..mayFetchAlone = () => false;
+    service.version = '1.0.3';
+    await v.check();
+    File('${dir.path}/updates/${service.name}.part')
+        .writeAsBytesSync(List.filled(service.bytes.length, 9));
+    await v.download();
+    expect(v.state.value.stage, UpdateStage.ready);
+    expect(service.fetches, 1);
+  });
+
+  test('Android refusing or failing an install says so instead of "installing"', () async {
+    final u = updater();
+    await u.check();
+    await u.install();
+    expect(u.state.value.stage, UpdateStage.waiting);
+    u.installStatus(3, '');
+    expect(u.state.value.stage, UpdateStage.failed);
+    expect(u.state.value.message, contains('cancelled'));
+    // Once failed, a late answer changes nothing.
+    u.installStatus(1, 'late');
+    expect(u.state.value.message, contains('cancelled'));
+  });
+
+  test('a fetch whose connection goes quiet stops instead of waiting for ever', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    server.listen((request) async {
+      request.response
+        ..contentLength = 100
+        ..add(List.filled(10, 1));
+      await request.response.flush();
+      // Then nothing more.
+    });
+    final client = HttpClient();
+    final source = ServiceUpdates(
+      (_) async => null,
+      (path, headers) async {
+        final request = await client.getUrl(Uri.parse('http://127.0.0.1:${server.port}$path'));
+        headers.forEach(request.headers.set);
+        return request.close();
+      },
+      idle: const Duration(milliseconds: 300),
+    );
+    final part = File('${dir.path}/quiet.part');
+    await expectLater(source.fetch('x.apk', part, (_) {}), throwsA(isA<Exception>()));
+    client.close(force: true);
+    await server.close(force: true);
+  });
+
+  test('a package name that isn’t a plain file name is refused', () async {
+    for (final bad in ['../watcher.json', r'..\watcher.json', '.hidden', 'a/b.apk', '']) {
+      final source = _Named(bad);
+      final u = Updater(source: source, current: '1.0.1', kind: 'android', folder: Directory('${dir.path}/updates'));
+      await u.check();
+      expect(u.state.value.stage, UpdateStage.none, reason: bad);
+      expect(source.fetches, 0, reason: bad);
+    }
+  });
+
+  test('a tap on Install while the service is asked isn’t overwritten by what it answers', () async {
+    final slow = _Slow(service);
+    final u = Updater(
+      source: slow,
+      current: '1.0.1',
+      kind: 'android',
+      folder: Directory('${dir.path}/updates'),
+      install: (file) async => const Installed('', waiting: true),
+    )..mayFetchAlone = () => false;
+    await u.check();
+    await u.download();
+    slow.gate = Completer<void>();
+    final asking = u.check();
+    // Tapped while it asks, and meanwhile a newer version came out.
+    u.state.value = u.state.value.copy(stage: UpdateStage.installing);
+    service.version = '1.0.3';
+    slow.gate!.complete();
+    await asking;
+    expect(u.state.value.stage, UpdateStage.installing);
+    expect(u.state.value.update?.version, '1.0.2');
+  });
+
+  test('up to date, what an earlier update left is cleared, and one file that won’t go is skipped', () async {
+    final updates = Directory('${dir.path}/updates')..createSync();
+    File('${updates.path}/Watcher-1.0.0-android.apk').writeAsStringSync('old');
+    Directory('${updates.path}/unpacked/Watcher').createSync(recursive: true);
+    service.version = '1.0.1';
+    await updater().check();
+    expect(updates.listSync(), isEmpty);
+    // A newer one's download goes ahead even when an old file is held open.
+    final held = File('${updates.path}/held.apk')..writeAsStringSync('x');
+    final handle = held.openSync(mode: FileMode.append);
+    service.version = '1.0.2';
+    final u = updater();
+    await u.check();
+    await u.download();
+    handle.closeSync();
+    expect(u.state.value.stage, UpdateStage.ready);
+  });
+
+  test('a Windows file passes only when signed by Watcher and untouched since', () {
+    expect(signedByWatcher('UnknownError', windowsSigner), isTrue);
+    expect(signedByWatcher('Valid', windowsSigner.toLowerCase()), isTrue);
+    expect(signedByWatcher('HashMismatch', windowsSigner), isFalse, reason: 'changed after signing');
+    expect(signedByWatcher('NotSigned', ''), isFalse);
+    expect(signedByWatcher('Valid', 'ABCDEF'), isFalse, reason: 'someone else’s');
+    final ok = [
+      'UnknownError|$windowsSigner|C:\\u\\Watcher\\watcher.exe',
+      'UnknownError|$windowsSigner|C:\\u\\Watcher\\libmpv-2.dll',
+      'NotSigned||C:\\u\\Watcher\\flutter_windows.dll',
+      'Valid|MSFT|C:\\u\\Watcher\\vcruntime140.dll',
+    ];
+    expect(unpackedSigned(ok), isTrue);
+    expect(unpackedSigned([...ok, 'NotSigned||C:\\u\\Watcher\\extra.exe']), isFalse, reason: 'any program');
+    expect(unpackedSigned([...ok, 'HashMismatch|MSFT|C:\\u\\Watcher\\msvcp140.dll']), isFalse);
+    expect(
+      unpackedSigned([...ok.skip(1), 'HashMismatch|$windowsSigner|C:\\u\\Watcher\\watcher.exe']),
+      isFalse,
+    );
+    expect(unpackedSigned(ok.skip(1).toList()), isFalse, reason: 'no watcher.exe');
   });
 
   test('compares versions as numbers', () {
@@ -130,8 +365,8 @@ void main() {
     final version = RegExp(r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)', multiLine: true)
         .firstMatch(pubspec)!
         .group(1);
-    // Release builds pass the tag in with --dart-define; tests run without it, so this
-    // guards the fallback against pubspec.yaml moving on without it.
+    // Release builds may pass it in with --dart-define; tests run without it, so this guards
+    // the fallback against pubspec.yaml moving on without it.
     expect(appVersion, version);
   });
 }

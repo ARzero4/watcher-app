@@ -1,6 +1,6 @@
 // What the apps ask of the service, at api.abhiman.dev. Everything but signing in needs a
 // session, and video never passes through here: streams only say where a video is.
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { createReadStream, promises as fs } from 'node:fs'
 import { join, normalize, sep } from 'node:path'
 import { Readable } from 'node:stream'
@@ -40,6 +40,51 @@ const MAX_BODY = 64 * 1024
 const MAX_SYNC_BODY = 2 * 1024 * 1024
 const SUBTITLE = { bytes: 2 * 1024 * 1024, ms: 8000 }
 const ART = /^\/art\/[a-z0-9/_-]+\.webp$/i
+// The packages an app can update itself from, by the names tool/publish-update.ps1 gives them.
+const PACKAGE =
+  /^Watcher-[0-9A-Za-z.+-]{1,40}-(android\.apk|windows-setup\.exe|windows-portable\.zip|linux-x86_64\.AppImage|macos\.dmg)$/
+const SHA256 = /^[0-9a-f]{64}$/
+// Share links: at most 60 wrong codes an hour from one address, so codes can't be found by trying.
+const SHARE_LIMIT = { count: 60, seconds: 60 * 60 }
+// A counted download can be carried on for a day; the browser has a minute to follow on to it,
+// once.
+const RESUME = { ms: 24 * 60 * 60 * 1000, follow: 60 * 1000 }
+// A share link is for one person to pass on, never to be found: not indexed, kept or referred.
+const PRIVATE = {
+  'X-Robots-Tag': 'noindex, nofollow, noarchive',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+}
+
+// A plain page for a share link: no scripts, nothing from anywhere else, in Watcher's colours.
+const page = (status, title, body) =>
+  new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>${title}</title>
+<style>
+body{margin:0;background:#0b0b0b;color:#ecebe8;font:16px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:560px;margin:0 auto;padding:48px 20px}
+h1{font-size:28px;margin:0 0 24px}
+ul{list-style:none;padding:0;margin:0 0 24px;border-top:1px solid #2a2a2a}
+li a{display:block;padding:14px 4px;border-bottom:1px solid #2a2a2a;color:inherit;text-decoration:none}
+li a:hover,li a:focus-visible{background:#1a1a1a;outline:none}
+li span{display:block;color:#9a9a96;font-size:14px}
+.quiet{color:#9a9a96;font-size:14px}
+.left{margin:0 0 24px;color:#9a9a96}
+.left b{display:block;color:#ecebe8;font-size:56px;line-height:1;font-weight:700}
+</style></head><body><main><h1>${title}</h1>${body}</main></body></html>`,
+    {
+      status,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; frame-ancestors 'none'",
+        ...PRIVATE,
+      },
+    }
+  )
 
 export const json = (body, status = 200, headers = {}) =>
   new Response(JSON.stringify(body), {
@@ -71,24 +116,52 @@ export async function readBody(request, limit = MAX_BODY) {
 
 const busy = () => new AccountError(429, 'TOO_MANY', 'Too many attempts. Try again later.')
 
-// Sends a file, or the part of it a Range header asks for, so a download can resume.
-async function sendFile(path, type, request, cache) {
-  const stat = await fs.stat(path).catch(() => null)
-  if (!stat?.isFile()) return fail(404, 'NOT_FOUND', 'Not found.')
+const lastModified = (stat) => new Date(stat.mtimeMs).toUTCString()
+
+// The one part of a file a request asks for: a single range of bytes ("bytes=a-" or "bytes=a-b"),
+// and only while the file is the one the download started on (If-Range), so a resume never joins
+// two versions of a file. Null means the whole file; anything else, several ranges included, is
+// read as asking for the whole file.
+function rangeOf(request, stat) {
   const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.get('range') ?? '')
-  const start = range ? Number(range[1]) : 0
-  const end = range?.[2] ? Math.min(Number(range[2]), stat.size - 1) : stat.size - 1
-  if (start > end && stat.size) return new Response(null, { status: 416 })
+  const since = request.headers.get('if-range')
+  if (!range || (since !== null && since !== lastModified(stat))) return null
+  const start = Number(range[1])
+  const end = range[2] ? Math.min(Number(range[2]), stat.size - 1) : stat.size - 1
+  return { start, end }
+}
+
+// Sends a file, or the part of it a Range header asks for, so a download can resume. `known` is
+// the file's details when the caller has already looked, so both go by the same file.
+async function sendFile(path, type, request, cache, more = {}, known = null) {
+  const stat = known ?? (await fs.stat(path).catch(() => null))
+  if (!stat?.isFile()) return fail(404, 'NOT_FOUND', 'Not found.')
+  const range = rangeOf(request, stat)
+  const start = range?.start ?? 0
+  const end = range?.end ?? stat.size - 1
+  // A range past the end, or any range of an empty file, can't be sent. An empty file asked for
+  // whole is sent as nothing.
+  if (range && start > end)
+    return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${stat.size}` } })
   const headers = {
     'Content-Type': type,
     'Content-Length': String(end - start + 1),
     'Accept-Ranges': 'bytes',
+    'Last-Modified': lastModified(stat),
     'Cache-Control': cache,
     'X-Content-Type-Options': 'nosniff',
     ...(range ? { 'Content-Range': `bytes ${start}-${end}/${stat.size}` } : {}),
+    ...more,
   }
-  const stream = createReadStream(path, { start, end })
-  return new Response(Readable.toWeb(stream), { status: range ? 206 : 200, headers })
+  const whole = stat.size && request.method !== 'HEAD'
+  const body = whole ? Readable.toWeb(createReadStream(path, { start, end })) : null
+  return new Response(body, { status: range ? 206 : 200, headers })
+}
+
+// The same answer without its body, for a HEAD request.
+async function headOf(answer) {
+  await answer.body?.cancel().catch(() => {})
+  return new Response(null, { status: answer.status, headers: answer.headers })
 }
 
 async function byName(type, names, params, deps) {
@@ -131,7 +204,7 @@ function seasonNames(names, season) {
 
 const digest = (text) => createHash('sha256').update(text).digest()
 
-export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents }) {
+export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares }) {
   const over = async (name, limit) => (await store.hit(name, limit.seconds)) > limit.count
   // The viewer's address. Only nginx can say it, and it sends the proxy secret alongside, as
   // anything else on the VPS could set X-Real-IP. Without the secret, every request is `local`.
@@ -146,18 +219,25 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
   // Before any slow password work, so a flood costs almost nothing. Only failures count, so a
   // friend who mistypes waits seconds, not a quarter of an hour, and someone guessing gets very
   // few tries an hour. The name is counted as it's stored, so spaces or capitals can't get a
-  // fresh count, and a name that can't exist isn't counted at all.
+  // fresh count, and a name that can't exist isn't counted at all. Tries still being checked
+  // count as failures that have only just happened, so a burst sent at once can't all read the
+  // old count and get dozens of guesses; each is let off once it turns out not to have failed.
+  const trying = new Map()
   async function attempt(request, name, username, work) {
     const user = usernameOf(username)
     const counts = [
       [`${name}-ip:${addressOf(request)}`, BACKOFF.address],
       ...(user ? [[`${name}-user:${user}`, BACKOFF.user]] : []),
     ]
-    for (const [key, free] of counts) {
-      const { count, last } = await store.failures(key, BACKOFF.seconds)
-      if (clock() - last < waitAfter(count, free)) throw busy()
-    }
+    const held = []
     try {
+      for (const [key, free] of counts) {
+        const { count, last } = await store.failures(key, BACKOFF.seconds)
+        const going = trying.get(key) ?? 0
+        if ((going ? 0 : clock() - last) < waitAfter(count + going, free)) throw busy()
+        trying.set(key, going + 1)
+        held.push(key)
+      }
       const result = await work()
       if (user) await store.forgive(`${name}-user:${user}`)
       return result
@@ -165,6 +245,12 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       if (error instanceof AccountError && FAILURES.includes(error.code))
         for (const [key] of counts) await store.fail(key, BACKOFF.seconds)
       throw error
+    } finally {
+      for (const key of held) {
+        const left = trying.get(key) - 1
+        if (left) trying.set(key, left)
+        else trying.delete(key)
+      }
     }
   }
 
@@ -228,12 +314,30 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     'GET /v1/subtitle': async (request, me, deps) => {
       const address = readSubtitleHref(new URL(request.url).searchParams, deps.secret)
       if (!address) return fail(403, 'FORBIDDEN', 'Forbidden.')
-      const bytes = await fetchSafely(address, { limit: SUBTITLE.bytes, ms: SUBTITLE.ms, net })
+      // A subtitle site that's down, slow or refusing is its own fault, not this service's: a 502.
+      let bytes
+      try {
+        bytes = await fetchSafely(address, { limit: SUBTITLE.bytes, ms: SUBTITLE.ms, net })
+      } catch {
+        return fail(502, 'SUBTITLE_SITE', 'The subtitle site didn’t answer.')
+      }
       const vtt = toWebVtt(bytes)
       if (!vtt) return fail(415, 'UNREADABLE', 'Not a subtitle format this player reads.')
       return new Response(vtt, {
         headers: { 'Content-Type': 'text/vtt; charset=utf-8', 'Cache-Control': 'private, max-age=86400' },
       })
+    },
+    // What the newest app is, so an app can update itself, and its files, only those listed.
+    'GET /v1/update': async () => {
+      const latest = await latestApp()
+      return latest ? json(latest) : fail(404, 'NO_UPDATE', 'No update has been published.')
+    },
+    'GET /v1/update/file': async (request) => {
+      const name = new URL(request.url).searchParams.get('name') ?? ''
+      const latest = await latestApp()
+      const listed = Object.values(latest?.files ?? {}).some((f) => f.name === name)
+      if (!listed) return fail(404, 'NOT_FOUND', 'Not found.')
+      return sendFile(join(config.releases, name), 'application/octet-stream', request, 'private, no-store')
     },
     'GET /v1/addons': async (_, me, deps) => json(await describeOwn(deps)),
     // The sites whose own .torrent files the admin has approved.
@@ -270,6 +374,132 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     }
   }
 
+  // The newest app as published: latest.json beside the files it names. Only well-formed entries
+  // are passed on, so a hand-edited file can't point an app anywhere else.
+  async function latestApp() {
+    const text = await fs.readFile(join(config.releases, 'latest.json'), 'utf8').catch(() => null)
+    let latest
+    try {
+      latest = JSON.parse(text ?? 'null')
+    } catch {
+      return null
+    }
+    if (typeof latest?.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(latest.version)) return null
+    const files = {}
+    for (const [kind, f] of Object.entries(latest.files ?? {})) {
+      if (PACKAGE.test(f?.name ?? '') && SHA256.test(f?.sha256 ?? '') && Number.isSafeInteger(f?.size))
+        files[kind] = { name: f.name, sha256: f.sha256, size: f.size }
+    }
+    const notes = typeof latest.notes === 'string' ? latest.notes.slice(0, 2000) : ''
+    return { version: latest.version, notes, files }
+  }
+
+  // The mark a counted download carries, so carrying it on later isn't counted again. It names the
+  // link, the file and when the download started, signed so it can't be made up or moved.
+  const resumeMark = (link, file, started) =>
+    createHmac('sha256', config.secret).update(`share-resume:${link.id}:${started}:${file.name}`).digest('base64url')
+  const resumeAge = (given, link, file) => {
+    const [time, mark] = given.split('.')
+    const started = parseInt(time, 36)
+    if (!/^[0-9a-z]{1,12}$/.test(time ?? '') || !mark || !Number.isSafeInteger(started)) return null
+    const expected = Buffer.from(resumeMark(link, file, started))
+    const sent = Buffer.from(mark)
+    if (sent.length !== expected.length || !timingSafeEqual(sent, expected)) return null
+    const age = clock() - started
+    return age >= 0 && age < RESUME.ms ? age : null
+  }
+
+  // A private download link: /v1/get/<code> is a page of the newest apps, and
+  // /v1/get/<code>/<file> one of them. Each download started counts against the link, and is then
+  // sent on to the same address with a resume mark (?r=), which is what the browser keeps: carrying
+  // on from there doesn't count again, for a day. Asking for part of a file without a good mark
+  // counts like a new download. A code that's wrong, turned off or out of days gets the same
+  // answer as one that never existed, and every answer asks not to be indexed or kept. HEAD gets
+  // the headers a download would, and never counts.
+  async function shared(request, pathname) {
+    const answer = await sharedGet(request, pathname)
+    return request.method === 'HEAD' ? headOf(answer) : answer
+  }
+
+  async function sharedGet(request, pathname) {
+    const [code, name, ...rest] = pathname.slice('/v1/get/'.length).split('/')
+    const link = rest.length ? null : shares?.find(code)
+    // Only wrong codes count against an address, so guessing is slow while a working link (its
+    // page, its files, Discord's preview of it) is never held up.
+    if (!link) {
+      if (await over(`share-miss-ip:${addressOf(request)}`, SHARE_LIMIT)) return page(429, 'Too many tries', '<p>Wait a while, then open the link again.</p>')
+      return page(404, 'Link not found', '<p>This link doesn’t work. Ask whoever sent it for a new one.</p>')
+    }
+    const latest = await latestApp()
+    const files = latest?.files ?? {}
+    if (name === undefined || name === '') return downloadPage(code, link, latest)
+    let wanted = null
+    try {
+      wanted = decodeURIComponent(name)
+    } catch {
+      // a broken escape names no file
+    }
+    const file = Object.values(files).find((f) => f.name === wanted)
+    const path = join(config.releases, file?.name ?? '')
+    const stat = file ? await fs.stat(path).catch(() => null) : null
+    if (!stat?.isFile()) return page(404, 'File not found', '<p>That file isn’t here any more. Go back and choose again.</p>')
+    const send = () =>
+      sendFile(path, 'application/octet-stream', request, 'no-store', {
+        ...PRIVATE,
+        'Content-Disposition': `attachment; filename="${file.name}"`,
+      }, stat)
+    // With a good mark, two things carry a download on without counting it: the browser
+    // following the redirect just after it was counted, once, and resuming part-way through the
+    // same file. The range is read as sendFile reads it, so what's let through is what's sent.
+    // Anything else is a new download.
+    const given = new URL(request.url).searchParams.get('r') ?? ''
+    const age = resumeAge(given, link, file)
+    if (request.method === 'HEAD') return age !== null || link.downloads < link.maxDownloads ? send() : usedUp(link)
+    const range = rangeOf(request, stat)
+    if (age !== null && range && range.start > 0) return send()
+    const following = age !== null && age < RESUME.follow
+    if (following && (await store.hit(`share-follow:${given}`, RESUME.follow / 1000)) === 1) return send()
+    if (!shares.take(link.id)) return usedUp(link)
+    const started = clock()
+    const mark = `${started.toString(36)}.${resumeMark(link, file, started)}`
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: `/v1/get/${code}/${encodeURIComponent(file.name)}?r=${mark}`,
+        'Cache-Control': 'no-store',
+        ...PRIVATE,
+      },
+    })
+  }
+
+  const usedUp = (link) =>
+    page(410, 'No downloads left', `<p>This link has been used ${link.maxDownloads} times, which was all it allowed. Ask whoever sent it for a new one.</p>`)
+
+  function downloadPage(code, link, latest) {
+    const files = latest?.files ?? {}
+    const left = link.maxDownloads - link.downloads
+    const size = (bytes) => `${(bytes / 1e6).toFixed(0)} MB`
+    const row = (system, kind, what) => {
+      const f = files[kind]
+      return f
+        ? `<li><a href="/v1/get/${code}/${encodeURIComponent(f.name)}"><b>${system}</b> <span>${what}, ${size(f.size)}</span></a></li>`
+        : ''
+    }
+    const rows = [
+      row('Windows', 'windows-setup', 'Installer'),
+      row('Windows', 'windows-zip', 'Portable zip'),
+      row('Android', 'android', 'Phone app'),
+      row('Linux', 'linux', 'AppImage'),
+      row('Mac', 'macos', 'Disk image'),
+    ].join('')
+    const body = left <= 0
+      ? `<p>This link has been used ${link.maxDownloads} times, which was all it allowed. Ask whoever sent it for a new one.</p>`
+      : `<p class="left"><b>${left}</b> of ${link.maxDownloads} downloads left</p>
+        ${latest ? `<ul>${rows}</ul>` : '<p>Nothing to download yet. Try again later.</p>'}`
+    return page(200, 'Download', body)
+  }
+
+
   async function art(request, path) {
     if (!ART.test(path)) return fail(404, 'NOT_FOUND', 'Not found.')
     const root = normalize(config.art + sep)
@@ -283,6 +513,8 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     const route = `${request.method} ${pathname}`
     try {
       if (route === 'GET /v1/health') return await health()
+      if (['GET', 'HEAD'].includes(request.method) && pathname.startsWith('/v1/get/'))
+        return await shared(request, pathname)
       if (routes[route]) return await routes[route](request)
       const isArt = request.method === 'GET' && pathname.startsWith('/art/')
       if (!signedIn[route] && !isArt) return fail(404, 'NOT_FOUND', 'Not found.')

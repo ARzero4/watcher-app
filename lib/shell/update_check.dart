@@ -1,135 +1,581 @@
-// Asks GitHub, at most once a day, whether a newer Watcher has been released, so the app can
-// show a small "A new version is ready" notice that opens the release page. It never downloads
-// or installs anything itself.
+// Watcher updates itself from the service, so nobody has to fetch a new app by hand. At start and
+// every few hours it asks api.abhiman.dev what the newest app is (tool/publish-update.ps1 puts
+// it there), fetches this system's package in the background, and checks it whole against the
+// answer. Then one tap installs it: a computer closes, updates and opens again; a phone hands
+// it to Android's installer, which asks only the first time.
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
-/// This build's version. Release builds get it from the tag through
-/// `--dart-define=WATCHER_VERSION=x.y.z` (the release workflow checks the tag matches
-/// pubspec.yaml); the fallback must equal pubspec.yaml's version, which a test checks.
-const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.0');
+/// This build's version. The fallback must equal pubspec.yaml's version, which a test checks;
+/// release builds may pass `--dart-define=WATCHER_VERSION=x.y.z`.
+const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.6');
 
-const latestRelease = 'https://api.github.com/repos/ARzero4/watcher-releases/releases/latest';
-const releasesPage = 'https://github.com/ARzero4/watcher-releases/releases';
+// Watcher's own certificate, which signs every Windows file it ships. An update signed by
+// anything else isn't run.
+const windowsSigner = 'DFCA036506AE80C80A4332B4FCF0C97F00DA36D6';
 
-/// Fetches [uri] and returns the status code and body. Swapped for a fake in tests.
-typedef Fetch = Future<({int status, String body})> Function(Uri uri);
+/// One package of the newest app, as the service describes it.
+class UpdateFile {
+  const UpdateFile(this.name, this.sha256, this.size);
 
-class UpdateNotice {
-  const UpdateNotice(this.version, this.page);
-
-  /// The newer version, without a leading "v", such as "1.2.0".
-  final String version;
-
-  /// Its release page on GitHub, to open in the browser.
-  final Uri page;
-
-  @override
-  bool operator ==(Object other) =>
-      other is UpdateNotice && other.version == version && other.page == page;
-
-  @override
-  int get hashCode => Object.hash(version, page);
-
-  @override
-  String toString() => 'UpdateNotice($version, $page)';
+  final String name, sha256;
+  final int size;
 }
 
-class UpdateCheck {
-  UpdateCheck({
-    this.stateFile,
-    Fetch? fetch,
-    this.current = appVersion,
-    DateTime Function()? now,
-    this.every = const Duration(days: 1),
-  }) : _fetch = fetch ?? _httpFetch,
-       _now = now ?? DateTime.now;
+class Update {
+  const Update(this.version, this.notes, this.file);
 
-  final String current;
-  final Duration every;
-  final Fetch _fetch;
-  final DateTime Function() _now;
-  /// Where the last answer is kept; defaults to the app's support folder.
-  File? stateFile;
+  final String version, notes;
+  final UpdateFile file;
+}
 
-  /// The newer version waiting, or null. The notice listens to this.
-  final available = ValueNotifier<UpdateNotice?>(null);
+enum UpdateStage { none, found, downloading, ready, installing, waiting, failed }
 
-  /// Looks for a newer release. Asks GitHub only if the last attempt is older than [every];
-  /// otherwise reuses the last answer, so the notice stays up across restarts without asking
-  /// again. Never throws: any failure just means no notice this time.
-  Future<UpdateNotice?> run() async {
-    try {
-      final file = stateFile ??= File(
-        '${(await getApplicationSupportDirectory()).path}/update-check.json',
+class UpdateState {
+  const UpdateState(
+    this.stage, [
+    this.update,
+    this.progress = 0,
+    this.message = '',
+    this.hidden = false,
+  ]);
+
+  final UpdateStage stage;
+  final Update? update;
+  final double progress;
+  // What to tell the viewer: why it failed, or what to do in Android's installer.
+  final String message;
+  // "Not now" was pressed: the notice stays away, and Settings still offers the update.
+  final bool hidden;
+
+  UpdateState copy({UpdateStage? stage, double? progress, String? message, bool? hidden}) =>
+      UpdateState(
+        stage ?? this.stage,
+        update,
+        progress ?? this.progress,
+        message ?? this.message,
+        hidden ?? this.hidden,
       );
-      final state = await _read(file);
-      final checked = DateTime.tryParse(state['checked'] as String? ?? '');
-      String? latest = state['latest'] as String?;
-      String? page = state['page'] as String?;
-      final now = _now();
-      if (checked == null || now.difference(checked) >= every || now.isBefore(checked)) {
-        // Counted as soon as it is tried, so a failing check doesn't repeat on every start.
-        state['checked'] = now.toUtc().toIso8601String();
-        await _write(file, state);
-        final answer = await _fetch(Uri.parse(latestRelease)).timeout(const Duration(seconds: 15));
-        if (answer.status == 200) {
-          final release = jsonDecode(answer.body) as Map<String, dynamic>;
-          latest = _clean(release['tag_name'] as String? ?? '');
-          page = release['html_url'] as String?;
-          state
-            ..['latest'] = latest
-            ..['page'] = page;
-          await _write(file, state);
+}
+
+/// Where updates come from: the service, or a stand-in in tests.
+abstract class UpdateSource {
+  /// The newest app's description, or null when none is published or it can't be asked.
+  Future<Map<String, dynamic>?> latest();
+
+  /// Fetches [name] into [to], carrying on from what's already there.
+  Future<void> fetch(String name, File to, void Function(int have) progress);
+}
+
+/// What an install said when it couldn't finish by itself. [waiting] is for a step the viewer
+/// takes in Android's own screens; otherwise it failed.
+class Installed {
+  const Installed(this.message, {this.waiting = false});
+
+  final String message;
+  final bool waiting;
+}
+
+/// Installs a checked package. Null means the app is closing for the update.
+typedef Install = Future<Installed?> Function(File package);
+
+class Updater {
+  Updater({
+    required this.source,
+    this.current = appVersion,
+    String? kind,
+    Install? install,
+    Directory? folder,
+    this.every = const Duration(hours: 6),
+  }) : kind = kind ?? packageKind(),
+       _install = install ?? installPackage,
+       _folder = folder; // ignore: prefer_initializing_formals
+
+  final UpdateSource source;
+  final String current;
+  // Which package this copy updates from, or null for one that can't (a development build).
+  final String? kind;
+  final Install _install;
+  final Duration every;
+  Directory? _folder;
+  Timer? _timer;
+  Future<void>? _checking, _fetching;
+
+  final state = ValueNotifier<UpdateState>(const UpdateState(UpdateStage.none));
+
+  // A phone fetches on its own only on Wi-Fi; a tap fetches on mobile data too.
+  bool Function() mayFetchAlone = () => true;
+
+  /// Asks now, then every few hours while the app is open.
+  void start() {
+    unawaited(check());
+    _timer ??= Timer.periodic(every, (_) => unawaited(check()));
+    if (Platform.isAndroid) {
+      _installs.setMethodCallHandler((call) async {
+        if (call.method == 'installStatus') {
+          final said = (call.arguments as Map?) ?? const {};
+          installStatus(said['status'] as int? ?? 1, said['message'] as String? ?? '');
+        }
+        return null;
+      });
+    }
+  }
+
+  /// Android's installer said it didn't install (MainActivity.kt sends every answer but success
+  /// and "confirm this"): the viewer refused, or it failed. Said instead of "installing" for ever.
+  (int, String)? _laterStatus;
+
+  void installStatus(int status, String message) {
+    final now = state.value.stage;
+    // After Watcher was closed and opened again, the answer comes before the update is found
+    // again; it's kept and said once the update is ready to install.
+    if (now != UpdateStage.installing && now != UpdateStage.waiting && now != UpdateStage.ready) {
+      _laterStatus = (status, message);
+      return;
+    }
+    _laterStatus = null;
+    state.value = state.value.copy(
+      stage: UpdateStage.failed,
+      message: switch (status) {
+        // PackageInstaller.STATUS_FAILURE_ABORTED: cancelled in Android's screen.
+        3 => 'The update was cancelled. Tap to install it.',
+        // STATUS_FAILURE_STORAGE.
+        6 => 'This device is out of space. Free up some room and tap to try again.',
+        _ => 'Android couldn’t install the update${message.isEmpty ? '' : ' ($message)'}. Try again.',
+      },
+    );
+  }
+
+  // Back in the foreground: asks again, if it's been started.
+  void again() {
+    if (_timer != null) unawaited(check());
+  }
+
+  void stop() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  Future<void> check() => _checking ??= _check().whenComplete(() => _checking = null);
+
+  static bool _busy(UpdateState s) =>
+      s.stage == UpdateStage.downloading || s.stage == UpdateStage.installing;
+
+  Future<void> _check() async {
+    if (kind == null || _busy(state.value)) return;
+    final Map<String, dynamic>? answer;
+    try {
+      answer = await source.latest();
+    } on Object {
+      return;
+    }
+    final found = _read(answer);
+    if (found == null) return;
+    // Read again: Install may have been tapped while the service was asked.
+    final now = state.value;
+    if (_busy(now)) return;
+    if (!isNewer(found.version, current)) {
+      // Up to date: a package or unpacked folder left from an earlier update has nothing to do.
+      if (now.update == null) await _clearOld();
+      return;
+    }
+    // Found already, and fetched or on its way: nothing new to do.
+    if (now.update?.version == found.version && now.stage != UpdateStage.failed) return;
+    state.value = UpdateState(UpdateStage.found, found);
+    if (mayFetchAlone()) unawaited(download());
+  }
+
+  Update? _read(Map<String, dynamic>? answer) {
+    final version = answer?['version'];
+    final files = answer?['files'];
+    if (version is! String || files is! Map) return null;
+    final f = files[kind];
+    if (f is! Map || f['name'] is! String || f['sha256'] is! String || f['size'] is! int) return null;
+    // The name becomes a path in the updates folder: only a plain file name is taken, so an
+    // answer can't reach outside it ("../watcher.json") to have a file deleted or written.
+    if (!_plainName.hasMatch(f['name'] as String)) return null;
+    final notes = answer?['notes'];
+    return Update(
+      version,
+      notes is String ? notes : '',
+      UpdateFile(f['name'] as String, (f['sha256'] as String).toLowerCase(), f['size'] as int),
+    );
+  }
+
+  static final _plainName = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]*$');
+
+  Future<Directory> _updates() async =>
+      _folder ??= Directory('${(await getApplicationSupportDirectory()).path}/updates');
+
+  Future<File> _file(Update found) async => File('${(await _updates()).path}/${found.file.name}');
+
+  /// Fetches the package found and checks it's whole. Safe to call again.
+  Future<void> download() => _fetching ??= _download().whenComplete(() => _fetching = null);
+
+  Future<void> _download() async {
+    final found = state.value.update;
+    if (found == null) return;
+    final file = await _file(found);
+    final part = File('${file.path}.part');
+    try {
+      await file.parent.create(recursive: true);
+      // Packages of other versions are let go. Compared by name: Windows writes the same folder
+      // with \ or /, so whole paths that are the same file can differ.
+      await for (final old in file.parent.list()) {
+        final name = old.uri.pathSegments.lastWhere((s) => s.isNotEmpty);
+        if (name == found.file.name || name == '${found.file.name}.part') continue;
+        // One that won't go (a scan holding it) is left for next time, not a failed update.
+        try {
+          await old.delete(recursive: true);
+        } on FileSystemException {
+          // Next time.
         }
       }
-      return available.value = _notice(latest, page, state);
-    } catch (_) {
-      return available.value;
+      if (!await _whole(file, found.file)) {
+        state.value = state.value.copy(stage: UpdateStage.downloading, progress: 0);
+        // A part already full size arrived whole last time but wasn't put in place (the app
+        // closed while it was checked, or the rename failed). It's checked now: asking for the
+        // bytes after its end would only be refused.
+        var whole = false;
+        if (await part.exists() && await part.length() >= found.file.size) {
+          whole = await _whole(part, found.file);
+          if (!whole) await part.delete();
+        }
+        if (!whole) {
+          await source.fetch(found.file.name, part, (have) {
+            state.value = state.value.copy(progress: have / found.file.size);
+          });
+          if (!await _whole(part, found.file)) {
+            await part.delete();
+            throw const FormatException('The update arrived damaged. Try again.');
+          }
+        }
+        await part.rename(file.path);
+      }
+      state.value = state.value.copy(stage: UpdateStage.ready, progress: 1, message: '');
+      if (_laterStatus case (final status, final message)) installStatus(status, message);
+    } on Object catch (e) {
+      state.value = state.value.copy(
+        stage: UpdateStage.failed,
+        message: e is FormatException ? e.message : 'The update couldn’t be downloaded. Try again later.',
+      );
     }
   }
 
-  /// Hides the notice for this version; it comes back when a still newer one appears.
-  Future<void> dismiss() async {
-    final shown = available.value;
-    if (shown == null) return;
-    available.value = null;
-    final file = stateFile;
-    if (file == null) return;
+  // Everything in the updates folder, once there's no newer version to keep it for.
+  Future<void> _clearOld() async {
     try {
-      final state = await _read(file)..['dismissed'] = shown.version;
-      await _write(file, state);
-    } catch (_) {}
-  }
-
-  UpdateNotice? _notice(String? latest, String? page, Map<String, dynamic> state) {
-    if (latest == null || !isNewer(latest, current)) return null;
-    if (state['dismissed'] == latest) return null;
-    // Only ever open our own releases page, whatever the answer said.
-    final link = Uri.tryParse(page ?? '');
-    final ours = link != null &&
-        link.scheme == 'https' &&
-        link.host == 'github.com' &&
-        link.path.startsWith('/ARzero4/watcher-releases/');
-    return UpdateNotice(latest, ours ? link : Uri.parse(releasesPage));
-  }
-
-  static Future<Map<String, dynamic>> _read(File file) async {
-    if (!await file.exists()) return {};
-    try {
-      return Map<String, dynamic>.from(jsonDecode(await file.readAsString()) as Map);
-    } catch (_) {
-      return {};
+      final folder = await _updates();
+      if (!await folder.exists()) return;
+      await for (final old in folder.list()) {
+        try {
+          await old.delete(recursive: true);
+        } on FileSystemException {
+          // Next time.
+        }
+      }
+    } on Object {
+      // No folder to look in: nothing to clear.
     }
   }
 
-  static Future<void> _write(File file, Map<String, dynamic> state) async {
-    await file.parent.create(recursive: true);
-    await file.writeAsString(jsonEncode(state));
+  static Future<bool> _whole(File file, UpdateFile wanted) async {
+    if (!await file.exists() || await file.length() != wanted.size) return false;
+    // A package is a hundred megabytes or more: it's hashed away from the screen's thread,
+    // which would otherwise stutter while it's read.
+    final path = file.path;
+    return await Isolate.run(() => _hash(path)) == wanted.sha256;
+  }
+
+  /// Installs the package fetched, fetching it first if it isn't. A computer closes and opens
+  /// again as the new version; on a phone Android's installer takes over.
+  Future<void> install() async {
+    final found = state.value.update;
+    if (found == null) return;
+    if (state.value.stage != UpdateStage.ready && state.value.stage != UpdateStage.waiting) {
+      await download();
+      if (state.value.stage != UpdateStage.ready) return;
+    }
+    state.value = state.value.copy(stage: UpdateStage.installing, message: '', hidden: false);
+    final file = await _file(found);
+    Installed? said;
+    try {
+      // Checked again just before it runs, in case anything touched it since.
+      said = await _whole(file, found.file)
+          ? await _install(file)
+          : const Installed('The update was damaged. Tap Update to fetch it again.');
+    } on Object {
+      said = const Installed('The update couldn’t be installed. Try again, or install the new app by hand.');
+    }
+    if (said == null) return;
+    state.value = state.value.copy(
+      stage: said.waiting ? UpdateStage.waiting : UpdateStage.failed,
+      message: said.message,
+    );
+  }
+
+  /// "Not now": the notice goes until the next start or a newer version. Settings still has it.
+  void dismiss() => state.value = state.value.copy(hidden: true);
+}
+
+Future<String> _hash(String path) async =>
+    (await sha256.bind(File(path).openRead()).first).toString();
+
+/// Which published package updates this copy: the installer for an installed Windows copy, the
+/// zip for one unpacked by hand, the AppImage on Linux. Null where it can't update itself.
+String? packageKind() {
+  if (Platform.isAndroid) return 'android';
+  if (Platform.isWindows) {
+    final folder = File(Platform.resolvedExecutable).parent.path;
+    return File('$folder\\unins000.exe').existsSync() ? 'windows-setup' : 'windows-zip';
+  }
+  if (Platform.isLinux) return Platform.environment['APPIMAGE'] == null ? null : 'linux';
+  if (Platform.isMacOS) return 'macos';
+  return null;
+}
+
+const _android = MethodChannel('watcher/android');
+// The installer's answers arrive on their own channel: "watcher/android" already has its one
+// Dart handler, in lib/android/host.dart.
+const _installs = MethodChannel('watcher/install');
+
+/// Installs a checked package the way this system does.
+Future<Installed?> installPackage(File package) async {
+  if (Platform.isAndroid) {
+    final said = await _android.invokeMethod<String>('installApk', {'path': package.path});
+    return switch (said) {
+      'permission' => const Installed(
+        'Allow installs from Watcher on the screen that opened, then come back and tap Install.',
+        waiting: true,
+      ),
+      'started' => const Installed('Android is installing the update. Confirm it if asked.', waiting: true),
+      _ => const Installed('Android couldn’t start the update. Try again.'),
+    };
+  }
+  if (Platform.isWindows) return _installWindows(package);
+  if (Platform.isLinux) return _installLinux(package);
+  if (Platform.isMacOS) {
+    await Process.run('open', [package.path]);
+    return const Installed(
+      'Drag Watcher into Applications in the window that opened, replacing the old one.',
+      waiting: true,
+    );
+  }
+  return const Installed('This system can’t update itself.');
+}
+
+String _quoted(String s) => "'${s.replaceAll("'", "''")}'";
+
+/// Whether Windows found a file signed by Watcher and untouched since. Watcher's certificate is
+/// its own, not one Windows trusts, so an intact file says UnknownError (its chain ends in a root
+/// that isn't trusted) rather than Valid. A file changed after signing says HashMismatch and
+/// still names the signer, so the signer alone proves nothing.
+bool signedByWatcher(String status, String thumbprint) =>
+    (status == 'Valid' || status == 'UnknownError') &&
+    thumbprint.trim().toUpperCase() == windowsSigner;
+
+// The files the release signs (tool/package-windows.ps1).
+const _ownFiles = {'watcher.exe', 'watcher-torrent.exe', 'libmpv-2.dll'};
+
+/// Whether an unpacked update may go in, from one "status|thumbprint|path" line for each .exe
+/// and .dll in it. Watcher's own files, and any program at all, must be signed by Watcher; any
+/// other library that carries a signature (Microsoft's runtime) must be intact. Flutter's and
+/// the plugins' libraries aren't signed by anyone, and the Dart code (data/app.so) can't be, so
+/// for those the package's sha256 from the service is the only check.
+bool unpackedSigned(List<String> lines) {
+  var main = false;
+  for (final line in lines) {
+    if (line.trim().isEmpty) continue;
+    final [status, thumbprint, path, ...] = [...line.trim().split('|'), '', '', ''];
+    final name = path.split(RegExp(r'[\\/]')).last.toLowerCase();
+    if (name == 'watcher.exe') main = true;
+    if (_ownFiles.contains(name) || name.endsWith('.exe')) {
+      if (!signedByWatcher(status, thumbprint)) return false;
+    } else if (!const {'NotSigned', 'Valid', 'UnknownError'}.contains(status)) {
+      return false;
+    }
+  }
+  return main;
+}
+
+// What Windows says of the signature of [path], or of every .exe and .dll in it when it's a
+// folder: one "status|thumbprint|path" line each. Null if PowerShell failed.
+Future<List<String>?> _signatures(String path, {bool folder = false}) async {
+  final files = folder
+      // (-Include doesn't filter alongside -LiteralPath, so the endings are picked out after.)
+      ? 'Get-ChildItem -LiteralPath ${_quoted(path)} -Recurse -File | '
+            r"Where-Object { $_.Extension -in '.exe', '.dll' }"
+      : 'Get-Item -LiteralPath ${_quoted(path)}';
+  final found = await Process.run('powershell', [
+    '-NoProfile',
+    '-Command',
+    '$files | ForEach-Object { '
+        r'$s = Get-AuthenticodeSignature -LiteralPath $_.FullName; '
+        r'"$($s.Status)|$($s.SignerCertificate.Thumbprint)|$($_.FullName)" }',
+  ]);
+  if (found.exitCode != 0) return null;
+  return [
+    for (final line in (found.stdout as String).split('\n'))
+      if (line.trim().isNotEmpty) line.trim(),
+  ];
+}
+
+Future<bool> _signedByWatcher(String path) async {
+  final lines = await _signatures(path);
+  if (lines == null || lines.length != 1) return false;
+  final [status, thumbprint, ...] = [...lines.single.split('|'), '', ''];
+  return signedByWatcher(status, thumbprint);
+}
+
+const _unsigned = Installed('The update isn’t signed by Watcher, so it wasn’t installed.');
+
+// No helper script: a hidden PowerShell started as Watcher closes didn't reliably run, and the
+// update never happened. An installed copy starts the signed installer itself and closes; the
+// installer closes anything still holding Watcher's files, puts the new version in, and opens it.
+// A copy unpacked by hand swaps its own files: Windows lets a running program's files be
+// renamed, so each old one steps aside as *.old, the new one takes its name, and the new Watcher
+// waits for this one to close, then clears the old ones away.
+Future<Installed?> _installWindows(File package) async {
+  final exe = Platform.resolvedExecutable;
+  final folder = File(exe).parent.path;
+  if (package.path.endsWith('.exe')) {
+    if (!await _signedByWatcher(package.path)) return _unsigned;
+    await Process.start(
+      package.path,
+      const ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS'],
+      mode: ProcessStartMode.detached,
+    );
+    exit(0);
+  }
+  final unpacked = '${package.parent.path}\\unpacked';
+  final result = await Process.run('powershell', [
+    '-NoProfile',
+    '-Command',
+    'Remove-Item -Recurse -Force -ErrorAction SilentlyContinue ${_quoted(unpacked)}; '
+        'Expand-Archive -LiteralPath ${_quoted(package.path)} -DestinationPath ${_quoted(unpacked)} -Force',
+  ]);
+  final source = Directory('$unpacked\\Watcher');
+  if (result.exitCode != 0 || !source.existsSync()) {
+    return const Installed('The update couldn’t be unpacked. Try again.');
+  }
+  final signatures = await _signatures(source.path, folder: true);
+  if (signatures == null || !unpackedSigned(signatures)) return _unsigned;
+  if (!swapInto(source, folder)) {
+    return const Installed('Watcher couldn’t replace its own files. Install the new version by hand.');
+  }
+  await Process.start(exe, ['--after-update', '$pid'], mode: ProcessStartMode.detached);
+  exit(0);
+}
+
+/// Puts the files of [source] into [folder], moving any it replaces aside as *.old (which works
+/// even for the running program's own files). If one can't be put in, everything moved is put
+/// back and it says false.
+bool swapInto(Directory source, String folder) {
+  final moved = <String>[];
+  final added = <String>[];
+  try {
+    for (final entry in source.listSync(recursive: true).whereType<File>()) {
+      final target = '$folder${entry.path.substring(source.path.length)}';
+      File(target).parent.createSync(recursive: true);
+      if (File(target).existsSync()) {
+        final old = File('$target.old');
+        if (old.existsSync()) old.deleteSync();
+        File(target).renameSync(old.path);
+        moved.add(target);
+      } else {
+        added.add(target);
+      }
+      entry.copySync(target);
+    }
+    return true;
+  } on FileSystemException {
+    for (final target in [...moved, ...added]) {
+      try {
+        if (File(target).existsSync()) File(target).deleteSync();
+        if (moved.contains(target)) File('$target.old').renameSync(target);
+      } on FileSystemException {
+        // Left as it is.
+      }
+    }
+    return false;
+  }
+}
+
+/// After an update of a copy unpacked by hand, the files it replaced (*.old) go.
+Future<void> clearReplacedFiles() async {
+  if (!Platform.isWindows) return;
+  final folder = Directory(File(Platform.resolvedExecutable).parent.path);
+  try {
+    await for (final f in folder.list(recursive: true)) {
+      if (f is File && f.path.endsWith('.old')) await f.delete().catchError((Object _) => f);
+    }
+  } on FileSystemException {
+    // Next start.
+  }
+}
+
+// The AppImage is one file: the new one goes in beside it, takes its name, and opens.
+Future<Installed?> _installLinux(File package) async {
+  final current = Platform.environment['APPIMAGE'];
+  if (current == null) return const Installed('Only the AppImage can update itself.');
+  final next = '${File(current).parent.path}/.watcher-update.AppImage';
+  try {
+    await package.copy(next);
+    await Process.run('chmod', ['755', next]);
+    await File(next).rename(current);
+  } on FileSystemException {
+    return const Installed(
+      'Watcher can’t write to the folder its AppImage is in. Move it to a folder of yours.',
+    );
+  }
+  // The new copy waits for this one to close, as only one copy runs at a time.
+  await Process.start(current, ['--after-update', '$pid'], mode: ProcessStartMode.detached);
+  exit(0);
+}
+
+/// The service, as the source of updates.
+class ServiceUpdates implements UpdateSource {
+  ServiceUpdates(this.ask, this.open, {this.idle = const Duration(seconds: 30)});
+
+  // GETs a path, signed in: the answer's data, or null.
+  final Future<Map<String, dynamic>?> Function(String path) ask;
+  // Opens a signed-in GET for a path, with extra headers.
+  final Future<HttpClientResponse> Function(String path, Map<String, String> headers) open;
+  // How long the connection may go quiet (a phone losing its signal) before the fetch stops,
+  // to carry on from where it was at the next try.
+  final Duration idle;
+
+  @override
+  Future<Map<String, dynamic>?> latest() => ask('/v1/update');
+
+  @override
+  Future<void> fetch(String name, File to, void Function(int have) progress) async {
+    final have = await to.exists() ? await to.length() : 0;
+    final response = await open(
+      '/v1/update/file?name=${Uri.encodeQueryComponent(name)}',
+      {if (have > 0) HttpHeaders.rangeHeader: 'bytes=$have-'},
+    ).timeout(idle);
+    if (response.statusCode != 200 && response.statusCode != 206) {
+      await response.drain<void>();
+      throw HttpException('The update answered ${response.statusCode}');
+    }
+    var done = response.statusCode == 206 ? have : 0;
+    final sink = to.openWrite(mode: done > 0 ? FileMode.append : FileMode.write);
+    try {
+      await for (final chunk in response.timeout(idle)) {
+        sink.add(chunk);
+        done += chunk.length;
+        progress(done);
+      }
+    } finally {
+      await sink.close();
+    }
   }
 }
 
@@ -152,20 +598,4 @@ bool isNewer(String a, String b) {
   }
   final preA = _clean(a).contains('-'), preB = _clean(b).contains('-');
   return preB && !preA;
-}
-
-Future<({int status, String body})> _httpFetch(Uri uri) async {
-  final http = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-  try {
-    final request = await http.getUrl(uri);
-    request.headers
-      ..set(HttpHeaders.acceptHeader, 'application/vnd.github+json')
-      ..set(HttpHeaders.userAgentHeader, 'Watcher/$appVersion')
-      ..set('X-GitHub-Api-Version', '2022-11-28');
-    final response = await request.close();
-    final body = await response.transform(utf8.decoder).join();
-    return (status: response.statusCode, body: body);
-  } finally {
-    http.close(force: true);
-  }
 }

@@ -30,14 +30,21 @@ Future<void> showFilters(BuildContext context, AppRouter router) => showGeneralD
   barrierLabel: 'Close',
   barrierColor: const Color(0x00000000),
   transitionDuration: const Duration(milliseconds: 220),
-  // A phone keeps the sheet clear of the status bar and the gesture bar.
-  pageBuilder: (_, _, _) => SafeArea(
-    left: bigTargets,
-    top: bigTargets,
-    right: bigTargets,
-    bottom: bigTargets,
-    child: _Sheet(router: router),
-  ),
+  // A phone keeps the sheet clear of the status bar and the gesture bar, and of the keyboard
+  // while a box in the panel has it.
+  pageBuilder: (context, _, _) {
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    return Padding(
+      padding: EdgeInsets.only(bottom: keyboard),
+      child: SafeArea(
+        left: bigTargets,
+        top: bigTargets,
+        right: bigTargets,
+        bottom: bigTargets && keyboard == 0,
+        child: _Sheet(router: router),
+      ),
+    );
+  },
   transitionBuilder: (context, animation, _, child) {
     final phone = MediaQuery.sizeOf(context).width <= phoneWidth;
     final curved = CurvedAnimation(parent: animation, curve: ease);
@@ -73,12 +80,17 @@ class _Sheet extends StatelessWidget {
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
     final phone = size.width <= phoneWidth;
+    // The height left above the keyboard, when it's up.
+    final room = size.height - MediaQuery.viewInsetsOf(context).bottom;
+    // Large text makes the panel longer, so it takes the whole height rather than leaving a
+    // strip of dimmed page above it.
+    final large = MediaQuery.textScalerOf(context).scale(10) > 10.5;
     return Align(
       alignment: phone ? Alignment.bottomCenter : Alignment.centerRight,
       child: Container(
         width: phone ? size.width : (size.width < 420 ? size.width : 420),
-        height: phone ? null : size.height,
-        constraints: BoxConstraints(maxHeight: phone ? size.height * 0.85 : size.height),
+        height: phone ? null : room,
+        constraints: BoxConstraints(maxHeight: phone && !large ? room * 0.85 : room),
         decoration: BoxDecoration(
           color: Tone.surface2,
           border: phone
@@ -403,15 +415,18 @@ class _Chip extends StatelessWidget {
   final bool on, quiet;
   final VoidCallback onTap;
 
+  // A phone's are a finger's height.
+  static bool _tall(BuildContext context) => MediaQuery.sizeOf(context).width <= phoneWidth;
+
   @override
   Widget build(BuildContext context) => Tap(
     onTap: onTap,
-    builder: (_, hover) => AnimatedContainer(
+    builder: (context, hover) => AnimatedContainer(
       duration: const Duration(milliseconds: 120),
       curve: ease,
-      constraints: const BoxConstraints(minHeight: 36),
+      constraints: BoxConstraints(minHeight: _tall(context) ? touchTarget : 36),
       transform: Matrix4.translationValues(0, hover && !on ? -1 : 0, 0),
-      padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: 7),
+      padding: EdgeInsets.symmetric(horizontal: Space.s3, vertical: _tall(context) ? 13 : 7),
       decoration: BoxDecoration(
         color: on
             ? Tone.print

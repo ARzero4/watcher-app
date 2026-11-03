@@ -1,10 +1,10 @@
 // A shelf that keeps moving, as src/components/Conveyor.jsx. A title that slides out of view
 // goes behind the shelf and the next unseen one joins at the other end. It stops when the
-// pointer rests on a poster, when it's off screen, and for good when the system asks for less
-// motion. Dragging, swiping, or a sideways wheel
+// pointer rests on a poster, a finger is on it or the keyboard is on one, when it's off screen,
+// and for good when the system asks for less motion. Dragging, swiping, or a sideways wheel
 // moves it by hand, back through earlier titles too, and it carries on after a moment. Its
 // colour trail is the site's: each draw dims a tiny canvas a little and paints the posters
-// faintly, stretched behind them.
+// faintly, stretched behind them. Off screen, or still, it draws nothing at all.
 import 'dart:async';
 import 'dart:math';
 import 'dart:ui' as ui;
@@ -33,7 +33,7 @@ double cardWidth(double window) => (window * 0.115).clamp(128, 184);
 
 // How tall a shelf stands, for its trail to sit behind it: heading, card, and their spacing.
 double conveyorHeight(double width) => width * 1.5 + 12 + 39 + 4 + 21 + 16;
-const shelfHeadHeight = 26.4 + Space.s8;
+double shelfHeadHeight(double width) => 26.4 + shelfHeadGap(width);
 
 // Shuffled the same way all day, as on the site.
 List<T> shuffled<T>(List<T> list, String name) {
@@ -179,8 +179,14 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
   final past = <data.Title>[];
   final ahead = <data.Title>[];
   bool held = false;
+  // A finger rests on the shelf, perhaps about to tap a poster.
+  bool touched = false;
+  // A card in the shelf has the keyboard's focus.
+  bool focused = false;
   double fling = 0;
   DateTime? handLast;
+  // The page's scrolling, which brings a stopped shelf back on screen.
+  ScrollPosition? page;
 
   data.Title? take() {
     if (ahead.isNotEmpty) return ahead.removeLast();
@@ -201,6 +207,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     final listener = ImageStreamListener((info, _) {
       posters[m.slug]?.dispose();
       posters[m.slug] = info.image;
+      // A still shelf draws once more, for the new poster's colour in the trail.
+      wake();
     }, onError: (_, _) {});
     stream.addListener(listener);
     streams[m.slug] = (stream, listener);
@@ -221,14 +229,42 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     }
   }
 
+  // A window grown wider shows more of the shelf: cards are added until they reach past its
+  // far edge by two, so no empty band shows at the end.
+  void topUp(double width) {
+    final step = cardWidth(width) + _gap;
+    while (edge(width) - offset.value + items.length * step < width + 2 * step) {
+      final m = take();
+      if (m == null) break;
+      items.add(m);
+      watchPoster(m, _pixels);
+    }
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    window = MediaQuery.sizeOf(context).width;
     if (items.isEmpty) {
-      window = MediaQuery.sizeOf(context).width;
       fill(window, _pixels);
       ticker.start();
+    } else {
+      topUp(window);
     }
+    final now = Scrollable.maybeOf(context)?.position;
+    if (now != page) {
+      page?.removeListener(wake);
+      page = now;
+      page?.addListener(wake);
+    }
+    wake();
+  }
+
+  // Starts drawing again once the shelf is back on screen, or moved by hand.
+  void wake() {
+    if (!mounted || items.isEmpty || ticker.isActive || onScreen == false) return;
+    last = Duration.zero;
+    ticker.start();
   }
 
   int get _pixels => (cardWidth(window) * MediaQuery.devicePixelRatioOf(context)).round();
@@ -239,13 +275,13 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     return widget.direction > 0 ? start : width - start - cardWidth(width);
   }
 
-  bool get onScreen {
+  // Null while it isn't placed yet, here or above: on Android the page's transition is laid out
+  // after the shelf's first tick, and stopping on what it reads then would stop it for good.
+  bool? get onScreen {
     final box = context.findRenderObject() as RenderBox?;
-    if (box == null || !box.attached) return false;
-    // Not placed yet, here or above: on Android the page's transition is laid out after the
-    // shelf's first tick, and reading through it then would stop the shelf for good.
+    if (box == null || !box.attached) return null;
     for (RenderObject? o = box; o != null; o = o.parent) {
-      if (o is RenderBox && !o.hasSize) return false;
+      if (o is RenderBox && !o.hasSize) return null;
     }
     final top = box.localToGlobal(Offset.zero).dy;
     return top < MediaQuery.sizeOf(context).height && top + box.size.height > 0;
@@ -256,7 +292,12 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     last = now;
     if (!mounted || items.isEmpty) return;
     final visible = onScreen;
-    if (!visible) return;
+    if (visible == null) return;
+    if (!visible) {
+      // Scrolling it back into view starts it again (wake).
+      ticker.stop();
+      return;
+    }
     final media = MediaQuery.sizeOf(context);
     window = media.width;
     final w = cardWidth(window);
@@ -271,9 +312,17 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
       return;
     }
     final hand = handLast;
-    if (hovering || held || (hand != null && DateTime.now().difference(hand) < _handRest)) return;
-    // Less motion, as the system asks: still by itself, still moved by hand.
-    if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) return;
+    if (held || touched || (hand != null && DateTime.now().difference(hand) < _handRest)) {
+      return;
+    }
+    // Less motion, as the system asks: still by itself, still moved by hand. Once a hand's move
+    // has settled there's nothing left to draw until the next one.
+    if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
+      if (!odd) paintTrail(w, side, height);
+      ticker.stop();
+      return;
+    }
+    if (hovering || focused) return;
     move(_speed * dt / 1000);
   }
 
@@ -317,12 +366,14 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     handLast = DateTime.now();
     fling = 0;
     move(-widget.direction * dx);
+    wake();
   }
 
   void onDragEnd(DragEndDetails e) {
     held = false;
     handLast = DateTime.now();
     fling = -widget.direction * e.velocity.pixelsPerSecond.dx;
+    wake();
   }
 
   // A sideways wheel or Shift and the wheel. An upright wheel stays with the page.
@@ -338,7 +389,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
 
   void paintTrail(double w, double side, double shelfHeight) {
     final band = Size(window, shelfHeight * 2.6);
-    final top = shelfHeight * 0.8 + shelfHeadHeight + Space.s2;
+    final top = shelfHeight * 0.8 + shelfHeadHeight(window) + Space.s2;
     final list = <(ui.Image, Rect)>[];
     for (final (i, m) in items.indexed) {
       final image = posters[m.slug];
@@ -349,6 +400,13 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
       list.add((image, Rect.fromLTWH(left, top, width, w * 1.5)));
     }
     widget.trail.draw(band, list);
+  }
+
+  void lift() {
+    if (!touched) return;
+    touched = false;
+    handLast = DateTime.now();
+    wake();
   }
 
   void onCardHover(bool inside) {
@@ -362,6 +420,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
 
   @override
   void dispose() {
+    page?.removeListener(wake);
     ticker.dispose();
     dwell?.cancel();
     for (final m in [...items]) {
@@ -383,11 +442,18 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
       mainAxisSize: MainAxisSize.min,
       children: [
         Padding(
-          padding: EdgeInsets.only(left: g, right: g, bottom: Space.s8),
+          padding: EdgeInsets.only(left: g, right: g, bottom: shelfHeadGap(width)),
           child: ShelfHeading(title: widget.shelf.title, onTap: widget.onHead),
         ),
         Listener(
           onPointerSignal: onWheel,
+          // A finger down holds the shelf still, as the mouse resting on a poster does, and it
+          // carries on a moment after the finger lifts.
+          onPointerDown: (e) {
+            if (e.kind == PointerDeviceKind.touch) touched = true;
+          },
+          onPointerUp: (_) => lift(),
+          onPointerCancel: (_) => lift(),
           child: GestureDetector(
             behavior: HitTestBehavior.translucent,
             onHorizontalDragStart: (_) {
@@ -397,45 +463,51 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
             onHorizontalDragUpdate: (e) => shift(e.delta.dx),
             onHorizontalDragEnd: onDragEnd,
             onHorizontalDragCancel: () => held = false,
-            child: ShaderMask(
-              shaderCallback: (r) => const LinearGradient(
-                colors: [
-                  Color(0x00000000),
-                  Color(0xFF000000),
-                  Color(0xFF000000),
-                  Color(0x00000000),
-                ],
-                stops: [0, 0.06, 0.94, 1],
-              ).createShader(r),
-              blendMode: BlendMode.dstIn,
-              child: SizedBox(
-                height: conveyorHeight(w),
-                child: ClipRect(
-                  child: ValueListenableBuilder<double>(
-                    valueListenable: offset,
-                    builder: (_, at, child) => Transform.translate(
-                      offset: Offset(-widget.direction * at, 0),
-                      child: child,
-                    ),
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        for (final (i, m) in items.indexed)
-                          Positioned(
-                            key: ValueKey(m.slug),
-                            left: xOf(i, width, side),
-                            top: Space.s2,
-                            width: w,
-                            child: RepaintBoundary(
-                              child: PosterCard(
-                                movie: m,
-                                width: w,
-                                onTap: () => widget.onOpen(m),
-                                onHover: onCardHover,
+            child: Focus(
+              // Only listens: a card being chosen with the keyboard holds the shelf still.
+              canRequestFocus: false,
+              skipTraversal: true,
+              onFocusChange: (inside) => focused = inside,
+              child: ShaderMask(
+                shaderCallback: (r) => const LinearGradient(
+                  colors: [
+                    Color(0x00000000),
+                    Color(0xFF000000),
+                    Color(0xFF000000),
+                    Color(0x00000000),
+                  ],
+                  stops: [0, 0.06, 0.94, 1],
+                ).createShader(r),
+                blendMode: BlendMode.dstIn,
+                child: SizedBox(
+                  height: conveyorHeight(w),
+                  child: ClipRect(
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: offset,
+                      builder: (_, at, child) => Transform.translate(
+                        offset: Offset(-widget.direction * at, 0),
+                        child: child,
+                      ),
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          for (final (i, m) in items.indexed)
+                            Positioned(
+                              key: ValueKey(m.slug),
+                              left: xOf(i, width, side),
+                              top: Space.s2,
+                              width: w,
+                              child: RepaintBoundary(
+                                child: PosterCard(
+                                  movie: m,
+                                  width: w,
+                                  onTap: () => widget.onOpen(m),
+                                  onHover: onCardHover,
+                                ),
                               ),
                             ),
-                          ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),

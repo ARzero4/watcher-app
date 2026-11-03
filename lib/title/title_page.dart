@@ -13,7 +13,9 @@ import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/home_page.dart' show Spill;
 import '../home/widgets.dart';
+import '../downloads/save_best.dart';
 import '../player/streams.dart' show watchHref;
+import '../shell/header.dart' show phoneBarSpace;
 import '../shell/router.dart';
 import 'episodes.dart';
 
@@ -33,6 +35,7 @@ class NotFoundPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => PageHeading(
     title: 'Page not found',
+    phoneTitle: true,
     intro: Intro(
       'This address doesn’t match a title or page.',
       action: 'See everything',
@@ -46,6 +49,8 @@ class TitlePage extends StatefulWidget {
 
   final String slug;
   final AppRouter router;
+  // Where the page starts below the window's top: 0 on a phone, where the picture runs up under
+  // the bar.
   final double top;
 
   @override
@@ -74,12 +79,20 @@ class _TitlePageState extends State<TitlePage> {
     if (mounted) setState(() {});
   }
 
+  // Where this was left: a film's own place, or a series' latest episode left part way (saved
+  // as `slug/season:episode`, with 'ep' saying which).
+  Map<String, dynamic>? get resume {
+    for (final p in app.store.continueWatching) {
+      if (p['slug'] == widget.slug) return p;
+    }
+    return null;
+  }
+
   // A series plays where it was left, or its first numbered episode.
   String get watchAddress {
     final slug = widget.slug;
-    for (final p in app.store.continueWatching) {
-      if (p['slug'] == slug && p['ep'] != null) return '/watch/$slug?ep=${p['ep']}';
-    }
+    final left = resume;
+    if (left != null && left['ep'] != null) return '/watch/$slug?ep=${left['ep']}';
     for (final s in seasons) {
       if (s.number == 0) continue;
       for (final e in s.episodes) {
@@ -107,14 +120,25 @@ class _TitlePageState extends State<TitlePage> {
     ].where((f) => f.$2.isNotEmpty).toList();
   }
 
+  // The season of the episode being watched, for the list to open on.
+  int? get watchingSeason {
+    final ep = (resume?['ep'] as String?)?.split(':');
+    return ep == null || ep.length != 2 ? null : int.tryParse(ep[0]);
+  }
+
   @override
   Widget build(BuildContext context) {
     final m = movie;
-    if (m == null) return NotFoundPage(router: widget.router);
     final size = MediaQuery.sizeOf(context);
     final phone = size.width <= phoneWidth;
+    if (m == null) {
+      return Padding(
+        padding: EdgeInsets.only(top: phone ? phoneBarSpace(context) : 0),
+        child: NotFoundPage(router: widget.router),
+      );
+    }
     final g = gutter(size.width);
-    final progress = app.store.resumeOf(widget.slug);
+    final progress = resume;
     final inList = app.store.list.contains(widget.slug);
     final until = m.ended != '${m.year}' ? m.ended : null;
     final years = m.series
@@ -131,9 +155,11 @@ class _TitlePageState extends State<TitlePage> {
       router: widget.router,
       phone: phone,
       gutter: g,
+      seasons: seasons,
     );
     final list = facts(m, years);
     final body = _Body(overview: m.overview, facts: list, phone: phone);
+    final gap = phone ? Space.s8 : Space.s16;
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -144,24 +170,36 @@ class _TitlePageState extends State<TitlePage> {
           child: Spill(movie: m, height: (size.height * 1.1).clamp(0.0, 1100.0)),
         ),
         Padding(
-          padding: EdgeInsets.fromLTRB(g, Space.s6, g, Space.s24),
+          // A phone's picture starts at the very top, and the tabs follow close under the end.
+          padding: phone
+              ? EdgeInsets.fromLTRB(g, 0, g, Space.s8)
+              : EdgeInsets.fromLTRB(g, Space.s6, g, Space.s24),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               top,
-              const SizedBox(height: Space.s16),
+              SizedBox(height: gap),
               body,
               if (m.series && seasons.isNotEmpty) ...[
-                const SizedBox(height: Space.s16),
+                SizedBox(height: gap),
                 Episodes(
                   key: ValueKey(widget.slug),
+                  remember: widget.slug,
+                  watching: watchingSeason,
                   seasons: seasons,
                   onPlay: (season, number) =>
                       widget.router.go(watchHref(m.slug, '$season:$number')),
+                  onSave: (season, number) => saveChosen(context, m, '$season:$number'),
+                  onSaveSeason: (season) => saveEpisodes(
+                    context,
+                    m,
+                    episodesOf(seasons.where((s) => s.number == season)),
+                    'Season $season',
+                  ),
                 ),
               ],
               if (m.stills.isNotEmpty) ...[
-                const SizedBox(height: Space.s16),
+                SizedBox(height: gap),
                 _Stills(stills: m.stills, phone: phone),
               ],
             ],
@@ -171,6 +209,15 @@ class _TitlePageState extends State<TitlePage> {
     );
   }
 }
+
+// Every episode a series can save, as "season:episode", in order. Episodes with no season or
+// number can't be looked up by add-ons, so they're left out.
+List<String> episodesOf(Iterable<data.Season> seasons) => [
+  for (final s in seasons)
+    if (s.number != 0)
+      for (final e in s.episodes)
+        if (e.number != null && e.number != 0) '${s.number}:${e.number}',
+];
 
 class _Top extends StatelessWidget {
   const _Top({
@@ -182,6 +229,7 @@ class _Top extends StatelessWidget {
     required this.router,
     required this.phone,
     required this.gutter,
+    required this.seasons,
   });
 
   final data.Title movie;
@@ -191,12 +239,22 @@ class _Top extends StatelessWidget {
   final String watch;
   final AppRouter router;
   final double gutter;
+  final List<data.Season> seasons;
+
+  // An episode says which: "Resume S2 E4 at 12:30".
+  String resumeLabel(Map<String, dynamic> p) {
+    final at = formatClock(p['time'] as num);
+    final ep = (p['ep'] as String?)?.split(':');
+    if (ep == null || ep.length != 2) return 'Resume at $at';
+    return 'Resume S${ep[0]} E${ep[1]} at $at';
+  }
 
   @override
   Widget build(BuildContext context) {
     final m = movie;
     final width = MediaQuery.sizeOf(context).width;
-    final pixels = (width * 0.58 * MediaQuery.devicePixelRatioOf(context)).round();
+    // A phone's picture runs the screen's width.
+    final pixels = (width * (phone ? 1 : 0.58) * MediaQuery.devicePixelRatioOf(context)).round();
     final p = progress;
     final credit = m.series ? ['Series', ?years].join(', ') : m.directedBy;
     final text = Column(
@@ -206,7 +264,14 @@ class _Top extends StatelessWidget {
         FilmTitle(m.title),
         const SizedBox(height: Space.s5),
         if (credit.isNotEmpty)
-          Text(credit, style: textStyle(size: TypeSize.fs21, weight: 500, height: 1.35)),
+          Text(
+            credit,
+            style: textStyle(
+              size: phone ? TypeSize.fs17 : TypeSize.fs21,
+              weight: 500,
+              height: 1.35,
+            ),
+          ),
         if (m.tagline != null && m.tagline!.isNotEmpty)
           Text(m.tagline!, style: textStyle(color: Tone.silver, height: 1.35)),
         const SizedBox(height: Space.s5),
@@ -216,11 +281,20 @@ class _Top extends StatelessWidget {
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             PlayButton(
-              label: p == null ? 'Play' : 'Resume at ${formatClock(p['time'] as num)}',
+              label: p == null ? 'Play' : resumeLabel(p),
               // Straight into the film: the player starts the stream best for this device, and
               // its Quality page lists the others that answered.
               onTap: () => router.go(watch),
             ),
+            // A series saves a season from its list below, or every season from here, each in one
+            // quality chosen once.
+            if (!m.series)
+              SaveButton(onSave: () => saveChosen(context, m, null))
+            else if (episodesOf(seasons).isNotEmpty)
+              SaveButton(
+                label: 'Download series',
+                onSave: () => saveEpisodes(context, m, episodesOf(seasons), 'the series'),
+              ),
             LinkButton(
               label: inList ? 'Remove from my list' : 'Add to my list',
               onTap: () => app.store.toggleList(m.slug),
@@ -248,7 +322,7 @@ class _Top extends StatelessWidget {
     );
     if (!m.hasArt) {
       return Padding(
-        padding: const EdgeInsets.only(top: Space.s10),
+        padding: EdgeInsets.only(top: phone ? phoneBarSpace(context) + Space.s4 : Space.s10),
         child: text,
       );
     }
@@ -267,15 +341,19 @@ class _Top extends StatelessWidget {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // A wide frame runs to the window's edges.
+          // A wide frame runs to the screen's edges and up under the bar; a poster starts below
+          // the bar.
           if (m.backdrop != null)
             SizedBox(
               height: width * 9 / 16,
               child: OverflowBox(minWidth: width, maxWidth: width, child: frame),
             )
           else
-            frame,
-          const SizedBox(height: Space.s6),
+            Padding(
+              padding: EdgeInsets.only(top: phoneBarSpace(context)),
+              child: frame,
+            ),
+          const SizedBox(height: Space.s4),
           text,
         ],
       );
@@ -300,14 +378,14 @@ class _Body extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // A phone shows the first few lines, and the rest on "More".
     final about = overview == null
         ? const SizedBox.shrink()
+        : phone
+        ? MoreText(overview!, style: textStyle(size: TypeSize.fs17, height: 1.55))
         : ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: phone ? double.infinity : 62 * 11.2),
-            child: Text(
-              overview!,
-              style: textStyle(size: phone ? TypeSize.fs17 : TypeSize.fs21, height: 1.55),
-            ),
+            constraints: const BoxConstraints(maxWidth: 62 * 11.2),
+            child: Text(overview!, style: textStyle(size: TypeSize.fs21, height: 1.55)),
           );
     final list = Table(
       columnWidths: const {0: IntrinsicColumnWidth(), 1: FlexColumnWidth()},
@@ -334,7 +412,7 @@ class _Body extends StatelessWidget {
       ],
     );
     return Container(
-      padding: const EdgeInsets.only(top: Space.s8),
+      padding: EdgeInsets.only(top: phone ? Space.s6 : Space.s8),
       decoration: const BoxDecoration(
         border: Border(top: BorderSide(color: Tone.rule)),
       ),

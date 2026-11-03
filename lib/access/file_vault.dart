@@ -89,6 +89,8 @@ class FileVault implements DeviceVault {
     final sealed = _cipher(true, _keyFor(machineId, salt), nonce).process(utf8.encode(value));
     final file = await _file();
     await file.parent.create(recursive: true);
+    // The folder is closed to other users too, before anything goes in it.
+    if (!Platform.isWindows) await Process.run('chmod', ['700', file.parent.path]);
     // Written beside it, closed to other users, then moved into place, so a crash mid-write
     // never leaves half a token.
     final temp = File('${file.path}.new');

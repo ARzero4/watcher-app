@@ -38,9 +38,12 @@ class PlaylistError implements Exception {
   final String message;
 }
 
-typedef Fetch = Future<String> Function(String url);
+// A list's text, and the address it came from in the end: after a redirect, the pieces it names
+// are found from there, not from the address first asked.
+typedef Fetched = ({String text, String url});
+typedef Fetch = Future<Fetched> Function(String url);
 
-Future<String> fetchText(String url, Map<String, String> headers) async {
+Future<Fetched> fetchText(String url, Map<String, String> headers) async {
   final http = HttpClient()..userAgent = 'libmpv';
   try {
     final request = await http.getUrl(Uri.parse(url));
@@ -49,7 +52,13 @@ Future<String> fetchText(String url, Map<String, String> headers) async {
     if (response.statusCode >= 400) {
       throw PlaylistError('The host answered ${response.statusCode}.');
     }
-    return await response.transform(utf8.decoder).join();
+    var at = Uri.parse(url);
+    for (final hop in response.redirects) {
+      at = at.resolveUri(hop.location);
+    }
+    // A host that sends the headers and then goes quiet stops the plan rather than holds it.
+    final text = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 30));
+    return (text: text, url: at.toString());
   } finally {
     http.close(force: true);
   }
@@ -63,9 +72,9 @@ Map<String, String> _attributes(String line) => {
 
 // --- HLS ---
 
-Future<Plan> planHls(String url, Fetch fetch, {String language = ''}) async {
-  final text = await fetch(url);
-  if (!text.contains('#EXT-X-STREAM-INF')) return Plan(await _hlsTrack(url, text, fetch));
+Future<Plan> planHls(String address, Fetch fetch, {String language = ''}) async {
+  final (:text, :url) = await fetch(address);
+  if (!text.contains('#EXT-X-STREAM-INF')) return Plan(_hlsTrack(url, text));
   final lines = const LineSplitter().convert(text);
   var best = -1, bestUrl = '', group = '';
   for (var i = 0; i < lines.length - 1; i++) {
@@ -87,10 +96,11 @@ Future<Plan> planHls(String url, Fetch fetch, {String language = ''}) async {
       sounds.where((a) => _speaks(a['LANGUAGE'], language)).firstOrNull ??
       sounds.where((a) => a['DEFAULT'] == 'YES').firstOrNull ??
       sounds.firstOrNull;
-  final video = await _hlsTrack(bestUrl, await fetch(bestUrl), fetch);
+  final picture = await fetch(bestUrl);
+  final video = _hlsTrack(picture.url, picture.text);
   if (sound == null) return Plan(video);
-  final soundUrl = _resolve(url, sound['URI']!);
-  return Plan(video, await _hlsTrack(soundUrl, await fetch(soundUrl), fetch));
+  final heard = await fetch(_resolve(url, sound['URI']!));
+  return Plan(video, _hlsTrack(heard.url, heard.text));
 }
 
 bool _speaks(String? language, String wanted) {
@@ -99,7 +109,7 @@ bool _speaks(String? language, String wanted) {
   return l == wanted || l.startsWith(wanted.substring(0, 2));
 }
 
-Future<Track> _hlsTrack(String url, String text, Fetch fetch) async {
+Track _hlsTrack(String url, String text) {
   if (!text.contains('#EXT-X-ENDLIST')) {
     throw const PlaylistError('This is a live stream, which has no end to save.');
   }
@@ -186,10 +196,11 @@ Uint8List decrypt(Uint8List data, Uint8List key, Uint8List iv) {
 
 // --- DASH ---
 
-Future<Plan> planDash(String url, Fetch fetch, {String language = ''}) async {
+Future<Plan> planDash(String address, Fetch fetch, {String language = ''}) async {
+  final (:text, :url) = await fetch(address);
   final XmlDocument mpd;
   try {
-    mpd = XmlDocument.parse(await fetch(url));
+    mpd = XmlDocument.parse(text);
   } on XmlException {
     throw const PlaylistError('This stream’s list couldn’t be read.');
   }
@@ -197,9 +208,12 @@ Future<Plan> planDash(String url, Fetch fetch, {String language = ''}) async {
   if (root.getAttribute('type') == 'dynamic') {
     throw const PlaylistError('This is a live stream, which has no end to save.');
   }
-  final length = _seconds(root.getAttribute('mediaPresentationDuration'));
   final period = root.findElements('Period').firstOrNull;
   if (period == null) throw const PlaylistError('This stream lists nothing to save.');
+  // Only the first period is saved, so its own length counts when it gives one.
+  final length = _seconds(
+    period.getAttribute('duration') ?? root.getAttribute('mediaPresentationDuration'),
+  );
   final base = _base(_base(url, root), period);
   final sets = period.findElements('AdaptationSet').toList();
   if (sets.any((s) => s.findElements('ContentProtection').isNotEmpty)) {
@@ -286,10 +300,21 @@ Track _dashTrack(String base, XmlElement set, XmlElement rep, double length) {
     final timeline = template.findElements('SegmentTimeline').firstOrNull;
     if (timeline != null) {
       var time = 0, number = first;
-      for (final s in timeline.findElements('S')) {
+      final list = timeline.findElements('S').toList();
+      for (final (i, s) in list.indexed) {
         time = int.tryParse(s.getAttribute('t') ?? '') ?? time;
         final d = int.parse(s.getAttribute('d')!);
-        final repeat = int.tryParse(s.getAttribute('r') ?? '') ?? 0;
+        var repeat = int.tryParse(s.getAttribute('r') ?? '') ?? 0;
+        if (repeat < 0 && d > 0) {
+          // -1 repeats until the next entry's start, or else until the period ends.
+          final next = i + 1 < list.length
+              ? int.tryParse(list[i + 1].getAttribute('t') ?? '')
+              : null;
+          final offset = int.tryParse(template.getAttribute('presentationTimeOffset') ?? '') ?? 0;
+          final end = next ?? (length > 0 ? offset + (length * scale).round() : null);
+          if (end == null) throw const PlaylistError('This stream’s length isn’t known.');
+          repeat = ((end - time) / d).ceil() - 1;
+        }
         for (var i = 0; i <= repeat; i++) {
           pieces.add(Piece(_resolve(at, _fill(media, rep, number: number++, time: time))));
           time += d;

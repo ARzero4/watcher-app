@@ -70,12 +70,30 @@ class Stream {
   String? get bingeGroup => (raw['behaviorHints'] as Map?)?['bingeGroup'] as String?;
   String? get filename => (raw['behaviorHints'] as Map?)?['filename'] as String?;
   String? get audio => raw['audio'] as String?;
+  // The file's size in bytes, when the add-on sent it as a number or the host told the check.
+  int? get bytes {
+    for (final n in [(raw['behaviorHints'] as Map?)?['videoSize'], raw['size']]) {
+      if (n is num && n.isFinite && n > 0) return n.toInt();
+    }
+    return null;
+  }
+
   // Which file in a torrent is the film, when the add-on says.
-  int? get fileIdx => raw['fileIdx'] as int?;
+  // An add-on may send it as 3.0, or as nonsense, which counts as not said.
+  int? get fileIdx {
+    final n = raw['fileIdx'];
+    if (n is! num || !n.isFinite || n < 0 || n > 100000) return null;
+    return n.toInt();
+  }
+
   // Why an approved torrent is legal, as the admin recorded it.
   String? get licence => raw['licence'] as String?;
   // The request headers a host needs, which the service passes on from the add-on.
-  Map<String, String> get headers => (raw['headers'] as Map? ?? const {}).cast<String, String>();
+  // Only text names and values; anything else an add-on sends is left out.
+  Map<String, String> get headers => {
+    for (final e in (raw['headers'] as Map? ?? const {}).entries)
+      if (e.key is String && e.value is String) e.key as String: e.value as String,
+  };
   List<Subtitle> get subtitles => Subtitle.list(raw['subtitles']);
 }
 
@@ -352,10 +370,16 @@ Future<bool?> checkStream(Stream stream, {Duration limit = const Duration(second
   if (stream.kind == 'torrent') return null;
   final uri = Uri.tryParse(stream.url);
   if (uri == null || !uri.isScheme('http') && !uri.isScheme('https')) {
-    return File(stream.url).exists();
+    try {
+      return await File(stream.url).exists();
+    } on Object {
+      return false;
+    }
   }
   final http = HttpClient()..connectionTimeout = limit;
   http.userAgent = 'libmpv';
+  // Whatever goes wrong, the check answers: a header the request refuses, an address with no
+  // host, or anything else must not leave the player waiting forever.
   try {
     Future<bool?> ask() async {
       final request = await http.getUrl(uri);
@@ -366,7 +390,23 @@ Future<bool?> checkStream(Stream stream, {Duration limit = const Duration(second
       final type = response.headers.contentType?.mimeType ?? '';
       if (status == 404 || status == 410 || status >= 500) return false;
       if (status >= 400) return null;
-      return !(stream.kind == 'file' && type == 'text/html');
+      if (stream.kind == 'file' && type == 'text/html') return false;
+      // The host's answer says how big the whole file is, for a stream whose add-on didn't.
+      final total = status == 206
+          ? int.tryParse(
+              response.headers.value(HttpHeaders.contentRangeHeader)?.split('/').last ?? '',
+            )
+          : status == 200
+          ? response.contentLength
+          : null;
+      if (stream.bytes == null && stream.kind == 'file' && total != null && total > 0) {
+        try {
+          stream.raw['size'] = total;
+        } on UnsupportedError {
+          // A fixed list from the app itself; it goes without.
+        }
+      }
+      return true;
     }
 
     return await ask().timeout(limit);
@@ -374,6 +414,8 @@ Future<bool?> checkStream(Stream stream, {Duration limit = const Duration(second
     return null;
   } on IOException {
     return false;
+  } on Object {
+    return null;
   } finally {
     http.close(force: true);
   }

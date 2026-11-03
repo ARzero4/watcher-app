@@ -11,7 +11,7 @@ import {
   AddonError,
   changeAddons,
   checkAddon,
-  moveAddon,
+  placeAddon,
   readAddons,
 } from './addons.js'
 import { idempotency } from './idempotency.js'
@@ -34,7 +34,7 @@ function cursorOf(params, first) {
   return cursor
 }
 
-export function adminApi({ db, accounts, store, config, net, clock = Date.now, torrents }) {
+export function adminApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares }) {
   const started = clock()
   const once = idempotency({ db, secret: config.secret, clock })
   const devicesOf = (id) =>
@@ -226,6 +226,17 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
       if (!revoked) throw new AccountError(409, 'INVITE_NOT_OPEN', 'Only open invites can be revoked.')
       return json(invite(row))
     }],
+    // Private download links for friends who don't have Watcher yet. The code is shown once,
+    // when the link is made; after that only its label and counts are.
+    ['GET', /^\/share-links$/, async () => json({ items: shares.list() })],
+    ['POST', /^\/share-links$/, async (request, _, __, commit) => {
+      const body = await readBody(request)
+      return commit(201, () => {
+        const { link, code } = shares.create(body)
+        return { link, url: `${config.publicUrl}/v1/get/${code}` }
+      })
+    }],
+    ['DELETE', /^\/share-links\/([\w-]+)$/, async (_, [id]) => json(shares.revoke(id))],
     ['GET', /^\/addons$/, async () => json({ items: (await readAddons(store)).map(addon) })],
     ['POST', /^\/addons$/, async (request) => {
       const { manifestUrl } = await readBody(request)
@@ -241,10 +252,8 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
       if (torrentsTrusted === false) torrents.distrust(id, current.name)
       if (typeof enabled === 'boolean')
         await changeAddons([id], enabled ? 'on' : 'off', { store })
-      if (Number.isInteger(position)) {
-        const steps = position - current.position
-        for (let i = 0; i < Math.abs(steps); i++) await moveAddon(id, Math.sign(steps), { store })
-      }
+      if (Number.isInteger(position) && position !== current.position)
+        await placeAddon(id, position, { store })
       return json(await needAddon(id))
     }],
     ['POST', /^\/addons\/([\w-]+)\/check$/, async (_, [id]) => {

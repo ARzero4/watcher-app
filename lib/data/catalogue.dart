@@ -130,6 +130,14 @@ class Season {
   final List<Episode> episodes;
 }
 
+// Where an episode's intro, recap and credits are, in seconds, for the skip buttons. Each part is
+// null when it isn't known.
+class Segments {
+  const Segments({this.intro, this.recap, this.credits});
+
+  final ({double start, double end})? intro, recap, credits;
+}
+
 class Catalogue {
   Catalogue(String path) : db = sqlite3.open(path, mode: OpenMode.readOnly) {
     genres = (_page('genres') as List).cast<String>();
@@ -137,6 +145,15 @@ class Catalogue {
 
   final Database db;
   late final List<String> genres;
+
+  // Lets go of the file, so a newer one can take its place.
+  void close() {
+    closed = true;
+    db.close();
+  }
+
+  // Closed for a newer catalogue: anything still holding this one reads nothing from it.
+  bool closed = false;
 
   Object? _page(String key) {
     final found = db.select('SELECT page FROM pages WHERE key = ?', [key]);
@@ -231,6 +248,32 @@ class Catalogue {
             ),
         ]),
     ];
+  }
+
+  // Catalogues built before skip times have no segments table: asked once, then remembered.
+  late final bool _hasSegments = db.select(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'segments'",
+  ).isNotEmpty;
+
+  // An episode's skip times, or null when none are known. A film is season 0, episode 0.
+  Segments? segments(String slug, int season, int episode) {
+    if (closed || !_hasSegments) return null;
+    final found = db.select(
+      'SELECT * FROM segments WHERE slug = ? AND season = ? AND episode = ?',
+      [slug, season, episode],
+    );
+    if (found.isEmpty) return null;
+    final r = found.first;
+    // A part is only of use with both ends, and the end after the start. Credits often have only
+    // a start: they run to the end of the film.
+    ({double start, double end})? part(String name) {
+      final start = (r['${name}_start'] as num?)?.toDouble();
+      final end = (r['${name}_end'] as num?)?.toDouble() ??
+          (name == 'credits' ? double.infinity : null);
+      return start == null || end == null || end <= start ? null : (start: start, end: end);
+    }
+
+    return Segments(intro: part('intro'), recap: part('recap'), credits: part('credits'));
   }
 
   // Episode lists write 0 for "none" in every field, numbers and text alike.

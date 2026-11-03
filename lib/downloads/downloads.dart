@@ -9,6 +9,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../data/safe_write.dart' show diskFull, writeSafely;
 import '../player/streams.dart' as s;
 import '../player/torrents.dart';
 import 'playlists.dart';
@@ -43,6 +44,9 @@ class Download {
   String file;
   // A stream whose sound comes apart from its picture is saved as two files.
   String? audio;
+  // The sound language an HLS or DASH download was first planned with. A resumed one keeps it,
+  // so its sound never mixes pieces of two tracks after the player's setting changes.
+  String? language;
   // For HLS and DASH, which arrive in many small pieces.
   int pieces = 0;
   int piecesDone = 0;
@@ -62,6 +66,9 @@ class Download {
       ? (received / total).clamp(0, 1)
       : 0;
   bool get inPieces => kind == 'hls' || kind == 'dash';
+  // Where an HLS or DASH download keeps its pieces until they're joined: its own, by its ID, as
+  // two downloads can share a name once one's ending changes.
+  String get piecesFolder => '${file.replaceFirst(RegExp(r'\.[a-z0-9]+$'), '')}.$id.pieces';
   Duration? get left =>
       speed > 0 && total > 0 ? Duration(seconds: ((total - received) / speed).round()) : null;
   String get saveAs => ep == null ? slug : '$slug/$ep';
@@ -75,6 +82,7 @@ class Download {
     'kind': kind,
     'file': file,
     'audio': audio,
+    'language': language,
     'pieces': pieces,
     'piecesDone': piecesDone,
     'ep': ep,
@@ -104,6 +112,7 @@ class Download {
           addedAt: j['addedAt'] as int? ?? 0,
         )
         ..audio = j['audio'] as String?
+        ..language = j['language'] as String?
         ..pieces = j['pieces'] as int? ?? 0
         ..piecesDone = j['piecesDone'] as int? ?? 0
         ..total = j['total'] as int? ?? 0
@@ -141,6 +150,34 @@ class _Limiter {
   }
 }
 
+// Why a download couldn't be added, said to the viewer.
+class DownloadProblem implements Exception {
+  const DownloadProblem(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+// What to say when the films' folder can't be written to.
+String _cantWrite(Object e) => e is FileSystemException && diskFull(e)
+    ? 'This device is out of space. Free up some room and try again.'
+    : 'The download folder can’t be written to. Check it’s there, or choose another in the download settings.';
+
+// A file or folder name every system takes: no marks they refuse, no dots or spaces at the end
+// (Windows drops them, and ".." means the folder above), and none of the names Windows keeps
+// for devices, such as CON or COM1, even before an ending.
+String safeName(String text) {
+  final name = text
+      .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '')
+      .trim()
+      .replaceFirst(RegExp(r'[. ]+$'), '');
+  if (name.isEmpty) return 'Untitled';
+  final device = RegExp(r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])$', caseSensitive: false);
+  return device.hasMatch(name.split('.').first.trim()) ? '_$name' : name;
+}
+
 class _Stopped implements Exception {}
 
 class _Gone implements Exception {}
@@ -157,6 +194,8 @@ class _Job {
   final Download item;
   final clients = <HttpClient>[];
   bool stopped = false;
+  // Done once the job has let go of every file it had open.
+  final settled = Completer<void>();
 
   void stop() {
     stopped = true;
@@ -170,20 +209,22 @@ class Downloads extends ChangeNotifier {
   Downloads(this.file) {
     try {
       final saved = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
-      items = [
-        for (final j in (saved['items'] as List? ?? const []))
-          Download.fromJson(j as Map<String, dynamic>),
-      ];
+      // One at a time: a damaged item is skipped, and the rest kept.
+      for (final j in (saved['items'] as List? ?? const [])) {
+        try {
+          items.add(Download.fromJson(j as Map<String, dynamic>));
+        } on Object {
+          // Left out.
+        }
+      }
       final settings = (saved['settings'] as Map? ?? const {}).cast<String, Object?>();
-      boost = settings['boost'] as int? ?? boost;
-      atOnce = settings['atOnce'] as int? ?? atOnce;
-      limit = settings['limit'] as int? ?? limit;
-      folder = settings['folder'] as String? ?? '';
-      wifiOnly = settings['wifiOnly'] as bool? ?? wifiOnly;
-    } on FileSystemException {
-      // Nothing saved yet.
-    } on FormatException {
-      // A damaged list: start again rather than refuse to open.
+      if (settings['boost'] case final int n) boost = n;
+      if (settings['atOnce'] case final int n) atOnce = n;
+      if (settings['limit'] case final int n) limit = n;
+      if (settings['folder'] case final String f) folder = f;
+      if (settings['wifiOnly'] case final bool w) wifiOnly = w;
+    } on Object {
+      // Nothing saved yet, or a damaged list: start again rather than refuse to open.
     }
     _limiter.perSecond = limit;
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
@@ -193,15 +234,23 @@ class Downloads extends ChangeNotifier {
   final File file;
   List<Download> items = [];
   int boost = 4;
-  int atOnce = 2;
+  int atOnce = 3;
   int limit = 0;
   String folder = '';
   // Phones: downloads wait for Wi-Fi unless this is turned off. The phone reports the
-  // connection through setNetwork; anywhere else it's never asked, so nothing waits.
+  // connection through setNetwork; anywhere else it's never asked, so nothing waits. A phone
+  // starts as off Wi-Fi, so nothing queued starts on mobile data before its first report.
   bool wifiOnly = true;
-  bool onWifi = true;
+  bool onWifi = !Platform.isAndroid;
   final _jobs = <String, _Job>{};
+  // Downloads whose job hasn't finished winding down, stopped or not.
+  final _unsettled = <String, _Job>{};
+  // Copies being added (see _keyOf), so a second tap doesn't add the same one twice.
+  final _adding = <String>{};
   final _limiter = _Limiter();
+  int _lastId = 0;
+  // Torrent downloads' addresses at the helper, which keeps each film until it's let go.
+  final _kept = <String, String>{};
   late final Timer _ticker;
   int _ticks = 0;
 
@@ -227,8 +276,10 @@ class Downloads extends ChangeNotifier {
 
   bool get mayDownload => !wifiOnly || onWifi;
 
+  // A full disk or a locked file leaves the list in memory: downloads carry on regardless.
   void save() {
-    file.writeAsStringSync(
+    writeSafely(
+      file,
       jsonEncode({
         'items': items.map((d) => d.toJson()).toList(),
         'settings': {
@@ -284,7 +335,18 @@ class Downloads extends ChangeNotifier {
     return null;
   }
 
-  bool has(String url) => items.any((d) => d.url == url && d.state != DownloadState.failed);
+  // A season pack is one torrent for every episode, told apart by the file inside it, so a copy
+  // is its address, its file and its episode together.
+  static String _keyOf(String url, int? fileIdx, String? ep) =>
+      '$url\n${fileIdx ?? ''}\n${ep ?? ''}';
+
+  bool has(s.Stream stream, {String? ep}) {
+    final key = _keyOf(stream.url, stream.fileIdx, ep);
+    return _adding.contains(key) ||
+        items.any(
+          (d) => _keyOf(d.url, d.fileIdx, d.ep) == key && d.state != DownloadState.failed,
+        );
+  }
 
   Future<void> add({
     required String slug,
@@ -292,8 +354,19 @@ class Downloads extends ChangeNotifier {
     required s.Stream stream,
     String? ep,
     int? year,
+    // How many seasons the series has: one folder for a single season, a folder for each when
+    // there are more.
+    int? seasons,
   }) async {
-    if (has(stream.url)) return;
+    if (has(stream, ep: ep)) return;
+    final key = _keyOf(stream.url, stream.fileIdx, ep);
+    // The same copy added again after it failed takes the failed one's place (and its name),
+    // rather than sitting beside it.
+    for (final old in items.where((d) => _keyOf(d.url, d.fileIdx, d.ep) == key).toList()) {
+      await remove(old);
+    }
+    if (has(stream, ep: ep)) return;
+    const clean = safeName;
     final name = [
       title,
       if (ep != null)
@@ -303,18 +376,37 @@ class Downloads extends ChangeNotifier {
         }()
       else if (year != null)
         '($year)',
-    ].join(' ').replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '').trim();
+    ].join(' ');
     final hint = (stream.filename ?? Uri.tryParse(stream.url)?.path ?? '').toLowerCase();
     final found = RegExp(r'\.([a-z0-9]{2,4})$').firstMatch(hint)?[1];
     final type = found != null && _videoTypes.contains(found) ? found : 'mkv';
-    final into = await place;
-    var path = '$into${Platform.pathSeparator}$name.$type';
-    for (var n = 2; items.any((d) => d.file == path) || File(path).existsSync(); n++) {
-      path = '$into${Platform.pathSeparator}$name ($n).$type';
+    _adding.add(key);
+    final sep = Platform.pathSeparator;
+    String into;
+    try {
+      into = await place;
+      // A series keeps its episodes together: Show/Season 2/Show S02E05.mkv, or Show/... when
+      // it has one season.
+      if (ep != null) {
+        into = '$into$sep${clean(title)}';
+        if ((seasons ?? 1) > 1) into = '$into${sep}Season ${ep.split(':').first}';
+        await Directory(into).create(recursive: true);
+      }
+    } on Object catch (e) {
+      throw DownloadProblem(_cantWrite(e));
+    } finally {
+      _adding.remove(key);
     }
+    final base = clean(name);
+    var path = '$into$sep$base.$type';
+    for (var n = 2; _taken(path); n++) {
+      path = '$into$sep$base ($n).$type';
+    }
+    // By the clock, and never the same twice, even for a season added in one go.
+    _lastId = max(_lastId + 1, DateTime.now().microsecondsSinceEpoch);
     items.add(
       Download(
-        id: '${DateTime.now().microsecondsSinceEpoch}',
+        id: '$_lastId',
         slug: slug,
         title: title,
         label: [if (ep != null) s.episodeLabel(ep), stream.name].join(', '),
@@ -332,6 +424,12 @@ class Downloads extends ChangeNotifier {
     pump();
   }
 
+  // A name another download will write, or a file already there (one kept after its download
+  // was removed, or anyone else's).
+  bool _taken(String path, [Download? mine]) =>
+      items.any((d) => d != mine && (d.file == path || d.audio == path)) ||
+      File(path).existsSync();
+
   void pump() {
     if (!mayDownload) {
       notifyListeners();
@@ -339,6 +437,9 @@ class Downloads extends ChangeNotifier {
     }
     for (final d in waiting.toList()) {
       if (active.length >= atOnce) break;
+      // Paused and resumed quickly, the old job may still be writing: the new one waits for it,
+      // and starts when it settles.
+      if (_unsettled.containsKey(d.id)) continue;
       d.state = DownloadState.downloading;
       d.error = '';
       final job = _Job(d);
@@ -393,11 +494,24 @@ class Downloads extends ChangeNotifier {
 
   Future<void> remove(Download d, {bool deleteFile = true}) async {
     _jobs.remove(d.id)?.stop();
+    // A job paused a moment ago may still be winding down too.
+    final running = _unsettled[d.id]?..stop();
+    _letGo(d);
     items.remove(d);
     save();
     notifyListeners();
     pump();
-    if (deleteFile) await deleteFiles(d);
+    if (!deleteFile) return;
+    // Windows won't delete a file that's still open, so the job lets go of its parts first. One
+    // stuck waiting on a host is given a few seconds, then the files are tried anyway.
+    await running?.settled.future.timeout(const Duration(seconds: 10), onTimeout: () {});
+    await deleteFiles(d);
+  }
+
+  // Tells the torrent helper a download no longer needs its film, so it can delete it.
+  void _letGo(Download d) {
+    final at = _kept.remove(d.id);
+    if (at != null) unawaited(Torrents.shared.then((t) => t?.close(at)));
   }
 
   // Everything one download put on disk: the film, its sound and any unfinished parts.
@@ -410,9 +524,23 @@ class Downloads extends ChangeNotifier {
       }
     }
     try {
-      await Directory('${d.file}.pieces').delete(recursive: true);
+      await Directory(d.piecesFolder).delete(recursive: true);
     } on FileSystemException {
       // Never had pieces.
+    }
+    // An episode's season and show folders go with their last episode. Only empty ones are
+    // removed, so nothing else in them is ever touched.
+    if (d.ep != null) {
+      var folder = File(d.file).parent;
+      for (var up = 0; up < 2; up++) {
+        try {
+          await folder.delete();
+        } on FileSystemException {
+          break;
+        }
+        if (!folder.path.split(Platform.pathSeparator).last.startsWith('Season ')) break;
+        folder = folder.parent;
+      }
     }
   }
 
@@ -429,12 +557,19 @@ class Downloads extends ChangeNotifier {
   Future<void> _run(_Job job) async {
     final d = job.item;
     d._seen = d.received;
+    _unsettled[d.id] = job;
     try {
       var address = d.url;
       if (d.kind == 'torrent') {
-        address = await (await Torrents.shared)?.open(d.url, file: d.fileIdx) ?? (throw _Gone());
+        // Kept by the helper through any film played meanwhile, until the download lets go.
+        address =
+            await (await Torrents.shared)?.open(d.url, file: d.fileIdx, keep: true) ??
+            (throw _Gone());
+        _kept[d.id] = address;
+        if (job.stopped) throw _Stopped();
       }
       await File(d.file).parent.create(recursive: true);
+      if (job.stopped) throw _Stopped();
       if (d.inPieces) {
         await _runPieces(job, address);
         if (job.stopped) return;
@@ -451,32 +586,50 @@ class Downloads extends ChangeNotifier {
           if (p[1] < 0 || p[2] < p[1] - p[0] + 1) _fetch(job, address, part, p),
       ]);
       if (job.stopped) return;
+      // Every part whole before the film is put in place: one that ended short would leave
+      // zeros inside a film that looks finished.
+      final got = d.parts.fold(0, (n, p) => n + p[2]);
+      if (d.parts.any((p) => p[1] >= 0 && p[2] < p[1] - p[0] + 1) ||
+          (d.ranges && got != d.total)) {
+        throw const HttpException('A part is missing');
+      }
       await part.rename(d.file);
       d
         ..state = DownloadState.done
         ..received = d.total = max(d.total, d.received)
         ..speed = 0;
-    } on _Stopped {
-      return;
-    } on _Gone {
-      d.state = DownloadState.failed;
-      d.error = 'The link stopped working. Remove this and choose the stream again.';
-    } on _Refused catch (e) {
-      d.state = DownloadState.failed;
-      d.error = e.message;
-    } on Object {
+    } on Object catch (e) {
+      // A stopped job's last error is no news: it was paused or removed on purpose.
       if (job.stopped) return;
       d.state = DownloadState.failed;
-      d.error = 'The host stopped answering. Try again later.';
+      d.error = switch (e) {
+        _Gone() => 'The link stopped working. Remove this and choose the stream again.',
+        _Refused(:final message) => message,
+        // A full disk or a folder that went (a drive taken out) isn't the host's doing, and
+        // trying again wouldn't help.
+        FileSystemException() => _cantWrite(e),
+        _ => 'The host stopped answering. Try again later.',
+      };
     } finally {
+      // A paused torrent stays with the helper, to carry on; a finished or failed one goes.
+      // (One removed while the helper was opening it goes too.)
+      if (d.state == DownloadState.done ||
+          d.state == DownloadState.failed ||
+          !items.contains(d)) {
+        _letGo(d);
+      }
       if (_jobs[d.id] == job) _jobs.remove(d.id);
+      if (_unsettled[d.id] == job) _unsettled.remove(d.id);
+      job.settled.complete();
       d.speed = 0;
       save();
       pump();
     }
   }
 
+  // A stopped job opens nothing new.
   HttpClient _client(_Job job) {
+    if (job.stopped) throw _Stopped();
     final c = HttpClient()
       ..connectionTimeout = _idle
       ..userAgent = 'libmpv';
@@ -492,11 +645,19 @@ class Downloads extends ChangeNotifier {
     d.headers.forEach(request.headers.set);
     request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
     final response = await request.close().timeout(_idle);
-    await response.drain<void>().catchError((_) {});
+    // Only the headers are wanted. A host that ignores the range would send the whole film, so
+    // the connection is cut rather than read.
+    http.close(force: true);
+    job.clients.remove(http);
+    if (job.stopped) throw _Stopped();
     if (const {401, 403, 404, 410}.contains(response.statusCode)) throw _Gone();
+    if (response.statusCode >= 400) throw HttpException('${response.statusCode}');
+    // A part's total comes only from "bytes 0-0/total"; "*" or nothing means it isn't known,
+    // and a film of unknown size is fetched whole.
+    final ranged = response.statusCode == 206;
     final range = response.headers.value(HttpHeaders.contentRangeHeader) ?? '';
-    final total = int.tryParse(range.split('/').last) ?? response.contentLength;
-    d.ranges = response.statusCode == 206 && total > 0;
+    final total = ranged ? int.tryParse(range.split('/').last) ?? -1 : response.contentLength;
+    d.ranges = ranged && total > 0;
     d.total = max(total, 0);
     d.received = 0;
     final pieces = d.ranges ? max(1, min(boost, d.total ~/ _minPart)) : 1;
@@ -525,26 +686,54 @@ class Downloads extends ChangeNotifier {
         if (d.ranges) request.headers.set(HttpHeaders.rangeHeader, 'bytes=$from-${p[1]}');
         final response = await request.close().timeout(_idle);
         if (const {401, 403, 404, 410}.contains(response.statusCode)) throw _Gone();
-        if (d.ranges && response.statusCode != 206) throw const HttpException('No parts');
+        // Only the part asked for is written where it belongs: a whole film, a different part
+        // or an error page in its place would make a broken film that looks finished.
+        if (d.ranges) {
+          final range = response.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+          if (response.statusCode != 206 || !range.startsWith('bytes $from-')) {
+            throw const HttpException('No parts');
+          }
+        } else if (response.statusCode != 200) {
+          throw HttpException('${response.statusCode}');
+        }
+        _refuseWebPage(response);
         if (!d.ranges) {
-          // Without parts, a retry starts again from the beginning.
+          // Without parts, a retry starts again from the beginning, on an emptied file.
           d.received -= p[2];
           p[2] = 0;
         }
-        raf = await part.open(mode: FileMode.append);
+        raf = await part.open(mode: d.ranges ? FileMode.append : FileMode.write);
         await raf.setPosition(d.ranges ? from : 0);
-        await for (final chunk in response.timeout(_idle)) {
+        final length = p[1] - p[0] + 1;
+        await for (var chunk in response.timeout(_idle)) {
           if (job.stopped) throw _Stopped();
+          // Nothing past the part's end, which is the next part's.
+          if (d.ranges && chunk.length > length - p[2]) chunk = chunk.sublist(0, length - p[2]);
           await _limiter.take(chunk.length);
           await raf.writeFrom(chunk);
           p[2] += chunk.length;
           d.received += chunk.length;
+          if (d.ranges && p[2] >= length) break;
+        }
+        if (d.ranges && p[2] < length) {
+          // The host closed the part early. What arrived is kept, and the rest asked for at
+          // once; only an answer that brought nothing counts as a failed try.
+          if (p[0] + p[2] > from) attempt = 0;
+          throw const HttpException('The part ended early');
+        }
+        if (!d.ranges && response.contentLength > 0 && p[2] < response.contentLength) {
+          throw const HttpException('The film ended early');
         }
         if (!d.ranges) d.total = d.received;
         return;
       } on _Stopped {
         rethrow;
       } on _Gone {
+        rethrow;
+      } on _Refused {
+        rethrow;
+      } on FileSystemException {
+        // The disk, not the host: trying again wouldn't help.
         rethrow;
       } on Object {
         if (job.stopped) throw _Stopped();
@@ -562,21 +751,52 @@ class Downloads extends ChangeNotifier {
   // time, then joined in order into one file each.
   Future<void> _runPieces(_Job job, String address) async {
     final d = job.item;
-    Future<String> fetch(String url) => fetchText(url, d.headers);
+    Future<Fetched> fetch(String url) => fetchText(url, d.headers);
+    // The sound chosen the first time is the one a resumed download carries on with.
+    final speaks = d.language ??= language;
     final Plan plan;
     try {
       plan = d.kind == 'hls'
-          ? await planHls(address, fetch, language: language)
-          : await planDash(address, fetch, language: language);
+          ? await planHls(address, fetch, language: speaks)
+          : await planDash(address, fetch, language: speaks);
     } on PlaylistError catch (e) {
       throw _Refused(e.message);
     }
     final base = d.file.replaceFirst(RegExp(r'\.[a-z0-9]+$'), '');
-    d.file = '$base.${plan.video.type}';
-    d.audio = plan.audio == null ? null : '$base.sound.${plan.audio!.type}';
-    final folder = Directory('$base.pieces');
-    await folder.create(recursive: true);
+    final named = '$base.${plan.video.type}';
+    if (d.file != named) {
+      // The first time, the ending changes from the .mkv it was added as, so the name is
+      // checked again: two downloads mustn't write one file, or over one that was kept.
+      String sound(String to) => '$to.sound.${plan.audio?.type}';
+      bool taken(String to) =>
+          _taken('$to.${plan.video.type}', d) || plan.audio != null && _taken(sound(to), d);
+      var to = base;
+      for (var n = 2; taken(to); n++) {
+        to = '$base ($n)';
+      }
+      d.file = '$to.${plan.video.type}';
+      d.audio = plan.audio == null ? null : sound(to);
+      save();
+    } else {
+      d.audio = plan.audio == null ? null : '$base.sound.${plan.audio!.type}';
+    }
+    final folder = Directory(d.piecesFolder);
     final tracks = [('v', plan.video), if (plan.audio != null) ('a', plan.audio!)];
+    // What the pieces are of, noted beside them. A resumed download whose stream now plans
+    // differently (another picture chosen, the host's list changed) starts its pieces again
+    // rather than joining pieces of two plans.
+    final fingerprint = [
+      for (final (tag, track) in tracks)
+        '$tag ${Uri.parse(track.pieces.first.url).path} ${track.pieces.length} ${track.start != null}',
+    ].join('\n');
+    final note = File('${folder.path}/plan');
+    if (await folder.exists() &&
+        (!await note.exists() || await note.readAsString() != fingerprint)) {
+      await folder.delete(recursive: true);
+      d.received = 0;
+    }
+    await folder.create(recursive: true);
+    await note.writeAsString(fingerprint, flush: true);
     final wanted = <(String, Piece)>[
       for (final (tag, track) in tracks) ...[
         if (track.start != null) ('$tag-start', track.start!),
@@ -601,9 +821,12 @@ class Downloads extends ChangeNotifier {
       while (next < missing.length) {
         if (job.stopped) throw _Stopped();
         final (name, piece) = missing[next++];
-        final bytes = await _piece(job, piece, keys);
         final into = File('${folder.path}/$name.tmp');
-        await into.writeAsBytes(bytes, flush: true);
+        if (piece.key == null) {
+          await _pieceToFile(job, piece, into);
+        } else {
+          await into.writeAsBytes(await _piece(job, piece, keys), flush: true);
+        }
         await into.rename('${folder.path}/$name');
         d.piecesDone++;
         d.total = d.piecesDone > 0 ? d.received * d.pieces ~/ d.piecesDone : 0;
@@ -612,19 +835,33 @@ class Downloads extends ChangeNotifier {
 
     await Future.wait([for (var i = 0; i < max(1, boost); i++) worker()]);
     for (final (tag, track) in tracks) {
-      final out = await File(tag == 'v' ? d.file : d.audio!).open(mode: FileMode.write);
+      final names = [
+        if (track.start != null) '$tag-start',
+        for (var i = 0; i < track.pieces.length; i++) '$tag-$i',
+      ];
+      final target = File(tag == 'v' ? d.file : d.audio!);
+      if (names.length == 1) {
+        // A track that's one whole file is moved into place, not copied.
+        await File('${folder.path}/${names.single}').rename(target.path);
+        continue;
+      }
+      // Read piece by piece as it's written, so nothing large is held in memory.
+      final out = target.openWrite();
       try {
-        for (final name in [
-          if (track.start != null) '$tag-start',
-          for (var i = 0; i < track.pieces.length; i++) '$tag-$i',
-        ]) {
-          await out.writeFrom(await File('${folder.path}/$name').readAsBytes());
+        for (final name in names) {
+          await out.addStream(File('${folder.path}/$name').openRead());
         }
       } finally {
         await out.close();
       }
     }
-    await folder.delete(recursive: true);
+    // The film is whole by now: a pieces folder that won't go (a scan holding it) is left
+    // behind rather than failing a finished download.
+    try {
+      await folder.delete(recursive: true);
+    } on FileSystemException {
+      // Removing the download clears it later.
+    }
   }
 
   Future<Uint8List> _piece(_Job job, Piece piece, Map<String, Future<Uint8List>> keys) async {
@@ -652,12 +889,92 @@ class Downloads extends ChangeNotifier {
         rethrow;
       } on _Gone {
         rethrow;
+      } on _Refused {
+        rethrow;
+      } on FileSystemException {
+        rethrow;
       } on Object {
         if (job.stopped) throw _Stopped();
         if (attempt >= _tries) rethrow;
         await Future<void>.delayed(Duration(seconds: 2 << attempt));
         d.error = '';
       }
+    }
+  }
+
+  // A piece with nothing to decrypt goes to its file as it arrives, so a DASH track that is one
+  // whole file (gigabytes) is never held in memory. One cut off carries on from what the file
+  // already has, when the host sends parts.
+  Future<void> _pieceToFile(_Job job, Piece piece, File into) async {
+    final d = job.item;
+    for (var attempt = 1; ; attempt++) {
+      if (job.stopped) throw _Stopped();
+      final http = _client(job);
+      RandomAccessFile? raf;
+      try {
+        var have = await into.exists() ? await into.length() : 0;
+        final from = (piece.from ?? 0) + have;
+        final request = await http.getUrl(Uri.parse(piece.url));
+        d.headers.forEach(request.headers.set);
+        if (piece.from != null || have > 0) {
+          request.headers.set(HttpHeaders.rangeHeader, 'bytes=$from-${piece.to ?? ''}');
+        }
+        final response = await request.close().timeout(_idle);
+        if (const {401, 403, 404, 410}.contains(response.statusCode)) throw _Gone();
+        if (response.statusCode >= 400) throw HttpException('${response.statusCode}');
+        _refuseWebPage(response);
+        final range = response.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+        if (response.statusCode == 206) {
+          // Only the bytes asked for are written where they belong.
+          if (!range.startsWith('bytes $from-')) throw const HttpException('Wrong part');
+        } else if (piece.from != null) {
+          // A whole file in place of a piece of it.
+          throw const HttpException('No parts');
+        } else if (have > 0) {
+          // No parts from this host: the piece starts again from its beginning.
+          d.received -= have;
+          have = 0;
+        }
+        raf = await into.open(mode: have > 0 ? FileMode.append : FileMode.write);
+        var got = 0;
+        await for (final chunk in response.timeout(_idle)) {
+          if (job.stopped) throw _Stopped();
+          await _limiter.take(chunk.length);
+          await raf.writeFrom(chunk);
+          got += chunk.length;
+          d.received += chunk.length;
+        }
+        final expected = piece.to != null ? piece.to! - from + 1 : response.contentLength;
+        if (expected > 0 && got < expected) {
+          // Cut off: what arrived is kept, and a try that brought something isn't a failed one.
+          if (got > 0) attempt = 0;
+          throw const HttpException('The piece ended early');
+        }
+        return;
+      } on _Stopped {
+        rethrow;
+      } on _Gone {
+        rethrow;
+      } on _Refused {
+        rethrow;
+      } on FileSystemException {
+        rethrow;
+      } on Object {
+        if (job.stopped) throw _Stopped();
+        if (attempt >= _tries) rethrow;
+        await Future<void>.delayed(Duration(seconds: 2 << attempt));
+      } finally {
+        await raf?.close();
+        http.close(force: true);
+        job.clients.remove(http);
+      }
+    }
+  }
+
+  // A sign-in or error page in place of the film would be saved as video that never plays.
+  static void _refuseWebPage(HttpClientResponse response) {
+    if (response.headers.contentType?.mimeType == 'text/html') {
+      throw const _Refused('The host sent a web page, not the film. Choose another stream.');
     }
   }
 
@@ -671,6 +988,7 @@ class Downloads extends ChangeNotifier {
       final response = await request.close().timeout(_idle);
       if (const {401, 403, 404, 410}.contains(response.statusCode)) throw _Gone();
       if (response.statusCode >= 400) throw HttpException('${response.statusCode}');
+      _refuseWebPage(response);
       final buffer = BytesBuilder(copy: false);
       await for (final chunk in response.timeout(_idle)) {
         if (job.stopped) throw _Stopped();
