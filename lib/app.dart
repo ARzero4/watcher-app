@@ -16,6 +16,7 @@ import 'data/store.dart';
 import 'downloads/downloads.dart';
 import 'player/net_speed.dart';
 import 'player/prefs.dart';
+import 'player/skip_store.dart';
 import 'player/torrents.dart';
 import 'shell/update_check.dart';
 
@@ -72,6 +73,8 @@ class App {
     // Downloads planned from now on keep the sound language chosen in the player.
     ..addListener(() => downloads.language = playerPrefs.get<String>('audioLang'));
   late final NetSpeed netSpeed = NetSpeed(playerPrefs);
+  // Skip times found for series beyond the catalogue's, asked of the service per series.
+  late final SkipStore skipStore = SkipStore(File('${store.file.parent.path}/skips.json'));
 
   // The account's copy of the list and progress. A failure waits for the next change or start.
   Timer? _pending;
@@ -239,10 +242,26 @@ class App {
     }
   }
 
+  // Pictures shown are kept, up to 300 MB with the oldest going first (picture.dart). Android may
+  // empty an app's cache folder when space runs low, so there they live with the app's own
+  // files, moved there once.
+  static Future<Directory> _pictureFolder(Directory support) async {
+    final cached = Directory('${(await getApplicationCacheDirectory()).path}/images');
+    if (!Platform.isAndroid) return cached.create(recursive: true);
+    final kept = Directory('${support.path}/images');
+    if (!kept.existsSync() && cached.existsSync()) {
+      try {
+        await cached.rename(kept.path);
+      } on FileSystemException {
+        // Started afresh; the old ones go with the cache.
+      }
+    }
+    return kept.create(recursive: true);
+  }
+
   static Future<App> start() async {
     final support = await getApplicationSupportDirectory();
-    final cache = Directory('${(await getApplicationCacheDirectory()).path}/images');
-    await cache.create(recursive: true);
+    final cache = await _pictureFolder(support);
     final device = await ThisDevice.find();
     final info = await PackageInfo.fromPlatform();
     final api = Api(

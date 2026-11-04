@@ -502,7 +502,8 @@ class WatchPageState extends State<WatchPage> {
   // Skip intro, Skip recap and Next episode: the parts named by the copy playing's chapters, those
   // the catalogue knows for this episode, and which buttons show.
   SkipTimes chapters = SkipTimes.none;
-  late final SkipTimes? listed = listedTimes();
+  // The episode's skip times from the catalogue or this device's own; found when missing.
+  late SkipTimes? listed = listedTimes();
   final skips = SkipButtons();
   bool noSeek = false;
   bool started = false;
@@ -1117,6 +1118,7 @@ class WatchPageState extends State<WatchPage> {
   Future<void> onStarted() async {
     stall?.cancel();
     setState(() => started = true);
+    unawaited(findSkipTimes());
     // A place saved on a longer copy can be past this one's end.
     if (startAt >= player.state.duration) {
       startAt = Duration.zero;
@@ -1148,8 +1150,37 @@ class WatchPageState extends State<WatchPage> {
       number = int.tryParse(b) ?? 0;
     }
     final found = app.catalogue.segments(widget.slug, season, number);
-    if (found == null) return null;
-    return SkipTimes(intro: found.intro, recap: found.recap, credits: found.credits);
+    if (found != null) {
+      return SkipTimes(intro: found.intro, recap: found.recap, credits: found.credits);
+    }
+    final imdb = movie?.tconst;
+    return ep == null || imdb == null ? null : app.skipStore.timesFor(imdb, season, number);
+  }
+
+  // A series' times this device doesn't have are asked of the service, which finds the whole
+  // series the first time anyone plays it. While it's still finding them, asked once more a
+  // little later; the next episode played asks again too.
+  Future<void> findSkipTimes({bool again = false}) async {
+    final imdb = movie?.tconst;
+    if (ep == null || listed != null || imdb == null || !RegExp(r'^tt\d{7,10}$').hasMatch(imdb)) {
+      return;
+    }
+    if (!again && !app.skipStore.due(imdb)) return;
+    final episodes = [
+      for (final season in seasons)
+        if (season.number > 0)
+          for (final e in season.episodes)
+            if (e.number != null && e.number! > 0) (season.number, e.number!),
+    ];
+    if (episodes.isEmpty) return;
+    final finding = await app.skipStore.ask(app.api, imdb, episodes);
+    if (!mounted) return;
+    setState(() => listed = listedTimes());
+    if (finding && !again && listed == null) {
+      Future<void>.delayed(const Duration(seconds: 90), () {
+        if (mounted) unawaited(findSkipTimes(again: true));
+      });
+    }
   }
 
   // Each copy has chapters of its own, or none, so they're read again whenever one starts.

@@ -67,8 +67,14 @@ rm -rf "$HOME_DIR/src"
 tar --no-same-permissions -xzf "$UPLOAD/service.tgz" -C "$HOME_DIR"
 # Posters and the catalogue come only when they changed (deploy.ps1 compares them first).
 if [ -f "$UPLOAD/art.tgz" ]; then
-  tar --no-same-permissions -xzf "$UPLOAD/art.tgz" -C "$HOME_DIR/data"
-  cp "$UPLOAD/art.sha" "$HOME_DIR/data/art.sha"
+  # Unpacked beside the old ones and swapped in, so a poster taken out on the PC goes here too
+  # and the service never sees half a folder.
+  rm -rf "$HOME_DIR/data/.art-new" "$HOME_DIR/data/.art-old"
+  mkdir -p "$HOME_DIR/data/.art-new"
+  tar --no-same-permissions -xzf "$UPLOAD/art.tgz" -C "$HOME_DIR/data/.art-new"
+  mv "$HOME_DIR/data/art" "$HOME_DIR/data/.art-old"
+  mv "$HOME_DIR/data/.art-new/art" "$HOME_DIR/data/art"
+  rm -rf "$HOME_DIR/data/.art-new" "$HOME_DIR/data/.art-old"
   echo 'posters updated'
 else
   echo 'posters unchanged'

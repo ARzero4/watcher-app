@@ -26,22 +26,23 @@ try {
   tar -czf "$Work\service.tgz" -C $Server --exclude=node_modules --exclude=test --exclude=data --exclude=api.env .
   $Send = @("$Work\service.tgz", "$Work\tunnel.pub")
 
-  # The posters (about 95 MB) and the catalogue (about 55 MB) go only when they differ from
-  # what the service has, so a code-only deploy uploads well under 1 MB. The posters are known
-  # by a fingerprint of their names, sizes and times; the catalogue by its watcher.db.json.
-  $Lines = Get-ChildItem $Art -Recurse -File | Sort-Object FullName |
-    ForEach-Object { '{0}|{1}|{2}' -f $_.FullName.Substring($Art.Length), $_.Length, $_.LastWriteTimeUtc.Ticks }
+  # The site's posters (about 95 MB) and the catalogue (about 55 MB) go only when they differ
+  # from what the service has, so a code-only deploy uploads well under 1 MB. The posters are
+  # compared by every file's name and size, here and on the VPS; the catalogue by its
+  # watcher.db.json.
+  $Names = [string[]](Get-ChildItem $Art -Recurse -File |
+    ForEach-Object { '{0}|{1}' -f $_.FullName.Substring($Art.Length + 1).Replace('\', '/'), $_.Length })
+  [Array]::Sort($Names, [StringComparer]::Ordinal)
   $ArtSha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash(
-    [Text.Encoding]::UTF8.GetBytes(($Lines -join "`n")))).Replace('-', '').ToLower()
+    [Text.Encoding]::UTF8.GetBytes((($Names -join "`n") + "`n")))).Replace('-', '').ToLower()
   $Catalogue = (Get-Content -Raw "$App\dist\watcher.db.json").Trim()
   # One look at the service, which also empties anything a stopped deploy left in the upload folder.
-  $There = & ssh @Ssh $Host_ 'rm -rf /root/watcher-upload && mkdir -p /root/watcher-upload && cat /opt/watcher/data/art.sha 2>/dev/null; echo; echo ===; cat /opt/watcher/data/catalogue/watcher.db.json 2>/dev/null'
+  $There = & ssh @Ssh $Host_ "rm -rf /root/watcher-upload && mkdir -p /root/watcher-upload && cd /opt/watcher/data && { find art -type f -printf '%P|%s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -c1-64; echo ===; cat catalogue/watcher.db.json 2>/dev/null; }"
   if ($LASTEXITCODE) { throw 'Could not reach the service' }
-  $Split = ($There -join "`n") -split "`n===`n", 2
+  $Split = ($There -join "`n") -split "`n===`n?", 2
   if ($Split[0].Trim() -ne $ArtSha) {
     tar -czf "$Work\art.tgz" -C (Split-Path -Parent $Art) art
-    Set-Content -Encoding ascii -NoNewline "$Work\art.sha" $ArtSha
-    $Send += @("$Work\art.tgz", "$Work\art.sha")
+    $Send += @("$Work\art.tgz")
     Write-Host 'Posters changed: sending them.'
   } else {
     Write-Host 'Posters unchanged.'

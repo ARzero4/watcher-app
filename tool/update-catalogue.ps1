@@ -2,17 +2,16 @@
 # no app update and no service deploy. Phones and computers take it in by themselves: they
 # look for a newer catalogue at start, every few hours while open, and in Settings.
 #   powershell -ExecutionPolicy Bypass -File tool\update-catalogue.ps1
-#   ... -SkipData        keep the site's title data as it is (only new skip times)
-#   ... -SkipTimes       don't ask IntroDB for skip times this time
-#   ... -TimesMinutes 60 how long to spend fetching skip times (they carry on next run)
+#   ... -SkipData        keep the site's title data as it is
 #   ... -NoUpload        build only; dist\watcher.db.gz is left for a look first
+#
+# Skip times aren't fetched here any more: the service finds them per series, the first time
+# someone plays one (server/src/segments.js). Those fetched before stay in the catalogue.
 #
 # Title data comes from MoviePedia's collected files, which are only read, never changed. New
 # titles arrive here once MoviePedia's collection has run and its files are on this PC.
 param(
   [switch]$SkipData,
-  [switch]$SkipTimes,
-  [int]$TimesMinutes = 60,
   [switch]$NoUpload
 )
 $ErrorActionPreference = 'Stop'
@@ -35,13 +34,6 @@ if (-not $SkipData) {
   } finally { Pop-Location }
 }
 
-if (-not $SkipTimes) {
-  Write-Host "=== skip times (up to $TimesMinutes minutes; the rest next time)"
-  # About 1.6 requests a second.
-  node "$App\tool\build-segments.mjs" $Site --most ($TimesMinutes * 95)
-  if ($LASTEXITCODE) { Write-Host 'Fetching skip times stopped early; what came in is kept.' }
-}
-
 Write-Host '=== catalogue'
 node "$App\tool\build-db.mjs" $Site $Dist
 if ($LASTEXITCODE) { throw 'Building the catalogue failed.' }
@@ -62,7 +54,7 @@ if ($LASTEXITCODE) {
 $Patch = @(Get-Item "$Dist\watcher.db.patch.gz" -ErrorAction SilentlyContinue | ForEach-Object FullName)
 
 if ($NoUpload) {
-  Write-Host 'Built only. Run again without -NoUpload, or with -SkipData -SkipTimes to send this one.'
+  Write-Host 'Built only. Run again without -NoUpload, or with -SkipData to send this one.'
   exit 0
 }
 

@@ -21,6 +21,7 @@ const settings = () => ({
   WATCHER_CATALOGUE: join(dir, 'catalogue'),
   WATCHER_ART: join(dir, 'art'),
   WATCHER_POSTERS: join(dir, 'posters'),
+  WATCHER_SEGMENT_GAP: '0',
   WATCHER_RELEASES: join(dir, 'releases'),
 })
 const viewer = (method, path, body, headers = {}) =>
@@ -221,11 +222,60 @@ test('TMDB pictures are fetched once, kept, and only with a session', async () =
   for (const bad of ['/v1/picture/w93/gO8Fo47KV1opiutRDdBS5jclTQB.jpg', '/v1/picture/w92/../x.jpg', '/v1/picture/w92/a.jpg'])
     assert.equal((await viewer('GET', bad, null, h)).status, 404)
   assert.equal((await viewer('GET', '/v1/picture/w92/notapicture1.jpg', null, h)).status, 502)
+  // A small poster comes from the pack (fill-pictures.js) when it holds it, without TMDB.
+  mkdirSync(join(dir, 'posters/w342'), { recursive: true })
+  writeFileSync(join(dir, 'posters/w342/hWSb4UnIjlTvnvrP98NbFSO60HA.jpg'), jpeg)
+  asked.length = 0
+  const packed = await viewer('GET', '/v1/picture/w185/hWSb4UnIjlTvnvrP98NbFSO60HA.jpg', null, h)
+  assert.equal(packed.status, 200)
+  assert.deepEqual(asked, [])
   // A PNG logo keeps its own type.
   const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0])
   net.fetch = async () => new Response(png)
   const logo = await viewer('GET', '/v1/picture/w300/4Hu4w5p0mwL2Wvyk3gqu2JRDGHl.png', null, h)
   assert.equal(logo.headers.get('content-type'), 'image/png')
+})
+
+test('skip times are fetched per series, once, the first time someone asks', async () => {
+  const { body } = await signUp()
+  const h = bearer(body.session)
+  const asked = []
+  net.introdb = async (url) => {
+    asked.push(url)
+    const [, season, episode] = /season=(\d+)&episode=(\d+)/.exec(url).map(Number)
+    if (url.includes('tt0000001')) return new Response('', { status: 404 })
+    if (episode === 3) return new Response('', { status: 404 })
+    return Response.json({
+      intro: { start_sec: 10, end_sec: 70 },
+      outro: { start_sec: 2500 + season, end_sec: null },
+    })
+  }
+  const ask = async (imdb, episodes) =>
+    (await read(await viewer('POST', '/v1/segments', { imdb, episodes }, h))).body
+  const show = [[1, 1], [1, 2], [1, 3], [2, 1], [0, 1]]
+  // The first ask starts the series' fetch.
+  const first = await ask('tt0903747', show)
+  assert.ok(['fetching', 'ready'].includes(first.state))
+  await s.viewer.segmentsIdle?.()
+  await new Promise((done) => setTimeout(done, 50))
+  const later = await ask('tt0903747', show)
+  assert.equal(later.state, 'ready')
+  assert.deepEqual(later.episodes['1:1'], { intro: [10, 70], recap: null, credits: [2501, null] })
+  assert.equal(later.episodes['1:3'], undefined)
+  assert.ok(later.episodes['2:1'])
+  // Specials (season 0) aren't asked about, and nothing is asked again while it's fresh.
+  assert.equal(asked.length, 4)
+  await ask('tt0903747', show)
+  assert.equal(asked.length, 4)
+  // A series IntroDB doesn't know is asked about once, by its first episode.
+  await ask('tt0000001', [[1, 1], [1, 2]])
+  await new Promise((done) => setTimeout(done, 50))
+  assert.equal((await ask('tt0000001', [[1, 1], [1, 2]])).state, 'none')
+  assert.equal(asked.filter((u) => u.includes('tt0000001')).length, 1)
+  // Only a series' IMDb id and whole episode numbers.
+  assert.equal((await viewer('POST', '/v1/segments', { imdb: 'x', episodes: [] }, h)).status, 400)
+  assert.equal((await viewer('POST', '/v1/segments', { imdb: 'tt0903747', episodes: [[1, -1]] }, h)).status, 400)
+  assert.equal((await viewer('POST', '/v1/segments', { imdb: 'tt0903747', episodes: show })).status, 401)
 })
 
 test('the catalogue and art need a session, and paths can’t escape', async () => {

@@ -215,6 +215,18 @@ A second read-through in four parts, merged with the phone playback work and two
 20. On Linux (X11, outside GNOME) the window can't be resized by its edges. Add edge handles.
 - Also: moving shelves stop drawing when off-screen or with reduced motion; a size cap on the picture cache; no Android backup of the sign-in token; pause a shelf while a card in it has focus; series show "Resume"; save before the desktop window closes; hide the phone bar above the keyboard; the header rebuilds only when the download count changes; 48 px tap targets on phone chips.
 
+## 1.0.8 (4 Nov): every poster on Watcher's server
+
+1.0.7 sent every poster request to the service, which fetched each from TMDB on first ask. Only the site's 3,960 anime posters were ever ours; the other 65,292 titles had a TMDB name and no copy anywhere, so posters went blank. Now:
+- **The pack:** `toolill-pictures.ps1` has the service fetch every title's poster once, at 342 px, into its own store (`server/src/fill-pictures.js`, a few at a time, skipping those it has, stopping if TMDB doesn't answer the server). `-Status` shows how far it got. About 2.5 GB. Run it again after new titles arrive: it fetches only what's missing.
+- **Serving:** a poster asked for at 342 px or smaller comes from the pack; larger ones (the big poster on Home and title pages, backdrops, stills) are fetched once on demand and kept. Nothing on the service is ever pruned.
+- **On devices:** every card and list asks for the 342 px poster, so one saved copy serves them all. Only posters shown are saved, nothing ahead; they're kept up to 300 MB, the oldest saved deleted first (checked at each start and after every 200 new ones). On Android they moved out of the cache folder Android can empty.
+- **Deploys:** the site's posters are compared by every file's name and size on the PC and the VPS, so they're sent only when they changed, and replaced whole when they are.
+
+- **Skip times per series, only when played:** no more fetching in bulk (`update-catalogue.ps1` no longer runs `build-segments.mjs`; times fetched before stay in the catalogue). When an episode plays, the app looks in the catalogue, then its own kept times (`skips.json`), then asks the service (`POST /v1/segments` with the series' IMDb id and its episodes). The service answers from what it keeps; the first ask for a series has it fetch every episode of that series from IntroDB, one request at a time with a pause, in the background (`server/src/segments.js`), and keep them for everyone. A series it knows is looked at again after two weeks for new episodes, one IntroDB doesn't know after a month. The app keeps the series' answer, asks once more 90 s later while the service is still finding them, and again after a week.
+
+**Order:** deploy, then `toolill-pictures.ps1` (and `-Status` until it says done), then publish 1.0.8.
+
 ## 1.0.7 (4 Nov): own pictures, and phone fixes
 
 **Pictures from Watcher only (done, needs a deploy and the new app).** Devices never contact TMDB. Every TMDB picture (posters, backdrops, episode stills, logos) comes from the service's `/v1/picture/w{size}/{name}`, which fetches it from TMDB the first time anyone asks, keeps it (up to 1.5 GB, oldest out first), and serves its own copy after that. Each device then keeps its own copy (up to 300 MB), named as before, so pictures already saved stay in use. TMDB is touched only by the service, once per new picture. Signed-in only; only TMDB's sizes and plain file names; nginx gives pictures their own limit (100 a second, bursts of 400) so a screen of posters isn't refused. A picture that doesn't arrive is asked for again three times (after 10, 20 and 30 s) instead of staying blank. Title data was already local.

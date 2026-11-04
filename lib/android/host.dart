@@ -123,8 +123,7 @@ abstract final class AndroidHost {
   static Future<double> brightness() async => await _call<double>('brightness') ?? 0.5;
 
   // -1 hands the screen back to the system's own brightness.
-  static Future<void> setBrightness(double value) =>
-      _call<void>('setBrightness', {'value': value});
+  static Future<void> setBrightness(double value) => _call<void>('setBrightness', {'value': value});
 
   static Future<void> keepScreenOn(bool on) => _call<void>('keepScreenOn', {'on': on});
 

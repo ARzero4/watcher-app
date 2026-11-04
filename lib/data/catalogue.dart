@@ -11,18 +11,11 @@ const _img = 'https://image.tmdb.org/t/p';
 const _types = ['movie', 'series', 'anime'];
 
 // A poster's address at about this width. Posters the site holds itself start with a slash.
+// Every card and list takes one size, the one the service holds for every title, so one saved
+// copy on this device serves them all; only the large poster on Home and title pages is bigger.
 String posterUrl(String path, int width) {
   if (path.startsWith('/')) return '$apiAddress$path.webp';
-  final size = width <= 92
-      ? 92
-      : width <= 185
-      ? 185
-      : width <= 342
-      ? 342
-      : width <= 500
-      ? 500
-      : 780;
-  return '$_img/w$size/$path.jpg';
+  return '$_img/w${width <= 600 ? 342 : 780}/$path.jpg';
 }
 
 String imageUrl(String path, int size) => '$_img/w$size/$path';

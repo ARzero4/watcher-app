@@ -6,6 +6,8 @@ import { join, normalize, sep } from 'node:path'
 import { Readable } from 'node:stream'
 
 import { AccountError, SESSION_MS, usernameOf } from './accounts.js'
+import { fetchPicture, keptAt, PACK, PACKED, PICTURE_TYPES } from './pictures.js'
+import { segmentFinder, SHOW } from './segments.js'
 import {
   addAddon,
   AddonError,
@@ -44,15 +46,12 @@ const ART = /^\/art\/[a-z0-9/_-]+\.webp$/i
 // can't reach TMDB, or only slowly, and the apps ask here when TMDB fails them. Only TMDB's own
 // sizes and file names.
 const POSTER = /^\/v1\/picture\/w(92|154|185|300|342|500|780|1280)\/([A-Za-z0-9]{10,40})\.(jpg|png)$/
-const POSTER_FETCH = { bytes: 2 * 1024 * 1024, ms: 10000 }
-// Posters fetched for one person in an hour; those already here don't count.
+// Pictures fetched for one person in an hour; those already here don't count.
 const POSTER_LIMIT = { count: 3000, seconds: 60 * 60 }
-// The kept posters stay under this, the oldest going first.
-const POSTERS_KEPT = 1.5 * 1024 * 1024 * 1024
-const PICTURE_TYPES = {
-  jpg: { type: 'image/jpeg', is: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
-  png: { type: 'image/png', is: (b) => b.length > 8 && b.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])) },
-}
+// Skip times: a series' list of episodes, and how often one person may ask.
+const SEGMENTS_BODY = 256 * 1024
+const MAX_EPISODES = 5000
+const SEGMENTS_LIMIT = { count: 300, seconds: 60 * 60 }
 // The packages an app can update itself from, by the names tool/publish-update.ps1 gives them.
 const PACKAGE =
   /^Watcher-[0-9A-Za-z.+-]{1,40}-(android\.apk|windows-setup\.exe|windows-portable\.zip|linux-x86_64\.AppImage|macos\.dmg)$/
@@ -171,27 +170,6 @@ async function sendFile(path, type, request, cache, more = {}, known = null) {
   return new Response(body, { status: range ? 206 : 200, headers })
 }
 
-// Keeps a folder of kept files under `most` bytes, deleting the oldest first.
-async function pruneFolder(root, most) {
-  const files = []
-  let total = 0
-  for (const entry of await fs.readdir(root, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile()) continue
-    const path = join(entry.parentPath, entry.name)
-    const stat = await fs.stat(path).catch(() => null)
-    if (!stat) continue
-    files.push({ path, size: stat.size, at: stat.mtimeMs })
-    total += stat.size
-  }
-  if (total <= most) return
-  files.sort((a, b) => a.at - b.at)
-  for (const f of files) {
-    if (total <= most * 0.8) break
-    await fs.unlink(f.path).catch(() => {})
-    total -= f.size
-  }
-}
-
 // The same answer without its body, for a HEAD request.
 async function headOf(answer) {
   await answer.body?.cancel().catch(() => {})
@@ -240,6 +218,13 @@ const digest = (text) => createHash('sha256').update(text).digest()
 
 export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares }) {
   const over = async (name, limit) => (await store.hit(name, limit.seconds)) > limit.count
+  // Tests stand in for IntroDB with net.introdb.
+  const segments = segmentFinder({
+    store,
+    clock,
+    gap: config.segmentGap ?? 600,
+    get: (url, options) => (net?.introdb ?? fetch)(url, options),
+  })
   // The viewer's address. Only nginx can say it, and it sends the proxy secret alongside, as
   // anything else on the VPS could set X-Real-IP. Without the secret, every request is `local`.
   const proxy = config.proxySecret ? digest(config.proxySecret) : null
@@ -337,6 +322,23 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     // What changed since the catalogue before, which watcher.db.json names (tool/build-patch.mjs).
     'GET /v1/catalogue/patch': (request) =>
       sendFile(join(config.catalogue, 'watcher.db.patch.gz'), 'application/gzip', request, 'private, no-store'),
+    // A series' skip times (segments.js): what's kept, and the first ask fetches the series. The
+    // app sends the series' episodes, which only the catalogue on the device lists.
+    'POST /v1/segments': async (request, me) => {
+      const body = await readBody(request, SEGMENTS_BODY)
+      const imdb = typeof body.imdb === 'string' ? body.imdb : ''
+      const episodes = Array.isArray(body.episodes) ? body.episodes : null
+      const whole = (n, most) => Number.isInteger(n) && n >= 0 && n <= most
+      if (
+        !SHOW.test(imdb) ||
+        !episodes ||
+        episodes.length > MAX_EPISODES ||
+        !episodes.every((p) => Array.isArray(p) && p.length === 2 && whole(p[0], 200) && whole(p[1], 20000))
+      )
+        return fail(400, 'BAD_REQUEST', 'That isn’t a series and its episodes.')
+      if (await over(`segments:${me.user.id}`, SEGMENTS_LIMIT)) throw busy()
+      return json(await segments.lookup(imdb, episodes.filter(([s]) => s > 0)))
+    },
     'GET /v1/streams': async (request, me, deps) => {
       const params = new URL(request.url).searchParams
       const type = params.get('type')
@@ -547,32 +549,28 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
 
   // One fetch per poster at a time, however many ask for it at once.
   const posterFetches = new Map()
-  let postersAdded = 0
 
   async function poster(request, pathname, me) {
     const [, size, name, ext] = POSTER.exec(pathname)
-    const { type, is } = PICTURE_TYPES[ext]
-    const folder = join(config.posters, `w${size}`)
-    const file = join(folder, `${name}.${ext}`)
+    const { type } = PICTURE_TYPES[ext]
     const cache = 'private, max-age=2592000, immutable'
-    const kept = await fs.stat(file).catch(() => null)
-    if (kept?.isFile()) return sendFile(file, type, request, cache, {}, kept)
+    // The pack first: a small poster is sent from it, which the app scales to fit.
+    const places = [
+      keptAt(config.posters, size, name, ext),
+      ...(ext === 'jpg' && PACKED.has(Number(size)) ? [keptAt(config.posters, PACK, name, ext)] : []),
+    ]
+    for (const file of places) {
+      const kept = await fs.stat(file).catch(() => null)
+      if (kept?.isFile()) return sendFile(file, type, request, cache, {}, kept)
+    }
     if (await over(`poster:${me.user.id}`, POSTER_LIMIT)) throw busy()
+    const file = places[0]
     let fetching = posterFetches.get(file)
     if (!fetching) {
-      fetching = (async () => {
-        const bytes = await fetchSafely(`https://image.tmdb.org/t/p/w${size}/${name}.${ext}`, {
-          limit: POSTER_FETCH.bytes,
-          ms: POSTER_FETCH.ms,
-          net,
-        })
-        if (!is(bytes)) throw new AddonError('Not a picture.')
-        await fs.mkdir(folder, { recursive: true })
-        const part = `${file}.${process.pid}.${Date.now()}.part`
-        await fs.writeFile(part, bytes)
-        await fs.rename(part, file)
-        if (++postersAdded % 500 === 0) pruneFolder(config.posters, POSTERS_KEPT).catch(() => {})
-      })().finally(() => posterFetches.delete(file))
+      // Kept for good: every picture, once here, stays.
+      fetching = fetchPicture(config.posters, size, name, ext, net).finally(() =>
+        posterFetches.delete(file)
+      )
       posterFetches.set(file, fetching)
     }
     try {

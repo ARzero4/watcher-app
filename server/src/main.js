@@ -29,6 +29,8 @@ export function build(env, net, clock = Date.now) {
     art: env.WATCHER_ART ?? '/data/art',
     // TMDB posters kept for phones that can't reach TMDB well.
     posters: env.WATCHER_POSTERS ?? '/data/posters',
+    // The pause between skip-time requests to IntroDB (segments.js).
+    segmentGap: Number(env.WATCHER_SEGMENT_GAP ?? 600),
     // The newest apps, for the apps to update themselves: tool/publish-update.ps1 puts them here.
     releases: env.WATCHER_RELEASES ?? '/data/releases',
     // Where friends open a share link.

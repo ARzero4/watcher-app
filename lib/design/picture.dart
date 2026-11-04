@@ -29,9 +29,12 @@ class NetPicture extends ImageProvider<NetPicture> {
   // but one file here.
   static final _fetching = <String, Future<Uint8List>>{};
   static var _parts = 0;
-  // The cache is kept under a size, oldest first, once each run.
+  // Pictures are saved as they're shown and kept under [_cacheLimit], the oldest saved going
+  // first: checked once each run and after every [_trimEvery] new ones.
   static Future<void>? _trimmed;
   static const _cacheLimit = 300 * 1024 * 1024;
+  static const _trimEvery = 200;
+  static var _saved = 0;
 
   @override
   Future<NetPicture> obtainKey(ImageConfiguration configuration) =>
@@ -54,25 +57,28 @@ class NetPicture extends ImageProvider<NetPicture> {
     return decode(await ui.ImmutableBuffer.fromUint8List(bytes));
   }
 
-  // TMDB's pictures never come from TMDB itself: the service keeps its own copy of each
-  // (/v1/picture), fetched from TMDB once, and this device keeps its own copy after that. The
-  // saved copy is still named by the TMDB address, so pictures saved before stay in use.
+  // Pictures come only from Watcher's service, never from TMDB or anywhere else: the service
+  // holds the master copy of each (/v1/picture), and this device keeps its own after that. A
+  // picture is named by its TMDB address in the catalogue, which is turned into the service's,
+  // and the saved copy keeps that name, so pictures saved before stay in use.
   static final _tmdb = RegExp(
     r'^https://image\.tmdb\.org/t/p/(w\d+)/([A-Za-z0-9]{10,40}\.(?:jpg|png))$',
   );
 
   Future<Uint8List> _fetch(File file) async {
     final tmdb = _tmdb.firstMatch(url);
-    final bytes = await _get(
-      tmdb == null ? url : '${app.api.address}/v1/picture/${tmdb[1]}/${tmdb[2]}',
-      _wait,
-    );
+    final address = tmdb == null ? url : '${app.api.address}/v1/picture/${tmdb[1]}/${tmdb[2]}';
+    if (!address.startsWith('${app.api.address}/')) {
+      throw StateError('Pictures come only from Watcher: $url');
+    }
+    final bytes = await _get(address, _wait);
     // Saved whole or not at all: half a picture would be shown broken from then on. Each
     // download writes a part of its own, so none is renamed while another still writes it.
     final part = File('${file.path}.${pid}_${_parts++}.part');
     try {
       await part.writeAsBytes(bytes, flush: true);
       await part.rename(file.path);
+      if (++_saved % _trimEvery == 0) unawaited(_trim(app.imageCache));
     } on FileSystemException {
       // Shown anyway, and saved another time.
       await part.delete().catchError((Object _) => part);
@@ -99,8 +105,8 @@ class NetPicture extends ImageProvider<NetPicture> {
     }
   }
 
-  // Keeps the saved pictures under [_cacheLimit], removing the oldest first, and clears parts
-  // left by a download that never finished.
+  // Keeps the saved pictures under [_cacheLimit], deleting the oldest saved first, and clears
+  // parts left by a download that never finished.
   static Future<void> _trim(Directory folder) async {
     try {
       final old = DateTime.now().subtract(const Duration(hours: 1));
@@ -119,7 +125,7 @@ class NetPicture extends ImageProvider<NetPicture> {
       if (total <= _cacheLimit) return;
       kept.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
       for (final (f, stat) in kept) {
-        if (total <= _cacheLimit * 0.8) break;
+        if (total <= _cacheLimit * 0.9) break;
         await f.delete().catchError((Object _) => f);
         total -= stat.size;
       }
