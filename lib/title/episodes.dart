@@ -2,6 +2,8 @@
 // long-running show can have thousands, so they show a page at a time.
 import 'package:flutter/material.dart';
 
+import '../app.dart';
+
 import '../browse/dropdown.dart';
 import '../data/catalogue.dart' as data;
 import '../data/filters.dart' show Option;
@@ -45,6 +47,16 @@ class Episodes extends StatefulWidget {
 }
 
 class _EpisodesState extends State<Episodes> {
+  // How much of an episode was watched, from the place saved for it (under the series' slug,
+  // which [Episodes.remember] is).
+  double? watchedPart(int season, int? number) {
+    final slug = widget.remember;
+    if (slug == null || number == null) return null;
+    final saved = app.store.resumeOf('$slug/$season:$number');
+    if (saved == null) return null;
+    return ((saved['time'] as num?) ?? 0) / (saved['duration'] as num);
+  }
+
   static final _chosen = <String, int>{};
   late int? chosen = _chosen[widget.remember] ?? widget.watching;
   int shown = _page;
@@ -130,6 +142,7 @@ class _EpisodesState extends State<Episodes> {
             pictured: pictured,
             timed: timed,
             narrow: narrow,
+            watched: watchedPart(season.number, e.number),
             onTap: season.number != 0 && e.number != null
                 ? () => widget.onPlay(season.number, e.number!)
                 : null,
@@ -163,11 +176,14 @@ class _Row extends StatelessWidget {
     required this.timed,
     required this.narrow,
     required this.onTap,
+    this.watched,
     this.onSave,
   });
 
   final data.Episode episode;
   final bool pictured, timed, narrow;
+  // How much of it was watched, 0 to 1, when there's a place to resume from.
+  final double? watched;
   final VoidCallback? onTap;
   final Future<String> Function()? onSave;
 
@@ -193,12 +209,32 @@ class _Row extends StatelessWidget {
             width: narrow ? 112 : 148,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(4),
-              child: e.still == null
-                  ? const AspectRatio(
-                      aspectRatio: 16 / 9,
-                      child: ColoredBox(color: Tone.rule),
-                    )
-                  : Picture(url: '$_stills${e.still}.jpg', aspect: 16 / 9, decodeWidth: 300),
+              child: Stack(
+                children: [
+                  e.still == null
+                      ? const AspectRatio(
+                          aspectRatio: 16 / 9,
+                          child: ColoredBox(color: Tone.rule),
+                        )
+                      : Picture(url: '$_stills${e.still}.jpg', aspect: 16 / 9, decodeWidth: 300),
+                  // How far it was watched, as Continue watching shows it.
+                  if (watched != null)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      height: 3,
+                      child: ColoredBox(
+                        color: const Color.fromRGBO(0, 0, 0, 0.6),
+                        child: FractionallySizedBox(
+                          alignment: Alignment.centerLeft,
+                          widthFactor: watched!.clamp(0.0, 1.0),
+                          child: const ColoredBox(color: Tone.print),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           )
         : null;

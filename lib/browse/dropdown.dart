@@ -526,7 +526,9 @@ class _Row extends StatelessWidget {
                   borderRadius: BorderRadius.circular(2),
                   border: Border.all(color: chosen ? Tone.print : Tone.ruleStrong),
                 ),
-                child: chosen ? const DecoratedBox(decoration: BoxDecoration(color: Tone.print)) : null,
+                child: chosen
+                    ? const DecoratedBox(decoration: BoxDecoration(color: Tone.print))
+                    : null,
               ),
             const SizedBox(width: Space.s3),
             Expanded(

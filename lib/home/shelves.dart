@@ -48,7 +48,8 @@ class _MovingShelvesState extends State<MovingShelves> {
     }
     final gap = width <= phoneWidth ? Space.s8 : Space.s24;
     final w = cardWidth(width);
-    final shelfHeight = shelfHeadHeight(width) + conveyorHeight(w);
+    final text = textScaleOf(context);
+    final shelfHeight = shelfHeadHeight(width, text) + conveyorHeight(w, text);
     return Stack(
       clipBehavior: Clip.none,
       children: [

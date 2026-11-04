@@ -40,6 +40,19 @@ const MAX_BODY = 64 * 1024
 const MAX_SYNC_BODY = 2 * 1024 * 1024
 const SUBTITLE = { bytes: 2 * 1024 * 1024, ms: 8000 }
 const ART = /^\/art\/[a-z0-9/_-]+\.webp$/i
+// A TMDB picture (poster, backdrop, still, logo), kept here once fetched: some phones' networks
+// can't reach TMDB, or only slowly, and the apps ask here when TMDB fails them. Only TMDB's own
+// sizes and file names.
+const POSTER = /^\/v1\/picture\/w(92|154|185|300|342|500|780|1280)\/([A-Za-z0-9]{10,40})\.(jpg|png)$/
+const POSTER_FETCH = { bytes: 2 * 1024 * 1024, ms: 10000 }
+// Posters fetched for one person in an hour; those already here don't count.
+const POSTER_LIMIT = { count: 3000, seconds: 60 * 60 }
+// The kept posters stay under this, the oldest going first.
+const POSTERS_KEPT = 1.5 * 1024 * 1024 * 1024
+const PICTURE_TYPES = {
+  jpg: { type: 'image/jpeg', is: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  png: { type: 'image/png', is: (b) => b.length > 8 && b.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])) },
+}
 // The packages an app can update itself from, by the names tool/publish-update.ps1 gives them.
 const PACKAGE =
   /^Watcher-[0-9A-Za-z.+-]{1,40}-(android\.apk|windows-setup\.exe|windows-portable\.zip|linux-x86_64\.AppImage|macos\.dmg)$/
@@ -156,6 +169,27 @@ async function sendFile(path, type, request, cache, more = {}, known = null) {
   const whole = stat.size && request.method !== 'HEAD'
   const body = whole ? Readable.toWeb(createReadStream(path, { start, end })) : null
   return new Response(body, { status: range ? 206 : 200, headers })
+}
+
+// Keeps a folder of kept files under `most` bytes, deleting the oldest first.
+async function pruneFolder(root, most) {
+  const files = []
+  let total = 0
+  for (const entry of await fs.readdir(root, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    const path = join(entry.parentPath, entry.name)
+    const stat = await fs.stat(path).catch(() => null)
+    if (!stat) continue
+    files.push({ path, size: stat.size, at: stat.mtimeMs })
+    total += stat.size
+  }
+  if (total <= most) return
+  files.sort((a, b) => a.at - b.at)
+  for (const f of files) {
+    if (total <= most * 0.8) break
+    await fs.unlink(f.path).catch(() => {})
+    total -= f.size
+  }
 }
 
 // The same answer without its body, for a HEAD request.
@@ -300,6 +334,9 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     },
     'GET /v1/catalogue/file': (request) =>
       sendFile(join(config.catalogue, 'watcher.db.gz'), 'application/gzip', request, 'private, no-store'),
+    // What changed since the catalogue before, which watcher.db.json names (tool/build-patch.mjs).
+    'GET /v1/catalogue/patch': (request) =>
+      sendFile(join(config.catalogue, 'watcher.db.patch.gz'), 'application/gzip', request, 'private, no-store'),
     'GET /v1/streams': async (request, me, deps) => {
       const params = new URL(request.url).searchParams
       const type = params.get('type')
@@ -508,6 +545,44 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     return sendFile(file, 'image/webp', request, 'private, max-age=604800')
   }
 
+  // One fetch per poster at a time, however many ask for it at once.
+  const posterFetches = new Map()
+  let postersAdded = 0
+
+  async function poster(request, pathname, me) {
+    const [, size, name, ext] = POSTER.exec(pathname)
+    const { type, is } = PICTURE_TYPES[ext]
+    const folder = join(config.posters, `w${size}`)
+    const file = join(folder, `${name}.${ext}`)
+    const cache = 'private, max-age=2592000, immutable'
+    const kept = await fs.stat(file).catch(() => null)
+    if (kept?.isFile()) return sendFile(file, type, request, cache, {}, kept)
+    if (await over(`poster:${me.user.id}`, POSTER_LIMIT)) throw busy()
+    let fetching = posterFetches.get(file)
+    if (!fetching) {
+      fetching = (async () => {
+        const bytes = await fetchSafely(`https://image.tmdb.org/t/p/w${size}/${name}.${ext}`, {
+          limit: POSTER_FETCH.bytes,
+          ms: POSTER_FETCH.ms,
+          net,
+        })
+        if (!is(bytes)) throw new AddonError('Not a picture.')
+        await fs.mkdir(folder, { recursive: true })
+        const part = `${file}.${process.pid}.${Date.now()}.part`
+        await fs.writeFile(part, bytes)
+        await fs.rename(part, file)
+        if (++postersAdded % 500 === 0) pruneFolder(config.posters, POSTERS_KEPT).catch(() => {})
+      })().finally(() => posterFetches.delete(file))
+      posterFetches.set(file, fetching)
+    }
+    try {
+      await fetching
+    } catch {
+      return fail(502, 'PICTURE', 'The picture couldn’t be fetched.')
+    }
+    return sendFile(file, type, request, cache)
+  }
+
   return async function handle(request) {
     const { pathname } = new URL(request.url)
     const route = `${request.method} ${pathname}`
@@ -517,11 +592,13 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
         return await shared(request, pathname)
       if (routes[route]) return await routes[route](request)
       const isArt = request.method === 'GET' && pathname.startsWith('/art/')
-      if (!signedIn[route] && !isArt) return fail(404, 'NOT_FOUND', 'Not found.')
+      const isPoster = request.method === 'GET' && POSTER.test(pathname)
+      if (!signedIn[route] && !isArt && !isPoster) return fail(404, 'NOT_FOUND', 'Not found.')
       const bearer = /^Bearer (.+)$/.exec(request.headers.get('authorization') ?? '')?.[1]
       const me = accounts.who(bearer, appOf(request))
       if (!me) return fail(401, 'SIGNED_OUT', 'Please sign in again.')
       if (isArt) return await art(request, pathname)
+      if (isPoster) return await poster(request, pathname, me)
       if (await over(`api:${me.user.id}`, API_LIMIT)) throw busy()
       return await signedIn[route](request, me, {
         store,

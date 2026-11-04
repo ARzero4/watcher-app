@@ -236,6 +236,8 @@ class _PasteState extends State<_Paste> {
   @override
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.all(Space.s3),
+    // Stretched as tall as the Add button beside it, the text stays in the middle.
+    alignment: Alignment.centerLeft,
     decoration: BoxDecoration(
       color: Tone.control,
       borderRadius: BorderRadius.circular(4),

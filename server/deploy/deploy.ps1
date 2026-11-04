@@ -26,14 +26,22 @@ try {
   tar -czf "$Work\service.tgz" -C $Server --exclude=node_modules --exclude=test --exclude=data --exclude=api.env .
   tar -czf "$Work\art.tgz" -C (Split-Path -Parent $Art) art
   Copy-Item "$App\dist\watcher.db.gz", "$App\dist\watcher.db.json" $Work
+  # The change from the catalogue before, when watcher.db.json names one (tool/build-patch.mjs).
+  $Patch = @()
+  if (Test-Path "$App\dist\watcher.db.patch.gz") {
+    Copy-Item "$App\dist\watcher.db.patch.gz" $Work
+    $Patch = @("$Work\watcher.db.patch.gz")
+  }
 
   Write-Host 'Uploading...'
-  & ssh @Ssh $Host_ 'mkdir -p /root/watcher-upload'
-  & scp @Ssh "$Work\service.tgz" "$Work\art.tgz" "$Work\tunnel.pub" "$Work\watcher.db.gz" "$Work\watcher.db.json" "${Host_}:/root/watcher-upload/"
+  & ssh @Ssh $Host_ 'mkdir -p /root/watcher-upload && rm -f /root/watcher-upload/watcher.db.patch.gz'
+  & scp @Ssh "$Work\service.tgz" "$Work\art.tgz" "$Work\tunnel.pub" "$Work\watcher.db.gz" "$Work\watcher.db.json" @Patch "${Host_}:/root/watcher-upload/"
   if ($LASTEXITCODE) { throw 'Upload failed' }
 
   & ssh @Ssh $Host_ "tar -xzOf /root/watcher-upload/service.tgz ./deploy/deploy.sh | tr -d '\r' | bash -s"
   if ($LASTEXITCODE) { throw 'Deployment stopped. Everything printed above did happen; nothing after the last line ran.' }
+  # The catalogue devices have from now on, for tool/update-catalogue.ps1's next patch.
+  Copy-Item "$App\dist\watcher.db" "$App\dist\watcher.db.published" -Force -ErrorAction SilentlyContinue
 
   # The dashboard reads the service token from its own .env. Only when that doesn't hold the
   # current one are its settings written to a private file, so the token never appears on screen.

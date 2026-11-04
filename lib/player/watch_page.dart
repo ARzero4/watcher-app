@@ -681,6 +681,7 @@ class WatchPageState extends State<WatchPage> {
       prefs.set({'fit': 'auto', 'aspect': '', 'zoom': 1.0});
     }
     final first = _open++ == 0;
+    app.playersOpen.value = _open;
     if (Platform.isAndroid) {
       // A phone opens a film sideways and fills the screen, as the streaming apps do, whatever
       // its rotation lock says; the fullscreen button turns it back upright. A tablet turns freely.
@@ -863,18 +864,53 @@ class WatchPageState extends State<WatchPage> {
   // the last language chosen.
   // A track inside the file belongs to its copy: another copy numbers its tracks its own way, so
   // after a switch the same language is looked for instead.
+  // English until another language is chosen, and nothing after Off. A track inside the file in
+  // that language comes first, as it's made for this copy and stays in sync.
   void restoreSubtitles() {
-    final language = prefs.get<String>('subLang');
+    final language = prefs.get<bool>('subtitles') ? prefs.get<String>('subLang') : '';
     var wanted = chosen;
-    if (wanted != null && wanted.id.startsWith('track:') && chosenIn != stream?.url) {
+    s.Subtitle? inFile() {
+      if (language.isEmpty) return null;
       final same = player.state.tracks.subtitle
-          .where((t) => !t.uri && !t.data && language.isNotEmpty && t.language == language)
+          .where((t) => !t.uri && !t.data && sameLanguage(t.language ?? '', language))
           .firstOrNull;
-      wanted = same == null ? null : embedded.where((e) => e.id == 'track:${same.id}').firstOrNull;
+      return same == null ? null : embedded.where((e) => e.id == 'track:${same.id}').firstOrNull;
+    }
+
+    if (wanted != null && wanted.id.startsWith('track:') && chosenIn != stream?.url) {
+      wanted = inFile();
       setState(() => chosen = null);
     }
-    wanted ??= groups.where((g) => g.lang == language).firstOrNull?.items.firstOrNull;
+    if (wanted == null && language.isNotEmpty) {
+      wanted =
+          inFile() ??
+          groups.where((g) => sameLanguage(g.lang, language)).firstOrNull?.items.firstOrNull;
+    }
     if (wanted != null) unawaited(pick(wanted));
+  }
+
+  // The switch beside Subtitles. On brings back the language last chosen (English at first), or
+  // the first language there is when that one isn't offered.
+  void setSubtitles(bool on) {
+    if (!on) {
+      unawaited(pick(null));
+      return;
+    }
+    prefs.set({'subtitles': true});
+    restoreSubtitles();
+    if (chosen != null) return;
+    final first = groups.firstOrNull?.items.firstOrNull;
+    if (first == null) return flash('No subtitles were found for this stream');
+    unawaited(pick(first));
+  }
+
+  // "en", "eng" and "English" are one language; files and add-ons write it in any of these.
+  static bool sameLanguage(String a, String b) {
+    final x = a.trim().toLowerCase(), y = b.trim().toLowerCase();
+    if (x.isEmpty || y.isEmpty || x == 'file' || x == 'own' || y == 'file' || y == 'own') {
+      return false;
+    }
+    return x == y || x.startsWith(y) || y.startsWith(x);
   }
 
   Future<void> ask({bool again = false}) async {
@@ -1472,9 +1508,10 @@ class WatchPageState extends State<WatchPage> {
   Future<void> pick(s.Subtitle? subtitle) async {
     setState(() => chosen = subtitle);
     if (subtitle == null) {
-      prefs.set({'subLang': ''});
+      prefs.set({'subtitles': false});
       return player.setSubtitleTrack(SubtitleTrack.no());
     }
+    prefs.set({'subtitles': true});
     if (subtitle.id.startsWith('track:')) {
       final id = subtitle.id.substring(6);
       final track = player.state.tracks.subtitle.where((t) => t.id == id).firstOrNull;
@@ -1744,6 +1781,7 @@ class WatchPageState extends State<WatchPage> {
     // closes, so it keeps the screen free.
     final stillWatching = widget.router.path.startsWith('/watch/');
     _open--;
+    app.playersOpen.value = _open;
     // The next episode's player, open already, has the volume buttons now.
     if (Platform.isAndroid) {
       if (AndroidHost.onVolumeKey == onVolumeKey) AndroidHost.onVolumeKey = null;
@@ -1837,27 +1875,21 @@ class WatchPageState extends State<WatchPage> {
                   listenable: prefs,
                   builder: (_, _) => _Subtitles(page: this, size: size),
                 ),
+                // Under the bars, so Back and the other controls stay in reach during it.
+                if (countdown != null && nextHref != null) _UpNext(page: this),
                 if (shown || !playing) ...[
                   if (pip)
                     _PipBar(page: this)
                   else ...[
                     // The picture fills the whole screen; the controls keep clear of a phone's
-                    // camera cutout and rounded corners.
+                    // camera cutout and rounded corners, while their shade reaches the edges.
                     Positioned(
                       top: 0,
                       left: 0,
                       right: 0,
-                      child: SafeArea(
-                        bottom: false,
-                        child: _TopBar(page: this, title: m.title, sub: sub),
-                      ),
+                      child: _TopBar(page: this, title: m.title, sub: sub),
                     ),
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: SafeArea(top: false, child: _BottomBar(page: this)),
-                    ),
+                    Positioned(left: 0, right: 0, bottom: 0, child: _BottomBar(page: this)),
                   ],
                 ],
                 if (!started && !failed) const Center(child: _Loading()),
@@ -1888,7 +1920,6 @@ class WatchPageState extends State<WatchPage> {
                     ),
                   ),
                 if (tab.isNotEmpty) PlayerMenu(page: this),
-                if (countdown != null && nextHref != null) _UpNext(page: this),
                 if (!pip && !fullscreen && (shown || !playing))
                   const Positioned(top: 0, right: 0, child: WindowButtons()),
               ],
@@ -1999,7 +2030,9 @@ class _TopBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.fromLTRB(Space.s6, Space.s5, Space.s6, Space.s16),
+    padding:
+        const EdgeInsets.fromLTRB(Space.s6, Space.s5, Space.s6, Space.s16) +
+        MediaQuery.paddingOf(context).copyWith(bottom: 0),
     decoration: const BoxDecoration(
       gradient: LinearGradient(
         begin: Alignment.topCenter,
@@ -2120,15 +2153,18 @@ class _BottomBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final phone = MediaQuery.sizeOf(context).width <= phoneWidth;
+    final narrow = MediaQuery.sizeOf(context).width < 600;
     final tab = page.tab;
-    final inSubtitles = const ['subtitles', 'versions', 'timing', 'style'].contains(tab);
+    final inSubtitles = const ['subtitles', 'versions', 'sublang', 'timing', 'style'].contains(tab);
     void menu(String view, bool inMenu) {
       page.refresh(() => page.tab = inMenu ? '' : view);
       page.reveal();
     }
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(Space.s3, Space.s16, Space.s3, Space.s3),
+      padding:
+          const EdgeInsets.fromLTRB(Space.s3, Space.s16, Space.s3, Space.s3) +
+          MediaQuery.paddingOf(context).copyWith(top: 0),
       decoration: const BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.bottomCenter,
@@ -2140,6 +2176,12 @@ class _BottomBar extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
+          // An upright phone's row of tools leaves no room for the time, so it goes above the bar.
+          if (narrow)
+            Padding(
+              padding: const EdgeInsets.only(left: Space.s3, bottom: Space.s1),
+              child: _Times(page: page),
+            ),
           _SeekBar(page: page),
           Row(
             children: [
@@ -2165,7 +2207,7 @@ class _BottomBar extends StatelessWidget {
                 ),
               _Sound(page: page, phone: phone),
               const SizedBox(width: Space.s2),
-              Expanded(child: _Times(page: page)),
+              Expanded(child: narrow ? const SizedBox.shrink() : _Times(page: page)),
               // A phone's row is full; Audio is also in the settings menu.
               if (!(phone && touchOf(context)))
                 _Tool(
@@ -2685,7 +2727,7 @@ class _SkipButtonState extends State<_SkipButton> with SingleTickerProviderState
       onTap: widget.onTap,
       label: widget.label,
       builder: (_, hover) => Container(
-        height: 44,
+        constraints: const BoxConstraints(minHeight: 40),
         clipBehavior: Clip.antiAlias,
         decoration: BoxDecoration(
           color: hover
@@ -2695,6 +2737,7 @@ class _SkipButtonState extends State<_SkipButton> with SingleTickerProviderState
           border: Border.all(color: Tone.ruleStrong),
         ),
         child: Stack(
+          alignment: Alignment.centerLeft,
           children: [
             Positioned.fill(
               child: AnimatedBuilder(
@@ -2713,7 +2756,7 @@ class _SkipButtonState extends State<_SkipButton> with SingleTickerProviderState
               ),
             ),
             Padding(
-              padding: const EdgeInsets.only(left: Space.s3, right: Space.s4),
+              padding: const EdgeInsets.fromLTRB(Space.s3, Space.s2, Space.s4, Space.s2),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -2748,15 +2791,16 @@ class _UpNext extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
-          'Next episode starts in ${page.countdown} seconds',
+          'Next episode starts in ${page.countdown} second${page.countdown == 1 ? '' : 's'}',
           style: textStyle(size: TypeSize.fs15),
         ),
         const SizedBox(height: Space.s5),
         Text(
           s.episodeLabel(page.following!),
-          style: const TextStyle(
+          // Smaller on an upright phone, so "Season 1, episode 2" doesn't leave a lone "2".
+          style: TextStyle(
             fontFamily: Face.display,
-            fontSize: 64,
+            fontSize: min(64, MediaQuery.sizeOf(context).width * 0.1),
             fontVariations: [FontVariation.weight(700)],
             height: 0.95,
             color: Tone.print,

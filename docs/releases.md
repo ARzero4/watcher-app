@@ -331,8 +331,10 @@ The catalogue (titles, episodes, skip times) is a file of its own, `watcher.db`,
 powershell -ExecutionPolicy Bypass -File tool\update-catalogue.ps1
 ```
 
-It rebuilds the site's title data from MoviePedia's collected files (read only), fetches more skip times for up to an hour, builds `dist\watcher.db.gz`, and swaps it in on the service with no deploy. If nothing changed it stops before uploading. Devices look for a newer catalogue at start, every 6 hours while open, when coming back to the app, and in Settings; a new one is used from the next start, or at once from Settings.
+It rebuilds the site's title data from MoviePedia's collected files (read only), fetches more skip times for up to an hour, builds `dist\watcher.db.gz`, and swaps it in on the service with no deploy. If nothing changed it stops before uploading. Devices look for a newer catalogue at start, every 6 hours while open, when coming back to the app, and in Settings. A new one takes over at the next page opened or when Watcher goes to the background (never while a film plays), or at once from Settings.
+
+Each upload also builds a patch from the catalogue sent last time (`tool/build-patch.mjs`, kept as `dist\watcher.db.published`): a device on that one downloads only what changed, about 12 MB instead of 55, applies it to a copy and checks it names the new version. A device further behind, or any patch that fails, downloads the whole file. The tables that reorder with popularity (titles, shelves, rankings) go whole; details, episodes and skip times only by changed row.
 
 `format` in `watcher.db.json` is the catalogue's shape. Added tables or fields keep it; a change older apps would misread raises it in `tool/build-db.mjs`, and those apps keep their catalogue until updated.
 
-To go back to the previous catalogue, on the VPS: `cd /opt/watcher/data/catalogue && mv watcher.db.gz.previous watcher.db.gz && mv watcher.db.json.previous watcher.db.json`.
+To go back to the previous catalogue, on the VPS: `cd /opt/watcher/data/catalogue && rm -f watcher.db.patch.gz && mv watcher.db.gz.previous watcher.db.gz && mv watcher.db.json.previous watcher.db.json`.

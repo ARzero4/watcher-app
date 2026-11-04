@@ -215,6 +215,44 @@ A second read-through in four parts, merged with the phone playback work and two
 20. On Linux (X11, outside GNOME) the window can't be resized by its edges. Add edge handles.
 - Also: moving shelves stop drawing when off-screen or with reduced motion; a size cap on the picture cache; no Android backup of the sign-in token; pause a shelf while a card in it has focus; series show "Resume"; save before the desktop window closes; hide the phone bar above the keyboard; the header rebuilds only when the download count changes; 48 px tap targets on phone chips.
 
+## 1.0.7 (4 Nov): own pictures, and phone fixes
+
+**Pictures from Watcher only (done, needs a deploy and the new app).** Devices never contact TMDB. Every TMDB picture (posters, backdrops, episode stills, logos) comes from the service's `/v1/picture/w{size}/{name}`, which fetches it from TMDB the first time anyone asks, keeps it (up to 1.5 GB, oldest out first), and serves its own copy after that. Each device then keeps its own copy (up to 300 MB), named as before, so pictures already saved stay in use. TMDB is touched only by the service, once per new picture. Signed-in only; only TMDB's sizes and plain file names; nginx gives pictures their own limit (100 a second, bursts of 400) so a screen of posters isn't refused. A picture that doesn't arrive is asked for again three times (after 10, 20 and 30 s) instead of staying blank. Title data was already local.
+
+**Reported on the phone (done):**
+1. "Next episode" and "Skip intro": the label sat at the top of a fixed 44 px box. Centred, and the height follows the text.
+2. The player's top and bottom shades stopped short of the screen edges in landscape (their safe area wrapped the shade, not the buttons), leaving a bright strip by the camera cutout. The shade reaches the edges; only the buttons keep clear.
+3. Search with the Movies, Series or Anime chip said "69,362 movies." for every chip: it counted every title. It counts the chip's kind, and "N of M" with filters is out of that kind too.
+
+**Found in a sweep of the phone screens (done):**
+4. Shelf captions were cut in half with large text: shelf heights now grow with the text size.
+5. The upright player cut off the film's length ("0:29 /"): on narrow screens the time sits above the seek bar.
+6. With a chip on, the filtered line said "N of 69,362" and repeated the chip ("Movies, Horror."); it counts the chip's kind, doesn't repeat it, and says "5,669 anime. Newest first." rather than "5,669 of 5,669". "1,095 found." ends with a full stop; the empty search uses curly quotes.
+7. Subtitles: on a short screen (a phone, or held sideways) the language list pushed Version, Timing and Style out of sight. There, Subtitles opens with a Language row that leads to its own page; the search box shows only with 6 or more languages; "No subtitles were found for this stream" when there are none; "No language matches that" only after typing.
+8. Audio said "one sound track" for a stream with none: "This stream has no sound."
+9. Up next: "1 seconds"; the episode title at 64 px wrapped to a lone "2" on a phone (now sized to the screen); its veil covered Back and the controls (now under them).
+10. The add-on address box's hint sat at its top; the filter sheet's labels sat above their dropdowns. Both centred.
+11. Settings: the "About Watcher" heading was indented 4 px more than the rest.
+12. Episodes show how far each was watched, as Continue watching does.
+13. Subtitles are English by default: an English track inside the file first (it's in sync), else the add-ons' English. A language chosen carries on as before, Old settings with no language read as English.
+14. A switch beside the Subtitles heading turns subtitles off and on, keeping the language, so the language list has no Off. Choosing a language turns them on; turning them on brings back the last language, or the first one offered when it isn't there. The main menu's Subtitles row still says Off when they're off.
+
+15. **The catalogue takes over without a restart**: once downloaded, at the next page opened or when Watcher goes to the background, never mid-page or while a film plays.
+16. **Catalogue patches**: a device on the catalogue sent last downloads only what changed (12 MB rather than 55 in the first real test), applied to a copy in the background, all or nothing, and checked to name the new version; otherwise the whole file. `tool/build-patch.mjs`, run by `update-catalogue.ps1`; the deploy sends the patch too.
+17. **Playback**: Wi-Fi out of power saving while a film plays (Android's low-latency lock); after a pause to load, 3 seconds come in before it goes on (fewer stop-starts); Stream details shows how fast the film is arriving, the fast lane's connections and how much is fetched ahead.
+
+**Release order (1.0.7):**
+1. `server\deploy\deploy.ps1`: the service's `/v1/picture` and nginx's own limit for pictures. It must go first: the new app asks the service for every TMDB picture, and an older service would show none. The deploy puts the old nginx site back if the new one fails its check.
+2. `tool\publish-update.ps1 -Notes "…"`: the apps. Each command on its own, after the one before has finished.
+3. `tool\update-catalogue.ps1` whenever there are new skip times or titles; no app update needed.
+
+**Still open:**
+- Checked only on a real phone: the time line above the seek bar in the upright player (the test pictures caught it with a menu open), the switch's tap size, and the landscape cutout.
+- Direct to screen's real-phone check.
+- From the streaming research, still to build: the fast lane off the screen's thread (about 2 days, needs a phone to prove), start before Play and the next episode ahead, torrent pieces by deadline, HTTP/3 on Android, Wi-Fi and mobile data together.
+- The service's picture store: 1.5 GB, oldest out. Raise it if the VPS disk has room.
+
+
 ## Phone UI (3 Nov)
 
 **Status: built (not packaged), all tests pass; needs a phone check.** Added on request: an adjustable Display size (Settings, Smaller / Recommended / Larger / Largest; recommended 85% for phones under 380 px wide, 90% for other phones, 100% elsewhere). Volume boost tops out at 200%, the player's existing limit, not 400%.

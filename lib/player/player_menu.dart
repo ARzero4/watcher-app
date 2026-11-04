@@ -14,6 +14,7 @@ import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../title/title_page.dart' show formatClock;
 import 'audio.dart';
+import 'fast_lane.dart';
 import 'decoders.dart';
 import 'menu_parts.dart';
 import 'prefs.dart';
@@ -31,6 +32,7 @@ const _titles = {
   'sleep': 'Sleep timer',
   'subtitles': 'Subtitles',
   'versions': 'Version',
+  'sublang': 'Subtitle language',
   'timing': 'Subtitle timing',
   'style': 'Subtitle style',
   'picture': 'Picture',
@@ -58,6 +60,7 @@ const menuParent = {
   'more': 'main',
   'outside': 'main',
   'versions': 'subtitles',
+  'sublang': 'subtitles',
   'timing': 'subtitles',
   'style': 'subtitles',
   'fit': 'picture',
@@ -252,6 +255,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
 
   Widget get audioList {
     final tracks = page.audioTracks;
+    if (tracks.isEmpty) return const MenuHelp('This stream has no sound.');
     if (tracks.length < 2) return const MenuHelp('This stream has one sound track.');
     final current = playingAudio;
     return Column(
@@ -376,40 +380,33 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
+  // A short screen (a phone, or one held sideways) can't show the languages and the subtitle
+  // settings together, so the languages get a page of their own there.
+  bool get shortScreen {
+    final size = MediaQuery.sizeOf(context);
+    return size.width <= phoneWidth || size.height < 640;
+  }
+
   Widget get subtitleList {
     final groups = page.groups;
-    final words = search.text.trim().toLowerCase();
-    final shown = groups.where((g) => g.name.toLowerCase().contains(words)).toList();
     final chosen = page.chosen;
     final group = groups.where((g) => g.lang == chosen?.lang).firstOrNull;
     final delay = prefs.delayOf(page.saveAs);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _Field(
-          controller: search,
-          hint: 'Search ${groups.length} languages',
-          onChanged: (_) => setState(() {}),
-        ),
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 220),
-          child: ListView(
-            shrinkWrap: true,
-            padding: EdgeInsets.zero,
-            children: [
-              if (words.isEmpty)
-                MenuOption(label: 'Off', chosen: chosen == null, onTap: () => page.pick(null)),
-              for (final g in shown)
-                MenuOption(
-                  label: g.name,
-                  chosen: chosen?.lang == g.lang,
-                  onTap: () => page.pick(chosen?.lang == g.lang ? chosen : g.items.first),
-                ),
-              if (shown.isEmpty) const MenuHelp('No language matches that.'),
-            ],
-          ),
-        ),
-        const MenuLine(),
+        if (shortScreen)
+          MenuRow(
+            label: 'Language',
+            value:
+                group?.name ??
+                (groups.isEmpty ? 'None found' : languageName(prefs.get<String>('subLang'))),
+            onTap: () => open('sublang'),
+          )
+        else ...[
+          ConstrainedBox(constraints: const BoxConstraints(maxHeight: 260), child: languages(true)),
+          const MenuLine(),
+        ],
         if ((group?.items.length ?? 0) > 1)
           MenuRow(
             label: 'Version',
@@ -423,6 +420,54 @@ class _PlayerMenuState extends State<PlayerMenu> {
         ),
         MenuRow(label: 'Style', onTap: () => open('style')),
         MenuRow(label: 'Add your own file', opens: false, onTap: addFile),
+      ],
+    );
+  }
+
+  // The subtitle language page of a short screen: choosing one goes back to the settings.
+  Widget get languageList => languages(false);
+
+  // Off and each language, with a search box once there are enough to need one. [inBox] when
+  // it scrolls inside a box of its own; on its own page the menu's scrolling does.
+  Widget languages(bool inBox) {
+    final groups = page.groups;
+    final words = search.text.trim().toLowerCase();
+    final shown = groups.where((g) => g.name.toLowerCase().contains(words)).toList();
+    final chosen = page.chosen;
+    void pick(Subtitle s) {
+      page.pick(s);
+      if (page.tab == 'sublang') open('subtitles');
+    }
+
+    final options = [
+      for (final g in shown)
+        MenuOption(
+          label: g.name,
+          chosen: chosen?.lang == g.lang,
+          onTap: () => pick(chosen != null && chosen.lang == g.lang ? chosen : g.items.first),
+        ),
+      if (groups.isEmpty)
+        const MenuHelp('No subtitles were found for this stream. Add your own file instead.')
+      else if (shown.isEmpty && words.isNotEmpty)
+        const MenuHelp('No language matches that.'),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (groups.length >= 6)
+          _Field(
+            controller: search,
+            hint: 'Search ${groups.length} languages',
+            onChanged: (_) => setState(() {}),
+          ),
+        if (inBox)
+          Flexible(
+            child: ListView(shrinkWrap: true, padding: EdgeInsets.zero, children: options),
+          )
+        else
+          ...options,
       ],
     );
   }
@@ -780,6 +825,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
 
   Widget get infoList {
     final d = page.details;
+    final lane = FastLane.shared.playing;
     final state = page.player.state;
     String value(String key, [String none = 'Unknown']) {
       final found = d[key] ?? '';
@@ -802,6 +848,16 @@ class _PlayerMenuState extends State<PlayerMenu> {
         ('Loaded to', formatClock(state.buffer.inSeconds)),
         ('Can skip', page.noSeek ? 'No' : 'Yes'),
         ('Frames dropped', value('frame-drop-count', '0')),
+        // How the film is arriving, to tell a slow host from a slow app.
+        if (page.arriving > 0)
+          ('Arriving at', '${(page.arriving * 8 / 1e6).toStringAsFixed(1)} Mbps'),
+        if (page.throughLane && lane != null) ...[
+          (
+            'Connections',
+            '${lane.fetching} of ${lane.connections}, from ${lane.hosts} host${lane.hosts == 1 ? '' : 's'}',
+          ),
+          ('Fetched ahead', '${(lane.ahead / (1024 * 1024)).round()} MB'),
+        ],
       ],
     );
   }
@@ -828,6 +884,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
     ),
     'subtitles' => subtitleList,
     'versions' => versionList,
+    'sublang' => languageList,
     'timing' => timingList,
     'style' => styleList,
     'picture' => pictureList,
@@ -900,6 +957,8 @@ class _PlayerMenuState extends State<PlayerMenu> {
                     note: page.tab == 'stream' ? app.netSpeed.label : null,
                     onBack: parent == null ? null : () => open(parent),
                     onClose: close,
+                    on: page.tab == 'subtitles' ? page.chosen != null : null,
+                    onSwitch: page.setSubtitles,
                   ),
                   Flexible(
                     child: SingleChildScrollView(

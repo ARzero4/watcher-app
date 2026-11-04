@@ -51,6 +51,15 @@ if ($info.version -eq $before) {
   exit 0
 }
 Write-Host "New catalogue $($info.version) ($([math]::Round($info.bytes / 1MB)) MB)"
+# Devices on the catalogue last sent download only what changed since (about a fifth of the
+# whole); others, and any whose patch fails, the whole file.
+$Published = "$Dist\watcher.db.published"
+node "$App\tool\build-patch.mjs" $Published $Dist
+if ($LASTEXITCODE) {
+  Write-Host 'No patch this time: devices download the whole catalogue.'
+  Remove-Item "$Dist\watcher.db.patch.gz" -ErrorAction SilentlyContinue
+}
+$Patch = @(Get-Item "$Dist\watcher.db.patch.gz" -ErrorAction SilentlyContinue | ForEach-Object FullName)
 
 if ($NoUpload) {
   Write-Host 'Built only. Run again without -NoUpload, or with -SkipData -SkipTimes to send this one.'
@@ -60,11 +69,11 @@ if ($NoUpload) {
 Write-Host '=== upload'
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 & ssh @Ssh $Host_ "mkdir -p /root/watcher-upload/catalogue-$Stamp"
-& scp @Ssh "$Dist\watcher.db.gz" "$Dist\watcher.db.json" "${Host_}:/root/watcher-upload/catalogue-$Stamp/"
+& scp @Ssh "$Dist\watcher.db.gz" "$Dist\watcher.db.json" @Patch "${Host_}:/root/watcher-upload/catalogue-$Stamp/"
 if ($LASTEXITCODE) { throw 'Upload failed; the service still has the old catalogue.' }
 
-# The file goes in before the note naming its version, each by a rename, so a device never
-# reads a version whose file isn't there yet. The one it replaces is kept for going back.
+# The files go in before the note naming them, each by a rename, so a device never reads of a
+# version or a patch that isn't there yet. The catalogue it replaces is kept for going back.
 $swap = @"
 set -e
 up=/root/watcher-upload/catalogue-$Stamp
@@ -72,13 +81,21 @@ dir=/opt/watcher/data/catalogue
 gzip -t "`$up/watcher.db.gz"
 cp -p "`$dir/watcher.db.gz" "`$dir/watcher.db.gz.previous" 2>/dev/null || true
 cp -p "`$dir/watcher.db.json" "`$dir/watcher.db.json.previous" 2>/dev/null || true
+if [ -f "`$up/watcher.db.patch.gz" ]; then
+  gzip -t "`$up/watcher.db.patch.gz"
+  install -m 644 "`$up/watcher.db.patch.gz" "`$dir/watcher.db.patch.gz.next"
+  mv -f "`$dir/watcher.db.patch.gz.next" "`$dir/watcher.db.patch.gz"
+fi
 install -m 644 "`$up/watcher.db.gz" "`$dir/watcher.db.gz.next"
 install -m 644 "`$up/watcher.db.json" "`$dir/watcher.db.json.next"
 mv -f "`$dir/watcher.db.gz.next" "`$dir/watcher.db.gz"
 mv -f "`$dir/watcher.db.json.next" "`$dir/watcher.db.json"
+[ -f "`$up/watcher.db.patch.gz" ] || rm -f "`$dir/watcher.db.patch.gz"
 rm -rf "`$up"
 echo "The service now offers catalogue `$(cat "`$dir/watcher.db.json")"
 "@
 $swap | & ssh @Ssh $Host_ "tr -d '\r' | bash -s"
 if ($LASTEXITCODE) { throw 'Putting the catalogue in place failed; the service still has the old one.' }
+# What devices have from now on, for the next patch.
+Copy-Item "$Dist\watcher.db" $Published -Force
 Write-Host 'Done. Devices take it in by themselves.'

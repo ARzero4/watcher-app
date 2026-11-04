@@ -20,6 +20,7 @@ const settings = () => ({
   WATCHER_DB: join(dir, 'server.db'),
   WATCHER_CATALOGUE: join(dir, 'catalogue'),
   WATCHER_ART: join(dir, 'art'),
+  WATCHER_POSTERS: join(dir, 'posters'),
   WATCHER_RELEASES: join(dir, 'releases'),
 })
 const viewer = (method, path, body, headers = {}) =>
@@ -198,6 +199,35 @@ test('My list and progress follow the account, and stay private to it', async ()
   assert.deepEqual((await read(await viewer('GET', '/v1/sync', null, bearer(b.session)))).body, {})
 })
 
+test('TMDB pictures are fetched once, kept, and only with a session', async () => {
+  const { body } = await signUp()
+  const h = bearer(body.session)
+  const asked = []
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+  net.lookup = async () => [{ address: '93.184.216.34', family: 4 }]
+  net.fetch = async (url) => {
+    asked.push(url)
+    return url.includes('notapicture1') ? new Response('<html>') : new Response(jpeg)
+  }
+  const path = '/v1/picture/w92/gO8Fo47KV1opiutRDdBS5jclTQB.jpg'
+  assert.equal((await viewer('GET', path)).status, 401)
+  const first = await viewer('GET', path, null, h)
+  assert.equal(first.status, 200)
+  assert.equal(first.headers.get('content-type'), 'image/jpeg')
+  assert.deepEqual(Buffer.from(await first.arrayBuffer()), jpeg)
+  assert.equal((await viewer('GET', path, null, h)).status, 200)
+  assert.deepEqual(asked, ['https://image.tmdb.org/t/p/w92/gO8Fo47KV1opiutRDdBS5jclTQB.jpg'])
+  // Only TMDB's sizes and plain names; anything else isn't a poster.
+  for (const bad of ['/v1/picture/w93/gO8Fo47KV1opiutRDdBS5jclTQB.jpg', '/v1/picture/w92/../x.jpg', '/v1/picture/w92/a.jpg'])
+    assert.equal((await viewer('GET', bad, null, h)).status, 404)
+  assert.equal((await viewer('GET', '/v1/picture/w92/notapicture1.jpg', null, h)).status, 502)
+  // A PNG logo keeps its own type.
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0])
+  net.fetch = async () => new Response(png)
+  const logo = await viewer('GET', '/v1/picture/w300/4Hu4w5p0mwL2Wvyk3gqu2JRDGHl.png', null, h)
+  assert.equal(logo.headers.get('content-type'), 'image/png')
+})
+
 test('the catalogue and art need a session, and paths can’t escape', async () => {
   const { body } = await signUp()
   writeFileSync(join(dir, 'catalogue/watcher.db.json'), '{"version":"v1","bytes":6}')
@@ -212,6 +242,11 @@ test('the catalogue and art need a session, and paths can’t escape', async () 
   assert.equal(await part.text(), 'cdef')
   assert.equal(await (await viewer('GET', '/art/anime/x.webp', null, h)).text(), 'img')
   assert.equal((await viewer('GET', '/art/../catalogue/watcher.db.webp', null, h)).status, 404)
+  // The patch from the catalogue before: none yet, then sent like the file.
+  assert.equal((await viewer('GET', '/v1/catalogue/patch', null, h)).status, 404)
+  writeFileSync(join(dir, 'catalogue/watcher.db.patch.gz'), 'patch')
+  assert.equal((await viewer('GET', '/v1/catalogue/patch')).status, 401)
+  assert.equal(await (await viewer('GET', '/v1/catalogue/patch', null, h)).text(), 'patch')
 })
 
 test('apps update from what was published, and only from the files it lists', async () => {

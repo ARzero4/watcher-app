@@ -6,6 +6,7 @@ import 'package:watcher/player/net_speed.dart';
 import 'package:watcher/player/prefs.dart';
 import 'package:watcher/player/stream_info.dart';
 import 'package:watcher/player/streams.dart';
+import 'package:watcher/player/watch_page.dart' show WatchPageState;
 
 Stream stream(
   String url, {
@@ -129,7 +130,9 @@ void main() {
     addTearDown(() => dir.deleteSync(recursive: true));
     final prefs = PlayerPrefs(File('${dir.path}/player.json'))..set({'netSpeed': 1e12});
     final speed = NetSpeed(prefs);
-    final host = [Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'})];
+    final host = [
+      Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'}),
+    ];
     await speed.test(host, alongside: true);
     expect(asked, greaterThan(0));
     expect(speed.value, 1e12, reason: 'the film shared the line, so the reading was low');
@@ -139,7 +142,9 @@ void main() {
     expect(asked, before);
     // A host that doesn't answer: the test fails, and still waits before the next.
     final dead = NetSpeed(prefs);
-    final silent = [Stream({'url': 'http://127.0.0.1:1/film.mkv'})];
+    final silent = [
+      Stream({'url': 'http://127.0.0.1:1/film.mkv'}),
+    ];
     await dead.test(silent);
     await dead.test(host);
     expect(asked, before, reason: 'a failed test waits like a good one');
@@ -249,13 +254,8 @@ void main() {
   });
 
   test('the best fit fills a screen of nearly the same shape and shows the rest whole', () {
-    String fit(double w, double h, double sw, double sh, [String aspect = '']) => bestFit(
-      aspect: aspect,
-      width: w,
-      height: h,
-      screenWidth: sw,
-      screenHeight: sh,
-    );
+    String fit(double w, double h, double sw, double sh, [String aspect = '']) =>
+        bestFit(aspect: aspect, width: w, height: h, screenWidth: sw, screenHeight: sh);
     // A 16:9 film on a 16:10 laptop, and on a 20:9 phone held sideways.
     expect(fit(1920, 1080, 1440, 900), 'cover');
     expect(fit(1920, 1080, 2400, 1080), 'contain');
@@ -265,5 +265,25 @@ void main() {
     // A forced ratio counts, not the file's.
     expect(fit(1920, 1080, 1920, 1080, '4:3'), 'contain');
     expect(fit(0, 0, 1920, 1080), 'contain');
+  });
+
+  test('subtitles are English until another language is chosen, and off stays off', () {
+    final dir = Directory.systemTemp.createTempSync('watcher-sub');
+    final file = File('${dir.path}/player.json');
+    expect(PlayerPrefs(file).get<String>('subLang'), 'eng');
+    // The old default, no language, is read as English too.
+    file.writeAsStringSync('{"subLang": ""}');
+    expect(PlayerPrefs(file).get<String>('subLang'), 'eng');
+    // Turned off, the language is kept for turning them on again.
+    file.writeAsStringSync('{"subtitles": false, "subLang": "hin"}');
+    expect(PlayerPrefs(file).get<bool>('subtitles'), isFalse);
+    expect(PlayerPrefs(file).get<String>('subLang'), 'hin');
+    file.writeAsStringSync('{"subLang": "hin"}');
+    expect(PlayerPrefs(file).get<String>('subLang'), 'hin');
+    expect(WatchPageState.sameLanguage('en', 'eng'), isTrue);
+    expect(WatchPageState.sameLanguage('English', 'eng'), isTrue);
+    expect(WatchPageState.sameLanguage('hin', 'eng'), isFalse);
+    expect(WatchPageState.sameLanguage('file', 'eng'), isFalse);
+    dir.deleteSync(recursive: true);
   });
 }

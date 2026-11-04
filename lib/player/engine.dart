@@ -95,6 +95,9 @@ class Engine {
       // No room for the file: the store in memory, as before.
     }
     await set('cache-secs', '7200');
+    // After a pause to load, a few seconds come in before the film goes on, so one slow moment
+    // is one short wait rather than many stops a second apart.
+    await set('cache-pause-wait', '3');
     await set('network-timeout', '30');
     // A dropped connection is tried again, also mid-film and after network errors, before the
     // film is given up on.

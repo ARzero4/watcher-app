@@ -313,15 +313,12 @@ class _Setting extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.symmetric(vertical: Space.s5),
+    // Each holds one dropdown, whose height differs on a phone, so the label is centred on it.
     child: Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
           width: 92,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 10),
-            child: Text(label, style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2)),
-          ),
+          child: Text(label, style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2)),
         ),
         const SizedBox(width: Space.s4),
         Expanded(child: child),

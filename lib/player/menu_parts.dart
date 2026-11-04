@@ -9,12 +9,23 @@ const menuHover = Color.fromRGBO(255, 255, 255, 0.08);
 const menuEdge = Tone.edgeSide;
 
 class MenuHead extends StatelessWidget {
-  const MenuHead({super.key, required this.title, this.note, this.onBack, this.onClose});
+  const MenuHead({
+    super.key,
+    required this.title,
+    this.note,
+    this.onBack,
+    this.onClose,
+    this.on,
+    this.onSwitch,
+  });
 
   final String title;
   // A short fact beside the title, such as the connection's speed.
   final String? note;
   final VoidCallback? onBack, onClose;
+  // A switch beside the title, for a page that is itself on or off (Subtitles).
+  final bool? on;
+  final ValueChanged<bool>? onSwitch;
 
   @override
   Widget build(BuildContext context) => Container(
@@ -41,9 +52,16 @@ class MenuHead extends StatelessWidget {
             ),
           ),
         const SizedBox(width: Space.s1),
-        Expanded(
-          child: Text(title, style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2)),
-        ),
+        if (on == null)
+          Expanded(
+            child: Text(title, style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2)),
+          )
+        else ...[
+          Text(title, style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2)),
+          const SizedBox(width: Space.s3),
+          MenuSwitch(on: on!, label: title, onChange: onSwitch),
+          const Spacer(),
+        ],
         if (note != null)
           Padding(
             padding: const EdgeInsets.only(right: Space.s2),
@@ -446,4 +464,46 @@ class MenuButton extends StatelessWidget {
       ),
     ),
   );
+}
+
+// A small on/off switch: filled and to the right when on.
+class MenuSwitch extends StatelessWidget {
+  const MenuSwitch({super.key, required this.on, required this.label, this.onChange});
+
+  final bool on;
+  final String label;
+  final ValueChanged<bool>? onChange;
+
+  @override
+  Widget build(BuildContext context) {
+    final still = MediaQuery.disableAnimationsOf(context);
+    return Semantics(
+      toggled: on,
+      child: Tap(
+        onTap: onChange == null ? null : () => onChange!(!on),
+        label: '$label ${on ? 'on' : 'off'}',
+        ring: 2,
+        builder: (_, hover) => AnimatedContainer(
+          duration: still ? Duration.zero : const Duration(milliseconds: 140),
+          width: 38,
+          height: 22,
+          padding: const EdgeInsets.all(3),
+          alignment: on ? Alignment.centerRight : Alignment.centerLeft,
+          decoration: BoxDecoration(
+            color: on ? Tone.print : (hover ? menuHover : null),
+            border: Border.all(color: on ? Tone.print : Tone.ruleStrong),
+            borderRadius: BorderRadius.circular(11),
+          ),
+          child: Container(
+            width: 14,
+            height: 14,
+            decoration: BoxDecoration(
+              color: on ? const Color(0xFF000000) : Tone.silver,
+              shape: BoxShape.circle,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

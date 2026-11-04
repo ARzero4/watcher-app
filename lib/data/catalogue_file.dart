@@ -2,7 +2,11 @@
 // show. Later versions download quietly and take over at the next start. A broken download
 // resumes where it stopped.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+
+import 'package:sqlite3/sqlite3.dart';
 
 import '../access/access_client.dart';
 import 'safe_write.dart';
@@ -29,6 +33,7 @@ class CatalogueFile {
   File get _partVersion => File('$path.gz.part.version');
   File get _version => File('$path.version');
   File get _nextVersion => File('$path.next.version');
+  File get _patch => File('$path.patch.gz');
 
   bool get present => _db.existsSync();
 
@@ -84,6 +89,27 @@ class CatalogueFile {
     if (format is int && format > catalogueFormat) {
       return 'A newer catalogue needs the latest Watcher.';
     }
+    // A device on the catalogue just before downloads only what changed (tool/build-patch.mjs),
+    // about a fifth of the whole. Any trouble with it, and the whole file comes instead.
+    final patch = info.data['patch'];
+    if (present &&
+        patch is Map &&
+        patch['bytes'] is int &&
+        patch['from'] is String &&
+        patch['from'] == await _local()) {
+      try {
+        await _patched(patch['bytes'] as int, patch['from'] as String, version);
+        return null;
+      } on Object {
+        for (final f in [_patch, _next, _nextVersion]) {
+          try {
+            if (await f.exists()) await f.delete();
+          } on FileSystemException {
+            // Overwritten by the whole file.
+          }
+        }
+      }
+    }
     try {
       await _download(info.data['bytes'] as int, version);
       await _unpack(version);
@@ -109,7 +135,11 @@ class CatalogueFile {
 
   // Half-made files take room and would be picked up again; they go.
   Future<void> _discard({bool keepPart = false}) async {
-    for (final f in [if (!keepPart) ...[_part, _partVersion], _next, _nextVersion]) {
+    for (final f in [
+      if (!keepPart) ...[_part, _partVersion],
+      _next,
+      _nextVersion,
+    ]) {
       try {
         if (await f.exists()) await f.delete();
       } on FileSystemException {
@@ -129,7 +159,10 @@ class CatalogueFile {
     if (have == total) return;
     if (have == 0) await _partVersion.writeAsString(version);
     final response = await api
-        .open('/v1/catalogue/file', headers: {if (have > 0) HttpHeaders.rangeHeader: 'bytes=$have-'})
+        .open(
+          '/v1/catalogue/file',
+          headers: {if (have > 0) HttpHeaders.rangeHeader: 'bytes=$have-'},
+        )
         .timeout(_idle);
     if (response.statusCode != 200 && response.statusCode != 206) {
       await response.drain<void>();
@@ -150,10 +183,140 @@ class CatalogueFile {
     if (done < total) throw const HttpException('The download ended early');
   }
 
+  // The patch, applied to a copy of the catalogue in use, away from the screen's thread. The
+  // copy waits to take over like a whole download.
+  Future<void> _patched(int total, String from, String version) async {
+    final response = await api.open('/v1/catalogue/patch').timeout(_idle);
+    if (response.statusCode != 200) {
+      await response.drain<void>();
+      throw HttpException('The catalogue patch answered ${response.statusCode}');
+    }
+    var done = 0;
+    final sink = _patch.openWrite();
+    try {
+      await for (final chunk in response.timeout(_idle)) {
+        sink.add(chunk);
+        done += chunk.length;
+        _onProgress?.call(done / total);
+      }
+    } finally {
+      await sink.close();
+    }
+    if (done != total) throw const HttpException('The patch download ended early');
+    await _db.copy(_next.path);
+    final db = _next.path, patchPath = _patch.path;
+    await Isolate.run(() => applyPatch(db, patchPath, from: from, to: version));
+    await _nextVersion.writeAsString(version);
+    await _patch.delete();
+  }
+
   Future<void> _unpack(String version) async {
     await _part.openRead().transform(gzip.decoder).pipe(_next.openWrite());
     await _nextVersion.writeAsString(version);
     await _part.delete();
     if (await _partVersion.exists()) await _partVersion.delete();
+  }
+}
+
+// The tables a patch may touch, and the shape of a column name; anything else is refused.
+const _patchTables = {'meta', 'titles', 'details', 'episodes', 'ranks', 'pages', 'segments'};
+final _columnName = RegExp(r'^[a-z_]+$');
+
+// Applies a patch (see tool/build-patch.mjs) to the catalogue at [dbPath], all of it or none:
+// it must be from [from], to [to], whole to its last line, and leave the catalogue naming [to].
+Future<void> applyPatch(
+  String dbPath,
+  String patchPath, {
+  required String from,
+  required String to,
+}) async {
+  final db = sqlite3.open(dbPath);
+  try {
+    db.execute('BEGIN');
+    var lines = 0;
+    var ended = false;
+    final lineStream = File(patchPath)
+        .openRead()
+        .transform(gzip.decoder)
+        .transform(utf8.decoder)
+        .transform(const LineSplitter());
+    await for (final text in lineStream) {
+      if (text.isEmpty) continue;
+      if (ended) throw const FormatException('The patch goes on past its end');
+      lines++;
+      final line = jsonDecode(text);
+      if (line is! Map<String, dynamic>) {
+        throw const FormatException('A patch line isn’t an object');
+      }
+      if (lines == 1) {
+        if (line['from'] != from || line['to'] != to) {
+          throw const FormatException('The patch is for another catalogue');
+        }
+        continue;
+      }
+      if (line['end'] == true) {
+        if (line['lines'] != lines) throw const FormatException('The patch is missing lines');
+        ended = true;
+        continue;
+      }
+      final table = line['t'];
+      if (table is! String || !_patchTables.contains(table)) {
+        throw const FormatException('The patch names a table it shouldn’t');
+      }
+      List<String> names(Object? list) {
+        if (list is! List ||
+            list.isEmpty ||
+            list.any((c) => c is! String || !_columnName.hasMatch(c))) {
+          throw const FormatException('The patch names a column it shouldn’t');
+        }
+        return list.cast<String>();
+      }
+
+      if (line['clear'] == true) {
+        db.execute('DELETE FROM $table');
+      } else if (line['delete'] is List) {
+        final key = names(line['key']);
+        final gone = db.prepare(
+          'DELETE FROM $table WHERE ${key.map((k) => '$k = ?').join(' AND ')}',
+        );
+        try {
+          for (final values in line['delete'] as List) {
+            gone.execute((values as List).cast<Object?>());
+          }
+        } finally {
+          gone.close();
+        }
+      } else if (line['rows'] is List) {
+        final columns = names(line['columns']);
+        final put = db.prepare(
+          'INSERT OR REPLACE INTO $table (${columns.join(', ')}) '
+          'VALUES (${List.filled(columns.length, '?').join(', ')})',
+        );
+        try {
+          for (final row in line['rows'] as List) {
+            put.execute((row as List).cast<Object?>());
+          }
+        } finally {
+          put.close();
+        }
+      } else {
+        throw const FormatException('A patch line says nothing to do');
+      }
+    }
+    if (!ended) throw const FormatException('The patch was cut off');
+    final named = db.select("SELECT value FROM meta WHERE key = 'version'");
+    if (named.isEmpty || named.first['value'] != to) {
+      throw const FormatException('The patched catalogue doesn’t name the new version');
+    }
+    db.execute('COMMIT');
+  } on Object {
+    try {
+      db.execute('ROLLBACK');
+    } on Object {
+      // Nothing begun.
+    }
+    rethrow;
+  } finally {
+    db.close();
   }
 }

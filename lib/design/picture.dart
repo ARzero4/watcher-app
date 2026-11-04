@@ -21,7 +21,9 @@ class NetPicture extends ImageProvider<NetPicture> {
   // A picture host that stops answering mustn't leave a frame waiting for ever.
   static final _http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
-    ..idleTimeout = const Duration(seconds: 15);
+    ..idleTimeout = const Duration(seconds: 15)
+    // A screen of posters is a few connections kept open, not a hundred at once.
+    ..maxConnectionsPerHost = 6;
   static const _wait = Duration(seconds: 30);
   // One download per picture at a time: the same poster at two sizes is two images to Flutter,
   // but one file here.
@@ -52,30 +54,45 @@ class NetPicture extends ImageProvider<NetPicture> {
     return decode(await ui.ImmutableBuffer.fromUint8List(bytes));
   }
 
+  // TMDB's pictures never come from TMDB itself: the service keeps its own copy of each
+  // (/v1/picture), fetched from TMDB once, and this device keeps its own copy after that. The
+  // saved copy is still named by the TMDB address, so pictures saved before stay in use.
+  static final _tmdb = RegExp(
+    r'^https://image\.tmdb\.org/t/p/(w\d+)/([A-Za-z0-9]{10,40}\.(?:jpg|png))$',
+  );
+
   Future<Uint8List> _fetch(File file) async {
-    final request = await _http.getUrl(Uri.parse(url));
-    if (url.startsWith(app.api.address)) {
+    final tmdb = _tmdb.firstMatch(url);
+    final bytes = await _get(
+      tmdb == null ? url : '${app.api.address}/v1/picture/${tmdb[1]}/${tmdb[2]}',
+      _wait,
+    );
+    // Saved whole or not at all: half a picture would be shown broken from then on. Each
+    // download writes a part of its own, so none is renamed while another still writes it.
+    final part = File('${file.path}.${pid}_${_parts++}.part');
+    try {
+      await part.writeAsBytes(bytes, flush: true);
+      await part.rename(file.path);
+    } on FileSystemException {
+      // Shown anyway, and saved another time.
+      await part.delete().catchError((Object _) => part);
+    }
+    return bytes;
+  }
+
+  static Future<Uint8List> _get(String address, Duration wait) async {
+    final request = await _http.getUrl(Uri.parse(address)).timeout(wait);
+    if (address.startsWith(app.api.address)) {
       request.headers.set('authorization', app.api.authHeader['authorization']!);
     }
     try {
-      final response = await request.close().timeout(_wait);
+      final response = await request.close().timeout(wait);
       if (response.statusCode != 200) {
         // Read off, so the connection is free for the next picture.
         await response.drain<void>().catchError((_) {});
-        throw StateError('$url answered ${response.statusCode}');
+        throw StateError('$address answered ${response.statusCode}');
       }
-      final bytes = await consolidateHttpClientResponseBytes(response).timeout(_wait);
-      // Saved whole or not at all: half a picture would be shown broken from then on. Each
-      // download writes a part of its own, so none is renamed while another still writes it.
-      final part = File('${file.path}.${pid}_${_parts++}.part');
-      try {
-        await part.writeAsBytes(bytes, flush: true);
-        await part.rename(file.path);
-      } on FileSystemException {
-        // Shown anyway, and saved another time.
-        await part.delete().catchError((Object _) => part);
-      }
-      return bytes;
+      return await consolidateHttpClientResponseBytes(response).timeout(wait);
     } on TimeoutException {
       request.abort();
       rethrow;
@@ -120,7 +137,7 @@ class NetPicture extends ImageProvider<NetPicture> {
 
 // A frame at this shape. `decodeWidth` keeps memory down: images are decoded at about the
 // size they're shown, not the size they're stored.
-class Picture extends StatelessWidget {
+class Picture extends StatefulWidget {
   const Picture({
     super.key,
     required this.url,
@@ -135,8 +152,40 @@ class Picture extends StatelessWidget {
   final bool eager;
 
   @override
+  State<Picture> createState() => _PictureState();
+}
+
+class _PictureState extends State<Picture> {
+  // A picture that didn't arrive is asked for again a few times, a little later each time,
+  // rather than leaving an empty frame for good.
+  int attempt = 0;
+  Timer? again;
+
+  @override
+  void didUpdateWidget(Picture old) {
+    super.didUpdateWidget(old);
+    if (old.url != widget.url) {
+      again?.cancel();
+      attempt = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    again?.cancel();
+    super.dispose();
+  }
+
+  void failed() {
+    if (attempt >= 3 || again?.isActive == true) return;
+    again = Timer(Duration(seconds: 10 * (attempt + 1)), () {
+      if (mounted) setState(() => attempt++);
+    });
+  }
+
+  @override
   Widget build(BuildContext context) => AspectRatio(
-    aspectRatio: aspect,
+    aspectRatio: widget.aspect,
     child: ClipRRect(
       borderRadius: BorderRadius.circular(2),
       child: Stack(
@@ -144,11 +193,15 @@ class Picture extends StatelessWidget {
         children: [
           const ColoredBox(color: Color.fromRGBO(255, 255, 255, 0.04)),
           Image(
-            image: ResizeImage.resizeIfNeeded(decodeWidth, null, NetPicture(url)),
+            key: ValueKey(attempt),
+            image: ResizeImage.resizeIfNeeded(widget.decodeWidth, null, NetPicture(widget.url)),
             fit: BoxFit.cover,
             gaplessPlayback: true,
-            errorBuilder: (_, _, _) => const SizedBox.shrink(),
-            frameBuilder: (_, child, frame, sync) => sync || eager
+            errorBuilder: (_, _, _) {
+              failed();
+              return const SizedBox.shrink();
+            },
+            frameBuilder: (_, child, frame, sync) => sync || widget.eager
                 ? child
                 : AnimatedOpacity(
                     opacity: frame == null ? 0 : 1,

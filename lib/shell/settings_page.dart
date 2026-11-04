@@ -128,7 +128,9 @@ class _UpdatesCardState extends State<UpdatesCard> {
                 null,
               ),
               UpdateStage.ready => (
-                phone ? 'Watcher $v is ready. Tap to install' : 'Watcher $v is ready. Tap to restart and update',
+                phone
+                    ? 'Watcher $v is ready. Tap to install'
+                    : 'Watcher $v is ready. Tap to restart and update',
                 install,
               ),
               UpdateStage.installing => ('Updating Watcher…', null),
@@ -136,7 +138,12 @@ class _UpdatesCardState extends State<UpdatesCard> {
             };
       return SettingsCard(
         rows: [
-          SettingsRow(icon: Icons.system_update_outlined, title: 'Updates', value: said, onTap: tap),
+          SettingsRow(
+            icon: Icons.system_update_outlined,
+            title: 'Updates',
+            value: said,
+            onTap: tap,
+          ),
           const CatalogueRow(),
         ],
       );
@@ -177,9 +184,11 @@ class _CatalogueRowState extends State<CatalogueRow> {
     });
     String? problem;
     if (!app.file.ready) {
-      problem = await app.file.update(onProgress: (p) {
-        if (mounted) setState(() => progress = p);
-      });
+      problem = await app.file.update(
+        onProgress: (p) {
+          if (mounted) setState(() => progress = p);
+        },
+      );
     }
     var took = false;
     if (problem == null && app.file.ready) {
@@ -267,7 +276,7 @@ class _AboutCardState extends State<AboutCard> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: const EdgeInsets.only(left: Space.s1, bottom: Space.s3),
+          padding: const EdgeInsets.only(bottom: Space.s3),
           child: Text('About Watcher', style: textStyle(size: TypeSize.fs15, weight: 600)),
         ),
         SettingsCard(
@@ -311,7 +320,8 @@ class SettingsCard extends StatelessWidget {
     child: Column(
       children: [
         for (final (i, row) in rows.indexed) ...[
-          if (i > 0) Container(height: 1, margin: const EdgeInsets.only(left: 56), color: Tone.rule),
+          if (i > 0)
+            Container(height: 1, margin: const EdgeInsets.only(left: 56), color: Tone.rule),
           row,
         ],
       ],
@@ -321,13 +331,7 @@ class SettingsCard extends StatelessWidget {
 
 // One setting: its icon, its name, what it's set to, and an arrow when it opens something.
 class SettingsRow extends StatelessWidget {
-  const SettingsRow({
-    super.key,
-    required this.icon,
-    required this.title,
-    this.value,
-    this.onTap,
-  });
+  const SettingsRow({super.key, required this.icon, required this.title, this.value, this.onTap});
 
   final IconData icon;
   final String title;

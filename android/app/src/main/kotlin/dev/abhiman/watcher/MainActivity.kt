@@ -15,6 +15,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -143,8 +144,10 @@ class MainActivity : FlutterActivity() {
                 "keepScreenOn" -> {
                     if (call.argument<Boolean>("on") == true) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        holdWifi(true)
                     } else {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        holdWifi(false)
                     }
                     result.success(null)
                 }
@@ -205,6 +208,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        holdWifi(false)
         network?.let {
             try {
                 getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it)
@@ -331,6 +335,31 @@ class MainActivity : FlutterActivity() {
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    // While a film plays, Wi-Fi stays out of power saving, which otherwise slows it mid-film.
+    // Android 10 and later take the low-latency lock (the high-performance one does nothing from
+    // Android 14); it holds while Watcher is on screen, as it is while a film plays.
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private fun holdWifi(on: Boolean) {
+        try {
+            if (on) {
+                if (wifiLock?.isHeld == true) return
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                wifiLock = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
+                    .createWifiLock(mode, "watcher:playing")
+                    .apply { setReferenceCounted(false); acquire() }
+            } else {
+                wifiLock?.let { if (it.isHeld) it.release() }
+                wifiLock = null
+            }
+        } catch (e: Exception) {
+            // A phone that refuses the lock plays as before.
+        }
     }
 
     private fun atTop(): Boolean {

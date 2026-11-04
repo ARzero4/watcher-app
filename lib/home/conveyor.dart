@@ -32,8 +32,11 @@ const _flingFade = 0.325; // seconds
 double cardWidth(double window) => (window * 0.115).clamp(128, 184);
 
 // How tall a shelf stands, for its trail to sit behind it: heading, card, and their spacing.
-double conveyorHeight(double width) => width * 1.5 + 12 + 39 + 4 + 21 + 16;
-double shelfHeadHeight(double width) => 26.4 + shelfHeadGap(width);
+// [text] is the text scale (large text in the phone's settings), which the captions grow with.
+double conveyorHeight(double width, [double text = 1]) =>
+    width * 1.5 + 12 + (39 + 4 + 21) * text + 16;
+double shelfHeadHeight(double width, [double text = 1]) => 26.4 * text + shelfHeadGap(width);
+double textScaleOf(BuildContext context) => MediaQuery.textScalerOf(context).scale(1);
 
 // Shuffled the same way all day, as on the site.
 List<T> shuffled<T>(List<T> list, String name) {
@@ -389,7 +392,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
 
   void paintTrail(double w, double side, double shelfHeight) {
     final band = Size(window, shelfHeight * 2.6);
-    final top = shelfHeight * 0.8 + shelfHeadHeight(window) + Space.s2;
+    final top = shelfHeight * 0.8 + shelfHeadHeight(window, textScaleOf(context)) + Space.s2;
     final list = <(ui.Image, Rect)>[];
     for (final (i, m) in items.indexed) {
       final image = posters[m.slug];
@@ -480,7 +483,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
                 ).createShader(r),
                 blendMode: BlendMode.dstIn,
                 child: SizedBox(
-                  height: conveyorHeight(w),
+                  height: conveyorHeight(w, textScaleOf(context)),
                   child: ClipRect(
                     child: ValueListenableBuilder<double>(
                       valueListenable: offset,

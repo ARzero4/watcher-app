@@ -34,13 +34,10 @@ class App {
   // Watcher updating itself from the service: found, fetched in the background and installed
   // with a tap. A phone fetches on its own only on Wi-Fi.
   late final Updater updates = Updater(
-    source: ServiceUpdates(
-      (path) async {
-        final answer = await api.send('GET', path);
-        return answer.ok ? answer.data : null;
-      },
-      (path, headers) => api.open(path, headers: headers),
-    ),
+    source: ServiceUpdates((path) async {
+      final answer = await api.send('GET', path);
+      return answer.ok ? answer.data : null;
+    }, (path, headers) => api.open(path, headers: headers)),
   )..mayFetchAlone = () => !Platform.isAndroid || downloads.onWifi;
 
   // Open only once the device is signed in: that's when the file is available to it.
@@ -114,6 +111,7 @@ class App {
       onHide: () {
         _hidden ??= DateTime.now();
         flushSync();
+        takeCatalogueIfFree();
       },
     );
     _catalogueTimer ??= Timer.periodic(const Duration(hours: 6), (_) => lookForCatalogue());
@@ -129,7 +127,20 @@ class App {
     // Not before the first copy (the start screen fetches that), not twice for one waiting
     // to take over, and not while Watcher can't be reached.
     if (!file.present || file.ready || offline.value) return;
-    unawaited(file.update());
+    unawaited(updateCatalogue());
+  }
+
+  // A newer catalogue downloads quietly and takes over soon after, with no restart: at the next
+  // page opened (main.dart), or when Watcher goes to the background, but never mid-page (it
+  // redraws the page) or while a film plays (the player reads it for episodes and skip times).
+  final playersOpen = ValueNotifier<int>(0);
+
+  Future<void> updateCatalogue() async {
+    await file.update();
+  }
+
+  void takeCatalogueIfFree() {
+    if (playersOpen.value == 0 && file.ready) unawaited(useNewCatalogue());
   }
 
   void _pushSoon() {

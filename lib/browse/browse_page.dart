@@ -325,14 +325,25 @@ class _BrowsePageState extends State<BrowsePage> {
     final chip = phone && widget.kind == 'all' ? view.active['type']!.length : 0;
     final filtered = view.chosen > chip || view.sort != defaultSort;
     String intro = '';
+    // Out of the chip's kind, not every title.
+    final outOf = chip > 0
+        ? view.found.where((m) => view.active['type']!.contains(m.type)).length
+        : view.found.length;
     if (filtered) {
-      intro =
-          '${count(view.results.length)} of ${count(view.found.length)}. ${describe(view.active, view.sort, view.found)}';
+      // The chip is lit already, so it isn't said again; and nothing left out isn't "N of N".
+      final said = describe(
+        chip > 0 ? {...view.active, 'type': []} : view.active,
+        view.sort,
+        view.found,
+      );
+      intro = view.results.length == outOf
+          ? '${count(outOf)} ${_nouns[kind] ?? 'titles'}. $said'
+          : '${count(view.results.length)} of ${count(outOf)}. $said';
     } else if (q.isNotEmpty) {
       intro = view.results.isEmpty
           ? ''
           : phone
-          ? '${count(view.results.length)} found'
+          ? '${count(view.results.length)} found.'
           : '${count(view.found.length)} found, popular in ${regionName(region)} first.';
     } else if (view.programme.isNotEmpty) {
       intro = programmes[view.programme]!.$2;
@@ -340,7 +351,8 @@ class _BrowsePageState extends State<BrowsePage> {
       intro =
           '${_census({for (final k in kindTypes.keys) k: view.pool.where((m) => m.type == kindTypes[k]).length})}.';
     } else if (view.pool.isNotEmpty) {
-      intro = '${count(view.pool.length)} ${_nouns[kind]}.';
+      // With a phone's chip on, the pool is every title; the chip's kind is what's counted.
+      intro = '${count(chip > 0 ? view.results.length : view.pool.length)} ${_nouns[kind]}.';
     }
 
     final empty = view.pool.isEmpty && _empties.containsKey(kind)
@@ -348,7 +360,7 @@ class _BrowsePageState extends State<BrowsePage> {
         : filtered
         ? 'Nothing matches these filters.'
         : q.isNotEmpty
-        ? 'Nothing matches "$q". Try a title, a director or a year.'
+        ? 'Nothing matches “$q”. Try a title, a director or a year.'
         : 'Nothing in this programme yet.';
 
     final g = gutter(MediaQuery.sizeOf(context).width);

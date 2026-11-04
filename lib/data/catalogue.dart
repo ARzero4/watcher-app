@@ -85,7 +85,8 @@ class Title {
   String _withYear(String text) =>
       [if (text.isNotEmpty) text, if (year != null) '$year'].join(', ');
 
-  // Film-criticism shorthand: "Hawks, 1940".
+  // Film-criticism shorthand: "Hawks, 1940". A series says only that, short enough for the
+  // narrowest card with large text, and telling it from a film on a mixed shelf.
   String get shortCredit {
     if (series) return _withYear('Series');
     return _withYear(director.isEmpty ? '' : director.first.trim().split(RegExp(r'\s+')).last);
@@ -251,9 +252,9 @@ class Catalogue {
   }
 
   // Catalogues built before skip times have no segments table: asked once, then remembered.
-  late final bool _hasSegments = db.select(
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'segments'",
-  ).isNotEmpty;
+  late final bool _hasSegments = db
+      .select("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'segments'")
+      .isNotEmpty;
 
   // An episode's skip times, or null when none are known. A film is season 0, episode 0.
   Segments? segments(String slug, int season, int episode) {
@@ -268,8 +269,8 @@ class Catalogue {
     // a start: they run to the end of the film.
     ({double start, double end})? part(String name) {
       final start = (r['${name}_start'] as num?)?.toDouble();
-      final end = (r['${name}_end'] as num?)?.toDouble() ??
-          (name == 'credits' ? double.infinity : null);
+      final end =
+          (r['${name}_end'] as num?)?.toDouble() ?? (name == 'credits' ? double.infinity : null);
       return start == null || end == null || end <= start ? null : (start: start, end: end);
     }
 

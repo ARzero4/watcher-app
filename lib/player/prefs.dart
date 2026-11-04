@@ -33,7 +33,10 @@ const _defaults = <String, Object>{
   'subColor': 'ffffff',
   'subBack': 'soft',
   'subLine': 88,
-  'subLang': '',
+  // Subtitles show, in English until another language is chosen; the switch beside Subtitles
+  // turns them off and on, keeping the language.
+  'subtitles': true,
+  'subLang': 'eng',
   'audioLang': 'hin',
   'surround': 'automatic',
   'delays': <String, double>{},
@@ -59,6 +62,8 @@ class PlayerPrefs extends ChangeNotifier {
         if (_defaults.containsKey(e.key) && jsonEncode(e.value) == jsonEncode(_defaults[e.key])) {
           continue;
         }
+        // Subtitles' old default, no language, can't be told from a choice: English now.
+        if (e.key == 'subLang' && e.value == '') continue;
         _chosen[e.key] = e.value;
       }
       values.addAll(_chosen);

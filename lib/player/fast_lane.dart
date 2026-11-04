@@ -317,6 +317,11 @@ class FastLane {
     request.headers.set(HttpHeaders.rangeHeader, range);
   }
 
+  // For the player's Stream details: the film playing through the lane, how many hosts it comes
+  // from, how many connections it may use and how many are fetching now, and how much of it is
+  // here ahead of the player.
+  ({int hosts, int connections, int fetching, int ahead})? get playing => _sources[_kept]?.summary;
+
   // Development only: the address the server listens on.
   int? get port => _server?.port;
 
@@ -462,6 +467,18 @@ class _Source {
   DateTime? _pinsEnd;
 
   bool get busy => _readers.isNotEmpty || _parts.values.any((p) => p.pinned);
+
+  ({int hosts, int connections, int fetching, int ahead}) get summary {
+    final at = _readers.values.fold<int?>(null, (m, k) => m == null || k < m ? k : m) ?? 0;
+    return (
+      hosts: hosts.where((h) => !h.gone).length,
+      connections: _allowed,
+      fetching: _parts.values.where((p) => p.started && p.filled < p.length).length,
+      ahead: _parts.entries
+          .where((e) => e.key >= at)
+          .fold(0, (n, e) => n + e.value.filled - e.value.skip),
+    );
+  }
 
   int get _allowed => hosts.where((h) => !h.gone).fold(0, (n, h) => n + h.allowed);
   int get _ahead => max(FastLane.ahead, min(_allowed * 2, FastLane.mostAhead));

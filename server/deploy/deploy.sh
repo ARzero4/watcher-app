@@ -73,6 +73,12 @@ rm -rf "$HOME_DIR/src"
 # so permissions come from the umask instead and anything an earlier deploy left open is closed.
 tar --no-same-permissions -xzf "$UPLOAD/service.tgz" -C "$HOME_DIR"
 tar --no-same-permissions -xzf "$UPLOAD/art.tgz" -C "$HOME_DIR/data"
+# The patch first and the note naming it last, so a device never reads of a patch not there yet.
+if [ -f "$UPLOAD/watcher.db.patch.gz" ]; then
+  cp "$UPLOAD/watcher.db.patch.gz" "$HOME_DIR/data/catalogue/"
+else
+  rm -f "$HOME_DIR/data/catalogue/watcher.db.patch.gz"
+fi
 cp "$UPLOAD/watcher.db.gz" "$UPLOAD/watcher.db.json" "$HOME_DIR/data/catalogue/"
 chmod -R go-w "$HOME_DIR"
 chmod 700 "$HOME_DIR/data" "$HOME_DIR/backups" "$HOME_DIR/deploy/backup.sh" "$HOME_DIR/deploy/restore.sh"

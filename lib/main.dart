@@ -201,8 +201,8 @@ class _GateState extends State<Gate> {
     unawaited(app.pullSync());
     if (app.file.present) {
       setState(() => stage = Stage.ready);
-      // Any newer catalogue arrives quietly, for the next start.
-      unawaited(app.file.update());
+      // Any newer catalogue arrives quietly and takes over once it's here.
+      unawaited(app.updateCatalogue());
       return;
     }
     setState(() {
@@ -228,7 +228,7 @@ class _GateState extends State<Gate> {
       if (answer.ok && app.offline.value) {
         app.offline.value = false;
         unawaited(app.pullSync());
-        unawaited(app.file.update());
+        unawaited(app.updateCatalogue());
       }
       if (answer.ok || answer.passing) return scheduleRenewal();
       app.offline.value = false;
@@ -340,6 +340,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       });
       return;
     }
+    // A new page, not a search being typed: a newer catalogue, downloaded, can take over now.
+    app.takeCatalogueIfFree();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!scroll.hasClients) return;
       scroll.jumpTo((left[router.here] ?? 0).clamp(0, scroll.position.maxScrollExtent));
@@ -357,7 +359,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     // The downloads notification, tapped: to Downloads, also when the tap is what opened Watcher.
     AndroidHost.openDownloads.addListener(toDownloads);
-    if (AndroidHost.openDownloads.value > 0) WidgetsBinding.instance.addPostFrameCallback((_) => toDownloads());
+    if (AndroidHost.openDownloads.value > 0) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => toDownloads());
+    }
     scroll.addListener(() {
       final now = scroll.offset > raiseAt;
       if (now != raised) setState(() => raised = now);
@@ -475,9 +479,11 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     if (Navigator.maybeOf(context)?.canPop() ?? false) return false;
     final keys = HardwareKeyboard.instance;
     final key = e.logicalKey;
-    final back = (keys.isAltPressed && key == LogicalKeyboardKey.arrowLeft) ||
+    final back =
+        (keys.isAltPressed && key == LogicalKeyboardKey.arrowLeft) ||
         (keys.isMetaPressed && key == LogicalKeyboardKey.bracketLeft);
-    final forward = (keys.isAltPressed && key == LogicalKeyboardKey.arrowRight) ||
+    final forward =
+        (keys.isAltPressed && key == LogicalKeyboardKey.arrowRight) ||
         (keys.isMetaPressed && key == LogicalKeyboardKey.bracketRight);
     if (back) router.back();
     if (forward) router.forward();
