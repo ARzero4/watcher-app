@@ -1375,7 +1375,9 @@ test('certificates renew over port 80, and nginx reloads after', () => {
   const deploy = serverFile('deploy/deploy.sh')
   assert.match(deploy, /HOOK=\/etc\/letsencrypt\/renewal-hooks\/deploy\/reload-nginx\.sh/)
   assert.match(deploy, /nginx -t && systemctl reload nginx/)
-  assert.match(deploy, /if certbot renew --dry-run --cert-name "\$DOMAIN"/)
+  // Only when the site changed, and for a minute at most.
+  assert.match(deploy, /timeout 60 certbot renew --dry-run --cert-name "\$DOMAIN"/)
+  assert.match(deploy, /cmp -s "\$SITE" "\$HOME_DIR\/deploy\/\$DOMAIN\.conf" && SITE_CHANGED=/)
 })
 
 test('the deploy puts back what fails, and backups can be restored and pulled', () => {

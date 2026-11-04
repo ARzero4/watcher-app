@@ -24,18 +24,43 @@ try {
   }
   Copy-Item "$TunnelKey.pub" "$Work\tunnel.pub"
   tar -czf "$Work\service.tgz" -C $Server --exclude=node_modules --exclude=test --exclude=data --exclude=api.env .
-  tar -czf "$Work\art.tgz" -C (Split-Path -Parent $Art) art
-  Copy-Item "$App\dist\watcher.db.gz", "$App\dist\watcher.db.json" $Work
-  # The change from the catalogue before, when watcher.db.json names one (tool/build-patch.mjs).
-  $Patch = @()
-  if (Test-Path "$App\dist\watcher.db.patch.gz") {
-    Copy-Item "$App\dist\watcher.db.patch.gz" $Work
-    $Patch = @("$Work\watcher.db.patch.gz")
+  $Send = @("$Work\service.tgz", "$Work\tunnel.pub")
+
+  # The posters (about 95 MB) and the catalogue (about 55 MB) go only when they differ from
+  # what the service has, so a code-only deploy uploads well under 1 MB. The posters are known
+  # by a fingerprint of their names, sizes and times; the catalogue by its watcher.db.json.
+  $Lines = Get-ChildItem $Art -Recurse -File | Sort-Object FullName |
+    ForEach-Object { '{0}|{1}|{2}' -f $_.FullName.Substring($Art.Length), $_.Length, $_.LastWriteTimeUtc.Ticks }
+  $ArtSha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash(
+    [Text.Encoding]::UTF8.GetBytes(($Lines -join "`n")))).Replace('-', '').ToLower()
+  $Catalogue = (Get-Content -Raw "$App\dist\watcher.db.json").Trim()
+  # One look at the service, which also empties anything a stopped deploy left in the upload folder.
+  $There = & ssh @Ssh $Host_ 'rm -rf /root/watcher-upload && mkdir -p /root/watcher-upload && cat /opt/watcher/data/art.sha 2>/dev/null; echo; echo ===; cat /opt/watcher/data/catalogue/watcher.db.json 2>/dev/null'
+  if ($LASTEXITCODE) { throw 'Could not reach the service' }
+  $Split = ($There -join "`n") -split "`n===`n", 2
+  if ($Split[0].Trim() -ne $ArtSha) {
+    tar -czf "$Work\art.tgz" -C (Split-Path -Parent $Art) art
+    Set-Content -Encoding ascii -NoNewline "$Work\art.sha" $ArtSha
+    $Send += @("$Work\art.tgz", "$Work\art.sha")
+    Write-Host 'Posters changed: sending them.'
+  } else {
+    Write-Host 'Posters unchanged.'
+  }
+  if ($Split.Count -lt 2 -or $Split[1].Trim() -ne $Catalogue) {
+    Copy-Item "$App\dist\watcher.db.gz", "$App\dist\watcher.db.json" $Work
+    $Send += @("$Work\watcher.db.gz", "$Work\watcher.db.json")
+    # The change from the catalogue before, when watcher.db.json names one (tool/build-patch.mjs).
+    if (Test-Path "$App\dist\watcher.db.patch.gz") {
+      Copy-Item "$App\dist\watcher.db.patch.gz" $Work
+      $Send += @("$Work\watcher.db.patch.gz")
+    }
+    Write-Host 'Catalogue changed: sending it.'
+  } else {
+    Write-Host 'Catalogue unchanged.'
   }
 
   Write-Host 'Uploading...'
-  & ssh @Ssh $Host_ 'mkdir -p /root/watcher-upload && rm -f /root/watcher-upload/watcher.db.patch.gz'
-  & scp @Ssh "$Work\service.tgz" "$Work\art.tgz" "$Work\tunnel.pub" "$Work\watcher.db.gz" "$Work\watcher.db.json" @Patch "${Host_}:/root/watcher-upload/"
+  & scp @Ssh @Send "${Host_}:/root/watcher-upload/"
   if ($LASTEXITCODE) { throw 'Upload failed' }
 
   & ssh @Ssh $Host_ "tar -xzOf /root/watcher-upload/service.tgz ./deploy/deploy.sh | tr -d '\r' | bash -s"

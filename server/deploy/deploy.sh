@@ -15,12 +15,6 @@ HOOK=/etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 TUNNEL_USER=watcher-tunnel
 NODE_UID=10001
 
-others() {
-  for u in https://license.spleetaudio.com/ https://spleetaudio.com/; do
-    printf '%s %s\n' "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$u")" "$u"
-  done
-  docker ps --format '{{.Names}} {{.Status}}' | grep mwk || echo 'no mwk containers running'
-}
 drop_site() {
   rm -f "$LINK" "$SITE"
   nginx -t -q && systemctl reload nginx
@@ -54,7 +48,6 @@ roll_back() {
   exit 1
 }
 
-echo '=== others before'; others
 # A rejected config puts Watcher's site back below, so one that already fails for another
 # reason must stop the deploy before anything changes.
 nginx -t -q || { echo 'nginx -t fails before any change, so nothing was deployed'; exit 1; }
@@ -72,14 +65,26 @@ rm -rf "$HOME_DIR/src"
 # Archives made on Windows mark everything writable by everyone, and root runs files from here,
 # so permissions come from the umask instead and anything an earlier deploy left open is closed.
 tar --no-same-permissions -xzf "$UPLOAD/service.tgz" -C "$HOME_DIR"
-tar --no-same-permissions -xzf "$UPLOAD/art.tgz" -C "$HOME_DIR/data"
-# The patch first and the note naming it last, so a device never reads of a patch not there yet.
-if [ -f "$UPLOAD/watcher.db.patch.gz" ]; then
-  cp "$UPLOAD/watcher.db.patch.gz" "$HOME_DIR/data/catalogue/"
+# Posters and the catalogue come only when they changed (deploy.ps1 compares them first).
+if [ -f "$UPLOAD/art.tgz" ]; then
+  tar --no-same-permissions -xzf "$UPLOAD/art.tgz" -C "$HOME_DIR/data"
+  cp "$UPLOAD/art.sha" "$HOME_DIR/data/art.sha"
+  echo 'posters updated'
 else
-  rm -f "$HOME_DIR/data/catalogue/watcher.db.patch.gz"
+  echo 'posters unchanged'
 fi
-cp "$UPLOAD/watcher.db.gz" "$UPLOAD/watcher.db.json" "$HOME_DIR/data/catalogue/"
+if [ -f "$UPLOAD/watcher.db.json" ]; then
+  # The patch first and the note naming it last, so a device never reads of a patch not there yet.
+  if [ -f "$UPLOAD/watcher.db.patch.gz" ]; then
+    cp "$UPLOAD/watcher.db.patch.gz" "$HOME_DIR/data/catalogue/"
+  else
+    rm -f "$HOME_DIR/data/catalogue/watcher.db.patch.gz"
+  fi
+  cp "$UPLOAD/watcher.db.gz" "$UPLOAD/watcher.db.json" "$HOME_DIR/data/catalogue/"
+  echo 'catalogue updated'
+else
+  echo 'catalogue unchanged'
+fi
 chmod -R go-w "$HOME_DIR"
 chmod 700 "$HOME_DIR/data" "$HOME_DIR/backups" "$HOME_DIR/deploy/backup.sh" "$HOME_DIR/deploy/restore.sh"
 
@@ -163,9 +168,12 @@ fi
 echo '=== nginx site'
 # The site there now is kept, and put back if nginx rejects the new one.
 HAD_SITE=
+# Whether the site changes, which is when the certificate test below is worth running.
+SITE_CHANGED=1
 if [ -f "$SITE" ]; then
   cp -p "$SITE" "$SITE.bak"
   HAD_SITE=1
+  cmp -s "$SITE" "$HOME_DIR/deploy/$DOMAIN.conf" && SITE_CHANGED=
 fi
 cp "$HOME_DIR/deploy/$DOMAIN.conf" "$SITE"
 ln -sf "$SITE" "$LINK"
@@ -227,15 +235,17 @@ curl -s -o /dev/null -w '%{http_code}\n' --max-time 10 "https://$DOMAIN/admin/v1
 printf 'admin port open to the internet (want no): '
 ss -tln | grep -qE '0\.0\.0\.0:5810[01] ' && echo YES || echo no
 
-echo '=== certificate dry run'
-# Reported, not required: a failure here doesn't undo the deploy.
-if certbot renew --dry-run --cert-name "$DOMAIN" > "$HOME_DIR/deploy-certbot.log" 2>&1; then
-  echo 'certbot renew --dry-run: ok'
-else
-  echo 'certbot renew --dry-run FAILED, see deploy-certbot.log (the deploy carries on):'
-  tail -5 "$HOME_DIR/deploy-certbot.log"
+# Reported, not required: a failure here doesn't undo the deploy. Only when the site changed,
+# as only that can stop renewal, and for a minute at most: Let's Encrypt's test servers can hang.
+if [ -n "$SITE_CHANGED" ]; then
+  echo '=== certificate dry run'
+  if timeout 60 certbot renew --dry-run --cert-name "$DOMAIN" > "$HOME_DIR/deploy-certbot.log" 2>&1; then
+    echo 'certbot renew --dry-run: ok'
+  else
+    echo 'certbot renew --dry-run failed or took over a minute, see deploy-certbot.log (the deploy carries on):'
+    tail -5 "$HOME_DIR/deploy-certbot.log"
+  fi
 fi
 
-echo '=== others after'; others
 rm -rf "$UPLOAD"
 echo DONE
