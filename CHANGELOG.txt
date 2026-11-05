@@ -11,10 +11,6 @@ Watcher updates itself. If yours is open, it'll ask to restart when a new versio
 - Films by torrent no longer leave you waiting on a torrent nobody is sharing. Watcher checks
   how many people are sharing it and how fast it arrives, and moves to another source within
   half a minute if it won't play smoothly.
-
-
-1.0.10  (4 November)
-
 - A new sign-in screen. Joining with an invite now has its own two steps: the code goes in
   four boxes and is checked as you type, then you choose your username and password, with
   each rule ticked as you meet it.
