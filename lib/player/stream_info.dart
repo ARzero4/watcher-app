@@ -518,6 +518,15 @@ int bestScore(StreamInfo i, [Viewing v = const Viewing()]) {
       ? (v.decodes != null ? 60 : 15)
       : ((target - h) / 12).round();
   score -= i.sourceRank * 8;
+  // A torrent the add-on says no one is sharing won't start; one with only a couple is slow.
+  final seeders = i.seeders;
+  if (seeders != null) {
+    if (seeders == 0) {
+      score += 600;
+    } else if (seeders < 3) {
+      score += 60;
+    }
+  }
   return score;
 }
 

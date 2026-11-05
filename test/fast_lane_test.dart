@@ -318,4 +318,42 @@ void main() {
     expect(FastLane.shared.parts, greaterThan(FastLane.atOnce + 1));
     expect(FastLane.shared.held, lessThanOrEqualTo(FastLane.atOnce + 1));
   }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('a film read again comes from this device, not the host', () async {
+    // Long enough that the lane lets its first parts go from memory once the end is read.
+    final film = Uint8List.fromList(List.generate(120 * 1024 * 1024, (i) => (i * 13 + 5) % 253));
+    final dir = Directory.systemTemp.createTempSync('watcher-lane-test');
+    final before = FastLane.diskFolder;
+    FastLane.diskFolder = () async => dir;
+    addTearDown(() {
+      FastLane.diskFolder = before;
+      FastLane.shared.release();
+    });
+    // A host that counts the parts asked of it.
+    var asked = 0;
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) async {
+      final response = request.response;
+      final m = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(request.headers.value('range') ?? '');
+      final from = m == null ? 0 : int.parse(m[1]!);
+      final to = m == null || m[2]!.isEmpty ? film.length - 1 : int.parse(m[2]!);
+      if (from > 0 || to > 0) asked++;
+      response
+        ..statusCode = 206
+        ..headers.set('content-range', 'bytes $from-$to/${film.length}')
+        ..contentLength = to - from + 1;
+      response.add(Uint8List.sublistView(film, from, to + 1));
+      await response.close();
+    });
+    final lane = await FastLane.shared.wrap('http://127.0.0.1:${server.port}/film.mkv', const {});
+    FastLane.shared.keepOnly(lane);
+    expect(await fetch(lane), film);
+    // The player goes back to near the start and reads on, as after an audio track change.
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    expect(dir.listSync().whereType<File>().any((f) => f.lengthSync() > 0), isTrue);
+    final askedBefore = asked;
+    expect(await fetch(lane, 'bytes=1000-8000000'), Uint8List.sublistView(film, 1000, 8000001));
+    expect(asked, askedBefore, reason: 'the parts came from the copy on this device');
+  });
 }

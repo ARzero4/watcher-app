@@ -42,8 +42,6 @@ const _defaults = <String, Object>{
   'delays': <String, double>{},
   // How fast streams arrive here, in bytes a second; 0 until a film has played.
   'netSpeed': 0.0,
-  // The player moves between copies as the connection's speed allows, until one is chosen.
-  'qualityAuto': true,
   // On a phone: per kind of copy ("HEVC 10"), the height at which it dropped frames.
   'tooHeavy': <String, int>{},
   // Skip intro, Skip recap and Next episode, when their times are known.

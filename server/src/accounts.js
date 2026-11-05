@@ -483,6 +483,24 @@ export function accounts({ db, secret, clock = Date.now }) {
       if (done) log('invite_revoked', null, done.label)
       return Boolean(done)
     },
+    // Whether an invite or reset code is worth going on with, without using it, for the apps'
+    // code boxes: valid (and for how many more days), used, expired, or not one at all. A
+    // withdrawn invite reads as unknown.
+    checkCode(kind, code) {
+      const now = clock()
+      const left = (until) => ({ state: 'valid', days: Math.max(1, Math.ceil((until - now) / DAY)) })
+      if (kind === 'reset') {
+        const row = db.prepare('SELECT expires_at FROM resets WHERE code = ?').get(codeHash(code))
+        if (!row) return { state: 'unknown' }
+        return row.expires_at <= now ? { state: 'expired' } : left(row.expires_at)
+      }
+      const row = db
+        .prepare('SELECT used_at, revoked_at, expires_at FROM invites WHERE code = ?')
+        .get(codeHash(code))
+      if (!row || row.revoked_at) return { state: 'unknown' }
+      if (row.used_at) return { state: 'used' }
+      return row.expires_at <= now ? { state: 'expired' } : left(row.expires_at)
+    },
     createReset(user) {
       const code = makeCode()
       db.prepare('DELETE FROM resets WHERE user_id = ?').run(user.id)

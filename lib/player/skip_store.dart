@@ -55,13 +55,15 @@ class SkipStore {
     return switch (kept['state']) {
       'ready' => age > _day * 7,
       'none' => age > _day * 30,
-      _ => age > const Duration(minutes: 2),
+      // Still being found: asked again soon, so the next episode gets what's come in.
+      _ => age > const Duration(seconds: 20),
     };
   }
 
   // Asks the service for a series, with its episodes (which only the catalogue here lists),
   // and keeps the answer. Returns whether the service is still finding them.
-  Future<bool> ask(Api api, String imdb, List<(int, int)> episodes) async {
+  // [want] is the episode playing, which the service answers at once if it can.
+  Future<bool> ask(Api api, String imdb, List<(int, int)> episodes, {(int, int)? want}) async {
     final answer = await api.send(
       'POST',
       '/v1/segments',
@@ -70,6 +72,7 @@ class SkipStore {
         'episodes': [
           for (final (s, e) in episodes) [s, e],
         ],
+        if (want != null) 'want': [want.$1, want.$2],
       },
     );
     if (!answer.ok) return false;

@@ -16,6 +16,7 @@ import 'browse/browse_page.dart';
 import 'browse/filter_sheet.dart';
 import 'browse/my_list_page.dart';
 import 'design/display_size.dart';
+import 'design/picture.dart' show NetPicture;
 import 'design/tokens.dart';
 import 'downloads/downloads_page.dart';
 import 'home/home_page.dart';
@@ -43,6 +44,9 @@ Future<void> main(List<String> args) async {
   // The engine's, the fonts' and the torrent helper's licences, beside the Dart packages'.
   registerLicences();
   MediaKit.ensureInitialized();
+  // Cards are small, so twice Flutter's usual count of decoded pictures fits in its usual 100 MB,
+  // and scrolling back doesn't read and decode them again.
+  PaintingBinding.instance.imageCache.maximumSize = 2000;
   await AndroidHost.start(selfTest: shots.isNotEmpty);
   if (Platform.isAndroid && shots.isNotEmpty) await Directory(shots).create(recursive: true);
   await setUpWindow();
@@ -203,6 +207,7 @@ class _GateState extends State<Gate> {
       setState(() => stage = Stage.ready);
       // Any newer catalogue arrives quietly and takes over once it's here.
       unawaited(app.updateCatalogue());
+      unawaited(NetPicture.warm());
       return;
     }
     setState(() {
@@ -218,6 +223,7 @@ class _GateState extends State<Gate> {
       catalogueProblem = problem;
       if (problem == null) stage = Stage.ready;
     });
+    if (problem == null) unawaited(NetPicture.warm());
   }
 
   void scheduleRenewal() {

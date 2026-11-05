@@ -20,7 +20,7 @@ printf 'free on the VPS: '; df -h /opt/watcher | awk 'NR==2 {print $4}'
 docker exec watcher-api sh -c 'ps | grep -v grep | grep -q fill-pictures' && echo 'The job is running.' || echo 'The job is not running.'
 '@
 if ($Status) {
-  $report | & ssh @Ssh $Host_ "tr -d '\r' | bash -s"
+  $report | & ssh @Ssh $Host_ "tr -d '\r' | sed '1s/^\xEF\xBB\xBF//' | bash -s"
   exit $LASTEXITCODE
 }
 
@@ -49,7 +49,7 @@ sleep 20
 echo 'Started. After 20 seconds:'
 cat /opt/watcher/data/posters/fill-status.json 2>/dev/null || echo 'No progress yet.'
 '@
-$start | & ssh @Ssh $Host_ "tr -d '\r' | bash -s"
+$start | & ssh @Ssh $Host_ "tr -d '\r' | sed '1s/^\xEF\xBB\xBF//' | bash -s"
 if ($LASTEXITCODE) { throw 'Starting the job failed.' }
 Write-Host ''
 Write-Host 'It carries on by itself on the VPS. See how far it got with -Status. A deploy restarts the'

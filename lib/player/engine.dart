@@ -156,6 +156,10 @@ class Engine {
     await applyVolume();
     final wanted = prefs.get<String>('audioLang');
     await set('alang', _languages[wanted] ?? wanted);
+    // The subtitle language too, so a track in the file in it is chosen as the file opens. One
+    // switched to after the film started makes the player read the film again from where it is.
+    final sub = prefs.get<String>('subLang');
+    await set('slang', prefs.get<bool>('subtitles') ? (_languages[sub] ?? sub) : '');
   }
 
   // Where the device's volume can be followed, it is the volume and the player plays at full

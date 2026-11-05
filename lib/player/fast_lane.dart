@@ -8,6 +8,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:path_provider/path_provider.dart';
+
 // Where an MP4 keeps its index (the moov box), from the boxes at the start of the file in [head]:
 // the index itself when it comes first, or else everything after the pictures and sound (the mdat
 // box), as the index then follows them. Null for anything else, or when the start doesn't say.
@@ -53,6 +55,22 @@ class FastLane {
   // keeps rising, up to this many, with enough parts ahead to keep them all busy.
   static final mostAtOnce = Platform.isAndroid ? 10 : 12;
   static final mostAhead = Platform.isAndroid ? 16 : 24;
+  // Parts brought in are also kept in a file on this device, up to this much a film, so the
+  // player reading the film again (as it does when the audio or subtitle track changes: it goes
+  // back to where it is and reads on) gets it from here, not from the host. As much as the
+  // player keeps ahead itself (engine.dart).
+  static final keptOnDisk = (Platform.isAndroid ? 512 : 1024) * 1024 * 1024;
+  // Where those files go; tests choose their own. Null keeps nothing on disk.
+  static Future<Directory?> Function() diskFolder = () async {
+    try {
+      // The app's own cache, not the system's temporary folder: on many Linux systems that
+      // one is kept in memory, and a film's parts would fill it.
+      return Directory('${(await getApplicationCacheDirectory()).path}/watcher-lane');
+    } on Object {
+      // No app folder (tests): the system's.
+      return Directory('${Directory.systemTemp.path}/watcher-lane');
+    }
+  };
 
   HttpServer? _server;
   Future<HttpServer>? _starting;
@@ -443,6 +461,7 @@ class _Host {
 class _Source {
   _Source(this.uri, Map<String, String> headers, this.total, this.type) {
     hosts.add(_Host(uri, headers));
+    disk = _DiskParts.open(FastLane.keptOnDisk ~/ FastLane.part);
     _tuner = Timer.periodic(const Duration(seconds: 2), (_) {
       if (hosts.map((h) => h.tune()).toList().contains(true)) _pump();
     });
@@ -453,6 +472,8 @@ class _Source {
   final String? type;
   final hosts = <_Host>[];
   final _parts = <int, _Part>{};
+  // Parts kept on this device (see FastLane.keptOnDisk).
+  late final _DiskParts disk;
   // Where each reader is, by part.
   final _readers = <Object, int>{};
   late final Timer _tuner;
@@ -646,6 +667,13 @@ class _Source {
   }
 
   void _pump() {
+    // Parts kept on this device need no host: all those wanted start at once.
+    for (final k in _parts.keys.toList()) {
+      final piece = _parts[k]!;
+      if (!piece.started && disk.has(k) && (piece.pinned || _near(k, 0, _ahead))) {
+        _start(k, piece, null);
+      }
+    }
     while (!_closed) {
       final host = _pick();
       if (host == null) return;
@@ -660,10 +688,19 @@ class _Source {
   }
 
   void _start(int k, _Part piece, _Host? host) {
+    if (disk.has(k)) {
+      piece.started = true;
+      unawaited(_fromDisk(k, piece));
+      return;
+    }
     if (host == null) return;
     piece.started = true;
     unawaited(
       _fetch(piece, host)
+          // A whole part is kept on this device for a read again.
+          .then((_) {
+            if (piece.done && piece.skip == 0 && !piece.dropped) disk.keep(k, piece.data);
+          })
           .catchError((Object e) {
             // Asked for again from scratch next time.
             if (identical(_parts[k], piece)) _parts.remove(k);
@@ -671,6 +708,18 @@ class _Source {
           })
           .whenComplete(_pump),
     );
+  }
+
+  // A part read from this device's copy; if that's gone meanwhile, from a host after all.
+  Future<void> _fromDisk(int k, _Part piece) async {
+    final bytes = await disk.take(k, piece.length);
+    if (_closed || piece.dropped) return;
+    if (bytes == null) {
+      piece.started = false;
+      _pump();
+      return;
+    }
+    piece.add(Uint8List.sublistView(bytes, piece.skip));
   }
 
   int _soon(int k) => _readers.values.where((at) => k >= at).map((at) => k - at).fold(1 << 30, min);
@@ -747,6 +796,7 @@ class _Source {
   void close() {
     _closed = true;
     _tuner.cancel();
+    disk.close();
     for (final piece in _parts.values) {
       piece
         ..dropped = true
@@ -757,5 +807,130 @@ class _Source {
     for (final h in hosts) {
       h.http.close(force: true);
     }
+  }
+}
+
+// A film's parts kept in one file on this device: so many 4 MB slots, each holding one part,
+// the one used longest ago reused when all are taken. File work happens one step at a time, in
+// order; anything that goes wrong leaves the part to come from a host instead.
+class _DiskParts {
+  _DiskParts._(this.slots);
+
+  static _DiskParts open(int slots) {
+    final parts = _DiskParts._(slots);
+    parts._file = () async {
+      try {
+        final dir = await FastLane.diskFolder();
+        if (dir == null) return null;
+        await dir.create(recursive: true);
+        // Files left by a run that ended without closing its films go, once each run.
+        if (!_tidied) {
+          _tidied = true;
+          await for (final f in dir.list()) {
+            if (f is File && f.path.endsWith('.parts')) {
+              await f.delete().catchError((Object _) => f);
+            }
+          }
+        }
+        final file = File(
+          '${dir.path}/${DateTime.now().microsecondsSinceEpoch}-${parts.hashCode}.parts',
+        );
+        parts._path = file.path;
+        return await file.open(mode: FileMode.write);
+      } on Object {
+        return null;
+      }
+    }();
+    return parts;
+  }
+
+  static bool _tidied = false;
+
+  final int slots;
+  late final Future<RandomAccessFile?> _file;
+  String? _path;
+  bool _closed = false;
+  Future<void> _last = Future.value();
+  // Which part each slot holds, which slot each part is in, and when each slot was last used.
+  final _slotOf = <int, int>{};
+  final _partIn = <int, int>{};
+  final _used = <int, int>{};
+  var _clock = 0;
+
+  bool has(int k) => !_closed && _slotOf.containsKey(k);
+
+  Future<T> _then<T>(Future<T> Function(RandomAccessFile file) work, T none) {
+    final done = Completer<T>();
+    _last = _last.then((_) async {
+      final file = await _file;
+      if (file == null || _closed) return done.complete(none);
+      try {
+        done.complete(await work(file));
+      } on Object {
+        done.complete(none);
+      }
+    });
+    return done.future;
+  }
+
+  void keep(int k, Uint8List data) {
+    if (_closed || slots <= 0 || _slotOf.containsKey(k)) return;
+    // A free slot, or the one used longest ago.
+    int slot;
+    if (_partIn.length < slots) {
+      slot = _partIn.length;
+      while (_partIn.containsKey(slot)) {
+        slot = (slot + 1) % slots;
+      }
+    } else {
+      slot = _used.entries.reduce((a, b) => a.value <= b.value ? a : b).key;
+      _slotOf.remove(_partIn[slot]);
+    }
+    _partIn[slot] = k;
+    _used[slot] = ++_clock;
+    // Listed as kept only once written, so nothing reads a slot half written. A whole part's
+    // bytes don't change any more, so they're written as they are, with no copy.
+    unawaited(
+      _then<bool>((file) async {
+        await file.setPosition(slot * FastLane.part);
+        await file.writeFrom(data);
+        if (_partIn[slot] == k) _slotOf[k] = slot;
+        return true;
+      }, false),
+    );
+  }
+
+  Future<Uint8List?> take(int k, int length) {
+    final slot = _slotOf[k];
+    if (slot == null) return Future.value(null);
+    _used[slot] = ++_clock;
+    return _then<Uint8List?>((file) async {
+      if (_partIn[slot] != k) return null;
+      await file.setPosition(slot * FastLane.part);
+      final bytes = await file.read(length);
+      return bytes.length == length ? bytes : null;
+    }, null).then((bytes) {
+      // A part that couldn't be read back is no longer counted as here, so it comes from a host
+      // next time instead of being read from disk again and again.
+      if (bytes == null && _slotOf[k] == slot) {
+        _slotOf.remove(k);
+        _partIn.remove(slot);
+        _used.remove(slot);
+      }
+      return bytes;
+    });
+  }
+
+  void close() {
+    _closed = true;
+    _slotOf.clear();
+    unawaited(
+      _last.then((_) async {
+        final file = await _file;
+        await file?.close().catchError((Object _) => file);
+        final path = _path;
+        if (path != null) await File(path).delete().catchError((Object _) => File(path));
+      }),
+    );
   }
 }

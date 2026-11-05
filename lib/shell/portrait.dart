@@ -17,6 +17,8 @@ final _key = GlobalKey();
 final _env = Platform.isAndroid ? AndroidHost.launchSettings : Platform.environment;
 final portraitName = _env['WATCHER_NAME'] ?? 'app';
 final portraitAccess = _env.containsKey('WATCHER_ACCESS');
+// Which access screen to picture: '', 'join', 'join2', 'reset' or 'reset2'.
+final portraitAccessMode = _env['WATCHER_ACCESS'] ?? '';
 // name=address pairs to visit and picture, separated by semicolons. An address may end in
 // @pixels to scroll first, and !filter opens the filter menu.
 final portraitTour = (_env['WATCHER_TOUR'] ?? '').split(';').where((s) => s.isNotEmpty).toList();

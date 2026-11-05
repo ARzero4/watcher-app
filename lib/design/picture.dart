@@ -23,11 +23,22 @@ class NetPicture extends ImageProvider<NetPicture> {
     ..connectionTimeout = const Duration(seconds: 15)
     ..idleTimeout = const Duration(seconds: 15)
     // A screen of posters is a few connections kept open, not a hundred at once.
-    ..maxConnectionsPerHost = 6;
+    ..maxConnectionsPerHost = _atOnce;
   static const _wait = Duration(seconds: 30);
   // One download per picture at a time: the same poster at two sizes is two images to Flutter,
   // but one file here.
-  static final _fetching = <String, Future<Uint8List>>{};
+  static final _jobs = <String, _Job>{};
+  // Downloads wait in one queue, [_atOnce] at a time: those on screen first, the newest asked
+  // first among them, so the screen being looked at loads before the backlog a fast scroll
+  // leaves. One whose picture has left the screen waits behind them, and moves up again if it
+  // comes back.
+  static const _atOnce = 8;
+  // How pictures have arrived this run (Settings, About: tap the version), to see where the time
+  // goes on a real phone.
+  static final timings = PictureTimings();
+  static final _queued = <_Job>[];
+  static var _running = 0;
+  static var _stamps = 0;
   static var _parts = 0;
   // Pictures are saved as they're shown and kept under [_cacheLimit], the oldest saved going
   // first: checked once each run and after every [_trimEvery] new ones.
@@ -41,20 +52,93 @@ class NetPicture extends ImageProvider<NetPicture> {
       SynchronousFuture<NetPicture>(this);
 
   @override
-  ImageStreamCompleter loadImage(NetPicture key, ImageDecoderCallback decode) =>
-      MultiFrameImageStreamCompleter(codec: _load(decode), scale: 1);
+  ImageStreamCompleter loadImage(NetPicture key, ImageDecoderCallback decode) {
+    final watch = _Watch();
+    return _Completer(_load(decode, watch), watch);
+  }
 
-  Future<ui.Codec> _load(ImageDecoderCallback decode) async {
+  Future<ui.Codec> _load(ImageDecoderCallback decode, _Watch watch) async {
     _trimmed ??= Future<void>.delayed(const Duration(seconds: 20), () => _trim(app.imageCache));
     final name = sha1.convert(utf8.encode(url)).toString();
     final file = File('${app.imageCache.path}/$name');
     final Uint8List bytes;
     if (await file.exists()) {
       bytes = await file.readAsBytes();
+      timings.saved++;
     } else {
-      bytes = await (_fetching[url] ??= _fetch(file).whenComplete(() => _fetching.remove(url)));
+      var job = _jobs[url];
+      if (job == null) {
+        job = _jobs[url] = _Job();
+        job.bytes = _inTurn(job, () => _fetch(file)).whenComplete(() => _jobs.remove(url));
+      }
+      watch.follow(job);
+      bytes = await job.bytes;
     }
-    return decode(await ui.ImmutableBuffer.fromUint8List(bytes));
+    final decoding = DateTime.now();
+    final codec = await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
+    timings.decoded(DateTime.now().difference(decoding));
+    return codec;
+  }
+
+  static Future<Uint8List> _inTurn(_Job job, Future<Uint8List> Function() work) async {
+    final queued = DateTime.now();
+    _queued.add(job);
+    _pump();
+    await job.go.future;
+    final fetching = DateTime.now();
+    try {
+      final bytes = await work();
+      timings.fetched(
+        fetching.difference(queued),
+        DateTime.now().difference(fetching),
+        bytes.length,
+      );
+      return bytes;
+    } on Object {
+      timings.failed++;
+      rethrow;
+    } finally {
+      _running--;
+      _pump();
+    }
+  }
+
+  static void _pump() {
+    while (_running < _atOnce && _queued.isNotEmpty) {
+      final next = _queued.removeAt(
+        nextInQueue([for (final j in _queued) (shown: j.wanting > 0, stamp: j.stamp)]),
+      );
+      _running++;
+      next.go.complete();
+    }
+  }
+
+  // Which waiting download goes next: one on screen before one that isn't, then the one asked
+  // for most recently.
+  @visibleForTesting
+  static int nextInQueue(List<({bool shown, int stamp})> waiting) {
+    var best = 0;
+    for (var i = 1; i < waiting.length; i++) {
+      final a = waiting[i], b = waiting[best];
+      if (a.shown != b.shown ? a.shown : a.stamp > b.stamp) best = i;
+    }
+    return best;
+  }
+
+  // Opens a few connections to the service, their TLS done, before the first screen of posters
+  // needs them.
+  static Future<void> warm() async {
+    await Future.wait([
+      for (var i = 0; i < 4; i++)
+        () async {
+          try {
+            final request = await _http.getUrl(Uri.parse('${app.api.address}/v1/health'));
+            await (await request.close().timeout(_wait)).drain<void>();
+          } on Object {
+            // The posters open their own.
+          }
+        }(),
+    ]);
   }
 
   // Pictures come only from Watcher's service, never from TMDB or anywhere else: the service
@@ -139,6 +223,82 @@ class NetPicture extends ImageProvider<NetPicture> {
 
   @override
   int get hashCode => url.hashCode;
+}
+
+// Counts and average times of pictures this run: from this device, fetched (time waiting in the
+// queue, time on the wire, size), failed, and decoding.
+class PictureTimings {
+  int saved = 0, failed = 0, _fetched = 0, _decoded = 0, _bytes = 0;
+  int _waitMs = 0, _wireMs = 0, _decodeMs = 0, _slowest = 0;
+
+  void fetched(Duration wait, Duration wire, int bytes) {
+    _fetched++;
+    _waitMs += wait.inMilliseconds;
+    _wireMs += wire.inMilliseconds;
+    _bytes += bytes;
+    if (wire.inMilliseconds > _slowest) _slowest = wire.inMilliseconds;
+  }
+
+  void decoded(Duration took) {
+    _decoded++;
+    _decodeMs += took.inMilliseconds;
+  }
+
+  String get summary {
+    if (saved == 0 && _fetched == 0) return 'No pictures loaded yet';
+    String avg(int ms, int n) => n == 0 ? '-' : '${(ms / n).round()} ms';
+    final kb = _fetched == 0 ? 0 : (_bytes / _fetched / 1024).round();
+    return '$saved from this device, $_fetched fetched ($kb KB each), $failed failed. '
+        'Fetched: waiting ${avg(_waitMs, _fetched)}, on the wire ${avg(_wireMs, _fetched)}, '
+        'slowest $_slowest ms. Decoding ${avg(_decodeMs, _decoded)}.';
+  }
+}
+
+// One picture being downloaded, shared by every frame showing it: how many are on screen, and
+// when it was last asked for, which decide its place in the queue.
+class _Job {
+  int wanting = 0;
+  int stamp = 0;
+  final go = Completer<void>();
+  late final Future<Uint8List> bytes;
+}
+
+// Whether one frame's picture is on screen, told to the download it waits on.
+class _Watch {
+  _Job? _job;
+  bool _shown = true;
+
+  void follow(_Job job) {
+    _job = job;
+    if (_shown) _count(job, 1);
+  }
+
+  void shown(bool on) {
+    if (_shown == on) return;
+    _shown = on;
+    final job = _job;
+    if (job != null) _count(job, on ? 1 : -1);
+  }
+
+  static void _count(_Job job, int by) {
+    job.wanting += by;
+    if (by > 0) job.stamp = ++NetPicture._stamps;
+  }
+}
+
+// The picture's stream, which says when no frame shows it any more, and when one does again.
+class _Completer extends MultiFrameImageStreamCompleter {
+  _Completer(Future<ui.Codec> codec, this.watch) : super(codec: codec, scale: 1) {
+    addOnLastListenerRemovedCallback(() => watch.shown(false));
+  }
+
+  final _Watch watch;
+
+  @override
+  void addListener(ImageStreamListener listener) {
+    watch.shown(true);
+    super.addListener(listener);
+  }
 }
 
 // A frame at this shape. `decodeWidth` keeps memory down: images are decoded at about the

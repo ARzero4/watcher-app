@@ -13,6 +13,7 @@
 //   /open?src=<.torrent or magnet>[&file=<n>][&keep=1]  the address to read the film from
 //   /film/<torrent>/<file>                              the film, as it downloads
 //   /close?id=<torrent>&file=<n>                        a kept film is no longer wanted
+//   /health?id=<torrent>&file=<n>                       its peers and speed, as JSON
 // One film plays at a time; films opened with keep=1 (downloads) stay until closed.
 use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
@@ -331,6 +332,23 @@ impl Open {
         }
     }
 
+    // How a film's torrent is doing, for the app to judge it by: peers sending to us now (and how
+    // many of them have the whole thing), peers still being reached, every peer heard of, the
+    // speed in bytes a second, and the bytes here of the bytes wanted. None for a film not open.
+    fn health(&self, id: usize, file: usize) -> Option<String> {
+        let handle = self.films.lock().unwrap().get(&(id, file)).map(|f| f.handle.clone())?;
+        let stats = handle.stats();
+        let (live, seeders, connecting, seen, speed) = match &stats.live {
+            Some(l) => {
+                let p = &l.snapshot.peer_stats;
+                let speed = (l.download_speed.mbps * 1024.0 * 1024.0).max(0.0) as u64;
+                (p.live, p.live_seeders, p.connecting + p.queued, p.seen, speed)
+            }
+            None => (0, 0, 0, 0, 0),
+        };
+        Some(health_json(live, seeders, connecting, seen, speed, stats.progress_bytes, stats.total_bytes))
+    }
+
     async fn serve(&self, id: usize, file: usize, range: Option<Range>, socket: &mut TcpStream) -> anyhow::Result<()> {
         let found = self.films.lock().unwrap().get(&(id, file)).map(|f| f.handle.clone());
         let Some(handle) = found else {
@@ -377,6 +395,12 @@ impl Open {
         }
         Ok(())
     }
+}
+
+fn health_json(live: u32, seeders: u32, connecting: u32, seen: u32, speed: u64, have: u64, total: u64) -> String {
+    format!(
+        "{{\"peers\":{live},\"seeders\":{seeders},\"connecting\":{connecting},\"seen\":{seen},\"speed\":{speed},\"have\":{have},\"total\":{total}}}"
+    )
 }
 
 // "bytes=a-b", "bytes=a-" or "bytes=-n", as asked.
@@ -481,6 +505,15 @@ async fn handle(open: Arc<Open>, mut socket: TcpStream) -> anyhow::Result<()> {
         };
         open.close(id, file).await;
         return reply(&mut socket, "200 OK", "text/plain", "Closed").await;
+    }
+    if path.starts_with("/health?") {
+        let (Some(id), Some(file)) = (number("id"), number("file")) else {
+            return reply(&mut socket, "400 Bad Request", "text/plain", "Which film?").await;
+        };
+        return match open.health(id, file) {
+            Some(json) => reply(&mut socket, "200 OK", "application/json", &json).await,
+            None => reply(&mut socket, "404 Not Found", "text/plain", "Not open").await,
+        };
     }
     match film_path(&path) {
         Some((id, file)) => open.serve(id, file, range, &mut socket).await,
@@ -668,6 +701,14 @@ mod tests {
         assert_eq!(film_path("/film/4"), None);
         assert_eq!(film_path("/film/4/x"), None);
         assert_eq!(film_path("/films/4/1"), None);
+    }
+
+    #[test]
+    fn health_is_plain_json() {
+        assert_eq!(
+            health_json(3, 1, 7, 40, 2_500_000, 10, 900),
+            r#"{"peers":3,"seeders":1,"connecting":7,"seen":40,"speed":2500000,"have":10,"total":900}"#
+        );
     }
 
     #[test]

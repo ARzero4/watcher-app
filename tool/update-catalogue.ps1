@@ -86,7 +86,8 @@ mv -f "`$dir/watcher.db.json.next" "`$dir/watcher.db.json"
 rm -rf "`$up"
 echo "The service now offers catalogue `$(cat "`$dir/watcher.db.json")"
 "@
-$swap | & ssh @Ssh $Host_ "tr -d '\r' | bash -s"
+# Some PowerShell sessions put a byte-order mark before piped text; it would break `set -e`.
+$swap | & ssh @Ssh $Host_ "tr -d '\r' | sed '1s/^\xEF\xBB\xBF//' | bash -s"
 if ($LASTEXITCODE) { throw 'Putting the catalogue in place failed; the service still has the old one.' }
 # What devices have from now on, for the next patch.
 Copy-Item "$Dist\watcher.db" $Published -Force

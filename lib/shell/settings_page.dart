@@ -11,6 +11,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../app.dart';
 import '../browse/browse_page.dart' show PageHeading;
 import '../data/library.dart' show regionName;
+import '../design/picture.dart' show NetPicture;
 import '../design/display_size.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
@@ -258,6 +259,7 @@ class AboutCard extends StatefulWidget {
 
 class _AboutCardState extends State<AboutCard> {
   String version = '';
+  bool showTimings = false;
 
   @override
   void initState() {
@@ -281,9 +283,12 @@ class _AboutCardState extends State<AboutCard> {
         ),
         SettingsCard(
           rows: [
+            // A tap shows how pictures have been arriving this run, for checking speed on a phone.
             SettingsRow(
               icon: Icons.info_outline,
               title: version.isEmpty ? 'Version' : 'Version $version',
+              value: showTimings ? NetPicture.timings.summary : null,
+              onTap: () => setState(() => showTimings = !showTimings),
             ),
             SettingsRow(
               icon: Icons.description_outlined,

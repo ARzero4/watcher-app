@@ -215,6 +215,177 @@ A second read-through in four parts, merged with the phone playback work and two
 20. On Linux (X11, outside GNOME) the window can't be resized by its edges. Add edge handles.
 - Also: moving shelves stop drawing when off-screen or with reduced motion; a size cap on the picture cache; no Android backup of the sign-in token; pause a shelf while a card in it has focus; series show "Resume"; save before the desktop window closes; hide the phone bar above the keyboard; the header rebuilds only when the download count changes; 48 px tap targets on phone chips.
 
+## Sign in and join, redesigned (4 Nov, built in 1.0.10)
+
+**Status: built, all tests pass (app 186, service 82); pictured at phone and computer size with the real fonts (`test/access_pictures_test.dart`, run with ACCESS_PICTURES set). Needs a deploy before 1.0.10 is published, for the code check; an app on an older service lets the code through to be checked at sign-up, as before.**
+
+**Today:** one form for three jobs. Sign in, Join and Reset differ only by a heading and an extra box; the invite code is a plain text box with no shape, checked only when the whole form is sent; "I have an invite code" is a small underlined link under the button; every error is one line above the button, whichever field it's about.
+
+**Sign in is the main screen:** it's what Watcher opens on whenever no one is signed in, and Join and Reset are reached from it (and lead back to it), never the other way round.
+
+**What each screen is for:**
+- **Sign in** is for a friend coming back: two boxes and a button, nothing to read.
+- **Join** is for someone holding an invite, once: it should feel like being let in. The code first, checked straight away, then the account.
+- **Reset** is a code from the person who invited you, then a new password: the same two steps as Join.
+
+**Look:** Watcher's own: black, the warm white (Print), Big Shoulders for the one big line, Libre Franklin for the rest. No posters (they need a sign-in to fetch), no gradients, no cards. The one bold thing is the invite code.
+
+**Sign in (phone, and the same column on a computer):**
+```
+ watcher
+
+ Welcome back.                    <- Big Shoulders, 56 px
+
+ Username
+ [                              ]
+ Password                      (eye)
+ [                              ]
+ Forgot your password?
+
+ [            Sign in           ]
+ ────────────────────────────────
+ New here?  [ I have an invite  ]  <- an outlined button, not a link
+```
+
+**Join, step 1 of 2: the invite:**
+```
+ watcher
+
+ You're invited.                  <- Big Shoulders, 56 px
+ Enter the code from the person who invited you.
+
+ [ K7QM ]-[ 2HXP ]-[ 9RTA ]-[ W4NC ]  <- four boxes, four characters each,
+                                        in Big Shoulders at 32 px
+ Checking…  /  ✓ Valid for 12 more days  /  That code has been used.
+
+ [           Continue           ]
+ Back to sign in
+```
+- Typing moves box to box by itself, and Backspace moves back; pasting the whole code into any box fills all four, with or without dashes or spaces, in any case.
+- Only the code's own letters are taken (no I, L, O, 0 or 1, which the codes never use), so a misread character can't be typed.
+- The code is checked with the service as soon as the 16th character is in (a new `POST /v1/invites/check`: says valid and for how long, or why not, and uses nothing up). Continue opens once it's valid.
+- On a phone, the keyboard is the plain letters-and-numbers one, capitals, no suggestions.
+
+**Join, step 2 of 2: the account:**
+```
+ ← The invite: K7QM-…-W4NC  ✓
+
+ Choose your account.             <- Big Shoulders
+ Username
+ [ ravi                         ]
+ 3 to 24: small letters, numbers, - and _      <- checked as you type
+ Password                      (eye)
+ [                              ]
+ ━━━━━━━━━━──────  7 of at least 10           <- a line that fills, then ✓
+ Your account works on one PC and one phone.
+
+ [        Create account        ]
+```
+- Each rule is shown where it applies and turns to a tick when met; Create account opens when all are met.
+- A taken username, or a code used meanwhile, is said under its own box, not above the button.
+
+**Reset:** step 1 is the same four boxes for the reset code ("Enter the reset code from the person who invited you", checked with the same endpoint), then step 2 is the username and the new password with its line.
+
+**Steps:** a thin line at the top with two marks (Invite, Account), the current one filled, like the changelog's timeline. Back goes to the step before, not out of Join.
+
+**On a computer:** the same column, centred, a little wider (480 px), with the big line larger (72 px). Enter moves on at each step.
+
+**Also:**
+- The screen after signing in (getting the catalogue) takes the same big line and the progress line.
+- Errors from the service keep their exact words; only where they show changes.
+- Screen readers: each code box is "Invite code, part 1 of 4"; the checks are read out as they change.
+
+**Work:**
+- App (about 1 day): `lib/access/access_screen.dart` split into the sign-in view, the two-step flow (shared by Join and Reset), a code field (`code_field.dart`), and `Api.checkCode`. Widget tests for the code field (typing, moving on, Backspace, pasting with and without dashes, refusing other letters) and the steps.
+- Service (about 1 hour, goes out with a normal deploy, no change to the VPS itself): `POST /v1/codes/check` (built under this name, for invite and reset codes) and the same for reset codes; public, limited per address like sign-up (10 an hour), answers only valid, expired, used or unknown, and how many days are left. Tests.
+- Pictures of every step at 360, 412 (with large text) and 1280 wide. Watcher must be closed on this PC for the test build to run, as only one Watcher opens at a time.
+
+## Audio and subtitle changes keep the film loaded (4 Nov, done)
+
+**Why it happened:** giving the player another track from the film's own file (an audio track, or a subtitle track in the file) makes mpv do a "refresh seek": it clears the film it has queued ahead and reads the file again from about a second before where it is, so the new track's data is there. Over a network that fetched everything again from the host (up to 512 MB on a phone, 1 GB on a computer); the film could pause to load, and Auto saw a slower connection. mpv can't avoid it, as it only reads the tracks chosen. Subtitles from the add-ons are files of their own and never caused it.
+
+**What's done:**
+1. **Read again from this device:** the fast lane keeps every whole part it fetches in a file on the device (4 MB slots, up to 512 MB on a phone, 1 GB on a computer, the least recently used slot reused), and any part it has there comes from the file, not the host. A re-read after a track change takes a moment and no data. The file goes when the film closes; files left by a crash go at the next start. (`_DiskParts` in `fast_lane.dart`; a test proves a film read again doesn't ask the host.)
+2. **Subtitles off and on without touching the player:** off only stops drawing them, and turning the same subtitles back on gives the player nothing new; choosing the track the player already has changes nothing.
+3. **Subtitle language chosen as the file opens:** the player is told the subtitle language (`slang`) as it is the sound language, so a track in the file in it is taken as the file opens, not switched to after.
+4. **Add-on subtitles before the film's own** in the language list (your own files first, the film's file last).
+- Still a re-read: choosing another audio track, or another subtitle track in the file, mid-film. With 1, it now comes from the device.
+
+## Quality starts on Auto (4 Nov, done)
+
+- **Auto every film:** each film starts with Auto chosen. A copy picked by hand is for that film only; before, it turned Auto off and saved that, so every later film started without Auto.
+- **Quiet:** nothing about quality ever pops up over the film. Auto moves without a message (it said "Auto: 720p, as…" each time), and with a copy chosen by hand nothing is said either (it used to say when that copy stopped loading or the phone couldn't keep up). The Quality list shows what's playing, and marks copies that may stutter or pause to load.
+- **One rule:** the copy a film starts on is the one Auto would choose (`autoStart` in `watch_page.dart`, using Auto's `bestFor`): the sharpest the connection's speed carries, in the sound language wanted, from the same release as the episode before when there is one, that the device decodes. The old ranking (`bestScore`) now only orders the copies to fall back on, and decides alone when the speed or sizes aren't known yet (the first film on a new device).
+
+## 1.0.10 (4 Nov): Play starts sooner
+
+**Status: items 1 and 2 built, all tests pass; item 3 happens at the next catalogue update.**
+
+After 1.0.9 is out. The longest wait after pressing Play is usually the stream list: the VPS asks every add-on, and some search for up to 10 seconds. That can happen before Play is pressed, from the VPS only, with no film data fetched early.
+
+1. **Streams asked for ahead (app, about half a day).**
+   - A title page open for 2 seconds asks the VPS for its streams in the background (a film; for a series, the episode Resume or Play would start), and keeps the answer for 10 minutes. Play uses it at once instead of asking again.
+   - In the last 3 minutes of an episode, the next episode's streams are asked for the same way, so Next episode starts as quickly.
+   - Only the stream list, from the VPS. No film data, no host checks, nothing from add-on hosts until Play is pressed. A title page left open longer than 10 minutes asks again when Play is pressed.
+   - The VPS already keeps add-on answers for a while, so a list asked for ahead and then played costs the add-ons nothing extra.
+2. **Picture timings (app, about an hour):** in a dev build, each poster's time waiting, on the wire and decoding, counted and shown in Settings' About when held down, to choose phases 2–4 of "Poster speed" from numbers from a real phone.
+3. **Skip times already found reach every device (no code):** the 15,864 episodes' times fetched before (in `tool/cache/segments.json`) go into the catalogue at the next `tool\update-catalogue.ps1`; devices on the last catalogue get them in a patch. With 1.0.9's per-series asking, the rest fill in as shows are played.
+
+**Waiting on you:** whether the "only the VPS" rule covers films too (today streams come from add-on hosts and torrent peers, trailers from YouTube); a yes or no to posters just ahead of the scroll; the VPS check for "Poster speed" phases 2–3.
+
+## 1.0.9 (4 Nov): the release plan
+
+**Why a new version.** 1.0.8 is already published, but it was packaged three times today and the one sent out may be an early build: the 17:05 one saved 3,000 posters ahead, kept pictures with no limit and had no per-series skip times. A version only reaches devices when it's higher than the one they have, so the final code goes out as 1.0.9, which every device takes whichever 1.0.8 it got.
+
+**What's in it:**
+1. Everything in the final 1.0.8: pictures only from Watcher's VPS; one poster size for cards and lists (the VPS's pack); only posters shown are saved, up to 300 MB, oldest out first; skip times per series, asked of the VPS when an episode plays.
+2. Poster speed, phase 1 (app only, no VPS change):
+   - **On screen first:** pictures wait in one queue, newest asked first; one whose card has left the screen before its turn goes to the back (it still loads when the card comes back). 8 at once.
+   - **Connections ready:** at start, 4 light requests to the VPS open 4 connections with their TLS done, so the first screen's posters don't each pay for it.
+   - **Decoded posters kept in memory:** up to 2,000 pictures rather than 1,000 (same 100 MB), so scrolling back doesn't re-read and re-decode them.
+3. Wording: the VPS's poster job said "The add-on answered 502" for TMDB's errors; it says TMDB.
+4. **Skip intro on the first episode played:** the app sends the episode playing with its ask, and the VPS fetches that one from IntroDB at once (6 s at most) before the rest of the series in the background, so the first episode gets its buttons too. While the series is still being found, the app asks again after 20 s (it was 90 s, and 2 minutes for the next episode). Seen on a phone: shows had only Next episode at the end, which is offered 30 s before the end when nothing is known; the catalogue on devices has times for only about 1,000 episodes, and 1.0.8 as published may not have had the per-series asking at all.
+
+**Not in it (need a yes, or the VPS check first):** fetching the next few cards ahead of the scroll (phase 1, item 4); nginx sending poster files, TLS resumption, WebP, fewer requests (phases 2–4); see "Poster speed" and `docs/vps-check-poster-speed.md`.
+
+**Steps:**
+1. Build and test: analyze, the app's tests, the service's tests.
+2. Package 1.0.9: Android, Windows (signed), Linux. Docker Desktop must be running for Linux.
+3. Wait for the poster job to finish (`toolill-pictures.ps1 -Status` says done), as a deploy restarts the service and stops it.
+4. Deploy (`server\deploy\deploy.ps1`): only the wording change; the site's posters and the catalogue are unchanged, so it sends well under 1 MB.
+5. Run `toolill-pictures.ps1` once more: it fetches only those that failed (17 so far).
+6. Publish 1.0.9 (`tool\publish-update.ps1 -Notes …`). Devices update by themselves.
+7. Check on a phone: Home and a Movies page show posters at once; a series episode shows Skip intro where IntroDB knows it (the first play of a series may take a minute, the next episode has it).
+
+**If something's wrong after publishing:** the VPS keeps the files of the version before; a 1.0.10 with a fix is the way forward, as devices never go back a version. The service rolls back by itself if a deploy fails its health check.
+
+## Poster speed (4 Nov plan, not built)
+
+Rule: devices fetch everything from Watcher's VPS and nowhere else (no TMDB, no CDN, no third party). Measured from this PC: about 55 ms there and back to the VPS, about 0.19 s for a request on a new connection (TLS included), about 0.06 s on one already open. A poster the server holds is about 30 KB. Most of the slowness seen so far is posters the server doesn't hold yet (307 of 65,292) and 1.0.7 asking for a size the pack won't have; phase 0 removes that. The rest is how many requests, in what order, and how big.
+
+**Phase 0, no code (now):** run `toolill-pictures.ps1` until done, then publish 1.0.8 (cards ask for the pack's size).
+
+**Phase 1, app (about 1 day):**
+1. **What's on screen first.** Pictures wait in one queue, newest first, so the row you're looking at loads before the ones you scrolled past; one that's left the screen before its turn is dropped from the queue (it still loads if it comes back). Today every request goes out in the order asked, so a fast scroll queues a backlog ahead of what's visible.
+2. **Connections ready before they're needed:** one light request to the service at start opens the connection and its TLS, so the first screen's posters don't each pay for that; 8 connections rather than 6.
+3. **Posters stay decoded in memory:** Flutter keeps 100 MB / 1,000 decoded pictures by default; scrolling back re-reads and re-decodes from disk. 2,000 pictures within the same memory, as cards are small.
+4. **Just ahead of the scroll** (needs your yes, as it fetches before showing): the next 6 cards of the shelf being scrolled, so they're there when they arrive. Not thousands ahead.
+5. **Measure on a phone:** in the dev build, each picture's time waiting, on the wire and decoding, so the next step is chosen from numbers.
+
+**Phase 2, VPS (about half a day; check `docs/vps-check-poster-speed.md` first):**
+1. **nginx sends the posters, not Node.** The service still checks the sign-in, then hands the file to nginx (`X-Accel-Redirect` to an internal location on `/opt/watcher/data/posters`), which sends it with the kernel's `sendfile`. Less work per poster, and Node is free for everything else.
+2. **TLS sessions resumed:** `ssl_session_cache shared:WatcherTLS:10m; ssl_session_timeout 1d;` so a phone reconnecting skips most of the handshake.
+3. **`open_file_cache`** for the poster folder, so nginx doesn't look up the same files again and again.
+
+**Phase 3, smaller files (about 1 day, VPS too):** the pack stored as WebP rather than JPEG, about 40% smaller at the same look (roughly 18 KB rather than 30 KB a poster), converted once as each is fetched. Needs an image library in the container (sharp) or `cwebp` on the VPS. The apps already decode WebP. 2.5 GB becomes about 1.5 GB.
+
+**Phase 4, fewer requests (pick one, about 1–2 days):**
+- **A) Many posters in one request:** `/v1/pictures?w=342&names=a,b,c…` (up to 24), answered as one stream, saved one by one on the device. One round trip for a screenful instead of a dozen. Works with the app's current HTTP client.
+- **B) HTTP/2 on Android (Cronet, bundled in the app):** every picture on one connection, many at once, which nginx already speaks. Adds about 8 MB to the APK; desktop stays on HTTP/1.1.
+- A is smaller and covers every platform; B helps every request, not just posters.
+
+**Order:** 0 → 1 (1–3, 5) → 2 → measure → 3 → 4. Each phase ends with timings from a real phone, before and after.
+
 ## 1.0.8 (4 Nov): every poster on Watcher's server
 
 1.0.7 sent every poster request to the service, which fetched each from TMDB on first ask. Only the site's 3,960 anime posters were ever ours; the other 65,292 titles had a TMDB name and no copy anywhere, so posters went blank. Now:

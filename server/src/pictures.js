@@ -22,10 +22,13 @@ export const keptAt = (root, size, name, ext) => join(root, `w${size}`, `${name}
 // Fetches one picture from TMDB and keeps it, whole or not at all.
 export async function fetchPicture(root, size, name, ext, net) {
   const { is } = PICTURE_TYPES[ext]
+  // The fetch is shared with the add-ons, so its errors name an add-on; here it's TMDB.
   const bytes = await fetchSafely(`https://image.tmdb.org/t/p/w${size}/${name}.${ext}`, {
     limit: PICTURE_FETCH.bytes,
     ms: PICTURE_FETCH.ms,
     net,
+  }).catch((error) => {
+    throw error instanceof AddonError ? new AddonError(error.message.replace(/the add-on/gi, 'TMDB')) : error
   })
   if (!is(bytes)) throw new AddonError('Not a picture.')
   const file = keptAt(root, size, name, ext)

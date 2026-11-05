@@ -1,0 +1,127 @@
+What's new in Watcher
+
+Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
+
+
+1.0.11  (5 November)
+
+- New films and shows arrive sooner, including new Indian releases, often before they're out.
+- Watcher picks up new films and shows by itself within half an hour, with no need to tap
+  Catalogue in Settings.
+- Films by torrent no longer leave you waiting on a torrent nobody is sharing. Watcher checks
+  how many people are sharing it and how fast it arrives, and moves to another source within
+  half a minute if it won't play smoothly.
+
+
+1.0.10  (4 November)
+
+- A new sign-in screen. Joining with an invite now has its own two steps: the code goes in
+  four boxes and is checked as you type, then you choose your username and password, with
+  each rule ticked as you meet it.
+- Quality starts on Auto for every film. A version you pick by hand is for that film only.
+- Changing the audio language or subtitles no longer makes the film load again from the
+  internet, and turning subtitles off and on doesn't touch the film at all.
+- Films and episodes start sooner: when you open a title, Watcher finds its streams while you
+  read, so Play doesn't wait for them. Near the end of an episode, the next one is found too.
+
+
+1.0.9  (4 November)
+
+- Posters load faster. Whatever is on your screen loads first, even when you scroll quickly.
+- Every poster now comes from Watcher's own server, so posters show even on networks that
+  block movie-picture websites.
+- Posters you've seen stay saved on your device (up to 300 MB), so they show at once next
+  time, even offline.
+- Many more shows have Skip intro and Skip recap. The first time anyone in the group plays a
+  show, Watcher finds the times for that episode straight away and for the rest of the show
+  soon after, and then everyone has them.
+
+
+1.0.8  (4 November)
+
+- A short-lived build, replaced by 1.0.9 the same day. Everything in it is in 1.0.9.
+
+
+1.0.7  (4 November)
+
+- Subtitles are now in English by default. Choose another language and Watcher remembers it.
+- A switch next to "Subtitles" turns them on and off.
+- On a phone, the subtitle language has its own page, so Timing and Style are always in view.
+- New films and shows appear without restarting Watcher.
+- Catalogue updates are much smaller (about 12 MB instead of 55 MB).
+- "Next episode" and "Skip intro" buttons are neater, and the label is centred.
+- The player's controls reach the edges of the screen when the phone is sideways.
+- The Movies, Series and Anime counts are right.
+- Shelves don't cut off text when you use large text.
+- On an upright phone, the film's length isn't cut off any more.
+- Episodes show how far you've watched them.
+- Wi-Fi stays at full speed while a film plays.
+- Fewer stop-start pauses when the connection is slow.
+
+
+1.0.6  (3 November)
+
+- New Skip intro, Skip recap and Next episode buttons, bottom right. They fill up as their
+  time runs out, then disappear. You can turn them off in the player's settings.
+- Smoother playback on phones: Watcher uses your phone's own video chip and avoids versions
+  of a film your phone can't play smoothly. If a film still stutters, open the player's
+  settings (the gear while a film plays) > More > Direct to screen.
+- Auto quality now switches to another source when a film gets stuck, instead of waiting.
+- Turn the volume up when it's already full and Watcher boosts it past 100%, up to 200%.
+- A new phone layout: Movies, Series and Anime open in search, with filters, and there's
+  less empty space at the top.
+- An adjustable text and button size: Settings > Display size.
+
+
+1.0.5  (3 November)
+
+- Fixes for films that stopped or failed to start.
+- Fixes for downloads that stopped part way or were added twice.
+- Updates install more reliably.
+- Your list and where you stopped stay in step between your phone and computer more reliably.
+
+
+1.0.4  (3 November)
+
+- Faster streaming: films start sooner and pause to load less.
+- Smoother Auto quality: it picks the sharpest version your connection can play without
+  pausing, and moves up when your connection allows. The speed shows beside the Quality list.
+- Keyboard keys in the player on a computer: Space plays and pauses, Left and Right skip,
+  Up and Down change the volume, F goes fullscreen, M mutes. The full list: while a film
+  plays, the gear, then More, then Keyboard shortcuts.
+- Fullscreen works properly again.
+
+
+1.0.3  (2 November)
+
+- A season you download is saved in its own folder, by show and season.
+- Fixed updating on computers.
+- On a phone, films open fullscreen and sideways.
+- Lists put what is popular in your country first.
+- On a computer, the window opens where you left it, and only one Watcher opens at a time.
+
+
+1.0.2  (2 November)
+
+- Fullscreen on a computer fills the whole screen.
+- Search by any words: a word from the title, a director or an actor.
+- A tidier Settings page.
+
+
+1.0.1  (2 November)
+
+- Watcher now updates itself, so you never need to download it again by hand. It looks
+  for a new version every few hours while open, or when you tap the version in Settings,
+  and asks before restarting.
+- Faster streams: films load over several connections at once.
+- Downloaded films stay playable offline, with no time limit.
+- Uninstalling Watcher on Windows also removes the films it downloaded.
+- A new icon: the two eyes from the Watcher logo.
+
+
+1.0.0  (1 November)
+
+- The first Watcher: films, series and anime to browse, play and download, on Windows,
+  Linux and Android.
+- Your list and where you stopped follow you between your phone and computer.
+- By invitation only: each friend signs in on their own devices.

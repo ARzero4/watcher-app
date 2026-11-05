@@ -184,8 +184,13 @@ class Api {
     return renewed.ok ? _send(method, path, body) : answer;
   }
 
-  static bool _public(String path) =>
-      const ['/v1/signup', '/v1/signin', '/v1/renew', '/v1/reset'].contains(path);
+  static bool _public(String path) => const [
+    '/v1/signup',
+    '/v1/signin',
+    '/v1/renew',
+    '/v1/reset',
+    '/v1/codes/check',
+  ].contains(path);
 
   Future<Answer> _send(String method, String path, Map<String, dynamic>? body) async {
     try {
@@ -260,7 +265,9 @@ class Api {
   static const _unsaved = Answer(
     http: 400,
     data: {
-      'error': {'message': 'This device couldn’t save your sign-in. Free up some space and try again.'},
+      'error': {
+        'message': 'This device couldn’t save your sign-in. Free up some space and try again.',
+      },
     },
   );
 
@@ -291,6 +298,11 @@ class Api {
           'password': password,
           'device': device!.toJson(),
         });
+
+  // Whether an invite or reset code is good, before the rest of the form: 'valid' (with
+  // 'days' left), 'used', 'expired' or 'unknown'. Nothing is used up.
+  Future<Answer> checkCode(String code, {bool reset = false}) =>
+      send('POST', '/v1/codes/check', body: {'kind': reset ? 'reset' : 'invite', 'code': code});
 
   Future<Answer> signIn(String name, String password) async => device == null
       ? _noDevice

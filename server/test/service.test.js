@@ -200,6 +200,25 @@ test('My list and progress follow the account, and stay private to it', async ()
   assert.deepEqual((await read(await viewer('GET', '/v1/sync', null, bearer(b.session)))).body, {})
 })
 
+test('invite and reset codes can be checked as they’re typed, without using them', async () => {
+  const check = async (code, kind = 'invite') =>
+    read(await viewer('POST', '/v1/codes/check', { kind, code }))
+  const { code } = await invite()
+  // Any case, with or without the dashes.
+  assert.deepEqual((await check(code.toLowerCase().replaceAll('-', ''))).body, { state: 'valid', days: 14 })
+  assert.equal((await check('AAAA-BBBB-CCCC-DDDD')).body.state, 'unknown')
+  assert.equal((await check('ABC')).status, 400)
+  // Checking used nothing up: the code still makes an account, then reads as used.
+  assert.equal((await viewer('POST', '/v1/signup', { invite: code, username: 'mira', password: 'correct horse', device: pc() })).status, 201)
+  assert.equal((await check(code)).body.state, 'used')
+  // An expired one says so.
+  const late = await invite()
+  now = Date.now() + 15 * DAY
+  assert.equal((await check(late.code)).body.state, 'expired')
+  now = null
+  assert.equal((await check('AAAA-BBBB-CCCC-DDDD', 'reset')).body.state, 'unknown')
+})
+
 test('TMDB pictures are fetched once, kept, and only with a session', async () => {
   const { body } = await signUp()
   const h = bearer(body.session)
@@ -267,6 +286,9 @@ test('skip times are fetched per series, once, the first time someone asks', asy
   assert.equal(asked.length, 4)
   await ask('tt0903747', show)
   assert.equal(asked.length, 4)
+  // The episode playing is answered at once, before the rest of its series comes in.
+  const now = await (await viewer('POST', '/v1/segments', { imdb: 'tt1520211', episodes: [[1, 1], [1, 2]], want: [1, 2] }, h)).json()
+  assert.deepEqual(now.episodes['1:2'].intro, [10, 70])
   // A series IntroDB doesn't know is asked about once, by its first episode.
   await ask('tt0000001', [[1, 1], [1, 2]])
   await new Promise((done) => setTimeout(done, 50))
@@ -276,6 +298,16 @@ test('skip times are fetched per series, once, the first time someone asks', asy
   assert.equal((await viewer('POST', '/v1/segments', { imdb: 'x', episodes: [] }, h)).status, 400)
   assert.equal((await viewer('POST', '/v1/segments', { imdb: 'tt0903747', episodes: [[1, -1]] }, h)).status, 400)
   assert.equal((await viewer('POST', '/v1/segments', { imdb: 'tt0903747', episodes: show })).status, 401)
+  // When IntroDB says to slow down, the episode playing isn't waited for: the app has its answer
+  // at once, and the series follows in the background.
+  net.introdb = async () =>
+    Response.json({ reset_at: new Date(Date.now() + 100).toISOString() }, { status: 429 })
+  const started = Date.now()
+  const busy = await (await viewer('POST', '/v1/segments', { imdb: 'tt7366338', episodes: [[1, 1]], want: [1, 1] }, h)).json()
+  assert.ok(Date.now() - started < 3000)
+  assert.equal(busy.state, 'fetching')
+  assert.equal(busy.episodes['1:1'], undefined)
+  await s.viewer.segmentsIdle?.()
 })
 
 test('the catalogue and art need a session, and paths can’t escape', async () => {

@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What's new in Watcher</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700&family=Libre+Franklin:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  body {
+    margin: 0;
+    background: #000;
+    color: #eceae4;
+    font: 400 17px/1.6 'Libre Franklin', 'Segoe UI', system-ui, sans-serif;
+  }
+  main { max-width: 680px; margin: 0 auto; padding: 56px clamp(16px, 4vw, 40px) 80px; }
+  h1 { font: 700 clamp(48px, 11vw, 80px)/0.95 'Big Shoulders Display', 'Arial Narrow', sans-serif; margin: 0 0 16px; }
+  main > p { color: #a6a6a0; margin: 0 0 48px; }
+  /* One line down the left: newest at the top, where its arrow points, fading into the past. */
+  .timeline { position: relative; list-style: none; margin: 0; padding: 0 0 0 44px; }
+  .timeline::before {
+    content: ''; position: absolute; left: 7px; top: 16px; bottom: 24px; width: 2px;
+    background: linear-gradient(to bottom, #eceae4 0%, #6b6b64 35%, #3a3a38 80%, rgba(58, 58, 56, 0) 100%);
+  }
+  .timeline::after {
+    content: ''; position: absolute; left: 2px; top: 0;
+    border-left: 6px solid transparent; border-right: 6px solid transparent; border-bottom: 10px solid #eceae4;
+  }
+  .version { position: relative; padding: 4px 0 40px; }
+  .version::before {
+    content: ''; position: absolute; left: -43px; top: 18px; width: 10px; height: 10px;
+    border-radius: 50%; background: #000; border: 2px solid #a6a6a0;
+  }
+  .version:first-child::before { background: #eceae4; border-color: #eceae4; }
+  h2 { font: 700 40px/1 'Big Shoulders Display', 'Arial Narrow', sans-serif; margin: 0 0 14px; }
+  h2 span { font: 400 15px 'Libre Franklin', 'Segoe UI', sans-serif; color: #a6a6a0; margin-left: 8px; }
+  .version ul { list-style: none; margin: 0; padding: 0; }
+  .version ul li { margin: 0 0 10px; max-width: 60ch; }
+  .version:not(:first-child) ul li { color: #d6d4ce; }
+</style>
+</head>
+<body>
+  <main>
+    <h1>What's new in Watcher</h1>
+    <p>Watcher updates itself. If it's open when a new version is ready, it asks to restart.</p>
+    <ol class="timeline">
+      <li class="version">
+        <h2>1.0.11 <span>5 November</span></h2>
+        <ul>
+        <li>New films and shows arrive sooner, including new Indian releases, often before they&#x27;re out.</li>
+        <li>Watcher picks up new films and shows by itself within half an hour, with no need to tap Catalogue in Settings.</li>
+        <li>Films by torrent no longer leave you waiting on a torrent nobody is sharing. Watcher checks how many people are sharing it and how fast it arrives, and moves to another source within half a minute if it won&#x27;t play smoothly.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.10 <span>4 November</span></h2>
+        <ul>
+        <li>A new sign-in screen. Joining with an invite now has its own two steps: the code goes in four boxes and is checked as you type, then you choose your username and password, with each rule ticked as you meet it.</li>
+        <li>Quality starts on Auto for every film. A version you pick by hand is for that film only.</li>
+        <li>Changing the audio language or subtitles no longer makes the film load again from the internet, and turning subtitles off and on doesn&#x27;t touch the film at all.</li>
+        <li>Films and episodes start sooner: when you open a title, Watcher finds its streams while you read, so Play doesn&#x27;t wait for them. Near the end of an episode, the next one is found too.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.9 <span>4 November</span></h2>
+        <ul>
+        <li>Posters load faster. Whatever is on your screen loads first, even when you scroll quickly.</li>
+        <li>Every poster now comes from Watcher&#x27;s own server, so posters show even on networks that block movie-picture websites.</li>
+        <li>Posters you&#x27;ve seen stay saved on your device (up to 300 MB), so they show at once next time, even offline.</li>
+        <li>Many more shows have Skip intro and Skip recap. The first time anyone in the group plays a show, Watcher finds the times for that episode straight away and for the rest of the show soon after, and then everyone has them.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.8 <span>4 November</span></h2>
+        <ul>
+        <li>A short-lived build, replaced by 1.0.9 the same day. Everything in it is in 1.0.9.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.7 <span>4 November</span></h2>
+        <ul>
+        <li>Subtitles are now in English by default. Choose another language and Watcher remembers it.</li>
+        <li>A switch next to &quot;Subtitles&quot; turns them on and off.</li>
+        <li>On a phone, the subtitle language has its own page, so Timing and Style are always in view.</li>
+        <li>New films and shows appear without restarting Watcher.</li>
+        <li>Catalogue updates are much smaller (about 12 MB instead of 55 MB).</li>
+        <li>&quot;Next episode&quot; and &quot;Skip intro&quot; buttons are neater, and the label is centred.</li>
+        <li>The player&#x27;s controls reach the edges of the screen when the phone is sideways.</li>
+        <li>The Movies, Series and Anime counts are right.</li>
+        <li>Shelves don&#x27;t cut off text when you use large text.</li>
+        <li>On an upright phone, the film&#x27;s length isn&#x27;t cut off any more.</li>
+        <li>Episodes show how far you&#x27;ve watched them.</li>
+        <li>Wi-Fi stays at full speed while a film plays.</li>
+        <li>Fewer stop-start pauses when the connection is slow.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.6 <span>3 November</span></h2>
+        <ul>
+        <li>New Skip intro, Skip recap and Next episode buttons, bottom right. They fill up as their time runs out, then disappear. You can turn them off in the player&#x27;s settings.</li>
+        <li>Smoother playback on phones: Watcher uses your phone&#x27;s own video chip and avoids versions of a film your phone can&#x27;t play smoothly. If a film still stutters, open the player&#x27;s settings (the gear while a film plays) &gt; More &gt; Direct to screen.</li>
+        <li>Auto quality now switches to another source when a film gets stuck, instead of waiting.</li>
+        <li>Turn the volume up when it&#x27;s already full and Watcher boosts it past 100%, up to 200%.</li>
+        <li>A new phone layout: Movies, Series and Anime open in search, with filters, and there&#x27;s less empty space at the top.</li>
+        <li>An adjustable text and button size: Settings &gt; Display size.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.5 <span>3 November</span></h2>
+        <ul>
+        <li>Fixes for films that stopped or failed to start.</li>
+        <li>Fixes for downloads that stopped part way or were added twice.</li>
+        <li>Updates install more reliably.</li>
+        <li>Your list and where you stopped stay in step between your phone and computer more reliably.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.4 <span>3 November</span></h2>
+        <ul>
+        <li>Faster streaming: films start sooner and pause to load less.</li>
+        <li>Smoother Auto quality: it picks the sharpest version your connection can play without pausing, and moves up when your connection allows. The speed shows beside the Quality list.</li>
+        <li>Keyboard keys in the player on a computer: Space plays and pauses, Left and Right skip, Up and Down change the volume, F goes fullscreen, M mutes. The full list: while a film plays, the gear, then More, then Keyboard shortcuts.</li>
+        <li>Fullscreen works properly again.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.3 <span>2 November</span></h2>
+        <ul>
+        <li>A season you download is saved in its own folder, by show and season.</li>
+        <li>Fixed updating on computers.</li>
+        <li>On a phone, films open fullscreen and sideways.</li>
+        <li>Lists put what is popular in your country first.</li>
+        <li>On a computer, the window opens where you left it, and only one Watcher opens at a time.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.2 <span>2 November</span></h2>
+        <ul>
+        <li>Fullscreen on a computer fills the whole screen.</li>
+        <li>Search by any words: a word from the title, a director or an actor.</li>
+        <li>A tidier Settings page.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.1 <span>2 November</span></h2>
+        <ul>
+        <li>Watcher now updates itself, so you never need to download it again by hand. It looks for a new version every few hours while open, or when you tap the version in Settings, and asks before restarting.</li>
+        <li>Faster streams: films load over several connections at once.</li>
+        <li>Downloaded films stay playable offline, with no time limit.</li>
+        <li>Uninstalling Watcher on Windows also removes the films it downloaded.</li>
+        <li>A new icon: the two eyes from the Watcher logo.</li>
+        </ul>
+      </li>
+      <li class="version">
+        <h2>1.0.0 <span>1 November</span></h2>
+        <ul>
+        <li>The first Watcher: films, series and anime to browse, play and download, on Windows, Linux and Android.</li>
+        <li>Your list and where you stopped follow you between your phone and computer.</li>
+        <li>By invitation only: each friend signs in on their own devices.</li>
+        </ul>
+      </li>
+    </ol>
+  </main>
+</body>
+</html>

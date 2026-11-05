@@ -1,4 +1,6 @@
 // A title page, as src/pages/Title.jsx.
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../app.dart';
@@ -15,6 +17,7 @@ import '../home/home_page.dart' show Spill;
 import '../home/widgets.dart';
 import '../downloads/save_best.dart';
 import '../player/streams.dart' show watchHref;
+import '../player/streams_ahead.dart';
 import '../shell/header.dart' show phoneBarSpace;
 import '../shell/router.dart';
 import 'episodes.dart';
@@ -63,14 +66,24 @@ class _TitlePageState extends State<TitlePage> {
       ? app.catalogue.seasons(widget.slug)
       : const [];
 
+  // A page open a moment asks for the streams Play would start, so Play needn't wait for them
+  // (streams_ahead.dart).
+  Timer? askAhead;
+
   @override
   void initState() {
     super.initState();
     app.store.addListener(refresh);
+    askAhead = Timer(const Duration(seconds: 2), () {
+      final m = movie;
+      if (!mounted || m == null || app.offline.value) return;
+      StreamsAhead.ask(app.api, m, Uri.parse(watchAddress).queryParameters['ep']);
+    });
   }
 
   @override
   void dispose() {
+    askAhead?.cancel();
     app.store.removeListener(refresh);
     super.dispose();
   }

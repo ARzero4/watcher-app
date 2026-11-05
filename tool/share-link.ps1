@@ -45,7 +45,7 @@ printf 'x-watcher-dashboard-token: %s\n' "`$token" |
 "@ -replace "`r", ''
 
 # PowerShell ends what it pipes with a Windows line break; the VPS takes those out first.
-$answer = ($script | & ssh @Ssh $Host_ "tr -d '\r' | bash -s") -join "`n"
+$answer = ($script | & ssh @Ssh $Host_ "tr -d '\r' | sed '1s/^\xEF\xBB\xBF//' | bash -s") -join "`n"
 if ($LASTEXITCODE) { throw 'Couldn''t reach the service on the VPS.' }
 $data = $answer | ConvertFrom-Json
 if ($data.error) { throw $data.error.message }

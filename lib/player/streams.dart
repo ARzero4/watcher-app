@@ -341,13 +341,13 @@ List<SubtitleGroup> subtitleGroups(List<Subtitle> list, Stream? stream) {
         );
       }(),
   ];
-  return result..sort(
-    (a, b) => a.lang == 'own'
-        ? -1
-        : b.lang == 'own'
-        ? 1
-        : a.name.compareTo(b.name),
-  );
+  // Your own files first, the subtitles in the film's file last: choosing one of those mid-film
+  // makes the player read the film again, which subtitles from the add-ons never do.
+  int rank(SubtitleGroup g) => g.lang == 'own' ? 0 : (g.lang == 'file' ? 2 : 1);
+  return result..sort((a, b) {
+    final r = rank(a) - rank(b);
+    return r != 0 ? r : a.name.compareTo(b.name);
+  });
 }
 
 // A subtitle from the service, saved where the player can read it. Needs the session, which a

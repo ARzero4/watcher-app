@@ -35,6 +35,7 @@ import 'prefs.dart';
 import 'segments.dart';
 import 'stream_info.dart';
 import 'streams.dart' as s;
+import 'streams_ahead.dart';
 import 'torrents.dart';
 import 'volume_boost.dart';
 
@@ -69,7 +70,11 @@ class WatchPageState extends State<WatchPage> {
   late final PlayerPrefs prefs = app.playerPrefs;
   late final Engine engine = Engine(prefs);
   late final Map<String, String> params = widget.router.here.queryParameters;
-  late final String? ep = params['ep'];
+  // "season:episode"; anything else in the address counts as no episode.
+  late final String? ep = switch (params['ep']) {
+    final e? when RegExp(r'^\d+:\d+$').hasMatch(e) => e,
+    _ => null,
+  };
   late final String saveAs = ep == null ? widget.slug : '${widget.slug}/$ep';
   late final String back = '/title/${widget.slug}';
   late final List<data.Season> seasons = ep == null ? const [] : app.catalogue.seasons(widget.slug);
@@ -85,7 +90,6 @@ class WatchPageState extends State<WatchPage> {
   // When the add-ons were last asked for copies; they're asked again now and then for new ones.
   DateTime lastAsked = DateTime(2000);
   bool asking = false;
-  String hintedFor = '';
 
   // What "Best for you" weighs for this device: its screen, its connection so far, the sound
   // language, and how long this film or episode runs.
@@ -155,7 +159,8 @@ class WatchPageState extends State<WatchPage> {
   DateTime lastMove = DateTime(2000);
   DateTime lastDown = DateTime(2000);
 
-  bool get autoQuality => prefs.get<bool>('qualityAuto');
+  // Auto quality, on for every film: a copy chosen by hand is for this film only.
+  bool autoQuality = true;
 
   void onBuffering(bool waiting) {
     if (!started) return;
@@ -275,15 +280,7 @@ class WatchPageState extends State<WatchPage> {
     lastMove = now;
     if (struggling) lastDown = now;
     waits.clear();
-    final quality = StreamInfo.of(target).quality;
-    unawaited(
-      moveWhenReady(
-        target,
-        struggling
-            ? 'Auto: $quality, so the film stops pausing to load.'
-            : 'Auto: $quality, as the connection has room for it.',
-      ),
-    );
+    unawaited(moveWhenReady(target));
   }
 
   static String hostOf(s.Stream x) {
@@ -293,15 +290,10 @@ class WatchPageState extends State<WatchPage> {
 
   // The film has stopped loading for a while. Auto moves at once, to a copy on another host or a
   // lighter one, without fetching ahead first: the film is stopped anyway, and on a stuck line
-  // that fetch is what wouldn't arrive. With a copy chosen by hand, it only says so.
+  // that fetch is what wouldn't arrive. A copy chosen by hand is left as it is, with nothing
+  // said: quality never puts a message over the film.
   Future<void> rescue(s.Stream current) async {
-    if (!autoQuality) {
-      if (hintedFor != current.url) {
-        hintedFor = current.url;
-        say('This copy has stopped loading. Auto, or another copy in Quality, may play.');
-      }
-      return;
-    }
+    if (!autoQuality) return;
     stuckHosts.add(hostOf(current));
     stuckCopies.add(current.url);
     final all = [
@@ -324,7 +316,6 @@ class WatchPageState extends State<WatchPage> {
     }
     lastMove = lastDown = DateTime.now();
     waits.clear();
-    say('Auto: ${StreamInfo.of(target).quality} from another source, as this one stopped loading.');
     moveTo(order.indexOf(target));
   }
 
@@ -397,10 +388,9 @@ class WatchPageState extends State<WatchPage> {
     if (codec != null && height != null && height > 0) {
       Decoders.tooHeavy(codec, height, tenBit, prefs);
     }
-    if (!autoQuality) {
-      say("This phone can't keep up with this copy. A lighter one in Quality plays smoothly.");
-      return;
-    }
+    // A copy chosen by hand stays, with nothing said; the Quality list marks it as one that may
+    // stutter on this phone.
+    if (!autoQuality) return;
     // Only copies plainly lighter: shorter pictures, or the same height in a much smaller file.
     final tall = height ?? info.height ?? 1080, size = info.bytes;
     final lighter = [
@@ -426,12 +416,7 @@ class WatchPageState extends State<WatchPage> {
     }
     if (target == null) return;
     lastMove = lastDown = DateTime.now();
-    unawaited(
-      moveWhenReady(
-        target,
-        "Auto: ${StreamInfo.of(target).quality}, as this phone couldn't keep up with the last copy.",
-      ),
-    );
+    unawaited(moveWhenReady(target));
   }
 
   // Auto doesn't switch straight away: the new copy is fetched in the background first (its
@@ -440,7 +425,8 @@ class WatchPageState extends State<WatchPage> {
   // arrive in time, the film stays on the copy it has, and Auto tries again later.
   s.Stream? warming;
 
-  Future<void> moveWhenReady(s.Stream target, String said) async {
+  // Auto moves quietly: the Quality list shows what's playing, and nothing pops up over the film.
+  Future<void> moveWhenReady(s.Stream target) async {
     if (warming != null) return;
     warming = target;
     try {
@@ -468,7 +454,6 @@ class WatchPageState extends State<WatchPage> {
         if (stream != target) FastLane.shared.unwarm(target.url);
         return;
       }
-      say(said);
       moveTo(order.indexOf(target));
     } finally {
       warming = null;
@@ -523,6 +508,10 @@ class WatchPageState extends State<WatchPage> {
   Duration? loopA, loopB;
   double? heard, saw;
   s.Subtitle? chosen;
+  // The subtitle the player has now, which may stay after subtitles are turned off: off only
+  // stops drawing them, as giving the player another subtitle track (one in the file) makes it
+  // read the film again from where it is. Turned back on, the same one costs nothing.
+  s.Subtitle? inPlayer;
   // The copy a track inside the file was chosen in.
   String? chosenIn;
   final own = <s.Subtitle>[];
@@ -917,7 +906,10 @@ class WatchPageState extends State<WatchPage> {
   Future<void> ask({bool again = false}) async {
     final m = movie;
     if (m == null) return;
-    var found = await s.findStreams(app.api, m, ep, again: again);
+    // A list asked for ahead (streams_ahead.dart), when there's one still fresh.
+    final ahead = again ? null : StreamsAhead.take(m.slug, ep);
+    var found = ahead == null ? await s.findStreams(app.api, m, ep, again: again) : await ahead;
+    if (ahead != null && found.error) found = await s.findStreams(app.api, m, ep);
     if (!mounted) return;
     // A copy on this device plays first, and plays without the internet.
     final local = app.downloads.copyOf(saveAs);
@@ -939,6 +931,12 @@ class WatchPageState extends State<WatchPage> {
     await Decoders.load();
     if (!mounted) return;
     var ranked = s.playOrder(found.streams, params['pick'], params['binge'], viewing: viewing);
+    // Unless a copy was picked, the film starts on the one Auto would choose, by Auto's own
+    // rule; the ranking above only orders the rest, to fall back on.
+    if (params['pick'] == null) {
+      final start = autoStart(ranked);
+      if (start != null) ranked = [start, ...ranked.where((x) => x != start)];
+    }
     // The downloaded copy stays first whatever the ranking thinks of it, unless another stream
     // was picked by hand.
     if (local != null && params['pick'] == null) {
@@ -972,6 +970,8 @@ class WatchPageState extends State<WatchPage> {
   Future<void> load() async {
     stall?.cancel();
     errorCheck?.cancel();
+    torrentTimer?.cancel();
+    torrentWatch = null;
     final run = ++loads;
     // Waiting on the copy before says nothing about this one.
     waitingSince = null;
@@ -998,6 +998,7 @@ class WatchPageState extends State<WatchPage> {
       if (run != loads || !mounted) return;
       if (opened == null) return skipStream('The torrent wouldn’t open');
       address = opened;
+      watchTorrent(helper!, opened, run);
     }
     // A web file comes through the fast lane, several parts at once, when its host allows.
     var headers = current.headers;
@@ -1033,6 +1034,8 @@ class WatchPageState extends State<WatchPage> {
     stall = Timer(current.kind == 'torrent' ? _torrentStalled : _stalled, () {
       if (!started && mounted) skipStream('It took too long to start');
     });
+    // A new copy opens with no subtitle of ours in the player.
+    inPlayer = null;
     await engine.open(address, startAt, headers: headers, audio: current.audio);
     handedOver = run;
     await engine.set('sub-delay', '${prefs.delayOf(saveAs)}');
@@ -1115,6 +1118,43 @@ class WatchPageState extends State<WatchPage> {
     WidgetsBinding.instance.removeTimingsCallback(timings);
   }
 
+  // A torrent is read every 2 seconds while it starts and plays: one no one is sharing, or too slow
+  // for the film, is left for the next copy within half a minute instead of waiting on it. Once
+  // the film plays, it's only left under Auto, and only when there's another copy to go to.
+  Timer? torrentTimer;
+  TorrentWatch? torrentWatch;
+
+  void watchTorrent(Torrents helper, String address, int run) {
+    final watch = torrentWatch = TorrentWatch(opened: DateTime.now(), minutes: viewing.minutes);
+    var reading = false;
+    torrentTimer = Timer.periodic(const Duration(seconds: 2), (timer) async {
+      if (run != loads || !mounted) return timer.cancel();
+      if (reading) return;
+      reading = true;
+      try {
+        final h = await helper.health(address);
+        if (h == null || run != loads || !mounted) return;
+        final state = player.state;
+        final why = watch.read(
+          h,
+          now: DateTime.now(),
+          started: started,
+          left: state.duration > Duration.zero ? state.duration - state.position : null,
+        );
+        arriving = h.speed.toDouble();
+        if (why == null) return;
+        if (started && (!autoQuality || !elsewhereToGo)) return;
+        timer.cancel();
+        skipStream(why);
+      } finally {
+        reading = false;
+      }
+    });
+  }
+
+  // Whether a copy after the one playing is left to try: moving on only goes forward.
+  bool get elsewhereToGo => order.skip(at + 1).any((x) => !broken.contains(x.url));
+
   Future<void> onStarted() async {
     stall?.cancel();
     setState(() => started = true);
@@ -1158,8 +1198,8 @@ class WatchPageState extends State<WatchPage> {
   }
 
   // A series' times this device doesn't have are asked of the service, which finds the whole
-  // series the first time anyone plays it. While it's still finding them, asked once more a
-  // little later; the next episode played asks again too.
+  // series the first time anyone plays it, answering the episode playing at once. While it's
+  // still finding the rest, asked once more 20 s later; the next episode played asks again too.
   Future<void> findSkipTimes({bool again = false}) async {
     final imdb = movie?.tconst;
     if (ep == null || listed != null || imdb == null || !RegExp(r'^tt\d{7,10}$').hasMatch(imdb)) {
@@ -1173,11 +1213,12 @@ class WatchPageState extends State<WatchPage> {
             if (e.number != null && e.number! > 0) (season.number, e.number!),
     ];
     if (episodes.isEmpty) return;
-    final finding = await app.skipStore.ask(app.api, imdb, episodes);
+    final [season, number] = ep!.split(':').map((n) => int.tryParse(n) ?? 0).toList();
+    final finding = await app.skipStore.ask(app.api, imdb, episodes, want: (season, number));
     if (!mounted) return;
     setState(() => listed = listedTimes());
     if (finding && !again && listed == null) {
-      Future<void>.delayed(const Duration(seconds: 90), () {
+      Future<void>.delayed(const Duration(seconds: 20), () {
         if (mounted) unawaited(findSkipTimes(again: true));
       });
     }
@@ -1191,9 +1232,23 @@ class WatchPageState extends State<WatchPage> {
     chapters = chapterTimes(json, player.state.duration.inMilliseconds / 1000);
   }
 
+  // In an episode's last 3 minutes, the next one's streams are asked for, so Next episode
+  // starts as quickly as Play on a page left open.
+  bool askedNext = false;
+  void askNextAhead() {
+    final m = movie, next = following;
+    if (askedNext || m == null || next == null || app.offline.value) return;
+    final state = player.state;
+    if (state.duration == Duration.zero) return;
+    if (state.duration - state.position > const Duration(minutes: 3)) return;
+    askedNext = true;
+    StreamsAhead.ask(app.api, m, next);
+  }
+
   // Every second: which of the buttons the film's place calls for.
   void followSkips() {
     if (!mounted) return;
+    askNextAhead();
     if (!started || !prefs.get<bool>('skipButtons') || pip) {
       if (skips.clear()) setState(() {});
       return;
@@ -1273,16 +1328,42 @@ class WatchPageState extends State<WatchPage> {
     unawaited(load());
   }
 
-  // A copy chosen by hand stays: Auto turns off until it's chosen again.
+  // The copy Auto would start on: the sharpest the connection's speed carries, from the web
+  // copies in the sound language wanted (and the same release as the episode before, when
+  // there's one), that this device decodes. Null when the speed or the sizes aren't known yet.
+  s.Stream? autoStart(List<s.Stream> ranked) {
+    final speed = app.netSpeed.value, minutes = viewing.minutes;
+    if (speed == null || speed <= 0 || minutes == null || minutes <= 0) return null;
+    final language = prefs.get<String>('audioLang');
+    final binge = params['binge'];
+    var copies = [
+      for (final x in ranked)
+        if (x.kind != 'torrent' && x.addon != 'This device')
+          if (StreamInfo.of(x) case final info
+              when (decodes?.call(info) ?? true) &&
+                  (language.isEmpty ||
+                      info.languages.isEmpty ||
+                      info.multiAudio ||
+                      info.languages.contains(language)))
+            (x, info),
+    ];
+    if (binge != null && copies.any((c) => c.$1.bingeGroup == binge)) {
+      copies = copies.where((c) => c.$1.bingeGroup == binge).toList();
+    }
+    return bestFor(copies, speed, minutes, most: sharpest);
+  }
+
+  // A copy chosen by hand stays for this film: Auto is off until it's chosen again, or the next
+  // film, which starts on Auto.
   void choose(int i) {
-    prefs.set({'qualityAuto': false});
+    autoQuality = false;
     setState(() => tab = '');
     moveTo(i);
   }
 
   // Auto turned on: straight to the copy this connection suits, then it keeps watching.
   void chooseAuto() {
-    prefs.set({'qualityAuto': true});
+    autoQuality = true;
     setState(() => tab = '');
     final current = stream, minutes = viewing.minutes, speed = app.netSpeed.value;
     if (current == null || minutes == null || minutes <= 0 || speed == null) return;
@@ -1290,9 +1371,7 @@ class WatchPageState extends State<WatchPage> {
     final target = bestFor(autoCopies, speed, minutes, most: sharpest);
     if (target == null || target == current) return;
     lastMove = DateTime.now();
-    unawaited(
-      moveWhenReady(target, 'Auto: ${StreamInfo.of(target).quality} suits this connection.'),
-    );
+    unawaited(moveWhenReady(target));
   }
 
   void again() {
@@ -1539,8 +1618,9 @@ class WatchPageState extends State<WatchPage> {
   Future<void> pick(s.Subtitle? subtitle) async {
     setState(() => chosen = subtitle);
     if (subtitle == null) {
+      // Only no longer drawn (see [inPlayer]).
       prefs.set({'subtitles': false});
-      return player.setSubtitleTrack(SubtitleTrack.no());
+      return;
     }
     prefs.set({'subtitles': true});
     if (subtitle.id.startsWith('track:')) {
@@ -1551,11 +1631,21 @@ class WatchPageState extends State<WatchPage> {
       chosenIn = stream?.url;
       final language = track.language;
       if (language != null && language.isNotEmpty) prefs.set({'subLang': language});
+      // Already the player's track (chosen as the file opened, or before turning off): nothing
+      // to change, so nothing is read again.
+      if (inPlayer?.id == subtitle.id || player.state.track.subtitle.id == id) {
+        inPlayer = subtitle;
+        return;
+      }
+      inPlayer = subtitle;
       return player.setSubtitleTrack(track);
     }
     if (subtitle.lang != 'own') prefs.set({'subLang': subtitle.lang});
+    if (inPlayer?.id == subtitle.id) return;
     final path = await s.fetchSubtitle(app.api, subtitle);
     if (path == null) return flash('That subtitle couldn’t load');
+    // A file of its own, read beside the film: the film isn't read again for it.
+    inPlayer = subtitle;
     await player.setSubtitleTrack(
       SubtitleTrack.uri(path, title: subtitle.label, language: subtitle.lang),
     );
@@ -1788,6 +1878,7 @@ class WatchPageState extends State<WatchPage> {
       sleepTimer,
       nextTimer,
       errorCheck,
+      torrentTimer,
     ]) {
       t?.cancel();
     }

@@ -25,19 +25,24 @@ export function segmentFinder({ store, clock = Date.now, get, gap = 600, log = c
   const queue = []
   const queued = new Set()
   let working = false
+  // Until when IntroDB asked us to slow down: a quick ask for a waiting app isn't made before it.
+  let slowUntil = 0
   const pause = (ms) => new Promise((done) => setTimeout(done, ms))
 
   // One episode's times, or null when IntroDB has none; undefined when it couldn't be asked.
-  async function ask(imdb, season, episode) {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      await pause(gap)
+  // Not [patient] (an app is waiting on the answer), it gives up at the first trouble instead
+  // of waiting for IntroDB to be ready again.
+  async function ask(imdb, season, episode, { tries = 4, wait = gap, ms = 20_000, patient = true } = {}) {
+    for (let attempt = 0; attempt < tries; attempt++) {
+      await pause(wait)
       let answer
       try {
         answer = await get(`https://api.introdb.app/segments?imdb_id=${imdb}&season=${season}&episode=${episode}`, {
           headers: { 'user-agent': 'Watcher' },
-          signal: AbortSignal.timeout(20_000),
+          signal: AbortSignal.timeout(ms),
         })
       } catch {
+        if (!patient) return undefined
         await pause(5_000 * (attempt + 1))
         continue
       }
@@ -45,10 +50,14 @@ export function segmentFinder({ store, clock = Date.now, get, gap = 600, log = c
       if (answer.status === 429) {
         const body = await answer.json().catch(() => ({}))
         const until = Date.parse(body.reset_at ?? '') - clock()
-        await pause(until > 0 ? Math.min(until, 15 * 60_000) : 60_000)
+        const wait = until > 0 ? Math.min(until, 15 * 60_000) : 60_000
+        slowUntil = Math.max(slowUntil, clock() + wait)
+        if (!patient) return undefined
+        await pause(wait)
         continue
       }
       if (!answer.ok) {
+        if (!patient) return undefined
         await pause(5_000 * (attempt + 1))
         continue
       }
@@ -115,8 +124,22 @@ export function segmentFinder({ store, clock = Date.now, get, gap = 600, log = c
   return {
     // What's known for a series now: its times by "season:episode", and whether it's ready,
     // known to have none, or being fetched. A series not yet fetched, or due again, is queued.
-    async lookup(imdb, episodes) {
-      const saved = await store.read(keyOf(imdb))
+    // [want] is the episode playing: when its times aren't kept and the series isn't known to
+    // have none, it's asked for at once, so even the first episode played gets its buttons.
+    async lookup(imdb, episodes, want = null) {
+      let saved = await store.read(keyOf(imdb))
+      const wantKey = want ? `${want[0]}:${want[1]}` : null
+      if (wantKey && !saved?.episodes?.[wantKey] && saved?.has !== false && clock() >= slowUntil) {
+        // Briefly: the app is waiting on it, and the rest of the series comes in the background.
+        const times = await ask(imdb, want[0], want[1], { tries: 1, wait: 0, ms: 6000, patient: false })
+        if (known(times)) {
+          saved = await store.update(keyOf(imdb), (now) => ({
+            at: now?.at ?? 0,
+            has: true,
+            episodes: { ...(now?.episodes ?? {}), [wantKey]: times },
+          }))
+        }
+      }
       const age = clock() - (saved?.at ?? 0)
       const fresh = saved && saved.at > 0 && age < (saved.has ? KNOWN_AGAIN : NONE_AGAIN)
       if (!fresh && !queued.has(imdb) && episodes.length) {

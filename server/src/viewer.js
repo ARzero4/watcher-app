@@ -36,6 +36,7 @@ const FAILURES = ['BAD_CREDENTIALS', 'BAD_CODE']
 const waitAfter = (count, free) =>
   count < free ? 0 : Math.min(1000 * 2 ** (count - free), BACKOFF.longest)
 const SIGN_UP_LIMIT = { count: 10, seconds: 60 * 60 }
+const CODE_CHECK_LIMIT = { count: 40, seconds: 60 * 60 }
 const API_LIMIT = { count: 120, seconds: 60 }
 const MAX_OWN_ADDONS = 10
 const MAX_BODY = 64 * 1024
@@ -295,6 +296,16 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       const body = await readBody(request)
       return json(await attempt(request, 'signin', body.username, () => accounts.signIn(body, appOf(request))))
     },
+    // An invite or reset code checked as it's typed, before the rest of the form (nothing is
+    // used up). Limited per address, as codes are only worth guessing if they can be tried.
+    'POST /v1/codes/check': async (request) => {
+      const body = await readBody(request)
+      const kind = body.kind === 'reset' ? 'reset' : 'invite'
+      const code = typeof body.code === 'string' ? body.code.toUpperCase().replace(/[^A-Z0-9]/g, '') : ''
+      if (code.length !== 16) return fail(400, 'BAD_REQUEST', 'A code has 16 letters and numbers.')
+      if (await over(`codes-ip:${addressOf(request)}`, CODE_CHECK_LIMIT)) throw busy()
+      return json(accounts.checkCode(kind, code))
+    },
     'POST /v1/renew': async (request) =>
       json(accounts.renew(await readBody(request), appOf(request))),
     'POST /v1/reset': async (request) => {
@@ -336,8 +347,11 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
         !episodes.every((p) => Array.isArray(p) && p.length === 2 && whole(p[0], 200) && whole(p[1], 20000))
       )
         return fail(400, 'BAD_REQUEST', 'That isn’t a series and its episodes.')
+      const want = Array.isArray(body.want) && body.want.length === 2 && whole(body.want[0], 200) && whole(body.want[1], 20000) && body.want[0] > 0
+        ? body.want
+        : null
       if (await over(`segments:${me.user.id}`, SEGMENTS_LIMIT)) throw busy()
-      return json(await segments.lookup(imdb, episodes.filter(([s]) => s > 0)))
+      return json(await segments.lookup(imdb, episodes.filter(([s]) => s > 0), want))
     },
     'GET /v1/streams': async (request, me, deps) => {
       const params = new URL(request.url).searchParams

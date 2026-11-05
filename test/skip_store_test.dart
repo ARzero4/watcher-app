@@ -52,8 +52,8 @@ void main() {
       'readyOld': {'at': ago(const Duration(days: 8)), 'state': 'ready'},
       'none': {'at': ago(const Duration(days: 20)), 'state': 'none'},
       'noneOld': {'at': ago(const Duration(days: 31)), 'state': 'none'},
-      'finding': {'at': ago(const Duration(minutes: 1)), 'state': 'fetching'},
-      'findingOld': {'at': ago(const Duration(minutes: 5)), 'state': 'fetching'},
+      'finding': {'at': ago(const Duration(seconds: 10)), 'state': 'fetching'},
+      'findingOld': {'at': ago(const Duration(seconds: 30)), 'state': 'fetching'},
     });
     expect(store.due('never', now: now), isTrue);
     expect(store.due('ready', now: now), isFalse);

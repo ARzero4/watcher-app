@@ -851,6 +851,8 @@ class _PlayerMenuState extends State<PlayerMenu> {
         // How the film is arriving, to tell a slow host from a slow app.
         if (page.arriving > 0)
           ('Arriving at', '${(page.arriving * 8 / 1e6).toStringAsFixed(1)} Mbps'),
+        if (page.torrentWatch?.last case final h?)
+          ('Peers', '${h.peers} sending (${h.seeders} with the whole film), ${h.seen} found'),
         if (page.throughLane && lane != null) ...[
           (
             'Connections',

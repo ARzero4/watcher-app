@@ -104,32 +104,31 @@ class App {
           unawaited(pullSync());
           updates.again();
         }
-        final away = _hidden;
-        _hidden = null;
-        if (away != null && DateTime.now().difference(away) > const Duration(minutes: 30)) {
-          lookForCatalogue();
-        }
+        lookForCatalogue();
       },
       // Leaving the app sends what's waiting: it may not come back for a long time.
       onHide: () {
-        _hidden ??= DateTime.now();
         flushSync();
         takeCatalogueIfFree();
       },
     );
-    _catalogueTimer ??= Timer.periodic(const Duration(hours: 6), (_) => lookForCatalogue());
+    _catalogueTimer ??= Timer.periodic(const Duration(minutes: 30), (_) => lookForCatalogue());
     _pushSoon();
   }
 
-  // A newer catalogue is looked for every few hours while the app is open, and on coming back
-  // after a while away. It downloads quietly and is used from the next start, as at sign-in.
+  // A newer catalogue is looked for every 30 minutes while the app is open, and on coming back
+  // to it. Asking is one small request; a new catalogue downloads quietly (usually as a patch)
+  // and takes over by itself, so nobody needs the Catalogue button in Settings.
   Timer? _catalogueTimer;
-  DateTime? _hidden;
+  DateTime _lookedForCatalogue = DateTime.fromMillisecondsSinceEpoch(0);
 
   void lookForCatalogue() {
     // Not before the first copy (the start screen fetches that), not twice for one waiting
-    // to take over, and not while Watcher can't be reached.
+    // to take over, not while Watcher can't be reached, and not more than every 5 minutes.
     if (!file.present || file.ready || offline.value) return;
+    final now = DateTime.now();
+    if (now.difference(_lookedForCatalogue) < const Duration(minutes: 5)) return;
+    _lookedForCatalogue = now;
     unawaited(updateCatalogue());
   }
 

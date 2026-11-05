@@ -82,7 +82,7 @@ echo "Published: `$(ls -1 Watcher-$Version-* | tr '\n' ' ')"
 "@
   $Script = $Script -replace "`r", ''
   # PowerShell ends what it pipes with a Windows line break; the VPS takes those out first.
-  $Script | & ssh @Ssh $Host_ "tr -d '\r' | bash -s"
+  $Script | & ssh @Ssh $Host_ "tr -d '\r' | sed '1s/^\xEF\xBB\xBF//' | bash -s"
   if ($LASTEXITCODE) { throw 'Publishing stopped on the VPS; the update people get is unchanged unless "Published" was printed.' }
   Write-Host "Watcher $Version is out. Installed apps pick it up within a few hours, or at their next start."
 } finally {

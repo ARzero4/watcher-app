@@ -286,4 +286,13 @@ void main() {
     expect(WatchPageState.sameLanguage('file', 'eng'), isFalse);
     dir.deleteSync(recursive: true);
   });
+
+  test('subtitles in the film’s file are listed last, your own files first', () {
+    const file = Subtitle(id: 'track:3', url: '', lang: 'file', label: 'English');
+    const own = Subtitle(id: 'own-a', url: 'a.srt', lang: 'own', label: 'a.srt');
+    const eng = Subtitle(id: 'e', url: '/x', lang: 'eng');
+    const hin = Subtitle(id: 'h', url: '/y', lang: 'hin');
+    final names = [for (final g in subtitleGroups([file, hin, eng, own], null)) g.lang];
+    expect(names, ['own', 'eng', 'hin', 'file']);
+  });
 }

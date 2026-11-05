@@ -270,8 +270,14 @@ void main() {
       expect(field, tester.getSize(name.first).width);
     });
 
-    testWidgets('its own size on a computer', (tester) async {
-      expect(await button(tester, 1280), lessThan(200));
+    testWidgets('the width of the form on a computer, in a narrow column', (tester) async {
+      final done = await button(tester, 1280);
+      final name = find.ancestor(
+        of: find.byType(TextField).first,
+        matching: find.byType(Container),
+      );
+      expect(done, tester.getSize(name.first).width);
+      expect(done, lessThanOrEqualTo(480));
     });
   });
 }
