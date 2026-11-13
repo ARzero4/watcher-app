@@ -28,7 +28,9 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('watcher-live');
     addTearDown(() => dir.deleteSync(recursive: true));
     final speed = NetSpeed(PlayerPrefs(File('${dir.path}/player.json')));
-    final hosts = [Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'})];
+    final hosts = [
+      Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'}),
+    ];
     final seen = <double>[];
     speed.addListener(() {
       if (speed.value != null) seen.add(speed.value!);
@@ -69,7 +71,9 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('watcher-many');
     addTearDown(() => dir.deleteSync(recursive: true));
     final speed = NetSpeed(PlayerPrefs(File('${dir.path}/player.json')));
-    await speed.test([Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'})]);
+    await speed.test([
+      Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'}),
+    ]);
     expect(most, greaterThan(1));
     expect(speed.value!, greaterThan(2.5e6), reason: 'more than one capped connection could give');
   }, timeout: const Timeout(Duration(seconds: 30)));
@@ -102,7 +106,9 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('watcher-cap');
     addTearDown(() => dir.deleteSync(recursive: true));
     final speed = NetSpeed(PlayerPrefs(File('${dir.path}/player.json')));
-    await speed.test([Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'})]);
+    await speed.test([
+      Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'}),
+    ]);
     expect(speed.value, isNotNull);
     // Six connections each asked for the whole 6 MB before.
     expect(asked, lessThanOrEqualTo(6 * 1024 * 1024 + 64), reason: 'asked for $asked bytes');

@@ -5,17 +5,20 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:sqlite3/sqlite3.dart';
 
 import '../access/access_client.dart';
+import 'catalogue.dart' show hasColumn, unpack;
 import 'safe_write.dart';
 
 const _idle = Duration(seconds: 30);
 
 // The shape of catalogue this app reads (tool/build-db.mjs writes it as `format`). A file in a
-// newer shape isn't downloaded until the app is updated.
-const catalogueFormat = 1;
+// newer shape isn't downloaded until the app is updated. 2 packs each title's details and
+// episodes and gives the filters' facts columns of their own; this app reads 1 as well.
+const catalogueFormat = 2;
 
 class CatalogueFile {
   CatalogueFile(this.api, this.path);
@@ -71,6 +74,31 @@ class CatalogueFile {
   }
 
   Future<String?> _local() async => await _version.exists() ? _version.readAsString() : null;
+
+  // Called at start, after adoptUpdate and before the catalogue is opened: one in use that won't
+  // open, or lacks what every page reads, would leave every page broken with no way back, so
+  // it goes, and the start screen fetches a whole new one. A file another program holds is left
+  // alone; it's only damage that drops it.
+  Future<bool> dropIfBroken() async {
+    if (!present) return false;
+    try {
+      // A few small reads, before anything is on screen.
+      checkCatalogue(path, whole: false);
+      return false;
+    } on FormatException {
+      for (final f in [_db, _version]) {
+        try {
+          if (await f.exists()) await f.delete();
+        } on FileSystemException {
+          // Held: tried again at the next start.
+        }
+      }
+      return true;
+    } on Object {
+      // Busy or held, not damaged: kept.
+      return false;
+    }
+  }
 
   // Returns null once this device is current, or a message saying what went wrong.
   Future<String?> update({void Function(double)? onProgress}) {
@@ -206,16 +234,86 @@ class CatalogueFile {
     await _db.copy(_next.path);
     final db = _next.path, patchPath = _patch.path;
     await Isolate.run(() => applyPatch(db, patchPath, from: from, to: version));
+    await Isolate.run(() => checkCatalogue(db, version: version));
     await _nextVersion.writeAsString(version);
     await _patch.delete();
   }
 
+  // Unpacked, then checked before it's let take over: one that doesn't pass goes, with the
+  // download, and the next try fetches it afresh.
   Future<void> _unpack(String version) async {
     await _part.openRead().transform(gzip.decoder).pipe(_next.openWrite());
+    final db = _next.path;
+    await Isolate.run(() => checkCatalogue(db, version: version));
     await _nextVersion.writeAsString(version);
     await _part.delete();
     if (await _partVersion.exists()) await _partVersion.delete();
   }
+}
+
+// Whether the catalogue at [path] opens and holds what every page reads: the genres, at least
+// one title, and the [version] it should be. [whole] also has SQLite read the whole file for
+// damage, which takes a moment, so it's done for a new file, not at every start. Throws a
+// FormatException when it doesn't pass.
+void checkCatalogue(String path, {String? version, bool whole = true}) {
+  // Busy or locked (another program has it) isn't damage, and is passed on as it is.
+  bool held(SqliteException e) => e.resultCode == 5 || e.resultCode == 6;
+  final Database db;
+  try {
+    db = sqlite3.open(path, mode: OpenMode.readOnly);
+  } on SqliteException catch (e) {
+    if (held(e)) rethrow;
+    throw const FormatException('The catalogue won’t open');
+  }
+  try {
+    if (whole) {
+      final said = db.select('PRAGMA quick_check');
+      if (said.isEmpty || said.first.values.first != 'ok') {
+        throw const FormatException('The catalogue is damaged');
+      }
+    }
+    final genres = db.select("SELECT page FROM pages WHERE key = 'genres'");
+    final page = genres.isEmpty ? null : genres.first['page'];
+    if (page is! String || jsonDecode(page) is! List) {
+      throw const FormatException('The catalogue has no genres');
+    }
+    if (db.select('SELECT 1 FROM titles LIMIT 1').isEmpty) {
+      throw const FormatException('The catalogue has no titles');
+    }
+    // A packed catalogue's details must unpack with the dictionary it carries.
+    if (hasColumn(db, 'details', 'packed')) {
+      final words = db.select("SELECT value FROM meta WHERE key = 'words'");
+      final first = db.select('SELECT packed FROM details LIMIT 1');
+      final dictionary = words.isEmpty ? null : words.first['value'];
+      final packed = first.isEmpty ? null : first.first['packed'];
+      try {
+        if (dictionary is! String || packed is! Uint8List) throw const FormatException();
+        jsonDecode(unpack(packed, utf8.encode(dictionary)));
+      } on Object {
+        throw const FormatException('The catalogue’s details can’t be read');
+      }
+    }
+    if (version != null) {
+      final named = db.select("SELECT value FROM meta WHERE key = 'version'");
+      if (named.isEmpty || named.first['value'] != version) {
+        throw const FormatException('The catalogue isn’t the version it should be');
+      }
+    }
+  } on SqliteException catch (e) {
+    if (held(e)) rethrow;
+    throw const FormatException('The catalogue can’t be read');
+  } finally {
+    db.close();
+  }
+}
+
+// A value as a patch line carries it: packed bytes (format 2's details and episodes) come as
+// {"b": base64}, everything else as itself.
+Object? _cell(Object? v) {
+  if (v is! Map) return v;
+  final b = v['b'];
+  if (v.length != 1 || b is! String) throw const FormatException('A patch value isn’t one');
+  return base64Decode(b);
 }
 
 // The tables a patch may touch, and the shape of a column name; anything else is refused.
@@ -294,7 +392,7 @@ Future<void> applyPatch(
         );
         try {
           for (final row in line['rows'] as List) {
-            put.execute((row as List).cast<Object?>());
+            put.execute([for (final v in row as List) _cell(v)]);
           }
         } finally {
           put.close();

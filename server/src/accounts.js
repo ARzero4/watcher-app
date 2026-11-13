@@ -11,8 +11,10 @@ const MINUTE = 60 * 1000
 const DAY = 24 * 60 * MINUTE
 export const SESSION_MS = 10 * MINUTE
 const RENEWAL_MS = 90 * DAY
-// How long the token a renewal replaced still works, for an app whose reply was lost.
-const RENEWAL_GRACE_MS = 2 * MINUTE
+// How long the token a renewal replaced still works, for an app whose reply was lost, until the
+// app uses the session that renewal gave. A day, so a computer that slept or lost its connection
+// just as the reply was on its way still gets back in when it wakes.
+const RENEWAL_GRACE_MS = DAY
 const RESET_MS = DAY
 // How often a device's app version is written down again while it stays the same.
 const APP_SEEN_MS = 10 * MINUTE
@@ -142,6 +144,9 @@ function checkSync(sync) {
 }
 
 // The app's version from its `x-watcher-app: <version> <platform>` header, or null.
+// A short tag for a stored copy of synced data.
+export const syncTag = (text) => sha(String(text)).slice(0, 24)
+
 export function appVersionOf(header) {
   const match = /^([0-9A-Za-z.+-]{1,32}) [a-z]{1,16}$/.exec(String(header ?? '').trim())
   return match ? match[1] : null
@@ -247,7 +252,7 @@ export function accounts({ db, secret, clock = Date.now }) {
     db.prepare(`DELETE FROM renewals WHERE device_id IN (${devices})`).run(value)
     db.prepare(
       `UPDATE devices SET renewal_previous = NULL, renewal_session = NULL, session_nonce = '',
-         session_previous = NULL WHERE ${column} = ?`
+         session_previous = NULL, renewal_dropped = NULL WHERE ${column} = ?`
     ).run(value)
   }
 
@@ -255,17 +260,29 @@ export function accounts({ db, secret, clock = Date.now }) {
   // working. `replaced` is the token a renewal replaced: it still works for RENEWAL_GRACE_MS
   // after `replaced.at`, in case the answer was lost, until the app uses the new session. The
   // device keeps this session's nonce and the one before, so requests the app sent just before
-  // renewing still go through, and nothing older does.
+  // renewing still go through, and nothing older does. A retry (`replaced.retry`) drops the
+  // token the first try gave, which the app never saw; it's noted, so that token turning up
+  // later shows the retry came from a copy.
   function issue(user, deviceId, replaced = null) {
     const now = clock()
     const renewal = base64(randomBytes(32))
     const nonce = base64(randomBytes(9))
+    const dropped = replaced?.retry
+      ? (db.prepare('SELECT token FROM renewals WHERE device_id = ?').get(deviceId)?.token ?? null)
+      : null
     db.prepare('DELETE FROM renewals WHERE device_id = ?').run(deviceId)
     db.prepare('INSERT INTO renewals VALUES (?,?,?)').run(sha(renewal), deviceId, now + RENEWAL_MS)
     db.prepare(
       `UPDATE devices SET renewal_previous = ?, renewal_rotated_at = ?, renewal_session = ?,
-         session_previous = session_nonce, session_nonce = ? WHERE id = ?`
-    ).run(replaced?.token ?? null, replaced?.at ?? null, replaced ? nonce : null, nonce, deviceId)
+         session_previous = session_nonce, session_nonce = ?, renewal_dropped = ? WHERE id = ?`
+    ).run(
+      replaced?.token ?? null,
+      replaced?.at ?? null,
+      replaced ? nonce : null,
+      nonce,
+      dropped,
+      deviceId
+    )
     db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, user.id)
     return {
       session: signSession({ u: user.id, d: deviceId, e: now + SESSION_MS, n: nonce }, secret),
@@ -346,9 +363,11 @@ export function accounts({ db, secret, clock = Date.now }) {
     signIn,
 
     // A fresh session for a device still linked and still holding its current renewal, or the
-    // one that renewal replaced, shortly after and before the app used what replaced it. That
-    // one later means a copy is in someone else's hands: the device's renewals end, and the
-    // admin sees `renewal_reuse`.
+    // one that renewal replaced, within a day and before the app used what replaced it (its
+    // reply was lost). That one once the app has used its new session, or the token a retry
+    // dropped, means a copy is in someone else's hands: the device's renewals end, and the admin
+    // sees `renewal_reuse`. One that's only too late, its new session never used, is most likely
+    // a reply lost long ago: the device signs in again, with no alarm.
     renew({ renewal, hardware }, app) {
       const token = sha(String(renewal ?? ''))
       return inWrite(() => {
@@ -359,21 +378,28 @@ export function accounts({ db, secret, clock = Date.now }) {
              WHERE r.token = ?`
           )
           .get(token)
-        const old = row
-          ? null
-          : db
-              .prepare(
-                `SELECT d.id device_id, d.hardware, d.platform, d.label, d.renewal_rotated_at,
-                   d.renewal_session, u.*
-                 FROM devices d JOIN users u ON u.id = d.user_id WHERE d.renewal_previous = ?`
-              )
-              .get(token)
-        if (old && !(old.renewal_session && clock() - old.renewal_rotated_at <= RENEWAL_GRACE_MS)) {
+        const known = (column) =>
+          db
+            .prepare(
+              `SELECT d.id device_id, d.hardware, d.platform, d.label, d.renewal_rotated_at,
+                 d.renewal_session, u.*
+               FROM devices d JOIN users u ON u.id = d.user_id WHERE d.${column} = ?`
+            )
+            .get(token)
+        const old = row ? null : known('renewal_previous')
+        const copied = row || old ? null : known('renewal_dropped')
+        if (copied || (old && !old.renewal_session)) {
+          const by = copied ?? old
           const error = signedOut()
           error.record = () => {
-            endRenewals('id', old.device_id)
-            log('renewal_reuse', old, `${old.platform}: ${old.label}`)
+            endRenewals('id', by.device_id)
+            log('renewal_reuse', by, `${by.platform}: ${by.label}`)
           }
+          throw error
+        }
+        if (old && clock() - old.renewal_rotated_at > RENEWAL_GRACE_MS) {
+          const error = signedOut()
+          error.record = () => endRenewals('id', old.device_id)
           throw error
         }
         const found = row ?? old
@@ -386,6 +412,7 @@ export function accounts({ db, secret, clock = Date.now }) {
         return issue(found, found.device_id, {
           token,
           at: row ? clock() : old.renewal_rotated_at,
+          retry: !row,
         })
       })
     },
@@ -425,6 +452,32 @@ export function accounts({ db, secret, clock = Date.now }) {
       })
     },
 
+    // A new password chosen in the app, after the current one. Every device signed in with the
+    // old one has to sign in again; this one carries on, with a new session. A 400, not a 401, for
+    // a wrong current password: the app takes a 401 as being signed out.
+    async changePassword({ user, deviceId }, { current, password }) {
+      const pass = checkPassword(password)
+      const wrong = () =>
+        new AccountError(400, 'BAD_CREDENTIALS', 'That isn’t your current password.')
+      const before = userBy('id', user.id)
+      if (!before || typeof current !== 'string' || !(await samePassword(current, before.password)))
+        throw wrong()
+      if (current === pass)
+        throw new AccountError(400, 'BAD_PASSWORD', 'Choose a password different from the one you have.')
+      const hashed = await hashPassword(pass)
+      return inWrite(() => {
+        // Checked again now the slow hash is done: changed or disabled meanwhile.
+        const now = userBy('id', user.id)
+        if (now?.status !== 'active') throw disabled()
+        if (now.password !== before.password) throw wrong()
+        db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashed, user.id)
+        db.prepare('DELETE FROM resets WHERE user_id = ?').run(user.id)
+        endRenewals('user_id', user.id)
+        log('password_changed', now)
+        return issue(now, deviceId)
+      })
+    },
+
     // The account behind a session, checked against the database, so disabling, unlinking,
     // signing out and a new password work straight away, without waiting for it to run out.
     who(token, app) {
@@ -451,11 +504,23 @@ export function accounts({ db, secret, clock = Date.now }) {
       return { user, deviceId: device.id }
     },
 
-    readSync: (user) => JSON.parse(user.sync),
-    writeSync(user, sync) {
+    // The account's copy, with a tag that changes whenever it does.
+    readSync(user) {
+      const text = db.prepare('SELECT sync FROM users WHERE id = ?').get(user.id)?.sync ?? '{}'
+      return { sync: JSON.parse(text), tag: syncTag(text) }
+    },
+    // Saved only if the copy is still the one the app read (`tag`, when it sends one), so the
+    // PC and the phone sending at once can't undo each other: the second is told to read the
+    // newer copy, take it in and send again. Older apps send no tag, and are saved as before.
+    writeSync(user, sync, tag = null) {
       const value = checkSync(sync)
-      db.prepare('UPDATE users SET sync = ? WHERE id = ?').run(JSON.stringify(value), user.id)
-      return value
+      const text = JSON.stringify(value)
+      // Read and written with nothing in between: both are synchronous.
+      const now = db.prepare('SELECT sync FROM users WHERE id = ?').get(user.id)?.sync ?? '{}'
+      if (tag !== null && tag !== syncTag(now))
+        throw new AccountError(412, 'SYNC_CHANGED', 'The account’s copy changed meanwhile.')
+      db.prepare('UPDATE users SET sync = ? WHERE id = ?').run(text, user.id)
+      return { sync: value, tag: syncTag(text) }
     },
 
     // For the admin.

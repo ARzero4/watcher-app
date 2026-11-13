@@ -3,7 +3,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -25,6 +24,11 @@ final _ownButtons = Platform.isWindows || Platform.isLinux;
 double get buttonsWidth => _ownButtons ? _buttonWidth * 3 + _edgeGap + Space.s2 : 0;
 double get macButtonsWidth => Platform.isMacOS ? 80 : 0;
 
+// The smallest the window may be made, and the smallest the picture-in-picture window may be.
+const _normalMinimum = Size(360, 480);
+const _pipMinimum = Size(240, 135);
+const _pipSize = Size(480, 270);
+
 Future<void> setUpWindow() async {
   if (!_ownButtons && !Platform.isMacOS) return;
   await windowManager.ensureInitialized();
@@ -32,9 +36,180 @@ Future<void> setUpWindow() async {
     TitleBarStyle.hidden,
     windowButtonVisibility: Platform.isMacOS,
   );
-  await windowManager.setMinimumSize(const Size(360, 480));
+  await windowManager.setMinimumSize(_normalMinimum);
+  windowMaximized.value = await windowManager.isMaximized();
+  windowManager.addListener(_Maximized());
   if (Platform.isWindows) windowManager.addListener(_AboveTaskbar());
-  if (_ownButtons) await _Remember.start();
+  if (Platform.isMacOS || Platform.isLinux) windowManager.addListener(_FollowSystem());
+  await WindowMemory.start();
+}
+
+// Whether the window is maximized, known before the buttons are first drawn, so the maximize
+// button shows the right shape from the start.
+final windowMaximized = ValueNotifier<bool>(false);
+
+class _Maximized with WindowListener {
+  @override
+  void onWindowMaximize() => windowMaximized.value = true;
+
+  @override
+  void onWindowUnmaximize() => windowMaximized.value = false;
+}
+
+// Which system the window is on, as the fullscreen and picture-in-picture steps differ by it.
+enum Desk { windows, linux, mac, android, other }
+
+// What the fullscreen and picture-in-picture steps ask of the window. The app's own is
+// [SystemWindow]; tests give a pretend one.
+abstract class WindowHost {
+  Desk get desk;
+  // Wayland doesn't let a window place itself or keep itself on top.
+  bool get wayland => false;
+  Future<bool> isMaximized();
+  Future<bool> isMinimized();
+  Future<void> maximize();
+  // Completes once the window has left maximized.
+  Future<void> unmaximize();
+  // In the window library's units.
+  Future<Rect> bounds();
+  // The window's edges in the screen's own pixels, with its monitor's scaling (Windows only).
+  Future<(Rect, double)?> pixelFrame();
+  Future<void> setAlwaysOnTop(bool on);
+  Future<void> setMinimumSize(Size size);
+  // Linux and macOS: the small window, in the corner of the screen.
+  Future<void> toCorner(Size size);
+  // Linux and macOS: back where it was, or in the middle of the main screen when that place is
+  // on no screen any more.
+  Future<void> putBack(Rect bounds);
+  // Linux and macOS: the system's own fullscreen. Completes once the window has changed, so its
+  // size read next is the new one.
+  Future<void> systemFullScreen(bool on);
+  // Windows: the runner fills the monitor ("fullscreen"), shrinks to the corner ("pip"), or puts
+  // the window back as it was before either ("normal"), all in the screen's own pixels.
+  Future<void> pixelMode(String mode, {Size pip = _pipSize});
+  // Android: the bars hidden and the screen turned sideways, or back.
+  Future<void> phoneFullscreen(bool on);
+}
+
+class SystemWindow extends WindowHost {
+  @override
+  final Desk desk = Platform.isWindows
+      ? Desk.windows
+      : Platform.isLinux
+      ? Desk.linux
+      : Platform.isMacOS
+      ? Desk.mac
+      : Platform.isAndroid
+      ? Desk.android
+      : Desk.other;
+
+  @override
+  bool get wayland =>
+      Platform.isLinux &&
+      Platform.environment['XDG_SESSION_TYPE'] == 'wayland' &&
+      Platform.environment['GDK_BACKEND'] != 'x11';
+
+  @override
+  Future<bool> isMaximized() => windowManager.isMaximized();
+
+  @override
+  Future<bool> isMinimized() => windowManager.isMinimized();
+
+  @override
+  Future<void> maximize() => windowManager.maximize();
+
+  @override
+  Future<void> unmaximize() async {
+    await windowManager.unmaximize();
+    // Linux and macOS change the window a moment after they're asked.
+    for (var i = 0; i < 10 && await windowManager.isMaximized(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+  }
+
+  @override
+  Future<Rect> bounds() => windowManager.getBounds();
+
+  @override
+  Future<(Rect, double)?> pixelFrame() async {
+    if (!Platform.isWindows) return null;
+    try {
+      final m = await _screen.invokeMapMethod<String, int>('frame');
+      if (m == null) return null;
+      return (
+        Rect.fromLTRB(
+          m['left']!.toDouble(),
+          m['top']!.toDouble(),
+          m['right']!.toDouble(),
+          m['bottom']!.toDouble(),
+        ),
+        (m['dpi'] ?? 96) / 96,
+      );
+    } on Object {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> setAlwaysOnTop(bool on) => windowManager.setAlwaysOnTop(on);
+
+  @override
+  Future<void> setMinimumSize(Size size) => windowManager.setMinimumSize(size);
+
+  @override
+  Future<void> toCorner(Size size) async {
+    await windowManager.setSize(size);
+    await windowManager.setAlignment(Alignment.bottomRight);
+  }
+
+  @override
+  Future<void> putBack(Rect bounds) async {
+    if (await _onScreen(bounds)) return windowManager.setBounds(bounds);
+    await windowManager.setSize(bounds.size);
+    await windowManager.setAlignment(Alignment.center);
+  }
+
+  @override
+  Future<void> systemFullScreen(bool on) async {
+    await windowManager.setFullScreen(on);
+    // Linux and macOS finish the change a moment later (a Mac animates it).
+    for (var i = 0; i < 15 && await windowManager.isFullScreen() != on; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+  }
+
+  @override
+  Future<void> pixelMode(String mode, {Size pip = _pipSize}) => _screen.invokeMethod<void>('mode', {
+    'mode': mode,
+    'width': pip.width.round(),
+    'height': pip.height.round(),
+  });
+
+  // A phone hides its bars and turns the film sideways. Leaving fullscreen keeps the player, so
+  // the screen follows the phone again, upright or sideways; the player sets it back upright
+  // when it closes.
+  @override
+  Future<void> phoneFullscreen(bool on) async {
+    await SystemChrome.setEnabledSystemUIMode(
+      on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+    );
+    await SystemChrome.setPreferredOrientations(
+      on ? const [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight] : const [],
+    );
+  }
+}
+
+WindowHost windowHost = SystemWindow();
+
+// Whether a place is still on one of the screens, with room to take hold of it.
+Future<bool> _onScreen(Rect bounds) async {
+  final screens = await screenRetriever.getAllDisplays();
+  return screens.any((s) {
+    final at = s.visiblePosition ?? Offset.zero;
+    final area = (at & (s.visibleSize ?? s.size)).deflate(40);
+    return area.overlaps(bounds);
+  });
 }
 
 // The window opens where it was left, at the size it was, if that place is still on a screen.
@@ -42,12 +217,18 @@ Future<void> setUpWindow() async {
 // On Windows the place is kept in the screen's own pixels ("pixels"): the window library's units
 // change with each monitor's scaling, so a window left on a second screen with other scaling
 // would come back elsewhere and the wrong size. Windows itself then puts it back (the runner's
-// "place"), on the main screen instead when that monitor is gone. Linux keeps the library's units.
-class _Remember with WindowListener {
-  _Remember(this.file);
+// "place"), on the main screen instead when that monitor is gone. Linux and macOS keep the
+// library's units.
+class WindowMemory with WindowListener {
+  WindowMemory(this.file, {WindowHost? host, this.wait = const Duration(milliseconds: 600)})
+    : host = host ?? windowHost;
 
   final File file;
+  final WindowHost host;
+  final Duration wait;
   Timer? _soon;
+
+  static WindowMemory? _shared;
 
   static Future<void> start() async {
     final file = File('${(await getApplicationSupportDirectory()).path}/window.json');
@@ -68,8 +249,19 @@ class _Remember with WindowListener {
     } on Object {
       // Nothing saved yet, or a damaged file: the usual size.
     }
-    windowManager.addListener(_Remember(file));
+    final memory = _shared = WindowMemory(file);
+    windowManager.addListener(memory);
+    // Windows tells of every change the runner sees, a snap with Win and an arrow included,
+    // which the window library doesn't.
+    if (Platform.isWindows) {
+      _screen.setMethodCallHandler((call) async {
+        if (call.method == 'changed') memory.later();
+      });
+    }
   }
+
+  // Closing the window saves a change still waiting.
+  static Future<void> flush() async => _shared?.saveNow();
 
   static Future<void> _restoreBounds(Map<String, dynamic> saved) async {
     final bounds = Rect.fromLTWH(
@@ -78,28 +270,30 @@ class _Remember with WindowListener {
       (saved['width'] as num).toDouble(),
       (saved['height'] as num).toDouble(),
     );
-    final screens = await screenRetriever.getAllDisplays();
-    final onScreen = screens.any((s) {
-      final at = s.visiblePosition ?? Offset.zero;
-      final area = (at & (s.visibleSize ?? s.size)).deflate(40);
-      return area.overlaps(bounds);
-    });
+    final onScreen = await _onScreen(bounds);
     if (onScreen) await windowManager.setBounds(bounds);
     if (onScreen && saved['maximized'] == true) await windowManager.maximize();
   }
 
-  void _later() {
+  void later() {
     _soon?.cancel();
-    _soon = Timer(const Duration(milliseconds: 600), _save);
+    _soon = Timer(wait, () => unawaited(save()));
   }
 
-  Future<void> _save() async {
+  Future<void> saveNow() async {
+    if (_soon?.isActive != true) return;
+    _soon?.cancel();
+    await save();
+  }
+
+  Future<void> save() async {
     // A minimized window sits far off screen, and self-test runs aren't the user's window.
-    if (fullscreen.value || Platform.environment.containsKey('WATCHER_TOUR')) return;
-    if (await windowManager.isMinimized()) return;
-    final maximized = await windowManager.isMaximized();
-    final pixels = Platform.isWindows ? await _windowsFrame() : null;
-    final bounds = pixels?.$1 ?? await windowManager.getBounds();
+    if (fullscreen.value || pictureInPicture.value) return;
+    if (Platform.environment.containsKey('WATCHER_TOUR')) return;
+    if (await host.isMinimized()) return;
+    final maximized = await host.isMaximized();
+    final pixels = await host.pixelFrame();
+    final bounds = pixels?.$1 ?? await host.bounds();
     final scale = pixels?.$2 ?? 1;
     if (!maximized && (bounds.width / scale < 600 || bounds.height / scale < 400)) return;
     final Map<String, Object> keep = {'maximized': maximized};
@@ -127,21 +321,32 @@ class _Remember with WindowListener {
     writeSafely(file, jsonEncode(keep));
   }
 
+  // Windows says "moved" and "resized" when a drag ends; Linux only "move" and "resize" as it
+  // goes. The wait covers both.
   @override
-  void onWindowMoved() => _later();
+  void onWindowMoved() => later();
 
   @override
-  void onWindowResized() => _later();
+  void onWindowResized() => later();
 
   @override
-  void onWindowMaximize() => _later();
+  void onWindowMove() => later();
 
   @override
-  void onWindowUnmaximize() => _later();
+  void onWindowResize() => later();
+
+  @override
+  void onWindowMaximize() => later();
+
+  @override
+  void onWindowUnmaximize() => later();
 }
 
 // Closing the window waits for [save], a few seconds at most, before it goes: a change made just
-// before closing still reaches the account.
+// before closing still reaches the account. The window is out of sight at once and a film stops
+// (it hears [appClosing]), so the wait and the shutting down after it aren't seen.
+final appClosing = ValueNotifier<bool>(false);
+
 Future<void> saveBeforeClosing(Future<void> Function() save) async {
   if (!_ownButtons && !Platform.isMacOS) return;
   await windowManager.setPreventClose(true);
@@ -159,6 +364,17 @@ class _SaveOnClose with WindowListener {
     if (closing) return;
     closing = true;
     try {
+      await WindowMemory.flush();
+    } on Object {
+      // Kept from the last move instead.
+    }
+    appClosing.value = true;
+    try {
+      await windowManager.hide();
+    } on Object {
+      // Still on screen for the moment; it goes all the same.
+    }
+    try {
       await save().timeout(const Duration(seconds: 4));
     } on Object {
       // Closed anyway: the change goes with the next start.
@@ -172,183 +388,187 @@ class _SaveOnClose with WindowListener {
 class _AboveTaskbar with WindowListener {
   @override
   void onWindowFocus() {
-    if (fullscreen.value) windowManager.setAlwaysOnTop(true);
+    if (fullscreen.value) unawaited(windowHost.setAlwaysOnTop(true));
   }
 
   @override
   void onWindowBlur() {
-    if (fullscreen.value) windowManager.setAlwaysOnTop(false);
+    if (fullscreen.value) unawaited(windowHost.setAlwaysOnTop(false));
   }
 }
 
-// Fullscreen fills the screen the window is on. On Windows the window library's own fullscreen
-// leaves the picture at its old size once the system title bar is gone, so the window is sized
-// here. Linux uses the system's own: Wayland doesn't let a window place itself, so sizing it
-// wouldn't cover the screen.
+// A Mac's green button and its shortcut, and a Linux desktop's own keys, take the window in and
+// out of fullscreen themselves; the player follows.
+class _FollowSystem with WindowListener {
+  @override
+  void onWindowEnterFullScreen() => followSystemFullscreen(true);
+
+  @override
+  void onWindowLeaveFullScreen() => followSystemFullscreen(false);
+}
+
+@visibleForTesting
+void followSystemFullscreen(bool on) {
+  // Watcher's own changes say so before the window has changed.
+  if (_busy > 0 || fullscreen.value == on) return;
+  fullscreen.value = on;
+  if (on) pictureInPicture.value = false;
+}
+
+// Fullscreen fills the screen the window is on. On Windows the runner sizes the window in the
+// screen's own pixels, past the border a window with no title bar keeps inside its edges, so
+// there's no gap at any scaling. Linux and macOS use the system's own: Wayland doesn't let a
+// window place itself, so sizing it wouldn't cover the screen.
+// The small picture-in-picture window stays on top of everything else, in the corner.
+// Both are said at once, before the window has changed, so a player closing in the meantime
+// sees where the window is headed and puts it back.
 final fullscreen = ValueNotifier<bool>(false);
+final pictureInPicture = ValueNotifier<bool>(false);
 bool get inFullscreen => fullscreen.value;
-Rect? _before;
-bool _wasMaximized = false;
+bool get inPip => pictureInPicture.value;
+final windowModes = Listenable.merge([fullscreen, pictureInPicture]);
+
+// Linux and macOS: the window before the small one (Windows' runner keeps its own).
+Rect? _beforePip;
+bool _pipFromMaximized = false;
 
 // Each change waits for the one before, so one asked for midway through another (the player
-// closing while the window still grows) doesn't mix their steps.
+// closing while the window still grows, a second press) doesn't mix their steps.
 Future<void> _changing = Future.value();
+int _busy = 0;
+
+bool get _hasWindow => windowHost.desk != Desk.other;
 
 Future<void> setFullscreen(bool on) {
-  if (on == fullscreen.value) return _changing;
-  if (!Platform.isAndroid && !_ownButtons && !Platform.isMacOS) return Future.value();
-  // Said at once, before the window has changed, so a player closing in the meantime sees where
-  // the window is headed and puts it back.
+  if (!_hasWindow || on == fullscreen.value) return _changing;
+  final steps = <Future<void> Function()>[];
+  // From the small window, straight to fullscreen: it's put back first.
+  if (on && pictureInPicture.value) {
+    pictureInPicture.value = false;
+    steps.add(() => _applyPip(false));
+  }
   fullscreen.value = on;
-  final change = _changing.then((_) => _applyFullscreen(on));
-  _changing = change.catchError((Object _) {});
-  return change;
+  steps.add(() => _applyFullscreen(on));
+  return _queue(steps);
+}
+
+// Android has its own small window, which the player asks for itself (AndroidHost).
+Future<void> setPictureInPicture(bool on) {
+  if (!_hasWindow || windowHost.desk == Desk.android || on == pictureInPicture.value) {
+    return _changing;
+  }
+  final steps = <Future<void> Function()>[];
+  if (on && fullscreen.value) {
+    fullscreen.value = false;
+    steps.add(() => _applyFullscreen(false));
+  }
+  pictureInPicture.value = on;
+  steps.add(() => _applyPip(on));
+  return _queue(steps);
+}
+
+// The whole window again, as when the app goes back to the sign-in page mid-film.
+Future<void> leaveWindowModes() async {
+  await setPictureInPicture(false);
+  await setFullscreen(false);
+}
+
+Future<void> _queue(List<Future<void> Function()> steps) {
+  final change = _changing.then((_) async {
+    _busy++;
+    try {
+      for (final step in steps) {
+        await step();
+      }
+    } finally {
+      _busy--;
+    }
+  });
+  // A step the system refused leaves the next change free to run.
+  return _changing = change.catchError((Object _) {});
+}
+
+@visibleForTesting
+Future<void> get windowSettled => _changing;
+
+@visibleForTesting
+void resetWindowModes() {
+  fullscreen.value = false;
+  pictureInPicture.value = false;
+  windowMaximized.value = false;
+  _beforePip = null;
+  _pipFromMaximized = false;
+  _changing = Future.value();
+  _busy = 0;
 }
 
 Future<void> _applyFullscreen(bool on) async {
-  // A phone hides its bars and turns the film sideways. Leaving fullscreen keeps the player, so
-  // the screen follows the phone again, upright or sideways; the player sets it back upright
-  // when it closes.
-  if (Platform.isAndroid) {
-    await SystemChrome.setEnabledSystemUIMode(
-      on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
-    );
-    await SystemChrome.setPreferredOrientations(
-      on ? const [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight] : const [],
-    );
-    return;
-  }
-  if (Platform.isMacOS || Platform.isLinux) {
-    await windowManager.setFullScreen(on);
-  } else if (on) {
-    _wasMaximized = await windowManager.isMaximized();
-    if (_wasMaximized) await windowManager.unmaximize();
-    _before = await windowManager.getBounds();
-    await windowManager.setBounds(
-      await _windowsMonitor(pastFrame: true) ?? _pastFrame(await _screenOf(_before!)),
-    );
-    await windowManager.setAlwaysOnTop(true);
-  } else {
-    await windowManager.setAlwaysOnTop(false);
-    if (_before != null) await windowManager.setBounds(_before!);
-    if (_wasMaximized) await windowManager.maximize();
+  final host = windowHost;
+  switch (host.desk) {
+    case Desk.android:
+      await host.phoneFullscreen(on);
+    case Desk.linux || Desk.mac:
+      await host.systemFullScreen(on);
+    case Desk.windows:
+      if (on) {
+        await host.pixelMode('fullscreen');
+        await host.setAlwaysOnTop(true);
+      } else {
+        await host.setAlwaysOnTop(false);
+        await host.pixelMode('normal');
+      }
+    case Desk.other:
+      break;
   }
 }
 
-// A window with no title bar keeps 8 pixels of its resize border inside its own edges on the
-// left, right and bottom, and the window library adds one more at the top whenever it doesn't
-// recognise Windows 11 (which it often doesn't); the picture doesn't reach into any of them.
-// Maximized, the library takes them away, but a fullscreen window isn't maximized, so it's sized
-// that far past the screen and the picture fills it edge to edge. One pixel too many at the top
-// on a system the library does recognise is hidden by the screen's edge.
-Rect _pastFrame(Rect screen) {
-  final scale = PlatformDispatcher.instance.views.first.devicePixelRatio;
-  final edge = 8 / scale;
-  return Rect.fromLTRB(screen.left - edge, screen.top - 1 / scale, screen.right + edge, screen.bottom + edge);
+Future<void> _applyPip(bool on) async {
+  final host = windowHost;
+  if (host.desk == Desk.windows) {
+    // The runner leaves maximized without the window growing first, and puts it back maximized.
+    if (on) {
+      await host.setMinimumSize(_pipMinimum);
+      await host.pixelMode('pip');
+      await host.setAlwaysOnTop(true);
+    } else {
+      await host.setAlwaysOnTop(false);
+      await host.pixelMode('normal');
+      await host.setMinimumSize(_normalMinimum);
+    }
+    return;
+  }
+  if (on) {
+    // A maximized window can't be made smaller or moved until it isn't.
+    _pipFromMaximized = await host.isMaximized();
+    if (_pipFromMaximized) await host.unmaximize();
+    _beforePip = await host.bounds();
+    await host.setMinimumSize(_pipMinimum);
+    await host.setAlwaysOnTop(true);
+    await host.toCorner(_pipSize);
+  } else {
+    await host.setAlwaysOnTop(false);
+    await host.setMinimumSize(_normalMinimum);
+    final before = _beforePip;
+    if (before != null) await host.putBack(before);
+    if (_pipFromMaximized) await host.maximize();
+    _beforePip = null;
+    _pipFromMaximized = false;
+  }
 }
 
 const _screen = MethodChannel('watcher/screen');
-
-// The window's edges in the screen's own pixels, with its monitor's scaling (Windows only).
-Future<(Rect, double)?> _windowsFrame() async {
-  try {
-    final m = await _screen.invokeMapMethod<String, int>('frame');
-    if (m == null) return null;
-    return (
-      Rect.fromLTRB(
-        m['left']!.toDouble(),
-        m['top']!.toDouble(),
-        m['right']!.toDouble(),
-        m['bottom']!.toDouble(),
-      ),
-      (m['dpi'] ?? 96) / 96,
-    );
-  } on Object {
-    return null;
-  }
-}
-
-// On Windows the system itself says where the monitor the window is on starts and ends, taskbar
-// included, which holds for any size, scaling or arrangement of screens. Its pixels become the
-// window library's units at that monitor's scaling.
-// With [pastFrame], it reaches past the hidden border (_pastFrame), counted in that monitor's
-// own pixels, so a second screen with other scaling is covered exactly too.
-Future<Rect?> _windowsMonitor({bool pastFrame = false}) async {
-  try {
-    final m = await _screen.invokeMapMethod<String, int>('monitor');
-    if (m == null) return null;
-    final scale = (m['dpi'] ?? 96) / 96;
-    final edge = pastFrame ? 8 : 0, top = pastFrame ? 1 : 0;
-    return Rect.fromLTRB(
-      (m['left']! - edge) / scale,
-      (m['top']! - top) / scale,
-      (m['right']! + edge) / scale,
-      (m['bottom']! + edge) / scale,
-    );
-  } on Object {
-    return null;
-  }
-}
-
-Future<Rect> _screenOf(Rect window) async {
-  if (Platform.isWindows) {
-    final monitor = await _windowsMonitor();
-    if (monitor != null) return monitor;
-  }
-  final screens = await screenRetriever.getAllDisplays();
-  final primary = (await screenRetriever.getPrimaryDisplay()).id;
-  // Only the area beside the taskbar has a known corner, which a taskbar at the top or left
-  // moves. The main screen's own corner is always 0, 0.
-  Rect whole(Display d) {
-    final at = d.id == primary ? Offset.zero : d.visiblePosition ?? Offset.zero;
-    return Rect.fromLTWH(at.dx, at.dy, d.size.width, d.size.height);
-  }
-
-  for (final d in screens) {
-    if (whole(d).contains(window.center)) return whole(d);
-  }
-  return whole(await screenRetriever.getPrimaryDisplay());
-}
 
 Future<void> _toggleSize() async =>
     await windowManager.isMaximized() ? windowManager.unmaximize() : windowManager.maximize();
 
 // On Linux the window has no frame of its own to take hold of outside GNOME, so a thin band along
 // each edge resizes it, wider at the corners. Not while it fills the screen or is maximized.
-class ResizeEdges extends StatefulWidget {
+class ResizeEdges extends StatelessWidget {
   const ResizeEdges({super.key, required this.child});
 
   final Widget child;
 
-  @override
-  State<ResizeEdges> createState() => _ResizeEdgesState();
-}
-
-class _ResizeEdgesState extends State<ResizeEdges> with WindowListener {
   static const _band = 5.0, _corner = 10.0;
-  bool maximized = false;
-
-  @override
-  void initState() {
-    super.initState();
-    if (!Platform.isLinux) return;
-    windowManager.addListener(this);
-    windowManager.isMaximized().then((v) {
-      if (mounted) setState(() => maximized = v);
-    });
-  }
-
-  @override
-  void dispose() {
-    if (Platform.isLinux) windowManager.removeListener(this);
-    super.dispose();
-  }
-
-  @override
-  void onWindowMaximize() => setState(() => maximized = true);
-
-  @override
-  void onWindowUnmaximize() => setState(() => maximized = false);
 
   Widget edge(
     ResizeEdge edge,
@@ -377,16 +597,16 @@ class _ResizeEdgesState extends State<ResizeEdges> with WindowListener {
 
   @override
   Widget build(BuildContext context) {
-    if (!Platform.isLinux) return widget.child;
+    if (!Platform.isLinux) return child;
     const b = _band, c = _corner;
-    return ValueListenableBuilder<bool>(
-      valueListenable: fullscreen,
-      child: widget.child,
-      builder: (_, full, child) => Stack(
+    return ListenableBuilder(
+      listenable: Listenable.merge([fullscreen, pictureInPicture, windowMaximized]),
+      child: child,
+      builder: (_, child) => Stack(
         textDirection: TextDirection.ltr,
         children: [
           child!,
-          if (!full && !maximized) ...[
+          if (!fullscreen.value && !windowMaximized.value) ...[
             edge(ResizeEdge.top, SystemMouseCursors.resizeUp, left: c, right: c, top: 0, height: b),
             edge(
               ResizeEdge.bottom,
@@ -451,75 +671,145 @@ class _ResizeEdgesState extends State<ResizeEdges> with WindowListener {
   }
 }
 
-// Empty space that moves the window, and resizes it on a double click.
+// Empty space that moves the window, and resizes it on a double click. A fullscreen window
+// stays where it is; [onDoubleTap], when given, takes the double click instead (the player's
+// bar, where it goes in and out of fullscreen). [seeThrough] lets clicks and the wheel reach
+// what's under it as well, for a strip laid over a page.
 class WindowDrag extends StatelessWidget {
-  const WindowDrag({super.key});
+  const WindowDrag({super.key, this.onDoubleTap, this.seeThrough = false});
+
+  final VoidCallback? onDoubleTap;
+  final bool seeThrough;
 
   @override
-  Widget build(BuildContext context) => !_ownButtons && !Platform.isMacOS
-      // No window to move on a phone, and a swipe here belongs to the page.
-      ? const SizedBox.shrink()
-      : GestureDetector(
-          behavior: HitTestBehavior.opaque,
+  Widget build(BuildContext context) {
+    // No window to move on a phone, and a swipe here belongs to the page.
+    if (!_ownButtons && !Platform.isMacOS) return const SizedBox.shrink();
+    return ValueListenableBuilder<bool>(
+      valueListenable: fullscreen,
+      builder: (_, full, _) {
+        if (full) {
+          return onDoubleTap == null
+              ? const SizedBox.shrink()
+              : GestureDetector(behavior: HitTestBehavior.opaque, onDoubleTap: onDoubleTap);
+        }
+        return GestureDetector(
+          behavior: seeThrough ? HitTestBehavior.translucent : HitTestBehavior.opaque,
           onPanStart: (_) => windowManager.startDragging(),
-          onDoubleTap: _toggleSize,
+          // Over a page, a double click would hold back the taps under it while it waits.
+          onDoubleTap: seeThrough ? null : onDoubleTap ?? _toggleSize,
         );
+      },
+    );
+  }
 }
 
-class WindowButtons extends StatefulWidget {
+// A second click soon after the first is a double click. A third starts over rather than making
+// a second double click, so three quick clicks don't go fullscreen and straight back.
+class DoubleClick {
+  DateTime _last = DateTime(2000);
+
+  bool add(DateTime now) {
+    final twice = now.difference(_last) < const Duration(milliseconds: 300);
+    _last = twice ? DateTime(2000) : now;
+    return twice;
+  }
+}
+
+// Whether the player is showing, which draws its own window buttons.
+final inPlayer = ValueNotifier<bool>(false);
+
+// The dialogs and sheets open over the pages. Their dimmed backdrop covers the whole window, so
+// while one is open the window's buttons and a strip to move it by are drawn over it too.
+class DialogWatch extends NavigatorObserver {
+  final open = ValueNotifier<int>(0);
+
+  void _change(Route<dynamic> route, int by) {
+    if (route is PopupRoute) open.value = (open.value + by).clamp(0, 1000);
+  }
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) => _change(route, 1);
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) => _change(route, -1);
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) => _change(route, -1);
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    if (oldRoute != null) _change(oldRoute, -1);
+    if (newRoute != null) _change(newRoute, 1);
+  }
+}
+
+final dialogWatch = DialogWatch();
+
+class AboveDialogs extends StatelessWidget {
+  const AboveDialogs({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_ownButtons) return child;
+    return ValueListenableBuilder<int>(
+      valueListenable: dialogWatch.open,
+      child: child,
+      builder: (_, open, child) => Stack(
+        textDirection: TextDirection.ltr,
+        children: [
+          child!,
+          if (open > 0) ...[
+            Positioned(
+              top: 0,
+              left: 0,
+              right: buttonsWidth,
+              height: buttonsHeight,
+              child: const WindowDrag(seeThrough: true),
+            ),
+            const Positioned(top: 0, right: 0, child: WindowButtons()),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class WindowButtons extends StatelessWidget {
   const WindowButtons({super.key});
-
-  @override
-  State<WindowButtons> createState() => _WindowButtonsState();
-}
-
-class _WindowButtonsState extends State<WindowButtons> with WindowListener {
-  bool maximized = false;
-
-  @override
-  void initState() {
-    super.initState();
-    if (!_ownButtons) return;
-    windowManager.addListener(this);
-    windowManager.isMaximized().then((v) {
-      if (mounted) setState(() => maximized = v);
-    });
-  }
-
-  @override
-  void dispose() {
-    if (_ownButtons) windowManager.removeListener(this);
-    super.dispose();
-  }
-
-  @override
-  void onWindowMaximize() => setState(() => maximized = true);
-
-  @override
-  void onWindowUnmaximize() => setState(() => maximized = false);
 
   @override
   Widget build(BuildContext context) {
     if (!_ownButtons) return const SizedBox.shrink();
-    return ValueListenableBuilder<bool>(
-      valueListenable: fullscreen,
-      builder: (_, full, row) => full ? const SizedBox.shrink() : row!,
-      child: Padding(
-        // Kept off the window's very edge.
-        padding: const EdgeInsets.only(right: _edgeGap),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _Button(label: 'Minimize', shape: _Shape.minimize, onTap: windowManager.minimize),
-            _Button(
-              label: maximized ? 'Restore' : 'Maximize',
-              shape: maximized ? _Shape.restore : _Shape.maximize,
-              onTap: _toggleSize,
-            ),
-            _Button(label: 'Close', shape: _Shape.close, onTap: windowManager.close, closing: true),
-          ],
-        ),
-      ),
+    return ListenableBuilder(
+      listenable: Listenable.merge([fullscreen, windowMaximized]),
+      builder: (_, _) {
+        if (fullscreen.value) return const SizedBox.shrink();
+        final maximized = windowMaximized.value;
+        return Padding(
+          // Kept off the window's very edge.
+          padding: const EdgeInsets.only(right: _edgeGap),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _Button(label: 'Minimize', shape: _Shape.minimize, onTap: windowManager.minimize),
+              _Button(
+                label: maximized ? 'Restore' : 'Maximize',
+                shape: maximized ? _Shape.restore : _Shape.maximize,
+                onTap: _toggleSize,
+              ),
+              _Button(
+                label: 'Close',
+                shape: _Shape.close,
+                onTap: windowManager.close,
+                closing: true,
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

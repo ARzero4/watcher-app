@@ -3,7 +3,7 @@
 // pointer rests on a poster, a finger is on it or the keyboard is on one, when it's off screen,
 // and for good when the system asks for less motion. Dragging, swiping, or a sideways wheel
 // moves it by hand, back through earlier titles too, and it carries on after a moment. Its
-// colour trail is the site's: each draw dims a tiny canvas a little and paints the posters
+// colour trail is the site's: each step dims a tiny canvas a little and paints the posters
 // faintly, stretched behind them. Off screen, or still, it draws nothing at all.
 import 'dart:async';
 import 'dart:math';
@@ -17,6 +17,7 @@ import 'package:flutter/services.dart';
 import '../data/catalogue.dart' as data;
 import '../design/picture.dart';
 import '../design/tokens.dart';
+import 'poster_options.dart' show posterOptionsOpen;
 import 'widgets.dart';
 
 const _speed = 26.0; // px per second
@@ -25,6 +26,15 @@ const _trailScale = 10;
 const _trailFade = 0.006;
 const _trailInk = 0.1;
 const _trailSmear = 1.6;
+// The trail moves on by steps, 30 a second (as it did drawing every other frame of a 60 Hz
+// screen), but is drawn only every [_trailBatch] of them, 15 times a second: under its blur
+// nothing shows in between, and each draw is a blur. A draw takes all the steps owed, each
+// dimming and inking the canvas as one draw used to, so the trail looks the same at any rate.
+const _trailSteps = 30.0;
+const _trailBatch = 2;
+const _trailBlur = 56.0;
+const _trailSaturate = 1.6;
+const _trailOpacity = 0.75;
 const _dwell = Duration(milliseconds: 450);
 const _handRest = Duration(seconds: 2);
 const _flingFade = 0.325; // seconds
@@ -60,47 +70,104 @@ List<T> shuffled<T>(List<T> list, String name) {
   return a;
 }
 
-// The trail, drawn by the shelf and shown behind the page by whoever lays shelves out.
+// The trail, drawn by the shelf and shown behind the page by whoever lays shelves out. [image] is
+// the trail itself, a tenth of the band's size; [shown] is what shows: it saturated, blurred
+// and faded out at its top and bottom, at that same small size, stretched over the band. Blurred
+// there once a draw (a tenth of the blur, in pixels ten times the size) rather than over the
+// whole band at every frame, it looks the same at a sliver of the work.
 class Trail extends ChangeNotifier {
   ui.Image? image;
+  ui.Image? shown;
 
-  void draw(Size size, List<(ui.Image, Rect)> posters) {
+  // [steps] of the trail's 30 a second have passed since the last draw.
+  void draw(Size size, List<(ui.Image, Rect)> posters, {int steps = 1}) {
     final w = max(1, (size.width / _trailScale).round());
     final h = max(1, (size.height / _trailScale).round());
+    final bounds = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
     final previous = image;
     if (previous != null) canvas.drawImage(previous, Offset.zero, Paint());
-    canvas.drawRect(
-      Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
-      Paint()..color = const Color.fromRGBO(0, 0, 0, _trailFade),
-    );
+    final fade = Paint()..color = const Color.fromRGBO(0, 0, 0, _trailFade);
     final ink = Paint()
       ..color = const Color.fromRGBO(255, 255, 255, _trailInk)
       ..filterQuality = FilterQuality.low;
-    for (final (poster, rect) in posters) {
-      canvas.drawImageRect(
-        poster,
-        Offset.zero & Size(poster.width.toDouble(), poster.height.toDouble()),
-        Rect.fromLTWH(
-          rect.left / _trailScale,
-          rect.top / _trailScale,
-          rect.width / _trailScale,
-          rect.height / _trailScale,
-        ),
-        ink,
-      );
+    for (var step = 0; step < max(1, steps); step++) {
+      canvas.drawRect(bounds, fade);
+      for (final (poster, rect) in posters) {
+        canvas.drawImageRect(
+          poster,
+          Offset.zero & Size(poster.width.toDouble(), poster.height.toDouble()),
+          Rect.fromLTWH(
+            rect.left / _trailScale,
+            rect.top / _trailScale,
+            rect.width / _trailScale,
+            rect.height / _trailScale,
+          ),
+          ink,
+        );
+      }
     }
     final picture = recorder.endRecording();
     image = picture.toImageSync(w, h);
     picture.dispose();
     previous?.dispose();
+    final before = shown;
+    shown = _soften(image!, bounds);
+    before?.dispose();
     notifyListeners();
+  }
+
+  static ui.Image _soften(ui.Image trail, Rect bounds) {
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    canvas.saveLayer(
+      bounds,
+      Paint()
+        ..imageFilter = ui.ImageFilter.compose(
+          outer: ui.ImageFilter.blur(
+            sigmaX: _trailBlur / _trailScale,
+            sigmaY: _trailBlur / _trailScale,
+          ),
+          inner: saturate(_trailSaturate),
+        ),
+    );
+    canvas.drawImage(
+      trail,
+      Offset.zero,
+      Paint()
+        ..color = const Color.fromRGBO(0, 0, 0, _trailOpacity)
+        ..filterQuality = FilterQuality.low,
+    );
+    canvas.restore();
+    // The fade at the top and bottom, laid over the blurred trail. Its ends sit on the first and
+    // last rows' middles, so stretched over the band it reaches nothing at the very edges.
+    canvas.drawRect(
+      bounds,
+      Paint()
+        ..blendMode = BlendMode.dstIn
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: const [
+            Color(0x00000000),
+            Color(0xFF000000),
+            Color(0xFF000000),
+            Color(0x00000000),
+          ],
+          stops: const [0, 0.18, 0.82, 1],
+        ).createShader(bounds.deflate(0.5)),
+    );
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(bounds.width.round(), bounds.height.round());
+    picture.dispose();
+    return image;
   }
 
   @override
   void dispose() {
     image?.dispose();
+    shown?.dispose();
     super.dispose();
   }
 }
@@ -111,34 +178,14 @@ class TrailView extends StatelessWidget {
   final Trail trail;
 
   @override
-  // Clipped, because the blur reaches past the band, where the mask no longer fades it.
-  Widget build(BuildContext context) => ClipRect(
-    child: ShaderMask(
-      shaderCallback: (r) => const LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [Color(0x00000000), Color(0xFF000000), Color(0xFF000000), Color(0x00000000)],
-        stops: [0, 0.18, 0.82, 1],
-      ).createShader(r),
-      blendMode: BlendMode.dstIn,
-      child: ImageFiltered(
-        imageFilter: ui.ImageFilter.compose(
-          outer: ui.ImageFilter.blur(sigmaX: 56, sigmaY: 56),
-          inner: saturate(1.6),
-        ),
-        child: ListenableBuilder(
-          listenable: trail,
-          builder: (_, _) => RawImage(
-            image: trail.image,
-            width: double.infinity,
-            height: double.infinity,
-            fit: BoxFit.fill,
-            filterQuality: FilterQuality.low,
-            // Set here because an Opacity around an image filter has no effect.
-            opacity: const AlwaysStoppedAnimation(0.75),
-          ),
-        ),
-      ),
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: trail,
+    builder: (_, _) => RawImage(
+      image: trail.shown,
+      width: double.infinity,
+      height: double.infinity,
+      fit: BoxFit.fill,
+      filterQuality: FilterQuality.medium,
     ),
   );
 }
@@ -174,7 +221,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
   final offset = ValueNotifier<double>(0);
   late final Ticker ticker = createTicker(tick);
   Duration last = Duration.zero;
-  bool odd = false;
+  // The trail's steps (of [_trailSteps] a second) since it was last drawn.
+  double owed = 0;
   bool hovering = false;
   Timer? dwell;
   double window = 0;
@@ -306,8 +354,14 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     final w = cardWidth(window);
     final side = edge(window);
     final height = context.size?.height ?? 0;
-    odd = !odd;
-    if (odd) paintTrail(w, side, height);
+    owed += dt * _trailSteps / 1000;
+    final drawn = owed >= _trailBatch;
+    if (drawn) paintTrail(w, side, height);
+    // A poster's options are open: everything stands still under them.
+    if (posterOptionsOpen.value) {
+      fling = 0;
+      return;
+    }
     if (fling != 0) {
       move(fling * dt / 1000);
       fling *= exp(-dt / 1000 / _flingFade);
@@ -321,7 +375,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     // Less motion, as the system asks: still by itself, still moved by hand. Once a hand's move
     // has settled there's nothing left to draw until the next one.
     if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
-      if (!odd) paintTrail(w, side, height);
+      if (!drawn) paintTrail(w, side, height);
       ticker.stop();
       return;
     }
@@ -390,7 +444,10 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     });
   }
 
+  // Draws the trail with the steps owed, one at least.
   void paintTrail(double w, double side, double shelfHeight) {
+    final steps = max(1, owed.floor());
+    owed = max(0, owed - steps);
     final band = Size(window, shelfHeight * 2.6);
     final top = shelfHeight * 0.8 + shelfHeadHeight(window, textScaleOf(context)) + Space.s2;
     final list = <(ui.Image, Rect)>[];
@@ -402,7 +459,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
       final left = widget.direction > 0 ? x : x + w - width;
       list.add((image, Rect.fromLTWH(left, top, width, w * 1.5)));
     }
-    widget.trail.draw(band, list);
+    widget.trail.draw(band, list, steps: steps);
   }
 
   void lift() {

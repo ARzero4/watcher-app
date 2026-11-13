@@ -11,8 +11,12 @@ const DAY = 24 * 60 * 60 * 1000
 // doesn't, after a month.
 const KNOWN_AGAIN = 14 * DAY
 const NONE_AGAIN = 30 * DAY
-// Kept times are asked for again only after six months.
+// Kept times, and an episode found to have none, are asked for again only after six months, so
+// looking at a series again asks only for its new episodes.
 const TIMES_AGAIN = 180 * DAY
+// Episodes asked for one series before the next series waiting has its turn, so one long series
+// doesn't hold up the skip times of every other.
+const TURN = 10
 const keyOf = (imdb) => `segments:${imdb}`
 const span = (s) =>
   s && Number.isFinite(s.start_sec) && Number.isFinite(s.end_sec) && s.end_sec > s.start_sec
@@ -71,50 +75,59 @@ export function segmentFinder({ store, clock = Date.now, get, gap = 600, log = c
     return undefined
   }
 
-  // The whole series, saved as it goes, so a restart carries on where it stopped. Marked done
-  // (with when) only at the end.
-  async function fill(imdb, episodes) {
+  // A series' turn: its next few episodes, saved as it goes, so a restart carries on where it
+  // stopped. Marked done (with when) only at the end. An episode IntroDB has nothing for is kept
+  // as such, so it isn't asked for again each time the series is looked at. True once the
+  // series is done.
+  async function step(job) {
+    const { imdb } = job
     const saved = (await store.read(keyOf(imdb))) ?? { at: 0, has: null, episodes: {} }
-    const now = clock()
-    const due = episodes.filter(([s, e]) => {
-      const t = saved.episodes[`${s}:${e}`]
-      return !t || now - (t.at ?? 0) > TIMES_AGAIN
-    })
+    if (!job.due) {
+      const now = clock()
+      job.due = job.episodes.filter(([s, e]) => {
+        const t = saved.episodes[`${s}:${e}`]
+        return !t || now - (t.at ?? 0) > TIMES_AGAIN
+      })
+    }
+    const { due } = job
     // The first episode asked tells whether IntroDB knows the series at all.
     if (saved.has !== true && due.length) {
       const [s, e] = due[0]
       const first = await ask(imdb, s, e)
-      if (first === undefined) return
+      if (first === undefined) return true
       if (!known(first)) {
         await store.write(keyOf(imdb), { at: clock(), has: false, episodes: saved.episodes }, null)
-        return
+        return true
       }
       saved.episodes[`${s}:${e}`] = first
       saved.has = true
       due.shift()
     }
-    let since = 0
-    for (const [s, e] of due) {
+    for (const [s, e] of due.splice(0, TURN)) {
       const times = await ask(imdb, s, e)
       if (known(times)) saved.episodes[`${s}:${e}`] = times
-      if (++since % 20 === 0) await store.write(keyOf(imdb), { ...saved, at: 0 }, null)
+      else if (times === null) saved.episodes[`${s}:${e}`] = { none: true, at: clock() }
     }
-    await store.write(keyOf(imdb), { ...saved, at: clock(), has: saved.has ?? false }, null)
+    const done = due.length === 0
+    await store.write(keyOf(imdb), { ...saved, at: done ? clock() : 0, has: saved.has ?? false }, null)
+    return done
   }
 
+  // Series take turns, a few episodes each, in the order they were asked for.
   async function work() {
     if (working) return
     working = true
     try {
       while (queue.length) {
-        const { imdb, episodes } = queue.shift()
+        const job = queue.shift()
+        let done = true
         try {
-          await fill(imdb, episodes)
+          done = await step(job)
         } catch (error) {
           log('skip times:', error?.message)
-        } finally {
-          queued.delete(imdb)
         }
+        if (done) queued.delete(job.imdb)
+        else queue.push(job)
       }
     } finally {
       working = false
@@ -149,7 +162,7 @@ export function segmentFinder({ store, clock = Date.now, get, gap = 600, log = c
       }
       const times = {}
       for (const [key, t] of Object.entries(saved?.episodes ?? {}))
-        times[key] = { intro: t.intro ?? null, recap: t.recap ?? null, credits: t.credits ?? null }
+        if (known(t)) times[key] = { intro: t.intro ?? null, recap: t.recap ?? null, credits: t.credits ?? null }
       const state = queued.has(imdb) ? 'fetching' : saved?.has ? 'ready' : 'none'
       return { state, episodes: times }
     },

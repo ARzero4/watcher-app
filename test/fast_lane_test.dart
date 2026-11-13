@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/player/fast_lane.dart';
 
+import 'fake_hosts.dart';
+
 // A host that caps each connection at about 4 MB a second, as many do.
 Future<HttpServer> slowHost(Uint8List file, {bool ranges = true}) async {
   final server = await HttpServer.bind('127.0.0.1', 0);
@@ -35,6 +37,21 @@ Future<HttpServer> slowHost(Uint8List file, {bool ranges = true}) async {
   return server;
 }
 
+// The start of an MKV whose table (SeekHead) says its index (Cues) is [cues] bytes into the
+// file, then the first cluster of pictures. [id] names what the table points to.
+Uint8List mkvStart(int cues, {int id = 0x1C53BB6B}) {
+  List<int> four(int n) => [n >> 24 & 0xff, n >> 16 & 0xff, n >> 8 & 0xff, n & 0xff];
+  final header = [0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01];
+  final segment = [0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+  final start = header.length + segment.length;
+  // Seek: the name of what it points to (SeekID) and its place in the Segment (SeekPosition).
+  final entry = [0x53, 0xAB, 0x84, ...four(id), 0x53, 0xAC, 0x84, ...four(cues - start)];
+  final seek = [0x4D, 0xBB, 0x80 | entry.length, ...entry];
+  final table = [0x11, 0x4D, 0x9B, 0x74, 0x80 | seek.length, ...seek];
+  final cluster = [0x1F, 0x43, 0xB6, 0x75, 0x84, 0, 0, 0, 0];
+  return Uint8List.fromList([...header, ...segment, ...table, ...cluster]);
+}
+
 Future<Uint8List> fetch(String url, [String? range]) async {
   final http = HttpClient();
   try {
@@ -50,7 +67,9 @@ Future<Uint8List> fetch(String url, [String? range]) async {
 }
 
 void main() {
-  final file = Uint8List.fromList(List.generate(16 * 1024 * 1024 + 12345, (i) => (i * 31 + 7) % 251));
+  final file = Uint8List.fromList(
+    List.generate(16 * 1024 * 1024 + 12345, (i) => (i * 31 + 7) % 251),
+  );
 
   test('the fast lane hands over the same bytes, faster than one connection', () async {
     final host = await slowHost(file);
@@ -95,7 +114,8 @@ void main() {
   }, timeout: const Timeout(Duration(seconds: 60)));
 
   test('a host that caps each connection gets more of them while that helps', () async {
-    final big = Uint8List(24 * 1024 * 1024);
+    // Long enough for the lane to find the host's limit past the connections it starts with.
+    final big = Uint8List(96 * 1024 * 1024);
     var open = 0, most = 0;
     final server = await HttpServer.bind('127.0.0.1', 0);
     addTearDown(() => server.close(force: true));
@@ -138,10 +158,14 @@ void main() {
       await c.close(force: true);
     });
     String at(HttpServer h) => 'http://127.0.0.1:${h.port}/film.mkv';
-    final lane = await FastLane.shared.wrap(at(a), const {}, mirrors: [
-      (url: at(b), headers: const <String, String>{}),
-      (url: at(c), headers: const <String, String>{}),
-    ]);
+    final lane = await FastLane.shared.wrap(
+      at(a),
+      const {},
+      mirrors: [
+        (url: at(b), headers: const <String, String>{}),
+        (url: at(c), headers: const <String, String>{}),
+      ],
+    );
     addTearDown(FastLane.shared.release);
     // Give the mirrors their check before the film is read.
     await Future<void>.delayed(const Duration(milliseconds: 800));
@@ -198,7 +222,10 @@ void main() {
     expect(FastLane.shared.parts, 0);
 
     // In time, but the player went elsewhere.
-    expect(await FastLane.shared.warm(url, const {}, fraction: 0.5, bytesPerSecond: 1024 * 1024), isTrue);
+    expect(
+      await FastLane.shared.warm(url, const {}, fraction: 0.5, bytesPerSecond: 1024 * 1024),
+      isTrue,
+    );
     expect(FastLane.shared.parts, greaterThan(0));
     FastLane.shared.unwarm(url);
     expect(FastLane.shared.films, 0);
@@ -236,7 +263,10 @@ void main() {
     addTearDown(() => host.close(force: true));
     final direct = 'http://127.0.0.1:${host.port}/film.mkv';
     expect(await FastLane.shared.wrap(direct, const {}), direct);
-    expect(await FastLane.shared.wrap('/films/on/this/device.mkv', const {}), '/films/on/this/device.mkv');
+    expect(
+      await FastLane.shared.wrap('/films/on/this/device.mkv', const {}),
+      '/films/on/this/device.mkv',
+    );
   });
 
   Uint8List box(String type, int size) {
@@ -275,7 +305,10 @@ void main() {
     addTearDown(() => host.close(force: true));
     addTearDown(FastLane.shared.release);
     final url = 'http://127.0.0.1:${host.port}/film.mp4';
-    expect(await FastLane.shared.warm(url, const {}, fraction: 0, bytesPerSecond: 100 * 1024), isTrue);
+    expect(
+      await FastLane.shared.warm(url, const {}, fraction: 0, bytesPerSecond: 100 * 1024),
+      isTrue,
+    );
     // The start, the stretch after it, and the index's three parts.
     expect(FastLane.shared.parts, 5);
   }, timeout: const Timeout(Duration(seconds: 60)));
@@ -319,6 +352,126 @@ void main() {
     expect(FastLane.shared.held, lessThanOrEqualTo(FastLane.atOnce + 1));
   }, timeout: const Timeout(Duration(seconds: 30)));
 
+  group('opening a copy', () {
+    tearDown(FastLane.shared.release);
+
+    test('the first request is the check: one request, and what the host said', () async {
+      final host = await FakeHost.start(length: 40 * 1024 * 1024, perConnection: 2 * 1024 * 1024);
+      addTearDown(host.close);
+      final opened = await FastLane.shared.open(host.url(), const {});
+      expect(opened.address, startsWith('http://127.0.0.1:${FastLane.shared.port}/'));
+      final heard = opened.heard!;
+      expect(heard.parts, isTrue);
+      expect(heard.total, 40 * 1024 * 1024);
+      expect(heard.type, 'video/mp4');
+      expect(heard.waited, isNotNull);
+      final (_, got) = await readSome(opened.address, 0, 64 * 1024);
+      expect(got, filmBytes(0, 64 * 1024));
+      // No separate check: the start was asked for once, and while the player waits for its
+      // first bytes only the part after it is fetched too (and the rest of the first part, in
+      // stretches over connections of their own).
+      expect(host.starts.where((s) => s == 0), hasLength(1));
+      expect(host.starts.where((s) => s >= FastLane.part).toSet(), {FastLane.part});
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('a copy the lane can’t carry is played directly, with what the host said', () async {
+      final whole = await slowHost(Uint8List(8 * 1024 * 1024), ranges: false);
+      addTearDown(() => whole.close(force: true));
+      final direct = 'http://127.0.0.1:${whole.port}/film.mkv';
+      final opened = await FastLane.shared.open(direct, const {});
+      expect(opened.address, direct);
+      expect(opened.heard!.status, 200);
+      expect(opened.heard!.parts, isFalse);
+      // A file that isn't there, and a host that isn't.
+      final gone = await FastLane.shared.open('http://127.0.0.1:${whole.port}/x', const {});
+      expect(gone.heard!.answered, isTrue);
+      final socket = await ServerSocket.bind('127.0.0.1', 0);
+      final port = socket.port;
+      await socket.close();
+      final nobody = await FastLane.shared.open('http://127.0.0.1:$port/film.mkv', const {});
+      expect(nobody.heard!.unreachable, isTrue);
+      expect(FastLane.shared.films, 0);
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('the player’s own check passed in is taken as known', () async {
+      final host = await FakeHost.start(length: 40 * 1024 * 1024);
+      addTearDown(host.close);
+      final opened = await FastLane.shared.open(
+        host.url(),
+        const {},
+        known: (total: 40 * 1024 * 1024, type: 'video/mp4'),
+      );
+      expect(opened.heard, isNull);
+      expect(await readAll(opened.address, range: 'bytes=0-99'), filmBytes(0, 100));
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('where the film resumes and an MKV’s index are fetched with the start', () async {
+      const total = 96 * 1024 * 1024, cues = 90 * 1024 * 1024 + 4321;
+      final mkv = Uint8List(total)..setAll(0, mkvStart(cues));
+      final host = await FakeHost.start(bytes: mkv, perConnection: 8 * 1024 * 1024);
+      addTearDown(host.close);
+      await FastLane.shared.open(host.url('film.mkv'), const {}, resume: 0.5);
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      final part = FastLane.part;
+      final middle = total ~/ 2 ~/ part * part;
+      expect(host.starts, containsAll([0, part, middle, cues ~/ part * part]));
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('an MKV says where its index is from its first bytes', () {
+      expect(mkvIndex(mkvStart(5000000), 90000000), (
+        from: 5000000,
+        to: 5000000 + FastLane.part - 1,
+      ));
+      // Near the end, no further than the file.
+      expect(mkvIndex(mkvStart(8999000), 9000000), (from: 8999000, to: 8999999));
+      expect(mkvIndex(Uint8List.fromList([0, 0, 0, 24, ...'ftyp'.codeUnits]), 9000000), isNull);
+      // A table that doesn't name the index.
+      expect(mkvIndex(mkvStart(5000000, id: 0x1254C367), 9000000), isNull);
+    });
+
+    test('a host that redirects every part is asked directly after the first', () async {
+      FastLane.loadAhead = false;
+      addTearDown(() => FastLane.loadAhead = true);
+      final host = await FakeHost.start(length: 256 * 1024 * 1024, redirect: true);
+      addTearDown(host.close);
+      final lane = await FastLane.shared.wrap(host.url(), const {});
+      final first = await readAll(lane, range: 'bytes=0-${24 * 1024 * 1024 - 1}');
+      expect(first.length, 24 * 1024 * 1024);
+      expect(host.redirects, 1);
+      // The address it sent on to expires: the lane goes back to the host's own, once.
+      host.expired = true;
+      final (_, rest) = await readSome(lane, 200 * 1024 * 1024, 1024 * 1024);
+      expect(rest.sublist(0, 64), filmBytes(200 * 1024 * 1024, 200 * 1024 * 1024 + 64));
+      expect(host.forbidden, greaterThan(0));
+      expect(host.redirects, lessThanOrEqualTo(1 + host.forbidden));
+    }, timeout: const Timeout(Duration(seconds: 30)));
+  });
+
+  test('debrid hosts are known by name', () {
+    for (final h in [
+      'https://abc.download.real-debrid.com/d/X/film.mkv',
+      'https://x.alldebrid.com/f/film.mkv',
+      'https://dl.premiumize.me/x',
+      'https://store-1.torbox.app/x',
+    ]) {
+      expect(debridHost(Uri.parse(h)), isTrue, reason: h);
+    }
+    expect(debridHost(Uri.parse('https://cdn.example.com/film.mkv')), isFalse);
+  });
+
+  test('the timeline’s stills have an address of their own, only for the lane', () {
+    const lane = 'http://127.0.0.1:5000/0123456789abcdef/film.mkv';
+    expect(FastLane.stills(lane), 'http://127.0.0.1:5000/0123456789abcdef~still/film.mkv');
+    // The torrent helper, a downloaded file and the web are left as they are.
+    for (final other in [
+      'http://127.0.0.1:6000/torrents/1/stream/0',
+      '/films/film.mkv',
+      'https://cdn.example.com/film.mkv',
+    ]) {
+      expect(FastLane.stills(other), other);
+    }
+  });
+
   test('a film read again comes from this device, not the host', () async {
     // Long enough that the lane lets its first parts go from memory once the end is read.
     final film = Uint8List.fromList(List.generate(120 * 1024 * 1024, (i) => (i * 13 + 5) % 253));
@@ -356,4 +509,23 @@ void main() {
     expect(await fetch(lane, 'bytes=1000-8000000'), Uint8List.sublistView(film, 1000, 8000001));
     expect(asked, askedBefore, reason: 'the parts came from the copy on this device');
   });
+
+  test('a film with nothing left to fetch stops ticking, and starts again with a fetch', () async {
+    final host = await slowHost(file);
+    addTearDown(() => host.close(force: true));
+    addTearDown(FastLane.shared.release);
+    final lane = await FastLane.shared.wrap('http://127.0.0.1:${host.port}/film.mkv', const {});
+    FastLane.shared.keepOnly(lane);
+    expect(await fetch(lane), file);
+    expect(FastLane.shared.ticking, isTrue);
+    // A few seconds with nothing to fetch.
+    for (var i = 0; i < 50 && FastLane.shared.ticking; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    expect(FastLane.shared.ticking, isFalse);
+    // A part let go and read again is fetched, with the ticks on.
+    final again = await FastLane.shared.wrap('http://127.0.0.1:${host.port}/other.mkv', const {});
+    expect(FastLane.shared.ticking, isTrue);
+    expect(await fetch(again, 'bytes=0-99'), file.sublist(0, 100));
+  }, timeout: const Timeout(Duration(seconds: 60)));
 }

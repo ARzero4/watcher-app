@@ -1,4 +1,5 @@
 // Home, as src/pages/Home.jsx and Hero.jsx.
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -12,53 +13,156 @@ import '../design/tokens.dart';
 import '../player/streams.dart' show watchHref;
 import '../shell/header.dart' show phoneBarSpace;
 import '../shell/router.dart';
+import 'for_you.dart';
 import 'shelves.dart';
 import 'widgets.dart';
 
 const _featured = 'interstellar-2014';
 
 // The title's own colours spilling into the page: its poster, blurred past recognition,
-// glowing behind the top of the page and fading into black.
-class Spill extends StatelessWidget {
+// glowing behind the top of the page and fading into black. The poster covers the band grown
+// by 1.3 about its middle, at 0.42 opacity, saturated and blurred (80). That's worked out once,
+// an eighth of the size, when the poster arrives or the band changes size, and shown stretched:
+// the same glow, without blurring the top of the page again at every frame.
+class Spill extends StatefulWidget {
   const Spill({super.key, required this.movie, required this.height});
 
   final data.Title movie;
   final double height;
 
   @override
+  State<Spill> createState() => _SpillState();
+}
+
+const _spillScale = 8;
+const _spillGrow = 1.3;
+
+class _SpillState extends State<Spill> {
+  ImageStream? stream;
+  late final listener = ImageStreamListener((info, _) {
+    if (!mounted) return info.image.dispose();
+    setState(() {
+      poster?.dispose();
+      poster = info.image;
+      forget();
+    });
+  }, onError: (_, _) {});
+  ui.Image? poster;
+  ui.Image? glow;
+  Size? glowFor;
+
+  String? get url {
+    final poster = widget.movie.poster, backdrop = widget.movie.backdrop;
+    if (poster != null) return posterUrl(poster, 92);
+    return backdrop == null ? null : imageUrl(backdrop, 300);
+  }
+
+  void watch() {
+    final url = this.url;
+    final next = url == null
+        ? null
+        : NetPicture(url).resolve(createLocalImageConfiguration(context));
+    if (next?.key != null && next?.key == stream?.key) return;
+    stream?.removeListener(listener);
+    stream = next?..addListener(listener);
+  }
+
+  void forget() {
+    glow?.dispose();
+    glow = null;
+    glowFor = null;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    watch();
+  }
+
+  @override
+  void didUpdateWidget(Spill old) {
+    super.didUpdateWidget(old);
+    if (old.movie.poster == widget.movie.poster && old.movie.backdrop == widget.movie.backdrop) {
+      return;
+    }
+    poster?.dispose();
+    poster = null;
+    forget();
+    watch();
+  }
+
+  @override
+  void dispose() {
+    stream?.removeListener(listener);
+    poster?.dispose();
+    forget();
+    super.dispose();
+  }
+
+  // The glow for a band of [size], over the whole of the poster grown by [_spillGrow].
+  static ui.Image _glow(ui.Image poster, Size size) {
+    final w = max(1, (size.width * _spillGrow / _spillScale).round());
+    final h = max(1, (size.height * _spillGrow / _spillScale).round());
+    final bounds = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    canvas.saveLayer(
+      bounds,
+      Paint()
+        ..imageFilter = ui.ImageFilter.compose(
+          outer: ui.ImageFilter.blur(sigmaX: 80 / _spillScale, sigmaY: 80 / _spillScale),
+          inner: saturate(1.5),
+        ),
+    );
+    paintImage(
+      canvas: canvas,
+      rect: bounds,
+      image: poster,
+      fit: BoxFit.cover,
+      filterQuality: FilterQuality.low,
+      opacity: 0.42,
+    );
+    canvas.restore();
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(w, h);
+    picture.dispose();
+    return image;
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final poster = movie.poster;
-    final backdrop = movie.backdrop;
-    if (poster == null && backdrop == null) return const SizedBox.shrink();
+    if (url == null) return const SizedBox.shrink();
     return SizedBox(
-      height: height,
+      height: widget.height,
       child: ClipRect(
         child: Stack(
           fit: StackFit.expand,
           children: [
-            ImageFiltered(
-              imageFilter: ui.ImageFilter.compose(
-                outer: ui.ImageFilter.blur(sigmaX: 80, sigmaY: 80),
-                inner: saturate(1.5),
-              ),
-              child: Transform.scale(
-                scale: 1.3,
-                child: Image(
-                  image: NetPicture(
-                    poster != null ? posterUrl(poster, 92) : imageUrl(backdrop!, 300),
+            LayoutBuilder(
+              builder: (context, box) {
+                final poster = this.poster;
+                if (poster == null || !box.hasBoundedWidth) return const SizedBox.shrink();
+                final size = Size(box.maxWidth, widget.height);
+                if (glow == null || glowFor != size) {
+                  glow?.dispose();
+                  glow = _glow(poster, size);
+                  glowFor = size;
+                }
+                return OverflowBox(
+                  minWidth: size.width * _spillGrow,
+                  maxWidth: size.width * _spillGrow,
+                  minHeight: size.height * _spillGrow,
+                  maxHeight: size.height * _spillGrow,
+                  child: RawImage(
+                    image: glow,
+                    fit: BoxFit.fill,
+                    filterQuality: FilterQuality.medium,
                   ),
-                  fit: BoxFit.cover,
-                  width: double.infinity,
-                  height: double.infinity,
-                  filterQuality: FilterQuality.low,
-                  // Set here because an Opacity around an image filter has no effect.
-                  opacity: const AlwaysStoppedAnimation(0.42),
-                ),
-              ),
+                );
+              },
             ),
             // The fade into the black page is painted over the glow rather than masked out of
-            // it: a mask around an image filter has no effect either, which left the glow's
-            // bottom edge as a line across the page.
+            // it, as it always has been.
             const DecoratedBox(
               decoration: BoxDecoration(
                 gradient: LinearGradient(
@@ -84,7 +188,7 @@ class FeaturedTitle extends StatelessWidget {
 
   // A phone opens on the picture, from the very top under the wordmark and the chips, then the
   // title with Play and My list right under it, and a few lines about it.
-  Widget phoneLayout(BuildContext context, Widget open) {
+  Widget phonePage(BuildContext context, Widget open) {
     final width = MediaQuery.sizeOf(context).width;
     final inList = app.store.list.contains(movie.slug);
     return Padding(
@@ -141,7 +245,7 @@ class FeaturedTitle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    final phone = size.width <= phoneWidth;
+    final phone = phoneLayout(size);
     final g = gutter(size.width);
     // A phone's picture runs the screen's width.
     final pixels = (size.width * (phone ? 1 : 0.58) * MediaQuery.devicePixelRatioOf(context))
@@ -157,7 +261,16 @@ class FeaturedTitle extends StatelessWidget {
         : movie.poster != null
         ? ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 420),
-            child: Picture(url: posterUrl(movie.poster!, 780), aspect: 2 / 3, eager: true),
+            // Decoded at the size it shows, at most 420 wide, not the file's 780.
+            child: Picture(
+              url: posterUrl(movie.poster!, 780),
+              aspect: 2 / 3,
+              decodeWidth: min(
+                780,
+                min(420 * MediaQuery.devicePixelRatioOf(context), pixels.toDouble()).round(),
+              ),
+              eager: true,
+            ),
           )
         : Intertitle(movie: movie);
     final text = Padding(
@@ -209,7 +322,7 @@ class FeaturedTitle extends StatelessWidget {
       ),
     );
     final open = Tap(onTap: () => router.go('/title/${movie.slug}'), builder: (_, _) => frame);
-    if (phone) return phoneLayout(context, open);
+    if (phone) return phonePage(context, open);
     return Padding(
       padding: EdgeInsets.fromLTRB(g, Space.s6, g, phone ? Space.s16 : Space.s24),
       child: phone
@@ -253,6 +366,35 @@ class _HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     app.store.addListener(onStore);
+    // The shelves made from your own viewing need the whole catalogue, read soon after start.
+    app.library.addListener(onLibrary);
+  }
+
+  // Made here from what was watched here; nothing until the whole catalogue has been read.
+  // Worked out again only when the viewing or the catalogue changes.
+  ({data.Title? seed, List<data.Title> like, List<data.Title> fresh}) _yours = (
+    seed: null,
+    like: const [],
+    fresh: const [],
+  );
+  (int, int)? _yoursFor;
+
+  ({data.Title? seed, List<data.Title> like, List<data.Title> fresh}) get yours {
+    final rows = app.library.rows;
+    if (rows == null) return (seed: null, like: const [], fresh: const []);
+    final key = (app.store.shape, app.library.version);
+    if (key == _yoursFor) return _yours;
+    _yoursFor = key;
+    final seed = lastWatched(app.store, app.library.bySlug);
+    return _yours = (
+      seed: seed,
+      like: seed == null ? const [] : alike(seed, rows, app.store),
+      fresh: newest(rows),
+    );
+  }
+
+  void onLibrary() {
+    if (mounted) setState(() {});
   }
 
   void onStore() {
@@ -267,6 +409,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     app.store.removeListener(onStore);
+    app.library.removeListener(onLibrary);
     super.dispose();
   }
 
@@ -274,7 +417,7 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
     final movie = pick;
-    final phone = size.width <= phoneWidth;
+    final phone = phoneLayout(size);
     final gap = phone ? Space.s8 : Space.s24;
     final moving = home == null ? const <data.Shelf>[] : [...home!.moving, ...home!.rows];
     final latest = app.store.continueWatching.take(7).toList();
@@ -282,6 +425,8 @@ class _HomePageState extends State<HomePage> {
     final progress = <String, double>{
       for (final p in latest) p['slug'] as String: (p['time'] as num) / (p['duration'] as num),
     };
+    final (:seed, :like, :fresh) = yours;
+    void open(data.Title m) => widget.router.go(data.hrefOf(m));
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -305,8 +450,16 @@ class _HomePageState extends State<HomePage> {
                 title: 'Continue watching',
                 movies: resume,
                 progress: progress,
-                onOpen: (m) => widget.router.go('/title/${m.slug}'),
+                onOpen: (m) => widget.router.go(data.hrefOf(m)),
               ),
+              SizedBox(height: gap),
+            ],
+            if (like.length >= 4) ...[
+              CardShelf(title: 'Because you watched ${seed!.title}', movies: like, onOpen: open),
+              SizedBox(height: gap),
+            ],
+            if (fresh.length >= 4) ...[
+              CardShelf(title: 'New on Watcher', movies: fresh, onOpen: open),
               SizedBox(height: gap),
             ],
           ],

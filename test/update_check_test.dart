@@ -52,6 +52,29 @@ class _Named extends FakeService {
   String get name => file;
 }
 
+/// A release with an APK for arm64 phones beside the one for every phone.
+class _Abis extends FakeService {
+  _Abis(this.arm);
+
+  final List<int> arm;
+
+  @override
+  Future<Map<String, dynamic>?> latest() async {
+    final all = (await super.latest())!;
+    return {
+      ...all,
+      'files': {
+        ...all['files'] as Map,
+        'android-arm64': {
+          'name': 'Watcher-$version-android-arm64.apk',
+          'sha256': sha256.convert(arm).toString(),
+          'size': arm.length,
+        },
+      },
+    };
+  }
+}
+
 /// The service, answering only when told to.
 class _Slow implements UpdateSource {
   _Slow(this.inner);
@@ -197,7 +220,11 @@ void main() {
     expect(File('${into.path}/watcher.exe.old').readAsStringSync(), 'old exe');
     expect(File('${into.path}/data/app.so').readAsStringSync(), 'new code');
     expect(File('${into.path}/data/added.txt').readAsStringSync(), 'new file');
-    expect(File('${into.path}/films.json').readAsStringSync(), 'mine', reason: 'nothing else touched');
+    expect(
+      File('${into.path}/films.json').readAsStringSync(),
+      'mine',
+      reason: 'nothing else touched',
+    );
   });
 
   test('a package already downloaded is kept at the next start, not fetched again', () async {
@@ -264,15 +291,11 @@ void main() {
       // Then nothing more.
     });
     final client = HttpClient();
-    final source = ServiceUpdates(
-      (_) async => null,
-      (path, headers) async {
-        final request = await client.getUrl(Uri.parse('http://127.0.0.1:${server.port}$path'));
-        headers.forEach(request.headers.set);
-        return request.close();
-      },
-      idle: const Duration(milliseconds: 300),
-    );
+    final source = ServiceUpdates((_) async => null, (path, headers) async {
+      final request = await client.getUrl(Uri.parse('http://127.0.0.1:${server.port}$path'));
+      headers.forEach(request.headers.set);
+      return request.close();
+    }, idle: const Duration(milliseconds: 300));
     final part = File('${dir.path}/quiet.part');
     await expectLater(source.fetch('x.apk', part, (_) {}), throwsA(isA<Exception>()));
     client.close(force: true);
@@ -282,57 +305,72 @@ void main() {
   test('a package name that isn’t a plain file name is refused', () async {
     for (final bad in ['../watcher.json', r'..\watcher.json', '.hidden', 'a/b.apk', '']) {
       final source = _Named(bad);
-      final u = Updater(source: source, current: '1.0.1', kind: 'android', folder: Directory('${dir.path}/updates'));
+      final u = Updater(
+        source: source,
+        current: '1.0.1',
+        kind: 'android',
+        folder: Directory('${dir.path}/updates'),
+      );
       await u.check();
       expect(u.state.value.stage, UpdateStage.none, reason: bad);
       expect(source.fetches, 0, reason: bad);
     }
   });
 
-  test('a tap on Install while the service is asked isn’t overwritten by what it answers', () async {
-    final slow = _Slow(service);
-    final u = Updater(
-      source: slow,
-      current: '1.0.1',
-      kind: 'android',
-      folder: Directory('${dir.path}/updates'),
-      install: (file) async => const Installed('', waiting: true),
-    )..mayFetchAlone = () => false;
-    await u.check();
-    await u.download();
-    slow.gate = Completer<void>();
-    final asking = u.check();
-    // Tapped while it asks, and meanwhile a newer version came out.
-    u.state.value = u.state.value.copy(stage: UpdateStage.installing);
-    service.version = '1.0.3';
-    slow.gate!.complete();
-    await asking;
-    expect(u.state.value.stage, UpdateStage.installing);
-    expect(u.state.value.update?.version, '1.0.2');
-  });
+  test(
+    'a tap on Install while the service is asked isn’t overwritten by what it answers',
+    () async {
+      final slow = _Slow(service);
+      final u = Updater(
+        source: slow,
+        current: '1.0.1',
+        kind: 'android',
+        folder: Directory('${dir.path}/updates'),
+        install: (file) async => const Installed('', waiting: true),
+      )..mayFetchAlone = () => false;
+      await u.check();
+      await u.download();
+      slow.gate = Completer<void>();
+      final asking = u.check();
+      // Tapped while it asks, and meanwhile a newer version came out.
+      u.state.value = u.state.value.copy(stage: UpdateStage.installing);
+      service.version = '1.0.3';
+      slow.gate!.complete();
+      await asking;
+      expect(u.state.value.stage, UpdateStage.installing);
+      expect(u.state.value.update?.version, '1.0.2');
+    },
+  );
 
-  test('up to date, what an earlier update left is cleared, and one file that won’t go is skipped', () async {
-    final updates = Directory('${dir.path}/updates')..createSync();
-    File('${updates.path}/Watcher-1.0.0-android.apk').writeAsStringSync('old');
-    Directory('${updates.path}/unpacked/Watcher').createSync(recursive: true);
-    service.version = '1.0.1';
-    await updater().check();
-    expect(updates.listSync(), isEmpty);
-    // A newer one's download goes ahead even when an old file is held open.
-    final held = File('${updates.path}/held.apk')..writeAsStringSync('x');
-    final handle = held.openSync(mode: FileMode.append);
-    service.version = '1.0.2';
-    final u = updater();
-    await u.check();
-    await u.download();
-    handle.closeSync();
-    expect(u.state.value.stage, UpdateStage.ready);
-  });
+  test(
+    'up to date, what an earlier update left is cleared, and one file that won’t go is skipped',
+    () async {
+      final updates = Directory('${dir.path}/updates')..createSync();
+      File('${updates.path}/Watcher-1.0.0-android.apk').writeAsStringSync('old');
+      Directory('${updates.path}/unpacked/Watcher').createSync(recursive: true);
+      service.version = '1.0.1';
+      await updater().check();
+      expect(updates.listSync(), isEmpty);
+      // A newer one's download goes ahead even when an old file is held open.
+      final held = File('${updates.path}/held.apk')..writeAsStringSync('x');
+      final handle = held.openSync(mode: FileMode.append);
+      service.version = '1.0.2';
+      final u = updater();
+      await u.check();
+      await u.download();
+      handle.closeSync();
+      expect(u.state.value.stage, UpdateStage.ready);
+    },
+  );
 
   test('a Windows file passes only when signed by Watcher and untouched since', () {
     expect(signedByWatcher('UnknownError', windowsSigner), isTrue);
     expect(signedByWatcher('Valid', windowsSigner.toLowerCase()), isTrue);
-    expect(signedByWatcher('HashMismatch', windowsSigner), isFalse, reason: 'changed after signing');
+    expect(
+      signedByWatcher('HashMismatch', windowsSigner),
+      isFalse,
+      reason: 'changed after signing',
+    );
     expect(signedByWatcher('NotSigned', ''), isFalse);
     expect(signedByWatcher('Valid', 'ABCDEF'), isFalse, reason: 'someone else’s');
     final ok = [
@@ -342,13 +380,50 @@ void main() {
       'Valid|MSFT|C:\\u\\Watcher\\vcruntime140.dll',
     ];
     expect(unpackedSigned(ok), isTrue);
-    expect(unpackedSigned([...ok, 'NotSigned||C:\\u\\Watcher\\extra.exe']), isFalse, reason: 'any program');
+    expect(
+      unpackedSigned([...ok, 'NotSigned||C:\\u\\Watcher\\extra.exe']),
+      isFalse,
+      reason: 'any program',
+    );
     expect(unpackedSigned([...ok, 'HashMismatch|MSFT|C:\\u\\Watcher\\msvcp140.dll']), isFalse);
     expect(
       unpackedSigned([...ok.skip(1), 'HashMismatch|$windowsSigner|C:\\u\\Watcher\\watcher.exe']),
       isFalse,
     );
     expect(unpackedSigned(ok.skip(1).toList()), isFalse, reason: 'no watcher.exe');
+  });
+
+  test('a phone takes the APK for its own processor, or the one for every phone', () async {
+    final arm = List.generate(3000, (i) => i % 7);
+    final both = _Abis(arm);
+    Updater phone(UpdateSource source, String? own) => Updater(
+      source: source,
+      current: '1.0.1',
+      kind: 'android',
+      ownKind: () async => own,
+      folder: Directory('${dir.path}/updates-$own'),
+      install: (file) async => null,
+    );
+    final arm64 = phone(both, 'android-arm64');
+    await arm64.check();
+    expect(arm64.state.value.update?.file.name, 'Watcher-1.0.2-android-arm64.apk');
+    expect(arm64.state.value.update?.file.size, arm.length);
+    // None built for this one (a 32-bit x86 system), or none said: the APK for every phone.
+    for (final own in ['android-x86', null]) {
+      final other = phone(both, own);
+      await other.check();
+      expect(other.state.value.update?.file.name, 'Watcher-1.0.2-android.apk', reason: own);
+    }
+    // A release from before there were APKs per processor.
+    final older = phone(service, 'android-arm64');
+    await older.check();
+    expect(older.state.value.update?.file.name, 'Watcher-1.0.2-android.apk');
+    // Android's names for its processors.
+    expect(abiKind('arm64-v8a'), 'android-arm64');
+    expect(abiKind('armeabi-v7a'), 'android-arm');
+    expect(abiKind('x86_64'), 'android-x64');
+    expect(abiKind('x86'), isNull);
+    expect(abiKind(null), isNull);
   });
 
   test('compares versions as numbers', () {
@@ -362,9 +437,10 @@ void main() {
 
   test('the built-in version matches pubspec.yaml', () {
     final pubspec = File('pubspec.yaml').readAsStringSync();
-    final version = RegExp(r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)', multiLine: true)
-        .firstMatch(pubspec)!
-        .group(1);
+    final version = RegExp(
+      r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)',
+      multiLine: true,
+    ).firstMatch(pubspec)!.group(1);
     // Release builds may pass it in with --dart-define; tests run without it, so this guards
     // the fallback against pubspec.yaml moving on without it.
     expect(appVersion, version);

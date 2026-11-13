@@ -13,6 +13,12 @@
 # Version: WATCHER_VERSION (x.y.z; the release workflow sets it from the tag), otherwise the
 # x.y.z of `version:` in pubspec.yaml. Build number: WATCHER_BUILD_NUMBER, otherwise the +n
 # there, otherwise 1. The app gets both, plus --dart-define=WATCHER_VERSION for its update check.
+#
+# A release's code is obfuscated, and its symbols are kept in dist/symbols/<version>/linux, never
+# packed. They turn a stack trace from that release (from the "*** *** ***" line down) back into
+# names: flutter symbolize -i trace.txt -d dist/symbols/<version>/linux/app.linux-x64.symbols,
+# or, where that can't read the snapshot's layout, each frame's "virt" address through
+# llvm-symbolizer --obj=<that file> 0x<virt> (addr2line -f -e <that file> works too).
 set -euo pipefail
 
 if [ -z "${WATCHER_IN_DOCKER:-}" ]; then
@@ -41,6 +47,10 @@ if [ -z "${WATCHER_IN_DOCKER:-}" ]; then
     out=${2:?a folder for the preview AppImage}
   fi
   mkdir -p "$out" dist/linux
+  # Only this build's symbols: older ones of the same version would match none of it.
+  symbols=dist/symbols/$version/linux
+  if [ "$mode" = release ]; then rm -rf "$symbols"; fi
+  mkdir -p "$symbols"
   [ -f engine/out/linux/libmpv.so.2 ] ||
     docker build -f engine/linux.Dockerfile --output engine/out/linux engine
   [ -f dist/linux/torrent/watcher-torrent ] ||
@@ -48,7 +58,7 @@ if [ -z "${WATCHER_IN_DOCKER:-}" ]; then
   docker build -q -t watcher-linux-build -f tool/linux-build.Dockerfile tool >/dev/null
   exec docker run --rm -e WATCHER_IN_DOCKER=1 -e WATCHER_MODE="$mode" \
     -e WATCHER_VERSION="$version" -e WATCHER_BUILD_NUMBER="$build_number" \
-    -v "$(host "$root"):/src:ro" -v "$(host "$out"):/out" \
+    -v "$(host "$root"):/src:ro" -v "$(host "$out"):/out" -v "$(host "$symbols"):/symbols" \
     -v watcher-linux-pub:/root/.pub-cache \
     watcher-linux-build bash /src/tool/package-linux.sh
 fi
@@ -64,7 +74,7 @@ if [ "$mode" = preview ]; then
     --dart-define=WATCHER_PREVIEW=true --dart-define=WATCHER_SHOTS=/shots
 else
   name=Watcher
-  bash /src/tool/linux-build.sh /tmp/bundle "${versioned[@]}"
+  bash /src/tool/linux-build.sh /tmp/bundle "${versioned[@]}" --obfuscate --split-debug-info=/symbols
 fi
 
 # Libraries a desktop always has (or that must match the system, like GL, glibc, GTK and the

@@ -1,0 +1,81 @@
+diff --git a/libavformat/tls_openssl.c b/libavformat/tls_openssl.c
+index 48b4a22..36ee811 100644
+--- a/libavformat/tls_openssl.c
++++ b/libavformat/tls_openssl.c
+@@ -691,6 +691,66 @@ end:
+     return ret;
+ }
+ 
++#ifdef __ANDROID__
++#include <dirent.h>
++#include <pthread.h>
++#include <openssl/pem.h>
++
++/* Android's trusted certificates, one PEM file each, named by OpenSSL's old subject hash (so
++ * not a directory OpenSSL can look up by itself): Conscrypt's set (Android 14+, updated through
++ * Google Play), or the system's. Read once, then shared by every connection. */
++static X509_STORE *android_store;
++static pthread_once_t android_store_once = PTHREAD_ONCE_INIT;
++
++static void android_store_load(void)
++{
++    static const char *const dirs[] = {
++        "/apex/com.android.conscrypt/cacerts",
++        "/system/etc/security/cacerts",
++    };
++    X509_STORE *store = X509_STORE_new();
++    if (!store)
++        return;
++    for (int i = 0; i < FF_ARRAY_ELEMS(dirs); i++) {
++        int loaded = 0;
++        struct dirent *e;
++        DIR *d = opendir(dirs[i]);
++        if (!d)
++            continue;
++        while ((e = readdir(d))) {
++            char path[512];
++            FILE *f;
++            X509 *x;
++            if (e->d_name[0] == '.')
++                continue;
++            snprintf(path, sizeof(path), "%s/%s", dirs[i], e->d_name);
++            if (!(f = fopen(path, "r")))
++                continue;
++            while ((x = PEM_read_X509(f, NULL, NULL, NULL))) {
++                if (X509_STORE_add_cert(store, x))
++                    loaded++;
++                X509_free(x);
++            }
++            fclose(f);
++        }
++        closedir(d);
++        ERR_clear_error();
++        if (loaded)
++            break;
++    }
++    android_store = store;
++}
++
++static int android_use_system_cas(SSL_CTX *ctx)
++{
++    pthread_once(&android_store_once, android_store_load);
++    if (!android_store)
++        return 0;
++    SSL_CTX_set1_cert_store(ctx, android_store);
++    return 1;
++}
++#endif
++
+ static av_cold int openssl_init_ca_key_cert(URLContext *h)
+ {
+     int ret;
+@@ -703,6 +763,9 @@ static av_cold int openssl_init_ca_key_cert(URLContext *h)
+         if (!SSL_CTX_load_verify_locations(c->ctx, s->ca_file, NULL))
+             av_log(h, AV_LOG_ERROR, "SSL_CTX_load_verify_locations %s\n", openssl_get_error(c));
+     } else {
++#ifdef __ANDROID__
++        if (!android_use_system_cas(c->ctx))
++#endif
+         if (!SSL_CTX_set_default_verify_paths(c->ctx)) {
+             // Only log the failure but do not error out, as this is not fatal
+             av_log(h, AV_LOG_WARNING, "Failure setting default verify locations: %s\n",

@@ -9,7 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../app.dart';
-import '../browse/browse_page.dart' show PageHeading;
+import '../browse/browse_page.dart' show PageColumn, PageHeading;
 import '../data/library.dart' show regionName;
 import '../design/picture.dart' show NetPicture;
 import '../design/display_size.dart';
@@ -17,6 +17,8 @@ import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../downloads/downloads.dart' show Downloads;
 import '../downloads/downloads_page.dart' show showDownloadSettings;
+import '../player/net_speed.dart' show dataSaverOn, network;
+import 'account_card.dart';
 import 'router.dart';
 import 'update_check.dart';
 
@@ -27,63 +29,117 @@ class SettingsPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final g = gutter(MediaQuery.sizeOf(context).width);
     return Padding(
       padding: const EdgeInsets.only(bottom: Space.s24),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const PageHeading(title: 'Settings'),
-          Padding(
-            padding: EdgeInsets.symmetric(horizontal: g),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 640),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  ListenableBuilder(
-                    listenable: Listenable.merge([app.store, app.downloads, displaySize]),
-                    builder: (context, _) => SettingsCard(
-                      rows: [
-                        SettingsRow(
-                          icon: Icons.public,
-                          title: 'Country',
-                          value: regionName(app.store.region),
-                          onTap: () => showCountryPicker(context),
-                        ),
-                        SettingsRow(
-                          icon: Icons.format_size,
-                          title: 'Display size',
-                          value: displaySizeName(displaySize.step),
-                          onTap: () => showDisplaySizes(context),
-                        ),
-                        SettingsRow(
-                          icon: Icons.extension_outlined,
-                          title: 'Add-ons',
-                          value: 'Where streams come from',
-                          onTap: () => router.go('/addons'),
-                        ),
-                        SettingsRow(
-                          icon: Icons.download_outlined,
-                          title: 'Download settings',
-                          value: downloadSummary(app.downloads),
-                          onTap: () => showDownloadSettings(context),
-                        ),
-                      ],
-                    ),
+          PageColumn(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ListenableBuilder(
+                  listenable: Listenable.merge([
+                    app.store,
+                    app.downloads,
+                    displaySize,
+                    app.playerPrefs,
+                    dataSaverOn,
+                  ]),
+                  builder: (context, _) => SettingsCard(
+                    rows: [
+                      SettingsRow(
+                        icon: Icons.public,
+                        title: 'Country',
+                        value: regionName(app.store.region),
+                        onTap: () => showCountryPicker(context),
+                      ),
+                      SettingsRow(
+                        icon: Icons.keyboard_outlined,
+                        title: 'Controls',
+                        value: onTv
+                            ? 'The remote and game controllers'
+                            : 'Keys, remotes, headphones and controllers',
+                        onTap: () => router.go('/controls'),
+                      ),
+                      SettingsRow(
+                        icon: Icons.format_size,
+                        title: 'Display size',
+                        value: displaySizeName(displaySize.step),
+                        onTap: () => showDisplaySizes(context),
+                      ),
+                      SettingsRow(
+                        icon: Icons.extension_outlined,
+                        title: 'Add-ons',
+                        value: 'Where streams come from',
+                        onTap: () => router.go('/addons'),
+                      ),
+                      SettingsRow(
+                        icon: Icons.download_outlined,
+                        title: 'Download settings',
+                        value: downloadSummary(app.downloads),
+                        onTap: () => showDownloadSettings(context),
+                      ),
+                      ...streamingRows(),
+                    ],
                   ),
-                  const SizedBox(height: Space.s4),
-                  const UpdatesCard(),
-                  const SizedBox(height: Space.s8),
-                  const AboutCard(),
-                ],
-              ),
+                ),
+                const SizedBox(height: Space.s4),
+                const UpdatesCard(),
+                const SizedBox(height: Space.s4),
+                const AccountCard(),
+                const SizedBox(height: Space.s8),
+                const AboutCard(),
+              ],
             ),
           ),
         ],
       ),
     );
   }
+}
+
+// How films load: on through a pause, and (on a phone) at full speed on mobile data too. Each
+// row turns its setting on or off. While Android's Data Saver is on for Watcher, a line says so
+// and what Watcher does about it; the two switches below it count again once it's off.
+List<Widget> streamingRows() {
+  final prefs = app.playerPrefs;
+  final ahead = prefs.get<bool>('loadPaused'), mobile = prefs.get<bool>('mobileFull');
+  final saver = network.value.dataSaver;
+  return [
+    if (saver)
+      const SettingsRow(
+        icon: Icons.data_saver_on,
+        title: 'Data Saver is on',
+        value:
+            'Watcher uses as little data as it can: films load only a little ahead, smaller '
+            'copies come first, and nothing downloads or loads by itself',
+      ),
+    SettingsRow(
+      icon: Icons.pause_circle_outline,
+      title: 'Load ahead while paused',
+      value: !ahead
+          ? 'Off'
+          : saver
+          ? 'On, but not under Data Saver'
+          : Platform.isAndroid && !mobile
+          ? 'On, on Wi-Fi'
+          : 'On',
+      onTap: () => prefs.set({'loadPaused': !ahead}),
+    ),
+    if (Platform.isAndroid)
+      SettingsRow(
+        icon: Icons.signal_cellular_alt,
+        title: 'Use full speed on mobile data',
+        value: !mobile
+            ? 'Off, full speed only on Wi-Fi'
+            : saver
+            ? 'On, but not under Data Saver'
+            : 'On, using more data',
+        onTap: () => prefs.set({'mobileFull': !mobile}),
+      ),
+  ];
 }
 
 // Said as a person would: how many films come down together, how many pieces each is fetched in
@@ -193,8 +249,14 @@ class _CatalogueRowState extends State<CatalogueRow> {
     }
     var took = false;
     if (problem == null && app.file.ready) {
-      took = await app.useNewCatalogue();
-      if (!took) problem = 'The new catalogue will be used from the next start.';
+      // Never under a film that's open (the mini player too): it reads the catalogue for its
+      // episodes and skip times. It takes over once the film closes.
+      if (app.playersOpen.value > 0) {
+        problem = 'The new catalogue will be used once the film closes.';
+      } else {
+        took = await app.useNewCatalogue();
+        if (!took) problem = 'The new catalogue will be used from the next start.';
+      }
     }
     // Said on the app rather than this row: taking a new catalogue over rebuilds the page, and
     // the row that shows it is a new one.
@@ -241,7 +303,7 @@ const credits =
     'build, come with Watcher’s download as Watcher-engine-sources.zip; ask whoever shared '
     'Watcher with you if it wasn’t included.\n\n'
     'Information courtesy of IMDb (www.imdb.com). Used with permission.\n\n'
-    'Art from TMDB (www.themoviedb.org). This product uses the TMDB API but is not endorsed or '
+    'Art and ratings from TMDB (www.themoviedb.org). This product uses the TMDB API but is not endorsed or '
     'certified by TMDB.\n\n'
     'Anime from the anime offline database (github.com/manami-project/anime-offline-database), '
     'under the ODbL.';
@@ -385,7 +447,7 @@ String displaySizeName(int step) =>
 // How big Watcher draws everything: the steps around this screen's recommended size, the one in
 // use ticked. A choice applies at once.
 Future<void> showDisplaySizes(BuildContext context) {
-  final phone = MediaQuery.sizeOf(context).width <= phoneWidth;
+  final phone = phoneLayout(MediaQuery.sizeOf(context));
   Widget body(BuildContext context) => ListenableBuilder(
     listenable: displaySize,
     builder: (context, _) => Column(
@@ -465,7 +527,7 @@ Future<void> showDisplaySizes(BuildContext context) {
 
 // The country lists are ranked for: a searchable list with the chosen one ticked.
 Future<void> showCountryPicker(BuildContext context) {
-  final phone = MediaQuery.sizeOf(context).width <= phoneWidth;
+  final phone = phoneLayout(MediaQuery.sizeOf(context));
   Widget body(BuildContext context) => const _CountryList();
   if (phone) {
     return showModalBottomSheet<void>(
@@ -544,17 +606,19 @@ class _CountryListState extends State<_CountryList> {
                 const Icon(Icons.search, size: 20, color: Tone.silver),
                 const SizedBox(width: Space.s2),
                 Expanded(
-                  child: TextField(
-                    controller: query,
-                    autofocus: MediaQuery.sizeOf(context).width > phoneWidth,
-                    onChanged: (_) => setState(() {}),
-                    style: style,
-                    cursorColor: Tone.print,
-                    decoration: InputDecoration(
-                      isCollapsed: true,
-                      border: InputBorder.none,
-                      hintText: 'Search countries',
-                      hintStyle: style.copyWith(color: Tone.silver),
+                  child: ArrowsLeave(
+                    child: TextField(
+                      controller: query,
+                      autofocus: !phoneLayout(MediaQuery.sizeOf(context)),
+                      onChanged: (_) => setState(() {}),
+                      style: style,
+                      cursorColor: Tone.print,
+                      decoration: InputDecoration(
+                        isCollapsed: true,
+                        border: InputBorder.none,
+                        hintText: 'Search countries',
+                        hintStyle: style.copyWith(color: Tone.silver),
+                      ),
                     ),
                   ),
                 ),

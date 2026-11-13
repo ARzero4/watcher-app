@@ -4,19 +4,80 @@ version = "1.0.0"
 edition = "2021"
 publish = false
 
+# A library too: on Android the app loads it (libwatcher_torrent.so) instead of starting a program.
+[lib]
+name = "watcher_torrent"
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 anyhow = "1"
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
-tokio = { version = "1", features = ["full"] }
+# Only the parts used: both kinds of runtime, the macros, sockets, locks, timers and reading and
+# writing (with the program's own input, src/main.rs).
+tokio = { version = "1", features = [
+  "rt",
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "sync",
+  "time",
+  "io-util",
+  "io-std",
+] }
 # .torrent files are fetched here, not by librqbit, so every redirect can be checked; the same
-# reqwest librqbit already uses.
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# reqwest librqbit already uses. HTTPS through rustls with ring alone, installed as the provider
+# at start (src/lib.rs): reqwest's own "rustls" brings aws-lc in for it too, which is far bigger.
+# aws-lc still hashes the pieces (librqbit's sha1-ring is aws-lc), its fastest at that.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The bytes of torrent descriptions kept in memory (the type librqbit hands them in).
+bytes = "1"
+
+# aws-lc's x86 assembly ready-made on Windows, as rustls's aws-lc asked for it before: building
+# it there would need NASM.
+[target.'cfg(windows)'.dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["prebuilt-nasm"] }
 
 # Windows shows Watcher's name and icon for the helper (build.rs).
 [build-dependencies]
 winresource = "0.1"
 
+# librqbit 9.1.0 with Watcher's streaming changes (vendor/librqbit, each changed file says what
+# changed): a read-ahead the helper sizes by the film's bitrate, a film's first and last pieces
+# fetched early, the pieces at the playhead taken from slow peers and asked for part way through
+# another piece, pieces kept on pause, and peers that drop tried again within minutes rather
+# than an hour; a download's reads in the background, behind the player's; a torrent's peers kept
+# while a film's ends are wanted ahead of Play; a piece being checked never asked for again;
+# trackers told port 0, as nothing listens; and HTTPS through ring alone.
+[patch.crates-io]
+librqbit = { path = "vendor/librqbit" }
+# librqbit-dht 9.1.0 with one change (vendor/librqbit-dht/src/bprotocol.rs): Watcher's DHT is a
+# read-only node, which asks other nodes for peers but isn't asked anything itself.
+librqbit-dht = { path = "vendor/librqbit-dht" }
+
+# Built for size, as one unit with whole-program link-time optimisation, but hashing every piece
+# (aws-lc, through librqbit's wrapper) and TLS (rustls, ring) built for speed, as the CPU is what
+# limits them, on computers as on phones. Not panic = "abort": src/lib.rs catches a panic rather
+# than let it unwind into the app.
 [profile.release]
 strip = true
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 opt-level = "s"
+
+[profile.release.package.ring]
+opt-level = 3
+[profile.release.package.aws-lc-rs]
+opt-level = 3
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+[profile.release.package.rustls]
+opt-level = 3
+[profile.release.package.rustls-webpki]
+opt-level = 3
+[profile.release.package.librqbit-sha1-wrapper]
+opt-level = 3
+
+# Phones (build-android.sh): the same as release, built where the APK picks it up.
+[profile.android]
+inherits = "release"

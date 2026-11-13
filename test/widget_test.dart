@@ -18,6 +18,7 @@ Title film(
   int rank = 0,
   List<String> genres = const ['Drama'],
   String who = 'Jean Renoir',
+  String aka = '',
 }) => Title(
   slug: slug,
   title: slug,
@@ -33,6 +34,7 @@ Title film(
   key: sortKey(slug),
   fold: fold(slug),
   credits: fold(who),
+  aka: aka,
 );
 
 void main() {
@@ -57,6 +59,62 @@ void main() {
     expect(search('darkknight', '', all), [knight]);
     expect(search('AMELIE jeunet', '', all), [amelie]);
     expect(search('  ', '', all), all);
+  });
+
+  test('names written in English another way are found, and one typo in a long word', () {
+    final bulbbul = film('Bulbbul', year: 2020, who: 'Anvita Dutt Tripti Dimri');
+    final dhoom = film('Dhoom', year: 2004, who: 'Sanjay Gadhvi');
+    final khiladi = film('Khiladi 786', year: 2012, who: 'Akshay Kumar');
+    final pyaar = film('Pyaar Ka Punchnama', year: 2011, who: 'Luv Ranjan');
+    final dark = film('The Dark Knight', year: 2008, who: 'Christopher Nolan');
+    final all = [bulbbul, dhoom, khiladi, pyaar, dark];
+    expect(search('bulbul', '', all), [bulbbul]);
+    expect(search('dhum', '', all), [dhoom]);
+    expect(search('kiladi', '', all), [khiladi]);
+    expect(search('pyar ka punchnama', '', all), [pyaar]);
+    expect(search('tripti dimri', '', all), [bulbbul]);
+    // The spelt-another-way name answers ahead of names that only hold the letters.
+    expect(searchTier(bulbbul, 'bulbul'), 1);
+    // A typo is forgiven only when nothing matches otherwise, and only in a longer word.
+    expect(search('knigth', '', all), [dark]);
+    expect(search('dakr', '', all), isEmpty);
+    // Short words aren't matched loosely, so "the" doesn't find everything with a "t".
+    expect(search('the', '', all), [dark]);
+  });
+
+  test('other names people use find a title, ahead of names that only hold the letters', () {
+    final ddlj = film(
+      'Dilwale Dulhania Le Jayenge',
+      year: 1995,
+      rank: 5,
+      aka: 'ddlj\ndilwale dulhaniya le jayenge',
+    );
+    final endgame = film('Avengers: Endgame', year: 2019, rank: 3, aka: 'avengers 4');
+    final infinity = film('Avengers: Infinity War', year: 2018, rank: 1);
+    final kabhi = film('Kabhi Khushi Kabhie Gham...', year: 2001, rank: 4, aka: 'k3g');
+    final oddly = film('Addle Jumps', rank: 0, who: 'Ddljones Smith');
+    final all = [ddlj, endgame, infinity, kabhi, oddly];
+    expect(search('ddlj', '', all), containsAll([ddlj, oddly]));
+    expect(searchTier(ddlj, 'ddlj'), 1);
+    expect(searchTier(oddly, 'ddlj'), 2);
+    expect(search('avengers 4', '', all), [endgame]);
+    expect(search('k3g', '', all), [kabhi]);
+    expect(search('dilwale dulhaniya', '', all), [ddlj]);
+    // Spelt another way again, or with a typo, still finds it.
+    expect(search('dilvale dulhaniyaa', '', all), [ddlj]);
+    // Nothing else changes: Avengers alone finds both, and the other names show nowhere.
+    expect(search('avengers', '', all), containsAll([endgame, infinity]));
+  });
+
+  test('more letters written in English two ways', () {
+    final zindagi = film('Zindagi Na Milegi Dobara', year: 2011);
+    final qayamat = film('Qayamat Se Qayamat Tak', year: 1988);
+    final pyari = film('Pyari Behna', year: 1985);
+    final all = [zindagi, qayamat, pyari];
+    expect(search('jindagi', '', all), [zindagi]);
+    expect(search('kayamat se kayamat tak', '', all), [qayamat]);
+    expect(search('pyary', '', all), [pyari]);
+    expect(loose('quick'), loose('kuik'));
   });
 
   test('folding and filing match the site', () {
@@ -154,8 +212,10 @@ void main() {
     expect(store.unsent, isTrue);
     expect(store.onlyProgress, isTrue);
     // A playing film saves every few seconds, but reaches the account about once a minute.
-    expect(syncDelay(onlyProgress: true, sinceLastSend: const Duration(seconds: 5)),
-        const Duration(seconds: 55));
+    expect(
+      syncDelay(onlyProgress: true, sinceLastSend: const Duration(seconds: 5)),
+      const Duration(seconds: 55),
+    );
     expect(syncDelay(onlyProgress: true, sinceLastSend: const Duration(minutes: 5)), syncSoon);
     store.toggleList('b');
     expect(store.onlyProgress, isFalse);
@@ -168,7 +228,11 @@ void main() {
     store.saveProgress('a', 300, 1000);
     expect(store.onlyProgress, isTrue);
     // Taking in the account's copy keeps progress-only changes waiting.
-    store.merge({'list': ['b'], 'region': 'IN', 'progress': {}});
+    store.merge({
+      'list': ['b'],
+      'region': 'IN',
+      'progress': {},
+    });
     expect(store.onlyProgress, isTrue);
     store.setRegion('US');
     expect(store.onlyProgress, isFalse);

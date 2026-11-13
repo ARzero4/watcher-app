@@ -150,7 +150,9 @@ bool Win32Window::Create(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  return ShowWindow(window_handle_, SW_SHOWNORMAL);
+  // A window put back maximized before its first frame (window_bar.dart) stays so; showing it
+  // "normal" would restore it to its smaller size.
+  return ShowWindow(window_handle_, IsZoomed(window_handle_) ? SW_SHOW : SW_SHOWNORMAL);
 }
 
 // static

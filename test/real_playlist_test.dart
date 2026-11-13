@@ -12,7 +12,9 @@ void main() {
       (url) => fetchText(url, const {}),
     );
     // ignore: avoid_print
-    print('pieces ${plan.video.pieces.length}, ${plan.video.type}, first ${plan.video.pieces.first.url}');
+    print(
+      'pieces ${plan.video.pieces.length}, ${plan.video.type}, first ${plan.video.pieces.first.url}',
+    );
     expect(plan.video.pieces.length, greaterThan(10));
   }, skip: Platform.environment['REAL'] == 'yes' ? false : 'uses the internet');
 }

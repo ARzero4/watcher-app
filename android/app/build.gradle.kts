@@ -70,11 +70,28 @@ android {
         }
     }
 
-    // The torrent helper (jniLibs/<abi>/libwatcher_torrent.so) is a program, not a library, so it
-    // has to be unpacked to the app's native library folder to be started.
+    // Libraries are kept compressed in the APK and unpacked when it's installed, which keeps the
+    // download about half the size (the video engine is large). The torrent helper among them
+    // (jniLibs/<abi>/libwatcher_torrent.so) is a real library the app loads, not a program.
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            // Flutter has no 32-bit x86 build, so a plugin's library for it (the jni package's)
+            // would only make the APK claim phones it can't run on. Flutter's own filter leaves
+            // it out of a single APK, but not of the universal one beside a split build.
+            excludes += "**/x86/*.so"
+        }
+    }
+
+    // flutter build apk --split-per-abi: an APK for each kind of processor (arm64-v8a,
+    // armeabi-v7a, x86_64), each with only its own libraries, and from the same build the one for
+    // every phone, which Flutter's split leaves out (app-release.apk beside app-<abi>-release.apk).
+    // All carry the same versionCode (gradle.properties). tool/package-android.ps1 builds them.
+    if (providers.gradleProperty("split-per-abi").orNull?.toBoolean() == true) {
+        splits {
+            abi {
+                isUniversalApk = true
+            }
         }
     }
 }

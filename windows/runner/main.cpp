@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <string>
+#include <thread>
 
 #include "flutter_window.h"
 #include "utils.h"
@@ -39,16 +40,37 @@ static bool AlreadyOpen(const wchar_t *command_line) {
     return false;
   }
   // Kept for the life of this process; Windows releases it when Watcher exits.
-  ::CreateMutexW(nullptr, TRUE, L"Local\\dev.abhiman.watcher");
+  HANDLE one = ::CreateMutexW(nullptr, TRUE, L"Local\\dev.abhiman.watcher");
   if (::GetLastError() != ERROR_ALREADY_EXISTS) {
     return false;
   }
-  HWND open = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"Watcher");
-  if (open != nullptr) {
+  // The open one is brought forward. If its window is out of sight, it's closing (saving what
+  // the account hasn't got, then letting go of the player and the torrent helper, which can take
+  // several seconds) or still starting: this one waits, and opens in its place once the other
+  // has gone, or brings it forward once its window shows. Twenty seconds at most, so reopening
+  // Watcher just after closing it always opens it.
+  const auto forward = []() {
+    HWND open = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"Watcher");
+    if (open == nullptr || !::IsWindowVisible(open)) {
+      return false;
+    }
     if (::IsIconic(open)) {
       ::ShowWindow(open, SW_RESTORE);
     }
     ::SetForegroundWindow(open);
+    return true;
+  };
+  for (int i = 0; i < 80; i++) {
+    if (forward()) {
+      return true;
+    }
+    if (one == nullptr) {
+      return true;
+    }
+    const DWORD waited = ::WaitForSingleObject(one, 250);
+    if (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED) {
+      return false;
+    }
   }
   return true;
 }
@@ -108,6 +130,17 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::TranslateMessage(&msg);
     ::DispatchMessage(&msg);
   }
+
+  // Watcher keeps what it needs before it asks to quit (window_bar.dart). Shutting the players
+  // and the engine down after that can take seconds: the window goes now, and past 3 s the rest
+  // is cut short, so opening Watcher again isn't held up by one still closing.
+  if (HWND shown = window.GetHandle()) {
+    ::ShowWindow(shown, SW_HIDE);
+  }
+  std::thread([] {
+    ::Sleep(3000);
+    ::TerminateProcess(::GetCurrentProcess(), 0);
+  }).detach();
 
   ::CoUninitialize();
   return EXIT_SUCCESS;

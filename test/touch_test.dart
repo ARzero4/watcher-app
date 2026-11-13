@@ -383,7 +383,11 @@ void main() {
     );
 
     d.setSettings(wifiOnly: true);
-    expect(d.items.single.state, DownloadState.queued, reason: 'off Wi-Fi, it goes back to waiting');
+    expect(
+      d.items.single.state,
+      DownloadState.queued,
+      reason: 'off Wi-Fi, it goes back to waiting',
+    );
     // The stopped job finishes before the folder goes.
     await Future<void>.delayed(const Duration(milliseconds: 300));
     expect(d.items.single.state, DownloadState.queued);

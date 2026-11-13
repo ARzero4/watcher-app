@@ -119,6 +119,10 @@ export const MIGRATIONS = [
   // or a new password ends a session at once rather than when it runs out.
   `ALTER TABLE devices ADD COLUMN session_nonce TEXT;
    ALTER TABLE devices ADD COLUMN session_previous TEXT;`,
+  // The renewal token a retry dropped (src/accounts.js), so a copy that renewed first is caught
+  // when the device it was copied from turns up with the token it was given.
+  `ALTER TABLE devices ADD COLUMN renewal_dropped TEXT;
+   CREATE INDEX IF NOT EXISTS devices_renewal_dropped ON devices (renewal_dropped);`,
 ]
 
 // Brings a database up to the newest version, one migration at a time, each with its version.

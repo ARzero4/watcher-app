@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.11+12
+version: 1.0.18+19
 
 environment:
   sdk: ^3.13.7
@@ -31,15 +31,14 @@ dependencies:
   flutter:
     sdk: flutter
 
-  # The following adds the Cupertino Icons font to your application.
-  # Use with the CupertinoIcons class for iOS style icons.
-  cupertino_icons: ^1.0.8
   media_kit: ^1.2.6
   media_kit_video: ^2.0.1
   media_kit_libs_video: ^1.0.7
   flutter_secure_storage: ^11.2.0
   sqlite3: ^3.8.0
   path: ^1.9.1
+  # Strings for the torrent helper, which Android loads as a library (lib/player/torrents.dart).
+  ffi: ^2.2.0
   crypto: ^3.0.8
   path_provider: ^2.1.6
   window_manager: 0.5.1
@@ -47,10 +46,30 @@ dependencies:
   screen_retriever: 0.2.2
   pointycastle: ^4.0.0
   xml: ^7.1.0
+  # Linux media keys and media controls (MPRIS), in lib/player/system_media.dart.
+  dbus: ^0.8.0
   package_info_plus: ^10.2.2
+
+# media_kit's main branch at a pinned commit, for two fixes merged there but not yet released:
+# Linux frames stalling (#1440) and memory leaks (#1446). An override, as media_kit_video asks
+# for media_kit from pub.dev. Remove with the next release (after media_kit 1.2.6 / video 2.0.1).
+dependency_overrides:
+  media_kit:
+    git:
+      url: https://github.com/media-kit/media-kit
+      ref: c533e446755f51cf53c7e57aea873f2aa5355f81
+      path: media_kit
+  media_kit_video:
+    git:
+      url: https://github.com/media-kit/media-kit
+      ref: c533e446755f51cf53c7e57aea873f2aa5355f81
+      path: media_kit_video
 
 dev_dependencies:
   flutter_test:
+    sdk: flutter
+  # On-device checks (integration_test/), such as the video engine on Android.
+  integration_test:
     sdk: flutter
 
   # The "flutter_lints" package below contains a set of recommended lints to

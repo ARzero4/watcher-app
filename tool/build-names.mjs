@@ -4,6 +4,7 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { inflateSync } from 'node:zlib'
 
 const [site, file] = process.argv.slice(2)
 const db = new DatabaseSync(file, { readOnly: true })
@@ -27,8 +28,12 @@ for (const { title, credit, countries } of db.prepare('SELECT title, credit, cou
 }
 for (const { page } of db.prepare("SELECT page FROM pages WHERE key = 'regions'").all())
   JSON.parse(page).forEach((r) => regions.add(r.code))
-for (const { record } of db.prepare('SELECT record FROM details').iterate()) {
-  const d = JSON.parse(record)
+// A format 2 catalogue keeps each record packed with its dictionary (tool/build-db.mjs).
+const words = db.prepare("SELECT value FROM meta WHERE key = 'words'").get()?.value
+const dictionary = words == null ? null : Buffer.from(words, 'utf8')
+const body = words == null ? 'record' : 'packed'
+for (const { text } of db.prepare(`SELECT ${body} AS text FROM details`).iterate()) {
+  const d = JSON.parse(dictionary ? inflateSync(text, { dictionary }).toString() : text)
   if (d.language) languages.add(d.language)
   ;(d.country ?? []).forEach((c) => regions.add(c))
 }

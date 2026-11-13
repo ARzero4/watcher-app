@@ -14,7 +14,7 @@ import 'package:path_provider/path_provider.dart';
 
 /// This build's version. The fallback must equal pubspec.yaml's version, which a test checks;
 /// release builds may pass `--dart-define=WATCHER_VERSION=x.y.z`.
-const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.11');
+const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.18');
 
 // Watcher's own certificate, which signs every Windows file it ships. An update signed by
 // anything else isn't run.
@@ -93,7 +93,9 @@ class Updater {
     Install? install,
     Directory? folder,
     this.every = const Duration(hours: 6),
+    Future<String?> Function()? ownKind,
   }) : kind = kind ?? packageKind(),
+       _ownKind = ownKind ?? (Platform.isAndroid ? androidAbiKind : null),
        _install = install ?? installPackage,
        _folder = folder; // ignore: prefer_initializing_formals
 
@@ -101,6 +103,10 @@ class Updater {
   final String current;
   // Which package this copy updates from, or null for one that can't (a development build).
   final String? kind;
+  // A package built for this device alone, taken over [kind] when the newest version has one: on
+  // Android, the APK for its processor, a third the size of the one for every phone. Asked once.
+  final Future<String?> Function()? _ownKind;
+  Future<String?>? _own;
   final Install _install;
   final Duration every;
   Directory? _folder;
@@ -147,7 +153,8 @@ class Updater {
         3 => 'The update was cancelled. Tap to install it.',
         // STATUS_FAILURE_STORAGE.
         6 => 'This device is out of space. Free up some room and tap to try again.',
-        _ => 'Android couldn’t install the update${message.isEmpty ? '' : ' ($message)'}. Try again.',
+        _ =>
+          'Android couldn’t install the update${message.isEmpty ? '' : ' ($message)'}. Try again.',
       },
     );
   }
@@ -175,7 +182,7 @@ class Updater {
     } on Object {
       return;
     }
-    final found = _read(answer);
+    final found = _read(answer, await _ownPackage());
     if (found == null) return;
     // Read again: Install may have been tapped while the service was asked.
     final now = state.value;
@@ -191,21 +198,37 @@ class Updater {
     if (mayFetchAlone()) unawaited(download());
   }
 
-  Update? _read(Map<String, dynamic>? answer) {
+  Future<String?> _ownPackage() => _own ??= () async {
+    try {
+      return await _ownKind?.call();
+    } on Object {
+      // Not said: the package for every device does.
+      return null;
+    }
+  }();
+
+  // The package this copy takes: the one built for it alone ([own]) when the version has one,
+  // otherwise the one of its [kind] (an older release had only that).
+  Update? _read(Map<String, dynamic>? answer, [String? own]) {
     final version = answer?['version'];
     final files = answer?['files'];
     if (version is! String || files is! Map) return null;
-    final f = files[kind];
-    if (f is! Map || f['name'] is! String || f['sha256'] is! String || f['size'] is! int) return null;
-    // The name becomes a path in the updates folder: only a plain file name is taken, so an
-    // answer can't reach outside it ("../watcher.json") to have a file deleted or written.
-    if (!_plainName.hasMatch(f['name'] as String)) return null;
     final notes = answer?['notes'];
-    return Update(
-      version,
-      notes is String ? notes : '',
-      UpdateFile(f['name'] as String, (f['sha256'] as String).toLowerCase(), f['size'] as int),
-    );
+    for (final k in [?own, kind]) {
+      final f = files[k];
+      if (f is! Map || f['name'] is! String || f['sha256'] is! String || f['size'] is! int) {
+        continue;
+      }
+      // The name becomes a path in the updates folder: only a plain file name is taken, so an
+      // answer can't reach outside it ("../watcher.json") to have a file deleted or written.
+      if (!_plainName.hasMatch(f['name'] as String)) continue;
+      return Update(
+        version,
+        notes is String ? notes : '',
+        UpdateFile(f['name'] as String, (f['sha256'] as String).toLowerCase(), f['size'] as int),
+      );
+    }
+    return null;
   }
 
   static final _plainName = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]*$');
@@ -263,7 +286,9 @@ class Updater {
     } on Object catch (e) {
       state.value = state.value.copy(
         stage: UpdateStage.failed,
-        message: e is FormatException ? e.message : 'The update couldn’t be downloaded. Try again later.',
+        message: e is FormatException
+            ? e.message
+            : 'The update couldn’t be downloaded. Try again later.',
       );
     }
   }
@@ -311,7 +336,9 @@ class Updater {
           ? await _install(file)
           : const Installed('The update was damaged. Tap Update to fetch it again.');
     } on Object {
-      said = const Installed('The update couldn’t be installed. Try again, or install the new app by hand.');
+      said = const Installed(
+        'The update couldn’t be installed. Try again, or install the new app by hand.',
+      );
     }
     if (said == null) return;
     state.value = state.value.copy(
@@ -340,6 +367,20 @@ String? packageKind() {
   return null;
 }
 
+/// The Android package built for this device's processor alone, by the one Android says the
+/// system runs first (MainActivity's primaryAbi): 'android-arm64', 'android-arm' or
+/// 'android-x64'. Null for any other, or when Android doesn't say.
+Future<String?> androidAbiKind() async =>
+    abiKind(await _android.invokeMethod<String>('primaryAbi'));
+
+@visibleForTesting
+String? abiKind(String? abi) => switch (abi) {
+  'arm64-v8a' => 'android-arm64',
+  'armeabi-v7a' => 'android-arm',
+  'x86_64' => 'android-x64',
+  _ => null,
+};
+
 const _android = MethodChannel('watcher/android');
 // The installer's answers arrive on their own channel: "watcher/android" already has its one
 // Dart handler, in lib/android/host.dart.
@@ -354,7 +395,10 @@ Future<Installed?> installPackage(File package) async {
         'Allow installs from Watcher on the screen that opened, then come back and tap Install.',
         waiting: true,
       ),
-      'started' => const Installed('Android is installing the update. Confirm it if asked.', waiting: true),
+      'started' => const Installed(
+        'Android is installing the update. Confirm it if asked.',
+        waiting: true,
+      ),
       _ => const Installed('Android couldn’t start the update. Try again.'),
     };
   }
@@ -435,6 +479,19 @@ Future<bool> _signedByWatcher(String path) async {
 
 const _unsigned = Installed('The update isn’t signed by Watcher, so it wasn’t installed.');
 
+/// What has to be saved before Watcher quits to update itself (main.dart sets it): the same
+/// save closing the window waits for, so a change made just before goes to the account and
+/// to disk first.
+Future<void> Function()? beforeQuit;
+
+Future<void> _saveFirst() async {
+  try {
+    await beforeQuit?.call().timeout(const Duration(seconds: 4));
+  } on Object {
+    // Updated anyway: the change goes with the next start.
+  }
+}
+
 // No helper script: a hidden PowerShell started as Watcher closes didn't reliably run, and the
 // update never happened. An installed copy starts the signed installer itself and closes; the
 // installer closes anything still holding Watcher's files, puts the new version in, and opens it.
@@ -446,11 +503,14 @@ Future<Installed?> _installWindows(File package) async {
   final folder = File(exe).parent.path;
   if (package.path.endsWith('.exe')) {
     if (!await _signedByWatcher(package.path)) return _unsigned;
-    await Process.start(
-      package.path,
-      const ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS'],
-      mode: ProcessStartMode.detached,
-    );
+    // Before the installer starts, as it closes anything still holding Watcher's files.
+    await _saveFirst();
+    await Process.start(package.path, const [
+      '/VERYSILENT',
+      '/SUPPRESSMSGBOXES',
+      '/NORESTART',
+      '/CLOSEAPPLICATIONS',
+    ], mode: ProcessStartMode.detached);
     exit(0);
   }
   final unpacked = '${package.parent.path}\\unpacked';
@@ -467,8 +527,11 @@ Future<Installed?> _installWindows(File package) async {
   final signatures = await _signatures(source.path, folder: true);
   if (signatures == null || !unpackedSigned(signatures)) return _unsigned;
   if (!swapInto(source, folder)) {
-    return const Installed('Watcher couldn’t replace its own files. Install the new version by hand.');
+    return const Installed(
+      'Watcher couldn’t replace its own files. Install the new version by hand.',
+    );
   }
+  await _saveFirst();
   await Process.start(exe, ['--after-update', '$pid'], mode: ProcessStartMode.detached);
   exit(0);
 }
@@ -534,6 +597,7 @@ Future<Installed?> _installLinux(File package) async {
       'Watcher can’t write to the folder its AppImage is in. Move it to a folder of yours.',
     );
   }
+  await _saveFirst();
   // The new copy waits for this one to close, as only one copy runs at a time.
   await Process.start(current, ['--after-update', '$pid'], mode: ProcessStartMode.detached);
   exit(0);
@@ -557,10 +621,9 @@ class ServiceUpdates implements UpdateSource {
   @override
   Future<void> fetch(String name, File to, void Function(int have) progress) async {
     final have = await to.exists() ? await to.length() : 0;
-    final response = await open(
-      '/v1/update/file?name=${Uri.encodeQueryComponent(name)}',
-      {if (have > 0) HttpHeaders.rangeHeader: 'bytes=$have-'},
-    ).timeout(idle);
+    final response = await open('/v1/update/file?name=${Uri.encodeQueryComponent(name)}', {
+      if (have > 0) HttpHeaders.rangeHeader: 'bytes=$have-',
+    }).timeout(idle);
     if (response.statusCode != 200 && response.statusCode != 206) {
       await response.drain<void>();
       throw HttpException('The update answered ${response.statusCode}');

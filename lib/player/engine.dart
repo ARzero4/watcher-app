@@ -2,14 +2,18 @@
 // any sound track, HLS and DASH alike, so a stream needs only one try.
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../design/tokens.dart' show onTv;
 import '../shell/portrait.dart';
 import 'audio.dart';
+import 'decoders.dart';
 import 'device_volume.dart';
+import 'net_speed.dart' show network;
 import 'prefs.dart';
 import 'volume_boost.dart';
 
@@ -74,38 +78,124 @@ class Engine {
     }
   }
 
+  // A device with little memory (a 1 GB TV box): the player's store stays small there.
+  static bool? _lowMemory;
+  static Future<bool> lowMemory() async {
+    if (_lowMemory != null) return _lowMemory!;
+    if (!Platform.isAndroid) return _lowMemory = false;
+    try {
+      final info = await File('/proc/meminfo').readAsString();
+      final kb = int.tryParse(RegExp(r'MemTotal:\s+(\d+)').firstMatch(info)?[1] ?? '') ?? 0;
+      return _lowMemory = kb > 0 && kb < 1536 * 1024;
+    } on Object {
+      return _lowMemory = false;
+    }
+  }
+
+  // The store's size ahead of the film and behind it, in megabytes, as mpv-android and
+  // Android's own TV guidance suggest: generous on a computer, less on a phone, little on a TV,
+  // and very little on a box with 1 GB. Under Android's Data Saver, only a little ahead: what's
+  // fetched and never watched is data paid for.
+  static (int ahead, int behind) storeFor({
+    required bool android,
+    required bool tv,
+    required bool low,
+    bool dataSaver = false,
+  }) {
+    final (ahead, behind) = low
+        ? (24, 8)
+        : tv
+        ? (64, 16)
+        : android
+        ? (96, 24)
+        : (512, 128);
+    return dataSaver ? (min(ahead, 32), min(behind, 8)) : (ahead, behind);
+  }
+
+  // mpv's store on disk only grows (its file space is never reused), so it's used only for a
+  // copy read directly whose whole file fits within the limit: about 1 GB on a computer, 512 MB
+  // on a phone. A copy through the fast lane is already kept on disk by the lane, so the player
+  // keeps its own store in memory, and every byte isn't written twice. Never under Data Saver,
+  // where it would fetch the whole film ahead.
+  static bool storeOnDisk({
+    required bool lane,
+    required bool live,
+    required int? bytes,
+    bool dataSaver = false,
+  }) {
+    if (lane || live || dataSaver || bytes == null || bytes <= 0) return false;
+    return bytes <= (Platform.isAndroid ? 512 : 1024) * 1024 * 1024;
+  }
+
+  String? _cacheDir;
+  // The decoding mpv was set to at the start; a phone's emulator keeps 'no'.
+  bool _chipDecodes = false;
+  // Our own Windows and Linux engines read the web through libcurl (engine/), and can speak
+  // HTTP/3. Android's own engine (engine/android) has no libcurl, and the Mac's isn't built yet:
+  // those read it through FFmpeg's own.
+  static final _curl = Platform.isWindows || Platform.isLinux;
+  static final _http3 = _curl;
+
   Future<void> start() async {
     await set('volume-max', '${(boostTop * 100).round()}');
-    await set('demuxer-max-back-bytes', '${64 * 1024 * 1024}');
     await set('cache', 'yes');
-    // Reads ahead as far as the connection allows, up to the whole film, kept in a file on this
-    // device rather than in memory: about 1 GB on a computer, 512 MB on a phone. Without the
-    // file, the 128 MB in memory is only seconds of a sharp copy, and the player then pulls no
-    // faster than the film plays.
+    // A skip back or ahead within what's already here is played from the store, without asking
+    // the host again.
+    await set('demuxer-seekable-cache', 'yes');
+    // Where the store goes for a copy read directly ([storeOnDisk]). Files left by a player that
+    // didn't close (it crashed, or was stopped) are cleared first.
     try {
       final folder = Directory('${(await getTemporaryDirectory()).path}/watcher-cache')
         ..createSync(recursive: true);
+      for (final f in folder.listSync()) {
+        try {
+          f.deleteSync(recursive: true);
+        } on FileSystemException {
+          // In use by another player still open.
+        }
+      }
+      _cacheDir = folder.path;
       await set('demuxer-cache-dir', folder.path);
-      await set('cache-on-disk', 'yes');
-      // A build that can't keep it in a file keeps it in memory, so then it stays small.
-      final onDisk = await read('cache-on-disk') == 'yes';
-      final mb = onDisk ? (Platform.isAndroid ? 512 : 1024) : (Platform.isAndroid ? 128 : 256);
-      await set('demuxer-max-bytes', '${mb * 1024 * 1024}');
-    } on FileSystemException {
-      // No room for the file: the store in memory, as before.
+      await set('demuxer-cache-unlink-files', 'immediate');
+    } on Object {
+      // No room for the folder: the store stays in memory.
     }
+    await _store(lane: true, live: false, bytes: null);
     await set('cache-secs', '7200');
-    // After a pause to load, a few seconds come in before the film goes on, so one slow moment
-    // is one short wait rather than many stops a second apart.
-    await set('cache-pause-wait', '3');
-    await set('network-timeout', '30');
-    // A dropped connection is tried again, also mid-film and after network errors, before the
-    // film is given up on.
-    await set(
-      'stream-lavf-o',
-      'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=30',
-    );
-    await set('demuxer-lavf-o', 'seg_max_retry=5');
+    // A phone fills its store in bursts, letting the radio rest between them; a computer keeps
+    // it full.
+    await set('demuxer-hysteresis-secs', Platform.isAndroid ? '10' : '0');
+    // The film starts on its first frames; after a pause to load, a few seconds come in before it
+    // goes on, so one slow moment is one short wait rather than many stops a second apart.
+    await set('cache-pause-initial', 'no');
+    await set('cache-pause-wait', onTv ? '4' : '3');
+    // Debrid hosts and cold servers can take a while for a first byte; 5 s (media_kit's) gives
+    // up on them, 60 (mpv's) waits too long on a dead one.
+    await set('network-timeout', _timeout);
+    // A host that doesn't answer at all is given up on sooner (curl's own wait is 30 s, past
+    // the network timeout).
+    if (_curl) await set('curl-connect-timeout', '10');
+    // A skip lands on the nearest keyframe; only a jump to a time is exact.
+    await set('hr-seek', 'default');
+    // Where FFmpeg reads the web (not through curl): a dropped connection is tried again, also
+    // mid-film, after network errors and after a host's passing trouble (429, 5xx), before the
+    // film is given up on. Never after a 403 or 404: an expired link is asked for again instead
+    // (watch_page.dart). Added to media_kit's own options rather than over them.
+    if (!_curl) {
+      for (final o in const [
+        'reconnect=1',
+        'reconnect_streamed=1',
+        'reconnect_on_network_error=1',
+        'reconnect_on_http_error=429,500,502,503,504',
+        'reconnect_delay_max=10',
+      ]) {
+        await _append('stream-lavf-o', o);
+      }
+    }
+    // HLS: a failed segment is tried again rather than skipped, and a live one starts near its
+    // live edge.
+    await _append('demuxer-lavf-o', 'seg_max_retry=5');
+    await _append('demuxer-lavf-o', 'live_start_index=-3');
     if (Platform.isAndroid) {
       // The picture's own setup sets its choice of decoding when it's ready, so this waits for it
       // and comes after. On an emulator it chooses the processor ('no'), as an emulator's
@@ -122,9 +212,13 @@ class Engine {
         await set('hwdec', 'mediacodec');
       } else if (!ready || await read('hwdec') != 'no') {
         // The phone's own decoder, handing frames straight to the screen's graphics; copying
-        // them through memory only if that can't be done. Any codec the chip takes is tried.
+        // them through memory only if that can't be done (and for ten-bit copies, see [open]).
+        // The codecs named, so the chip isn't asked about ones it never takes; AV1 only where
+        // the chip says it decodes it.
+        _chipDecodes = true;
         await set('hwdec', 'mediacodec,mediacodec-copy');
-        await set('hwdec-codecs', 'all');
+        final av1 = Decoders.here?.hardware.containsKey('AV1') ?? true;
+        await set('hwdec-codecs', 'h264,hevc,mpeg4,mpeg2video,vp8,vp9${av1 ? ',av1' : ''}');
       }
       // mpv's lighter drawing (simple scaling, no HDR peak measuring), which a phone screen
       // shows no difference from and which leaves the graphics chip time for 4K.
@@ -138,6 +232,7 @@ class Engine {
       await set('framedrop', 'decoder+vo');
     } else {
       await set('hwdec', 'auto-safe');
+      await set('hwdec-codecs', 'h264,hevc,vp8,vp9,av1,vc1,mpeg2video');
     }
     // Development only: another way of decoding, to compare.
     final trying = shots.isEmpty ? null : Platform.environment['WATCHER_HWDEC'];
@@ -152,14 +247,19 @@ class Engine {
     for (final e in audioOptions(prefs.surround).entries) {
       await set(e.key, e.value);
     }
-    await set('af', equaliser(prefs.eq));
+    await _setFilters();
+    // A lag of the speakers or headphones, made up for.
+    await set('audio-delay', '${prefs.number('audioDelay')}');
     await applyVolume();
-    final wanted = prefs.get<String>('audioLang');
-    await set('alang', _languages[wanted] ?? wanted);
+    // Each sound language in order, each in the ways files write it ("hin,hi,eng,en").
+    await set('alang', [for (final l in prefs.trackLanguages) _languages[l] ?? l].join(','));
     // The subtitle language too, so a track in the file in it is chosen as the file opens. One
     // switched to after the film started makes the player read the film again from where it is.
+    // Chosen even with subtitles off: only what's drawn follows the switch (watch_page.dart), so
+    // C then shows the line being spoken at once rather than reading the film again.
     final sub = prefs.get<String>('subLang');
-    await set('slang', prefs.get<bool>('subtitles') ? (_languages[sub] ?? sub) : '');
+    final language = sub.isEmpty ? 'eng' : sub;
+    await set('slang', _languages[language] ?? language);
   }
 
   // Where the device's volume can be followed, it is the volume and the player plays at full
@@ -181,14 +281,103 @@ class Engine {
     await set('gamma', '${level(prefs.number('gamma'))}');
   }
 
-  // Plays from `at`, as the next open is the one that reads it.
+  // Whether a copy needing [need] bytes a second would keep pausing at [speed]: it needs more than
+  // the speed carries with a little to spare (Fit.slow in stream_info.dart).
+  static bool slowFor(double? need, double? speed) =>
+      need != null && speed != null && speed > 0 && need > speed * 0.85;
+
+  // On a connection slower than the copy needs, the film waits for 3 s of it to come in before it
+  // starts (6 s cost a slow line a long start for fewer pauses later); on a fast one it starts on
+  // the first frames. After each pause to load, 3 s come in before it goes on.
+  Future<void> firstFill({required bool slow}) async {
+    await set('cache-pause-initial', slow ? 'yes' : 'no');
+    await set('cache-pause-wait', '3');
+  }
+
+  String get _timeout => Platform.isAndroid ? '30' : '20';
+
+  // How long the player waits on [url] before giving up. RTSP breaks with one set, and keeps
+  // FFmpeg's own. A torrent's film from the helper on this device waits long: a piece that's
+  // slow to come from its peers would otherwise end the film, and the player's own check
+  // (watch_page.dart) handles a helper that's stuck.
+  String timeoutFor(String url) {
+    if (url.startsWith(RegExp('rtsps?://'))) return '0';
+    if (fromTorrentHelper(url)) return '120';
+    return _timeout;
+  }
+
+  // Adds one item to one of mpv's key=value lists, keeping what's there; an older engine without
+  // the command gets it set on its own.
+  Future<void> _append(String name, String item) async {
+    if (disposed) return;
+    try {
+      await native.command(['change-list', name, 'append', item]);
+    } on Object {
+      if (!item.contains(',')) await set(name, item);
+    }
+  }
+
+  // One store, sized for this device, in memory or (for a copy read directly that fits) on disk.
+  Future<void> _store({required bool lane, required bool live, required int? bytes}) async {
+    const mb = 1024 * 1024;
+    final low = await lowMemory();
+    final saver = network.value.dataSaver;
+    final disk =
+        _cacheDir != null &&
+        !low &&
+        storeOnDisk(lane: lane, live: live, bytes: bytes, dataSaver: saver);
+    await set('cache-on-disk', disk ? 'yes' : 'no');
+    if (disk) {
+      // The whole file fits: a quarter as much behind, so going back needs nothing either.
+      final most = (Platform.isAndroid ? 512 : 1024) * mb;
+      await set('demuxer-max-bytes', '$most');
+      await set('demuxer-max-back-bytes', '${most ~/ 4}');
+      return;
+    }
+    final (ahead, behind) = storeFor(
+      android: Platform.isAndroid,
+      tv: onTv,
+      low: low,
+      dataSaver: saver,
+    );
+    await set('demuxer-max-bytes', '${ahead * mb}');
+    // A live stream keeps little behind it: it grows for as long as it plays.
+    await set('demuxer-max-back-bytes', '${(live ? min(behind, 16) : behind) * mb}');
+  }
+
+  // Plays from `at`, as the next open is the one that reads it. [lane]: it comes through the
+  // fast lane; [live]: a live stream; [bytes]: the file's size, when known; [tenBit]: a copy in
+  // ten-bit colour (HDR), which a phone's chip passes on whole only when copying its frames.
+  // [quickLook]: a stream with no index of its tracks (HLS, DASH, MPEG-TS, AVI), whose tracks
+  // are found by reading its first second rather than FFmpeg's usual five (and up to 1 MB rather
+  // than 5): a few tenths of a second sooner, up to most of a second over a slow line. MP4 and MKV
+  // list their tracks and never read ahead for them.
   Future<void> open(
     String url,
     Duration at, {
     Map<String, String> headers = const {},
     String? audio,
+    bool lane = false,
+    bool live = false,
+    int? bytes,
+    bool tenBit = false,
+    bool quickLook = false,
   }) async {
     if (disposed) return;
+    await set('demuxer-lavf-analyzeduration', quickLook ? '1' : '0');
+    await set('demuxer-lavf-probesize', quickLook ? '${1024 * 1024}' : '0');
+    lookedQuickly = quickLook;
+    await _store(lane: lane, live: live, bytes: bytes);
+    await set('network-timeout', timeoutFor(url));
+    // A copy played straight from a secure host tries HTTP/3 first, and HTTP/2 or 1.1 when the
+    // host doesn't answer it. Anything through the fast lane (plain http on this device) stays as
+    // it was. Asking for it on an engine without it would stop every web copy from opening.
+    if (_http3) await set('curl-http-version', url.startsWith('https://') ? '3' : 'auto');
+    if (_chipDecodes && !direct) {
+      // The chip's plain decoder hands the screen eight bits a colour; copying its frames keeps
+      // all ten, so a ten-bit copy tries that first.
+      await set('hwdec', tenBit ? 'mediacodec-copy,mediacodec' : 'mediacodec,mediacodec-copy');
+    }
     // A saved HLS or DASH stream can keep its sound in a file of its own. Android's libmpv reads
     // an empty value as one file named "", which fails, so there the list is cleared instead.
     if (audio == null && Platform.isAndroid) {
@@ -200,15 +389,91 @@ class Engine {
     } else {
       await set('audio-files', audio ?? '');
     }
-    // The service passes only single-line values without commas, as mpv reads a list.
-    await set('http-header-fields', headers.entries.map((e) => '${e.key}: ${e.value}').join(','));
+    // An add-on's request headers, each added on its own, so a value with a comma in it stays one
+    // header. (Through the fast lane there are none here: the lane sends them.)
+    await set('http-header-fields', '');
+    for (final e in headers.entries) {
+      if (disposed) return;
+      try {
+        await native.command([
+          'change-list',
+          'http-header-fields',
+          'append',
+          '${e.key}: ${e.value}',
+        ]);
+      } on Object {
+        // An older engine: the ones without commas, as one list.
+        await set(
+          'http-header-fields',
+          [
+            for (final h in headers.entries)
+              if (!h.value.contains(',')) '${h.key}: ${h.value}',
+          ].join(','),
+        );
+        break;
+      }
+    }
     if (disposed) return;
+    // A resume lands on the nearest picture that stands on its own (a keyframe), a few seconds
+    // before the saved place, rather than reading and decoding from there up to the exact second:
+    // up to several seconds sooner over the web. Exact seeks again once it plays ([resumed]).
+    await set('hr-seek', at == Duration.zero ? 'default' : 'no');
     // The start goes with the film, not as a setting beforehand: opening a second stream closes
     // the first, and closing clears that setting, so a new copy started from the beginning.
     await player.open(Media(url, start: at == Duration.zero ? null : at));
     if (disposed) return;
     await player.setRate(prefs.number('speed'));
   }
+
+  // The sound's filters: the equaliser, and the loudness meter subtitles are synced by
+  // (subtitle_sync.dart), which passes the sound through untouched. Not when the sound goes to
+  // a receiver untouched, as no filter sees it then. An engine whose FFmpeg lacks the meter
+  // keeps the equaliser alone.
+  //
+  // Clearer voices and night mode come after the meter, so it hears the film as made.
+  Future<void> _setFilters() async {
+    final rest = [
+      equaliser(prefs.eq),
+      // Clearer voices: the band speech carries lifted, rumble lowered.
+      if (prefs.get<bool>('voiceBoost'))
+        'lavfi=[equalizer=f=2500:t=o:w=1.2:g=5,equalizer=f=1000:t=o:w=1:g=2,'
+            'equalizer=f=120:t=o:w=1:g=-4]',
+      // Night mode: loud parts pressed down, the whole lifted back, and nothing let past full.
+      if (prefs.get<bool>('nightMode'))
+        'lavfi=[acompressor=threshold=0.05:ratio=6:attack=10:release=300:makeup=4,'
+            'alimiter=limit=0.95]',
+    ].where((f) => f.isNotEmpty);
+    final listen = prefs.get<bool>('syncSubtitles') && prefs.surround != Surround.receiver;
+    if (listen) {
+      await set('af', ['@listen:lavfi=[ebur128=metadata=1]', ...rest].join(','));
+      listening = (await read('af')).contains('listen');
+      if (listening) return;
+    }
+    listening = false;
+    await set('af', rest.join(','));
+  }
+
+  // The loudness meter is in the sound's filters.
+  bool listening = false;
+
+  // Said as JSON ({"lavfi.r128.M": "-23.4", ...}) or as key=value pairs, by engine version.
+  static final _loudness = RegExp(r'lavfi\.r128\.M"?\s*[:=]\s*"?(-?[\d.]+|-inf)');
+
+  // How loud the film is just now (LUFS, over the last 0.4 s), from the meter; null when it
+  // isn't there or hasn't said.
+  Future<double?> loudness() async {
+    if (!listening) return null;
+    final said = await read('af-metadata/listen');
+    final m = _loudness.firstMatch(said);
+    if (m == null) return null;
+    return m[1] == '-inf' ? -70 : double.tryParse(m[1]!);
+  }
+
+  // The copy playing was opened with [open]'s quickLook.
+  bool lookedQuickly = false;
+
+  // The film is playing: a jump to a time is exact again.
+  Future<void> resumed() => set('hr-seek', 'default');
 
   Future<void> stepFrame(int by) async {
     if (disposed) return;
@@ -223,8 +488,20 @@ class Engine {
 
   Future<void> dispose() {
     disposed = true;
+    // The device's volume stops being followed now (on Linux a pactl left running).
+    device.stop();
     return player.dispose();
   }
+}
+
+// A film from the torrent helper on this device: http://127.0.0.1:<port>/film/<torrent>/<file>
+// (torrents.dart).
+bool fromTorrentHelper(String url) {
+  final u = Uri.tryParse(url);
+  if (u == null || !u.isScheme('http')) return false;
+  if (u.host != '127.0.0.1' && u.host != 'localhost') return false;
+  final at = u.pathSegments;
+  return at.length == 3 && at[0] == 'film';
 }
 
 class OutsidePlayer {

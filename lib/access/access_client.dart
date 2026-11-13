@@ -5,11 +5,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/services.dart' show MissingPluginException, PlatformException;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'android_device.dart';
 import 'file_vault.dart';
+import 'windows_id.dart';
 
 const apiAddress = 'https://api.abhiman.dev';
 const _renewEarly = Duration(minutes: 2);
@@ -27,6 +29,8 @@ class ThisDevice {
 
   static Future<String> _rawId() async {
     if (Platform.isWindows) {
+      final read = windowsMachineGuid();
+      if (read != null) return read;
       final found = await Process.run('reg', [
         'query',
         r'HKLM\SOFTWARE\Microsoft\Cryptography',
@@ -131,16 +135,21 @@ class SecureVault implements DeviceVault {
 }
 
 class Answer {
-  const Answer({required this.http, this.data = const {}, this.date});
+  const Answer({required this.http, this.data = const {}, this.date, this.tag});
 
   // 0 means no connection.
   final int http;
   final Map<String, dynamic> data;
   // The service's clock when it answered, from the Date header.
   final DateTime? date;
+  // The answer's ETag: the synced data's, to send back when saving it (If-Match).
+  final String? tag;
 
   bool get ok => http >= 200 && http < 300;
   bool get passing => http == 0 || http == 429 || http >= 500;
+  // The service itself saying this device is signed out, or its account disabled: its own JSON
+  // answer, not a proxy's page or a 404 while it's being deployed.
+  bool get refused => (http == 401 && code == 'SIGNED_OUT') || (http == 403 && code == 'DISABLED');
   Map<String, dynamic> get _error => (data['error'] as Map<String, dynamic>?) ?? const {};
   String? get code => _error['code'] as String?;
   String get message => http == 0
@@ -175,13 +184,18 @@ class Api {
 
   // A request the service refuses as signed out is tried once more after a renewal, which
   // covers a session that ran out while the computer slept.
-  Future<Answer> send(String method, String path, {Map<String, dynamic>? body}) async {
-    final answer = await _send(method, path, body);
+  Future<Answer> send(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    Map<String, String> headers = const {},
+  }) async {
+    final answer = await _send(method, path, body, headers);
     if (answer.http != 401 || session == null || !path.startsWith('/v1/') || _public(path)) {
       return answer;
     }
     final renewed = await renew();
-    return renewed.ok ? _send(method, path, body) : answer;
+    return renewed.ok ? _send(method, path, body, headers) : answer;
   }
 
   static bool _public(String path) => const [
@@ -192,10 +206,16 @@ class Api {
     '/v1/codes/check',
   ].contains(path);
 
-  Future<Answer> _send(String method, String path, Map<String, dynamic>? body) async {
+  Future<Answer> _send(
+    String method,
+    String path,
+    Map<String, dynamic>? body, [
+    Map<String, String> headers = const {},
+  ]) async {
     try {
       final request = await http.openUrl(method, Uri.parse('$address$path'));
       _sign(request);
+      headers.forEach(request.headers.set);
       if (body != null) {
         request.headers.contentType = ContentType.json;
         request.write(jsonEncode(body));
@@ -209,7 +229,12 @@ class Api {
       } on FormatException {
         // An error page. The status says enough.
       }
-      return Answer(http: response.statusCode, data: data, date: response.headers.date);
+      return Answer(
+        http: response.statusCode,
+        data: data,
+        date: response.headers.date,
+        tag: response.headers.value(HttpHeaders.etagHeader),
+      );
     } on IOException {
       return const Answer(http: 0);
     } on TimeoutException {
@@ -337,11 +362,21 @@ class Api {
         // Not saved: a passing fault, tried again later, rather than an error for the caller.
         return const Answer(http: 0);
       }
-    } else if (!answer.passing) {
-      await forget();
+      return answer;
     }
+    // Only the service's own refusal ends the sign-in. Anything else (a proxy's 403, a 404 while
+    // the service is deployed) is a passing fault, and the token is kept for the next try.
+    if (!answer.refused) return answer.passing ? answer : const Answer(http: 0);
+    final had = session != null;
+    await forget();
+    // Refused while the app was signed in (a request found the session had run out): the app
+    // goes back to the sign-in page now, not at the next timed renewal.
+    if (had) refusal.value = answer;
     return answer;
   }
+
+  // The last renewal the service refused while this device was signed in; main.dart listens.
+  final refusal = ValueNotifier<Answer?>(null);
 
   Duration get renewIn {
     final left = (expires ?? DateTime.now()).difference(DateTime.now()) - _renewEarly;
@@ -354,6 +389,11 @@ class Api {
     expires = null;
     await vault.clear();
   }
+
+  // A new password, after the current one. This device stays signed in, with a new session;
+  // every other device signed in to the account has to sign in again.
+  Future<Answer> changePassword(String current, String password) =>
+      _enter('/v1/password', {'current': current, 'password': password});
 
   Future<void> signOut() async {
     await send('POST', '/v1/signout');

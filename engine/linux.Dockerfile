@@ -1,7 +1,7 @@
 # Builds libmpv.so.2 for x86_64 Linux: the same LGPL engine as libmpv-2.dll (see
-# windows.Dockerfile), with FFmpeg, libass, libplacebo and their own dependencies linked inside
-# it and kept private. It links to the system only for what every Linux desktop has: glibc,
-# libstdc++, EGL, fontconfig, PulseAudio, ALSA and GnuTLS.
+# windows.Dockerfile), with FFmpeg, libass, libplacebo, libcurl and their own dependencies linked
+# inside it and kept private. It links to the system only for what every Linux desktop has: glibc,
+# libstdc++, EGL, fontconfig, PulseAudio, ALSA and GnuTLS (with its Nettle).
 #   docker build -f engine/linux.Dockerfile --output engine/out/linux engine
 FROM ubuntu:24.04 AS build
 
@@ -54,8 +54,11 @@ RUN git clone --depth 1 --recurse-submodules --shallow-submodules -b v7.387.0 ht
        -Ddemos=false -Dtests=false -Dlcms=disabled -Dlibdovi=disabled -Ddovi=disabled -Dxxhash=disabled \
     && ninja -C build install
 
-# Nothing is picked up from the build machine by chance: only what's named here.
-RUN git clone --depth 1 -b n9.0.2 https://github.com/FFmpeg/FFmpeg && cd FFmpeg \
+# FFmpeg's release/9.0 branch at the commit windows.Dockerfile names (n9.0.2 and the fixes
+# since). Nothing is picked up from the build machine by chance: only what's named here.
+ARG FFMPEG_COMMIT=d838f9f9aeb0e09b4d068e2af20a46a12640696f
+RUN git init -q FFmpeg && cd FFmpeg \
+    && git fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg $FFMPEG_COMMIT && git checkout -q FETCH_HEAD \
     && ./configure --prefix=$PREFIX --pkg-config=$PKG_CONFIG --extra-cflags="-I$PREFIX/include" \
        --extra-ldflags="-L$PREFIX/lib" --enable-static --disable-shared --enable-pic \
        --disable-programs --disable-doc --disable-debug --disable-avdevice --disable-encoders \
@@ -64,15 +67,66 @@ RUN git clone --depth 1 -b n9.0.2 https://github.com/FFmpeg/FFmpeg && cd FFmpeg 
     && grep -q '^#define CONFIG_GPL 0' config.h && grep -q '^#define CONFIG_NONFREE 0' config.h \
     && make -j"$(nproc)" && make install
 
+# libcurl, for mpv's own network backend: HTTP/2 through nghttp2, HTTP/3 (QUIC) through ngtcp2
+# and nghttp3, connections kept and reused, retries. TLS (QUIC's too) through the system's
+# GnuTLS and its certificate store, as FFmpeg's; curl also uses GnuTLS's Nettle. Only what mpv
+# opens (HTTP, HTTPS, FTP) is built in. HTTP/3 is used only when mpv's --curl-http-version is 3
+# (QUIC first, falling back to HTTP/2 or 1.1 over TCP).
+RUN apt-get install -y --no-install-recommends nettle-dev \
+    && git clone --depth 1 -b v1.71.0 https://github.com/nghttp2/nghttp2 && cd nghttp2 \
+    && cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX=$PREFIX -DCMAKE_INSTALL_LIBDIR=lib \
+       -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+       -DENABLE_LIB_ONLY=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON \
+       -DENABLE_DOC=OFF -DBUILD_TESTING=OFF -DENABLE_FAILMALLOC=OFF \
+    && ninja -C build install
+
+RUN git clone --depth 1 --recurse-submodules --shallow-submodules -b v1.19.0 https://github.com/ngtcp2/nghttp3 && cd nghttp3 \
+    && cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX=$PREFIX -DCMAKE_INSTALL_LIBDIR=lib \
+       -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+       -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON -DBUILD_TESTING=OFF \
+    && ninja -C build install
+
+# ngtcp2's crypto library for GnuTLS.
+RUN git clone --depth 1 -b v1.26.0 https://github.com/ngtcp2/ngtcp2 && cd ngtcp2 \
+    && cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX=$PREFIX -DCMAKE_INSTALL_LIBDIR=lib \
+       -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+       -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON -DBUILD_TESTING=OFF \
+       -DENABLE_OPENSSL=OFF -DENABLE_GNUTLS=ON \
+    && ninja -C build install \
+    && test -f $PREFIX/lib/pkgconfig/libngtcp2_crypto_gnutls.pc
+
+RUN git clone --depth 1 -b curl-8_23_0 https://github.com/curl/curl && cd curl \
+    && cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX=$PREFIX -DCMAKE_INSTALL_LIBDIR=lib \
+       -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_PREFIX_PATH=$PREFIX \
+       -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF \
+       -DBUILD_EXAMPLES=OFF -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF \
+       -DCURL_USE_PKGCONFIG=ON -DCURL_USE_GNUTLS=ON -DCURL_USE_OPENSSL=OFF -DUSE_NGHTTP2=ON -DUSE_NGTCP2=ON \
+       -DCURL_ZLIB=ON -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF \
+       -DCURL_USE_LIBSSH2=OFF -DCURL_USE_GSSAPI=OFF -DCURL_CA_BUNDLE=none -DCURL_CA_PATH=none \
+       -DCURL_CA_NATIVE=ON \
+       -DCURL_DISABLE_LDAP=ON -DCURL_DISABLE_LDAPS=ON -DCURL_DISABLE_DICT=ON -DCURL_DISABLE_GOPHER=ON \
+       -DCURL_DISABLE_IMAP=ON -DCURL_DISABLE_MQTT=ON -DCURL_DISABLE_POP3=ON -DCURL_DISABLE_RTSP=ON \
+       -DCURL_DISABLE_SMTP=ON -DCURL_DISABLE_TELNET=ON -DCURL_DISABLE_TFTP=ON -DCURL_DISABLE_IPFS=ON \
+       -DCURL_DISABLE_WEBSOCKETS=ON -DCURL_DISABLE_FILE=ON \
+    && ninja -C build install \
+    && grep -q '#define USE_NGTCP2 1' build/lib/curl_config.h \
+    # GnuTLS and Nettle are the system's shared libraries, so libcurl asks for them by name only;
+    # left in Requires, pkg-config --static would ask for every library GnuTLS itself uses (and
+    # ngtcp2's GnuTLS crypto library asks for GnuTLS that way, so it's named here too).
+    && sed -i -e 's/^Requires:.*/Requires: libnghttp2, libnghttp3, libngtcp2, zlib/' -e '/^Requires.private:/d' \
+       -e 's/^Libs:.*/Libs: -L${libdir} -lcurl -lngtcp2_crypto_gnutls -lngtcp2 -lgnutls -lhogweed -lnettle/' \
+       -e '/^Libs.private:/d' $PREFIX/lib/pkgconfig/libcurl.pc \
+    && grep '^Requires\|^Libs\|^Cflags' $PREFIX/lib/pkgconfig/libcurl.pc
+
 # libplacebo is C++, and its pkg-config file doesn't say so. --exclude-libs keeps every static
 # library's symbols inside libmpv, so they can't clash with the system's copies in the same app.
 RUN if grep -q '^Libs.private:' $PREFIX/lib/pkgconfig/libplacebo.pc; \
        then sed -i 's/^Libs.private:.*/& -lstdc++/' $PREFIX/lib/pkgconfig/libplacebo.pc; \
        else echo 'Libs.private: -lstdc++' >> $PREFIX/lib/pkgconfig/libplacebo.pc; fi \
-    && git clone --depth 1 -b v0.41.0 https://github.com/mpv-player/mpv && cd mpv \
+    && git clone --depth 1 -b v0.42.0 https://github.com/mpv-player/mpv && cd mpv \
     && meson setup build --prefix $PREFIX --libdir lib --buildtype release --default-library shared \
        -Dc_link_args='-Wl,--exclude-libs,ALL -Wl,-O1 -Wl,--as-needed' \
-       -Dlibmpv=true -Dcplayer=false -Dgpl=false -Dlua=disabled -Djavascript=disabled \
+       -Dlibmpv=true -Dcplayer=false -Dgpl=false -Dlua=disabled -Djavascript=disabled -Dlibcurl=enabled \
        -Dvulkan=disabled -Dshaderc=disabled -Dspirv-cross=disabled \
        -Dgl=enabled -Degl=enabled -Dx11=disabled -Dwayland=disabled -Ddrm=disabled -Dgbm=disabled \
        -Dvaapi=disabled -Dvdpau=disabled -Dpulse=enabled -Dalsa=enabled -Dpipewire=disabled \
@@ -81,7 +135,7 @@ RUN if grep -q '^Libs.private:' $PREFIX/lib/pkgconfig/libplacebo.pc; \
        -Dcdda=disabled -Duchardet=disabled -Dzimg=disabled -Djpeg=disabled -Dsixel=disabled \
        -Dcaca=disabled -Dvapoursynth=disabled -Dlibarchive=disabled -Drubberband=disabled \
        -Dmanpage-build=disabled -Dhtml-build=disabled \
-    && grep -q '#define HAVE_GPL 0' build/config.h \
+    && grep -q '#define HAVE_GPL 0' build/config.h && grep -q '#define HAVE_LIBCURL 1' build/config.h \
     && ninja -C build && ninja -C build install
 
 # The library, its headers (media_kit's Linux plugin is compiled against them) and the
@@ -98,6 +152,10 @@ RUN mkdir -p /out/include/mpv /out/licences \
     && cp /src/fribidi/COPYING /out/licences/fribidi.txt \
     && cp /src/freetype/LICENSE.TXT /out/licences/freetype.txt \
     && cp /src/zlib/LICENSE /out/licences/zlib.txt \
+    && cp /src/curl/COPYING /out/licences/curl.txt \
+    && cp /src/nghttp2/COPYING /out/licences/nghttp2.txt \
+    && cp /src/ngtcp2/COPYING /out/licences/ngtcp2.txt \
+    && cp /src/nghttp3/COPYING /out/licences/nghttp3.txt \
     && readelf -d /out/libmpv.so.2 | grep -E 'NEEDED|SONAME' > /out/libmpv.needed.txt \
     && cat /out/libmpv.needed.txt
 

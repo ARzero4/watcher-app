@@ -1,11 +1,25 @@
 // The site's addresses, kept so Watcher's links and history work the same way.
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show BuildContext, InheritedWidget;
 
 // The top-level places. History never retraces the way the viewer came: Back from the player
 // goes to where Play was pressed, from a page to the place it was opened from, from a place to
 // Home, and from Home out of the app. Films watched and pages passed on the way aren't stepped
 // through again.
 const sections = {'/movies', '/series', '/anime', '/all', '/list', '/downloads', '/settings'};
+
+// The app's router, for a widget deep in a page that goes somewhere (a poster's options).
+class RouterScope extends InheritedWidget {
+  const RouterScope({super.key, required this.router, required super.child});
+
+  final AppRouter router;
+
+  static AppRouter? of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<RouterScope>()?.router;
+
+  @override
+  bool updateShouldNotify(RouterScope old) => old.router != router;
+}
 
 class AppRouter extends ChangeNotifier {
   final List<Uri> _entries = [Uri.parse('/')];

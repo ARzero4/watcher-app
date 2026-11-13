@@ -2,7 +2,13 @@
 // phone's or computer's volume, and the device's volume keys move the slider. Android and
 // Windows answer through the app's own channels, Linux through wpctl or pactl, and a Mac
 // through osascript. Where none of them answers, the player keeps a volume of its own.
+//
+// The player looks for a change each second. Android and Windows answer that cheaply. Linux
+// and a Mac would start a program each time, so Linux reads the volume only once the sound
+// system says an output changed (pactl subscribe, one program for as long as the player looks),
+// and a Mac, or a Linux without pactl, reads it every few seconds.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -17,6 +23,16 @@ class DeviceVolume {
   bool? _wantMuted;
   bool _writing = false;
   String? _linuxTool;
+  // Linux: `pactl subscribe` while the player looks for changes, and whether an output (a sink)
+  // or the default one changed since the volume was last read. Let go once nothing has looked
+  // for a while, as the player that looked has closed.
+  Process? _events;
+  bool _eventsFailed = false;
+  bool _heard = true;
+  Timer? _unused;
+  // Where nothing says when the volume changes, it's read at most this often.
+  final _sinceRead = Stopwatch();
+  static const _readEvery = Duration(seconds: 3);
 
   // The device's volume when the player opens, or null when it can't be followed here.
   Future<Level?> start() async {
@@ -55,7 +71,7 @@ class DeviceVolume {
 
   // The device's volume if something other than the player changed it since it was last seen.
   Future<Level?> changed() async {
-    if (!linked || _writing) return null;
+    if (!linked || _writing || !_due()) return null;
     final now = await _read();
     final seen = _seen;
     if (now == null || _writing) return null;
@@ -64,6 +80,83 @@ class DeviceVolume {
       return null;
     }
     return now;
+  }
+
+  // Whether to read the volume now, looking for a change.
+  bool _due() {
+    if (Platform.isLinux) {
+      _listen();
+      if (_events != null) {
+        if (!_heard) return false;
+        _heard = false;
+        return true;
+      }
+    } else if (!Platform.isMacOS) {
+      return true;
+    }
+    if (_sinceRead.isRunning && _sinceRead.elapsed < _readEvery) return false;
+    _sinceRead
+      ..reset()
+      ..start();
+    return true;
+  }
+
+  // Starts `pactl subscribe`, unless it's running or can't run here, and lets it go 10 s after
+  // the last look.
+  void _listen() {
+    _unused?.cancel();
+    _unused = Timer(const Duration(seconds: 10), stop);
+    if (_events != null || _eventsFailed) return;
+    _eventsFailed = true; // Until it's up, and for good if it never comes.
+    unawaited(() async {
+      final Process events;
+      try {
+        events = await Process.start('pactl', ['subscribe']);
+      } on Object {
+        return;
+      }
+      if (_unused?.isActive != true) {
+        events.kill();
+        _eventsFailed = false;
+        return;
+      }
+      _events = events;
+      _heard = true;
+      final started = Stopwatch()..start();
+      unawaited(events.stderr.drain<void>().catchError((Object _) {}));
+      events.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen(
+            (line) {
+              // "Event 'change' on sink #53": an output's volume or mute; "on server": the default
+              // output changed. A program's own stream ("sink-input") isn't the device's volume.
+              if (line.contains(' on sink #') || line.contains(' on server')) _heard = true;
+            },
+            onDone: () {
+              // Let go of on purpose (stop), or ended by itself. One that ends at once can't
+              // follow here (no sound server it can reach): the volume is read every few seconds
+              // instead. One that ran a while is started again at the next look.
+              if (_events != events) return;
+              _events = null;
+              _heard = true;
+              _eventsFailed = started.elapsed < const Duration(seconds: 5);
+            },
+            onError: (Object _) {},
+            cancelOnError: false,
+          );
+      _eventsFailed = false;
+    }());
+  }
+
+  // Lets go of what follows the device's volume. Looking again starts it afresh.
+  void stop() {
+    _unused?.cancel();
+    _unused = null;
+    final events = _events;
+    _events = null;
+    _heard = true;
+    events?.kill();
   }
 
   Future<Level?> _read() async {

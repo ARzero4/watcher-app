@@ -23,7 +23,8 @@ class MemoryVault implements DeviceVault {
 // A keyring that's missing and a file that can't be written.
 class _BrokenVault extends MemoryVault {
   @override
-  Future<void> write(String v) async => throw StateError('This machine has no ID to key the vault to.');
+  Future<void> write(String v) async =>
+      throw StateError('This machine has no ID to key the vault to.');
 }
 
 ThisDevice pc(String id) =>
@@ -76,7 +77,9 @@ void main() {
     server.listen((request) async {
       request.response
         ..headers.contentType = ContentType.json
-        ..write(jsonEncode({'session': 's', 'renewal': 'r', 'username': 'ravi', 'sessionExpiresAt': 0}));
+        ..write(
+          jsonEncode({'session': 's', 'renewal': 'r', 'username': 'ravi', 'sessionExpiresAt': 0}),
+        );
       await request.response.close();
     });
     final api = Api(_BrokenVault(), pc('x'), address: 'http://127.0.0.1:${server.port}');
@@ -85,6 +88,43 @@ void main() {
     expect(answer.message, contains('couldn’t save your sign-in'));
     expect(api.signedIn, isFalse);
     await server.close(force: true);
+  });
+
+  test('only the service’s own refusal of a renewal ends the sign-in', () async {
+    var status = 403;
+    Object? body = '<html>Forbidden by the proxy</html>';
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    server.listen((request) async {
+      request.response.statusCode = status;
+      if (body is Map) request.response.headers.contentType = ContentType.json;
+      request.response.write(body is Map ? jsonEncode(body) : body);
+      await request.response.close();
+    });
+    addTearDown(() => server.close(force: true));
+    final vault = MemoryVault()..value = 'token';
+    final api = Api(vault, pc('x'), address: 'http://127.0.0.1:${server.port}')..session = 'old';
+    Answer? told;
+    api.refusal.addListener(() => told = api.refusal.value);
+
+    for (final (code, said) in [(403, '<html>Forbidden</html>'), (404, 'Not found'), (400, '')]) {
+      status = code;
+      body = said;
+      final answer = await api.renew();
+      expect(answer.passing, isTrue, reason: '$code from something other than the service');
+      expect(vault.value, 'token');
+      expect(api.signedIn, isTrue);
+    }
+    expect(told, isNull);
+
+    status = 401;
+    body = {
+      'error': {'code': 'SIGNED_OUT', 'message': 'Please sign in again.'},
+    };
+    final refused = await api.renew();
+    expect(refused.http, 401);
+    expect(vault.value, isNull);
+    expect(api.signedIn, isFalse);
+    expect(told?.http, 401, reason: 'the sign-in page is shown at once');
   });
 
   group('with the service', skip: address.isEmpty ? 'needs tool/test-with-server.mjs' : false, () {
@@ -134,7 +174,7 @@ void main() {
       expect(await file.update(onProgress: (d) => progress = d), isNull);
       expect(progress, 1);
       expect(file.present, isTrue);
-      expect(await File(path).readAsString(), 'catalogue contents');
+      checkCatalogue(path, version: 'test');
       expect(await File('$path.gz.part').exists(), isFalse);
       expect(await file.update(), isNull, reason: 'already current');
     });

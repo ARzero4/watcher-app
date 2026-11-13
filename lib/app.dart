@@ -2,6 +2,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
@@ -9,14 +10,23 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'access/access_client.dart';
+import 'android/host.dart';
 import 'data/catalogue.dart';
 import 'data/catalogue_file.dart';
 import 'data/library.dart';
 import 'data/store.dart';
+import 'data/recent_searches.dart';
+import 'data/view_choice.dart';
 import 'downloads/downloads.dart';
+import 'downloads/smart_downloads.dart';
+import 'player/streams.dart' show fetchSubtitle, findStreams;
+import 'player/subtitles_apart.dart' show findSubtitles;
+import 'player/hosts.dart';
 import 'player/net_speed.dart';
 import 'player/prefs.dart';
 import 'player/skip_store.dart';
+import 'player/sound_order.dart';
+import 'player/tester.dart';
 import 'player/torrents.dart';
 import 'shell/update_check.dart';
 
@@ -33,17 +43,44 @@ class App {
   // limit, and the app reconnects by itself.
   final offline = ValueNotifier<bool>(false);
   // Watcher updating itself from the service: found, fetched in the background and installed
-  // with a tap. A phone fetches on its own only on Wi-Fi.
+  // with a tap. A phone fetches on its own only on Wi-Fi, and not under Data Saver.
   late final Updater updates = Updater(
     source: ServiceUpdates((path) async {
       final answer = await api.send('GET', path);
       return answer.ok ? answer.data : null;
     }, (path, headers) => api.open(path, headers: headers)),
-  )..mayFetchAlone = () => !Platform.isAndroid || downloads.onWifi;
+  )..mayFetchAlone = () => !Platform.isAndroid || (downloads.onWifi && !network.value.dataSaver);
 
   // Open only once the device is signed in: that's when the file is available to it.
   Catalogue get catalogue => _catalogue ??= Catalogue(databasePath);
+
+  // A title by its slug, or null when the catalogue can't say (not here yet, or it's gone).
+  Title? _titleOf(String slug) {
+    if (!file.present) return null;
+    try {
+      return catalogue.title(slug);
+    } on Object {
+      return null;
+    }
+  }
+
   late final Library library = Library(databasePath, catalogue);
+
+  // Home's shelves for this country, some 2,500 titles, read on a thread of their own while the
+  // start screen waits for the sign-in check, so Home's first frame needn't read them. Home
+  // reads them itself if they aren't here by then.
+  Future<void> readHomeAhead() async {
+    if (!file.present) return;
+    try {
+      final opened = catalogue;
+      final path = databasePath, region = store.region;
+      if (opened.hasHome(region)) return;
+      final home = await Isolate.run(() => Catalogue.readHome(path, region));
+      if (!opened.closed) opened.keepHome(region, home);
+    } on Object {
+      // Home reads them.
+    }
+  }
 
   // Counts newer catalogues taken over while the app is open, so pages read them again.
   final catalogueChanged = ValueNotifier<int>(0);
@@ -66,13 +103,58 @@ class App {
   }
 
   late final Downloads downloads = Downloads(File('${store.file.parent.path}/downloads.json'))
-    ..language = playerPrefs.get<String>('audioLang')
+    // Sound in Hindi, then English; an anime's in Japanese, then Hindi.
+    ..soundFor = ((slug) => soundOrder(anime: catalogue.title(slug)?.type == 'anime').join(','))
+    // What a host said to a download counts in its memory, as what it said to the player does.
+    ..heard = ((url, a) => hosts.heard(url, a))
+    // A film saved to a folder of the phone's own shows in gallery and file apps.
+    // A finished film shows in the phone's gallery when it's somewhere the gallery looks: by
+    // where the film is, not the folder chosen now, and the film alone, not its .sound file.
+    ..finished = ((d) => unawaited(AndroidHost.showInGallery(d)))
+    // Subtitles are saved beside each finished film, in the language the player shows them in
+    // (a series' own, when one was chosen while it played), fetched as the player fetches them.
+    // A service from before subtitles came apart from the streams sends them with the streams.
+    ..subtitlesOf = ((d) async {
+      final movie = _titleOf(d.slug);
+      if (movie == null) return null;
+      final apart = await findSubtitles(api, movie, d.ep);
+      if (apart.isNotEmpty) return apart;
+      final found = await findStreams(api, movie, d.ep);
+      return found.error ? null : found.subtitles;
+    })
+    ..subtitleLanguage = ((slug) {
+      final own = ((playerPrefs.values['seriesLangs'] as Map?)?[slug] as Map?)?['subLang'];
+      return own is String && own.isNotEmpty ? own : playerPrefs.get<String>('subLang');
+    })
+    ..subtitleFile = ((x) => fetchSubtitle(api, x))
+    // A torrent download says how many peers are sending it.
+    ..peersOf = ((address) async => (await (await Torrents.shared)?.health(address))?.peers)
     // A running download shows how fast the connection can go.
     ..addListener(() => netSpeed.saw(downloads.speed));
-  late final PlayerPrefs playerPrefs = PlayerPrefs(File('${store.file.parent.path}/player.json'))
-    // Downloads planned from now on keep the sound language chosen in the player.
-    ..addListener(() => downloads.language = playerPrefs.get<String>('audioLang'));
-  late final NetSpeed netSpeed = NetSpeed(playerPrefs);
+  late final PlayerPrefs playerPrefs = PlayerPrefs(File('${store.file.parent.path}/player.json'));
+  // The next episodes of a series being watched, downloaded by themselves when that's turned on.
+  late final SmartDownloads smartDownloads = SmartDownloads(
+    downloads: downloads,
+    store: store,
+    titleOf: (slug) => catalogue.title(slug),
+    seasonsOf: (slug) => catalogue.seasons(slug),
+    copiesOf: (movie, ep) async {
+      final found = await findStreams(api, movie, ep);
+      return found.error ? null : found.streams;
+    },
+    saver: dataSaverOn,
+  );
+  late final ViewChoice views = ViewChoice(File('${store.file.parent.path}/views.json'));
+  late final RecentSearches searches = RecentSearches(
+    File('${store.file.parent.path}/searches.json'),
+  );
+  late final Hosts hosts = Hosts(playerPrefs);
+  late final NetSpeed netSpeed = NetSpeed(playerPrefs, hosts);
+  // What each copy was found to be like lately, for the player, Auto and downloads alike.
+  late final Tester tester = Tester(
+    hosts: hosts,
+    peek: (url) async => (await Torrents.shared)?.peek(url),
+  );
   // Skip times found for series beyond the catalogue's, asked of the service per series.
   late final SkipStore skipStore = SkipStore(File('${store.file.parent.path}/skips.json'));
 
@@ -87,16 +169,30 @@ class App {
 
   Future<void> pullSync() async {
     _pulled = DateTime.now();
-    final hosts = await api.send('GET', '/v1/torrent-hosts');
-    if (hosts.ok) Torrents.sites = (hosts.data['hosts'] as List? ?? const []).cast<String>();
-    final answer = await api.send('GET', '/v1/sync');
-    if (answer.ok) {
-      store.merge(answer.data);
-      library.rank(store.region);
+    try {
+      final hosts = await api.send('GET', '/v1/torrent-hosts');
+      if (hosts.ok) Torrents.sites = (hosts.data['hosts'] as List? ?? const []).cast<String>();
+      final answer = await api.send('GET', '/v1/sync');
+      if (answer.ok) {
+        store.merge(answer.data);
+        // Not on a new device's first start, before the catalogue has come.
+        if (file.present) library.rank(store.region);
+        // Films downloaded while the service couldn't be reached get their subtitles now.
+        unawaited(downloads.saveMissingSubtitles());
+      }
+    } on Object {
+      // Tried again on coming back to the app; what follows must be in place regardless, or
+      // nothing would be sent to the account all session.
     }
     store
       ..removeListener(_pushSoon)
       ..addListener(_pushSoon);
+    // A playing film's place, saved again, is told apart from the store's other changes.
+    store.progressTicks
+      ..removeListener(_pushSoon)
+      ..addListener(_pushSoon);
+    // A TV's own Continue watching row follows this one.
+    AndroidHost.watchContinue(store, _titleOf);
     // Coming back to the app takes in what the other device did meanwhile.
     _foreground ??= AppLifecycleListener(
       onResume: () {
@@ -108,7 +204,8 @@ class App {
       },
       // Leaving the app sends what's waiting: it may not come back for a long time.
       onHide: () {
-        flushSync();
+        playerPrefs.flush();
+        unawaited(flushSync());
         takeCatalogueIfFree();
       },
     );
@@ -137,6 +234,18 @@ class App {
   // redraws the page) or while a film plays (the player reads it for episodes and skip times).
   final playersOpen = ValueNotifier<int>(0);
 
+  // Signing out from Settings: what's waiting goes to the account first, then the service lets
+  // this device's sign-in go, and the app shows the sign-in page (main.dart listens). Downloaded
+  // films stay on the device.
+  final signOuts = ValueNotifier<int>(0);
+
+  Future<void> signOut() async {
+    // Waited for, a few seconds at most: sent after the sign-in has gone, it would be refused.
+    await flushSync().timeout(const Duration(seconds: 5), onTimeout: () {});
+    await api.signOut();
+    signOuts.value++;
+  }
+
   Future<void> updateCatalogue() async {
     await file.update();
   }
@@ -162,23 +271,30 @@ class App {
 
   // Sends any change the account hasn't got yet now, rather than when its wait ends. The player
   // calls it when a film is paused and when it closes; leaving the app does too.
-  void flushSync() {
-    if (_foreground == null || !store.unsent) return;
+  // Done once the send under way (or this one) is.
+  Future<void> flushSync() {
+    if (_foreground == null || !store.unsent) return Future.value();
     _pending?.cancel();
     if (_sending) {
       _flush = true;
-      return;
+      return _pushing ?? Future.value();
     }
-    unawaited(_push());
+    return _push();
   }
 
+  Future<void>? _pushing;
+
   // One send at a time, each after taking in the account's latest copy, so the PC and the phone
-  // never overwrite each other. A change made while sending is sent next, or, when it's only
-  // progress, when its wait ends.
-  Future<void> _push() async {
+  // never overwrite each other. The save names the copy it was made from, and one the other
+  // device changed meanwhile is refused (412): it's read and taken in again, and sent once more.
+  // A change made while sending is sent next, or, when it's only progress, when its wait ends.
+  Future<void> _push() => _pushing = _send();
+
+  Future<void> _send() async {
     if (_sending) return;
     _sending = true;
     var sent = false;
+    var raced = 0;
     try {
       while (store.unsent) {
         _pushed = DateTime.now();
@@ -187,7 +303,16 @@ class App {
         store.merge(latest.data);
         if (!store.unsent) break;
         final sending = store.version;
-        final answer = await api.send('PUT', '/v1/sync', body: store.toSync());
+        final tag = latest.tag;
+        final answer = await api.send(
+          'PUT',
+          '/v1/sync',
+          body: store.toSync(),
+          headers: {HttpHeaders.ifMatchHeader: ?tag},
+        );
+        // The other device saved in between: its copy is taken in, and this one sent again,
+        // a few times at most.
+        if (answer.http == 412 && ++raced < 4) continue;
         if (!answer.ok) return;
         if (sending == store.version) store.markSent();
         sent = true;
@@ -241,7 +366,8 @@ class App {
     }
   }
 
-  // Pictures shown are kept, up to 300 MB with the oldest going first (picture.dart). Android may
+  // Pictures shown are kept, up to 300 MB (150 on phones and TVs) with the oldest going first
+  // (picture.dart). Android may
   // empty an app's cache folder when space runs low, so there they live with the app's own
   // files, moved there once.
   static Future<Directory> _pictureFolder(Directory support) async {
@@ -259,10 +385,13 @@ class App {
   }
 
   static Future<App> start() async {
-    final support = await getApplicationSupportDirectory();
+    // Those that don't wait on one another are asked together.
+    final (support, device, info) = await (
+      getApplicationSupportDirectory(),
+      ThisDevice.find(),
+      PackageInfo.fromPlatform(),
+    ).wait;
     final cache = await _pictureFolder(support);
-    final device = await ThisDevice.find();
-    final info = await PackageInfo.fromPlatform();
     final api = Api(
       SecureVault(),
       device,
@@ -271,6 +400,7 @@ class App {
     final path = Platform.environment['WATCHER_DB'] ?? '${support.path}/watcher.db';
     final file = CatalogueFile(api, path);
     await file.adoptUpdate();
+    await file.dropIfBroken();
     final saved = Platform.environment['WATCHER_STORE'] ?? '${support.path}/watcher.json';
     return App._(api, Store(File(saved)), cache, path, file);
   }

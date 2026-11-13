@@ -182,7 +182,7 @@ jobs:
       - name: Fetch packages exactly as locked
         run: flutter pub get --enforce-lockfile
       - name: Build the app
-        run: flutter build windows --release --build-name "$env:VERSION" --build-number "$env:GITHUB_RUN_NUMBER" --dart-define=WATCHER_VERSION=$env:VERSION
+        run: flutter build windows --release --build-name "$env:VERSION" --build-number "$env:GITHUB_RUN_NUMBER" --dart-define=WATCHER_VERSION=$env:VERSION --obfuscate --split-debug-info=dist/symbols/windows
       - name: Check the engine and torrent helper are in the build
         run: |
           foreach ($f in 'watcher.exe', 'libmpv-2.dll', 'watcher-torrent.exe') {
@@ -194,6 +194,13 @@ jobs:
           path: build/windows/x64/runner/Release
           if-no-files-found: error
           retention-days: 7
+      # The app's code is shipped without its names (--obfuscate); these turn a crash's addresses
+      # back into them (as docs/android.md says for Android). Kept, not shipped.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols-windows
+          path: dist/symbols/windows
+          if-no-files-found: error
 
   linux:
     name: Linux app
@@ -220,6 +227,11 @@ jobs:
         with:
           name: app-linux
           path: dist/linux/Watcher-x86_64.AppImage
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols-linux
+          path: dist/symbols
           if-no-files-found: error
 
   macos:
@@ -264,7 +276,7 @@ jobs:
       - name: Fetch packages exactly as locked
         run: flutter pub get --enforce-lockfile
       - name: Build the app
-        run: flutter build macos --release --build-name "$VERSION" --build-number "$GITHUB_RUN_NUMBER" --dart-define=WATCHER_VERSION="$VERSION"
+        run: flutter build macos --release --build-name "$VERSION" --build-number "$GITHUB_RUN_NUMBER" --dart-define=WATCHER_VERSION="$VERSION" --obfuscate --split-debug-info=dist/symbols/macos
       # One tar file, because artifacts don't keep the symlinks and permissions an .app needs.
       # The engine and torrent helper go along so sign-macos can put them in the app.
       - name: Pack the unsigned app, engine and torrent helper

@@ -7,6 +7,7 @@
 
 #include <memory>
 
+#include "media_controls.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -33,8 +34,19 @@ class FlutterWindow : public Win32Window {
   // "watcher/volume": the PC's speaker volume, which the player's volume is.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> volume_channel_;
 
-  // "watcher/screen": the whole of the monitor the window is on, for fullscreen.
+  // "watcher/screen": the monitor the window is on and the window's own place, in pixels, for
+  // fullscreen, picture in picture and remembering the window.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> screen_channel_;
+
+  // "watcher/media": Windows' media keys and controls for the film playing.
+  std::unique_ptr<MediaControls> media_;
+
+  // Fullscreen and the small picture-in-picture window, set in the screen's own pixels: which
+  // one the window is in, and how it was before either, which kNormal puts back.
+  enum class Mode { kNormal, kFullscreen, kPip };
+  void SetMode(Mode mode, int pip_width, int pip_height);
+  Mode mode_ = Mode::kNormal;
+  WINDOWPLACEMENT before_{};
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

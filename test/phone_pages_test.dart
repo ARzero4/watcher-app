@@ -16,8 +16,12 @@ import 'package:watcher/shell/settings_page.dart';
 // Answers the add-ons page with an empty list, and nothing else.
 class _Api implements Api {
   @override
-  Future<Answer> send(String method, String path, {Map<String, dynamic>? body}) async =>
-      const Answer(http: 200, data: {'mine': [], 'recommended': [], 'site': []});
+  Future<Answer> send(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    Map<String, String> headers = const {},
+  }) async => const Answer(http: 200, data: {'mine': [], 'recommended': [], 'site': []});
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

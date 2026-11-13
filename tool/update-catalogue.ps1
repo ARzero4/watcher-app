@@ -4,6 +4,9 @@
 #   powershell -ExecutionPolicy Bypass -File tool\update-catalogue.ps1
 #   ... -SkipData        keep the site's title data as it is
 #   ... -NoUpload        build only; dist\watcher.db.gz is left for a look first
+#   ... -Format 2        the smaller catalogue (tool/build-db.mjs), which only apps after 1.0.17
+#                        read: older ones keep the catalogue they have until they update. Use it
+#                        once that release is out; every device then downloads it whole once.
 #
 # Skip times aren't fetched here any more: the service finds them per series, the first time
 # someone plays one (server/src/segments.js). Those fetched before stay in the catalogue.
@@ -12,7 +15,8 @@
 # titles arrive here once MoviePedia's collection has run and its files are on this PC.
 param(
   [switch]$SkipData,
-  [switch]$NoUpload
+  [switch]$NoUpload,
+  [ValidateSet(1, 2)][int]$Format = 1
 )
 $ErrorActionPreference = 'Stop'
 
@@ -23,7 +27,10 @@ $Host_ = 'root@72.60.205.15'
 $Key = "$HOME\.ssh\mwk_admin_ed25519"
 $Ssh = @('-i', $Key, '-o', 'IdentitiesOnly=yes', '-o', 'ServerAliveInterval=30')
 
-$before = if (Test-Path "$Dist\watcher.db.json") { (Get-Content -Raw "$Dist\watcher.db.json" | ConvertFrom-Json).version } else { '' }
+# The version last sent to the service, not the last one built: a -NoUpload build in between
+# mustn't make this one look sent already. With no record yet, it's sent.
+$Sent = "$Dist\watcher.db.sent"
+$before = if (Test-Path $Sent) { (Get-Content -Raw $Sent).Trim() } else { '' }
 
 if (-not $SkipData) {
   Write-Host '=== title data (read from MoviePedia, written to the site''s public\data)'
@@ -34,7 +41,8 @@ if (-not $SkipData) {
   } finally { Pop-Location }
 }
 
-Write-Host '=== catalogue'
+Write-Host "=== catalogue (format $Format)"
+$env:CATALOGUE_FORMAT = "$Format"
 node "$App\tool\build-db.mjs" $Site $Dist
 if ($LASTEXITCODE) { throw 'Building the catalogue failed.' }
 $info = Get-Content -Raw "$Dist\watcher.db.json" | ConvertFrom-Json
@@ -91,4 +99,5 @@ $swap | & ssh @Ssh $Host_ "tr -d '\r' | sed '1s/^\xEF\xBB\xBF//' | bash -s"
 if ($LASTEXITCODE) { throw 'Putting the catalogue in place failed; the service still has the old one.' }
 # What devices have from now on, for the next patch.
 Copy-Item "$Dist\watcher.db" $Published -Force
+[IO.File]::WriteAllText($Sent, $info.version)
 Write-Host 'Done. Devices take it in by themselves.'

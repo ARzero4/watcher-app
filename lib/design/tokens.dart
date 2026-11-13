@@ -69,6 +69,17 @@ const headerWraps =
     1400.0; // the site wraps at 1240, but the app has Downloads and window buttons too
 const phoneWidth = 720.0;
 
+// Set once at start: a TV gets the computer's pages at a TV's size, and the remote's keys.
+bool onTv = false;
+// A phone or a tablet, not a TV.
+bool handheld = false;
+
+// Whether a screen this size gets the phone's pages: a narrow window, or a phone or small tablet
+// turned sideways, whose short side is still a phone's. Never a TV, whose short side is small in
+// points but seen from across the room.
+bool phoneLayout(Size size) =>
+    !onTv && (size.width <= phoneWidth || (handheld && size.shortestSide < 600));
+
 TextStyle textStyle({
   double size = TypeSize.fs17,
   int weight = 400,

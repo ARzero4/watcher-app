@@ -2,16 +2,27 @@
 // temporary folder. It never touches the live server.
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { gzipSync } from 'node:zlib'
 
 const [flutter, ...args] = process.argv.slice(2)
 const dir = mkdtempSync(join(tmpdir(), 'watcher-test-'))
 mkdirSync(join(dir, 'catalogue'))
 mkdirSync(join(dir, 'art'))
-const gz = gzipSync('catalogue contents', { level: 9 })
+// A catalogue with just enough in it to pass the app's check: genres, a title and its version.
+const made = join(dir, 'made.db')
+const db = new DatabaseSync(made)
+db.exec(`CREATE TABLE pages (key TEXT PRIMARY KEY, page TEXT);
+  CREATE TABLE titles (at INTEGER PRIMARY KEY, slug TEXT);
+  CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+  INSERT INTO pages VALUES ('genres', '["Drama"]');
+  INSERT INTO titles VALUES (0, 'a-film');
+  INSERT INTO meta VALUES ('version', 'test');`)
+db.close()
+const gz = gzipSync(readFileSync(made), { level: 9 })
 const gzPath = join(dir, 'catalogue/watcher.db.gz')
 writeFileSync(gzPath, gz)
 writeFileSync(join(dir, 'catalogue/watcher.db.json'), JSON.stringify({ version: 'test', bytes: gz.length }))

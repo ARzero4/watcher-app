@@ -16,8 +16,15 @@ $Final = Join-Path $Root 'dist\final'
 $Version = (Select-String -Path (Join-Path $Root 'pubspec.yaml') -Pattern '^version:\s*(\d+\.\d+\.\d+)').Matches[0].Groups[1].Value
 if (-not $Version) { throw 'No x.y.z version in pubspec.yaml' }
 
+# Android: the APK for every phone (first installs from a share link, and apps from before there
+# were others), and one per kind of processor, a third the size, which an app fetches for itself
+# when it's there (update_check.dart's androidAbiKind). tool\package-android.ps1 builds all four.
+# The service must know their names too (server/src/viewer.js, PACKAGE).
 $Kinds = [ordered]@{
   'android'       = "Watcher-$Version-android.apk"
+  'android-arm64' = "Watcher-$Version-android-arm64.apk"
+  'android-arm'   = "Watcher-$Version-android-arm.apk"
+  'android-x64'   = "Watcher-$Version-android-x64.apk"
   'windows-setup' = "Watcher-$Version-windows-setup.exe"
   'windows-zip'   = "Watcher-$Version-windows-portable.zip"
   'linux'         = "Watcher-$Version-linux-x86_64.AppImage"

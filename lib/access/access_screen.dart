@@ -626,26 +626,28 @@ class _AccessFieldState extends State<AccessField> {
             Expanded(
               child: Material(
                 type: MaterialType.transparency,
-                child: TextField(
-                  controller: widget.controller,
-                  focusNode: focus,
-                  autofocus: widget.autofocus,
-                  maxLength: widget.limit,
-                  obscureText: widget.secret && !shown,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  onSubmitted: (_) => widget.onSubmit(),
-                  style: textStyle(),
-                  cursorColor: Tone.print,
-                  cursorWidth: 1,
-                  decoration: InputDecoration(
-                    isCollapsed: true,
-                    border: InputBorder.none,
-                    counterText: '',
-                    labelText: null,
-                    semanticCounterText: '',
-                    hintText: null,
-                    constraints: const BoxConstraints(),
+                child: ArrowsLeave(
+                  child: TextField(
+                    controller: widget.controller,
+                    focusNode: focus,
+                    autofocus: widget.autofocus,
+                    maxLength: widget.limit,
+                    obscureText: widget.secret && !shown,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    onSubmitted: (_) => widget.onSubmit(),
+                    style: textStyle(),
+                    cursorColor: Tone.print,
+                    cursorWidth: 1,
+                    decoration: InputDecoration(
+                      isCollapsed: true,
+                      border: InputBorder.none,
+                      counterText: '',
+                      labelText: null,
+                      semanticCounterText: '',
+                      hintText: null,
+                      constraints: const BoxConstraints(),
+                    ),
                   ),
                 ),
               ),
@@ -710,18 +712,21 @@ class _Done extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MouseRegion(
     cursor: onTap == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
-    child: GestureDetector(
+    child: KeyTap(
       onTap: onTap,
-      child: Opacity(
-        opacity: onTap == null ? 0.5 : 1,
-        child: Container(
-          height: 48,
-          width: wide ? double.infinity : null,
-          padding: const EdgeInsets.symmetric(horizontal: Space.s6),
-          decoration: BoxDecoration(color: Tone.print, borderRadius: BorderRadius.circular(2)),
-          child: Center(
-            widthFactor: 1,
-            child: Text(label, style: textStyle(weight: 600, color: Tone.screen, height: 1.2)),
+      child: GestureDetector(
+        onTap: onTap,
+        child: Opacity(
+          opacity: onTap == null ? 0.5 : 1,
+          child: Container(
+            height: 48,
+            width: wide ? double.infinity : null,
+            padding: const EdgeInsets.symmetric(horizontal: Space.s6),
+            decoration: BoxDecoration(color: Tone.print, borderRadius: BorderRadius.circular(2)),
+            child: Center(
+              widthFactor: 1,
+              child: Text(label, style: textStyle(weight: 600, color: Tone.screen, height: 1.2)),
+            ),
           ),
         ),
       ),
@@ -738,16 +743,19 @@ class _Quiet extends StatelessWidget {
   @override
   Widget build(BuildContext context) => MouseRegion(
     cursor: SystemMouseCursors.click,
-    child: GestureDetector(
+    child: KeyTap(
       onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: Space.s1),
-        child: Text(
-          label,
-          style: textStyle(
-            size: TypeSize.fs15,
-            weight: 500,
-          ).copyWith(decoration: TextDecoration.underline, decorationColor: Tone.ruleStrong),
+      child: GestureDetector(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: Space.s1),
+          child: Text(
+            label,
+            style: textStyle(
+              size: TypeSize.fs15,
+              weight: 500,
+            ).copyWith(decoration: TextDecoration.underline, decorationColor: Tone.ruleStrong),
+          ),
         ),
       ),
     ),
@@ -777,26 +785,33 @@ class WaitScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
     final side = edge(width);
+    // Only waiting, the logo alone in the middle (with the progress line, while there is one).
+    final quiet = title.isEmpty && text.isEmpty && action == null;
     return Center(
       child: Container(
         constraints: const BoxConstraints(maxWidth: 480),
         padding: EdgeInsets.symmetric(horizontal: side),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: quiet ? CrossAxisAlignment.center : CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Wordmark(size: TypeSize.fs42, pointer: pointer, onTap: () {}),
-            const SizedBox(height: Space.s10),
-            Text(
-              title,
-              style: TextStyle(
-                fontFamily: Face.display,
-                fontSize: width <= phoneWidth ? 52 : 72,
-                fontVariations: const [FontVariation.weight(700)],
-                height: 0.95,
-                color: Tone.print,
-              ),
+            Semantics(
+              label: quiet ? 'Watcher is starting' : null,
+              child: Wordmark(size: TypeSize.fs42, pointer: pointer, onTap: () {}),
             ),
+            if (title.isNotEmpty) ...[
+              const SizedBox(height: Space.s10),
+              Text(
+                title,
+                style: TextStyle(
+                  fontFamily: Face.display,
+                  fontSize: width <= phoneWidth ? 52 : 72,
+                  fontVariations: const [FontVariation.weight(700)],
+                  height: 0.95,
+                  color: Tone.print,
+                ),
+              ),
+            ],
             if (text.isNotEmpty) ...[
               const SizedBox(height: Space.s5),
               Semantics(
@@ -807,6 +822,7 @@ class WaitScreen extends StatelessWidget {
             if (progress != null) ...[
               const SizedBox(height: Space.s5),
               Container(
+                width: quiet ? 200 : null,
                 height: 2,
                 color: Tone.rule,
                 alignment: Alignment.centerLeft,

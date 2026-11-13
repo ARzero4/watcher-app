@@ -2,9 +2,11 @@
 // itself, so what needed a special path in a browser here is one setting.
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart' show AudioTrack;
@@ -14,7 +16,8 @@ import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../title/title_page.dart' show formatClock;
 import 'audio.dart';
-import 'fast_lane.dart';
+import 'best_copies.dart' show Listed, Weighing, shortList;
+import 'lane_worker.dart';
 import 'decoders.dart';
 import 'menu_parts.dart';
 import 'prefs.dart';
@@ -33,6 +36,7 @@ const _titles = {
   'subtitles': 'Subtitles',
   'versions': 'Version',
   'sublang': 'Subtitle language',
+  'sublang2': 'Second language',
   'timing': 'Subtitle timing',
   'style': 'Subtitle style',
   'picture': 'Picture',
@@ -61,6 +65,7 @@ const menuParent = {
   'outside': 'main',
   'versions': 'subtitles',
   'sublang': 'subtitles',
+  'sublang2': 'subtitles',
   'timing': 'subtitles',
   'style': 'subtitles',
   'fit': 'picture',
@@ -89,11 +94,12 @@ const _speakers = {
   Surround.surround71: ('7.1 surround', 'Eight speakers'),
   Surround.receiver: ('Send to my receiver', 'Dolby and DTS pass untouched, including Atmos'),
 };
-const _keys = [
+// The player's keys, also listed in Settings > Controls.
+const playerKeys = [
   ('Space or K', 'Play or pause'),
   ('F', 'Fullscreen'),
   ('M', 'Mute'),
-  ('P', 'Picture in picture'),
+  ('P', 'Mini player'),
   ('Left, Right', 'Skip back or forward'),
   ('J and L', 'Skip 10 seconds'),
   ('Shift + Left, Right', 'Skip 3 seconds'),
@@ -121,14 +127,6 @@ String _percent(double v) => '${(v * 100).round()}%';
 
 String? _detail(List<String> parts) => parts.isEmpty ? null : parts.join(', ');
 
-// Whether a copy needs more than this connection brings in, by the same margin "Best for you"
-// counts as stopping to buffer.
-bool tooFast(StreamInfo i, Viewing v) {
-  final speed = v.speed, minutes = v.minutes, bytes = i.bytes;
-  if (speed == null || minutes == null || minutes <= 0 || bytes == null) return false;
-  return bytes / (minutes * 60) > speed * 0.85;
-}
-
 // "Hindi, 5.1" or "Stereo": the track's name or language, and its speakers. The format (aac, eac3)
 // says nothing to most people, so it shows only to tell two otherwise alike tracks apart.
 String _audioLabel(dynamic t) {
@@ -148,9 +146,59 @@ class PlayerMenu extends StatefulWidget {
   State<PlayerMenu> createState() => _PlayerMenuState();
 }
 
+// Whether the last thing done was a press of the mouse or the screen rather than a key. Flutter's
+// own highlight mode counts a mouse with the keyboard, so it can't tell a menu opened by a click
+// from one opened by a key. Watched for the whole app from the first menu on.
+class LastInput {
+  static bool pointer = false;
+  // Mouse buttons and fingers down right now, by pointer, with the device each is on.
+  static final _down = <int, int>{};
+  static int get held => _down.length;
+  static bool _watching = false;
+
+  static void watch() {
+    if (_watching) return;
+    _watching = true;
+    GestureBinding.instance.pointerRouter.addGlobalRoute((e) {
+      if (e is PointerDownEvent) {
+        pointer = true;
+        _down[e.pointer] = e.device;
+      } else if (e is PointerUpEvent || e is PointerCancelEvent || e is PointerRemovedEvent) {
+        _down.remove(e.pointer);
+      } else if (e is PointerHoverEvent) {
+        // A mouse moving with no button down has let go of any press, also one whose release
+        // never came here (a press that began dragging the window, which Windows then takes
+        // over): such a press would otherwise keep the player's controls up for good.
+        _down.removeWhere((_, device) => device == e.device);
+      }
+    });
+    HardwareKeyboard.instance.addHandler((e) {
+      if (e is KeyDownEvent) pointer = false;
+      return false;
+    });
+  }
+}
+
 class _PlayerMenuState extends State<PlayerMenu> {
   final search = TextEditingController();
   final jump = TextEditingController();
+  // The menu's own focus: opened from a keyboard, a remote or a controller, the arrows move
+  // through its rows straight away, and each page of it starts on its first row. Opened with
+  // the mouse, the keyboard stays with the player: Space plays, the arrows seek, F, M and C work.
+  final scope = FocusScopeNode(debugLabel: 'player menu');
+  String? focusedTab;
+
+  void focusFirstRow() {
+    if (focusedTab == page.tab) return;
+    focusedTab = page.tab;
+    if (FocusManager.instance.highlightMode != FocusHighlightMode.traditional) return;
+    if (LastInput.pointer) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      scope.requestFocus();
+      scope.nextFocus();
+    });
+  }
 
   WatchPageState get page => widget.page;
   PlayerPrefs get prefs => page.prefs;
@@ -175,6 +223,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
 
   @override
   void dispose() {
+    scope.dispose();
     search.dispose();
     jump.dispose();
     super.dispose();
@@ -248,6 +297,16 @@ class _PlayerMenuState extends State<PlayerMenu> {
         // A phone can't hand a stream to another player by path.
         if (stream != null && !Platform.isAndroid && !Platform.isIOS)
           MenuRow(label: 'Open in another player', onTap: () => open('outside')),
+        // The whole window made small, with only the film, staying on top of other apps.
+        if (!Platform.isAndroid && !Platform.isIOS)
+          MenuRow(
+            label: 'Small window on top of other apps',
+            opens: false,
+            onTap: () {
+              close();
+              unawaited(page.toggleSmallWindow());
+            },
+          ),
         MenuRow(label: 'More', onTap: () => open('more')),
       ],
     );
@@ -294,71 +353,62 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  // Every stream that answered its check, highest bitrate first. Those that didn't answer are
-  // left out; any still being checked show up as they answer.
-  Widget get streamList {
-    final viewing = page.viewing;
-    final shown =
-        [
-          for (final (i, s) in page.order.indexed)
-            // Only what plays: it answered its check and hasn't failed to start since. The one
-            // playing always shows, even when another add-on's copy at the same address failed
-            // (the same torrent is often offered twice).
-            if (i == page.at ||
-                (!page.broken.contains(s.url) &&
-                    page.answered.containsKey(s.url) &&
-                    page.answered[s.url] != false))
-              (i, s, StreamInfo.of(s)),
-        ]..sort((a, b) {
-          // The one playing comes first among its equals, so a duplicate never hides it.
-          if (a.$1 == page.at) return -1;
-          if (b.$1 == page.at) return 1;
-          final order = byBitrate(a.$3, b.$3);
-          return order != 0 ? order : bestScore(a.$3, viewing) - bestScore(b.$3, viewing);
-        });
-    // The same file offered by several add-ons is listed once; the others stay behind it in the
-    // player's order, in case the one listed stops answering.
-    final seen = <String>{};
-    shown.retainWhere((e) => seen.add(sameStream(e.$2, e.$3)));
-    shown.sort((a, b) {
-      final order = byBitrate(a.$3, b.$3);
-      return order != 0 ? order : bestScore(a.$3, viewing) - bestScore(b.$3, viewing);
-    });
-    final waiting = page.order.where((s) => !page.answered.containsKey(s.url)).length;
-    final auto = page.autoQuality;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        MenuOption(
-          label: 'Auto',
-          detail: 'Moves to the sharpest copy your speed can play without pausing',
-          chosen: auto,
-          onTap: page.chooseAuto,
-        ),
-        const MenuLine(),
-        for (final (i, s, info) in shown)
+  // The rest of the Quality list, folded under "Show N more" until asked for.
+  bool showMore = false;
+
+  // The copies that would play well, by each one's whole score (best_copies.dart), "Best for
+  // you" first. The rest (not answering, too slow here, cinema recordings, the same file from
+  // another add-on) are folded away; any still being checked show up as they answer, and a
+  // torrent nobody shares isn't listed. The one playing always shows. Redrawn as tests come in.
+  Widget get streamList => ListenableBuilder(
+    listenable: app.tester,
+    builder: (_, _) {
+      final viewing = page.viewing;
+      final list = shortList(
+        page.order,
+        Weighing.here(page.widget.slug, page.ep, viewing: viewing),
+        playing: page.at,
+        gone: (s) => page.broken.contains(s.url) || page.answered[s.url] == false,
+        waiting: (s) => !page.answered.containsKey(s.url),
+      );
+      final waiting = page.order.where((s) => !page.answered.containsKey(s.url)).length;
+      final auto = page.autoQuality;
+      Widget option(Listed c, {bool best = false}) => MenuOption(
+        label: c.stream.addon == 'This device' ? 'On this device' : c.info.quality,
+        tag: auto && c.index == page.at ? 'Playing' : c.why ?? (best ? 'Best for you' : null),
+        detail: _detail([
+          ?bitrateOf(c.info, viewing.minutes),
+          ?c.info.size,
+          // Only languages the stream's name says, each in one word.
+          for (final l in c.info.languages) ?languageLabels[l],
+        ]),
+        chosen: !auto && c.index == page.at,
+        onTap: () => page.choose(c.index),
+      );
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
           MenuOption(
-            label: s.addon == 'This device' ? 'On this device' : info.quality,
-            tag: auto && i == page.at
-                ? 'Playing'
-                : !(viewing.decodes?.call(info) ?? true)
-                ? 'May stutter on this phone'
-                : s.addon != 'This device' && tooFast(info, viewing)
-                ? 'May pause to load'
-                : null,
-            detail: _detail([
-              ?bitrateOf(info, viewing.minutes),
-              ?info.size,
-              // Only languages the stream's name says, each in one word.
-              for (final l in info.languages) ?languageLabels[l],
-            ]),
-            chosen: !auto && i == page.at,
-            onTap: () => page.choose(i),
+            label: 'Auto',
+            detail: 'Moves to the sharpest copy your speed can play without pausing',
+            chosen: auto,
+            onTap: page.chooseAuto,
           ),
-        if (waiting > 0) MenuHelp('Checking $waiting more…'),
-      ],
-    );
-  }
+          const MenuLine(),
+          for (final (k, c) in list.best.indexed) option(c, best: k == 0),
+          if (list.more.isNotEmpty)
+            MenuRow(
+              label: showMore ? 'Show fewer' : 'Show ${list.more.length} more',
+              opens: false,
+              onTap: () => setState(() => showMore = !showMore),
+            ),
+          if (showMore)
+            for (final c in list.more) option(c),
+          if (waiting > 0) MenuHelp('Checking $waiting more…'),
+        ],
+      );
+    },
+  );
 
   Widget get episodeList {
     final [season, ...] = page.ep!.split(':');
@@ -384,7 +434,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
   // settings together, so the languages get a page of their own there.
   bool get shortScreen {
     final size = MediaQuery.sizeOf(context);
-    return size.width <= phoneWidth || size.height < 640;
+    return phoneLayout(size) || size.height < 640;
   }
 
   Widget get subtitleList {
@@ -414,6 +464,13 @@ class _PlayerMenuState extends State<PlayerMenu> {
             onTap: () => open('versions'),
           ),
         MenuRow(
+          label: 'Second language',
+          value: prefs.get<String>('subLang2').isEmpty
+              ? 'Off'
+              : languageName(prefs.get<String>('subLang2')),
+          onTap: () => open('sublang2'),
+        ),
+        MenuRow(
           label: 'Timing',
           value: delay != 0 ? '${delay > 0 ? '+' : ''}${delay.toStringAsFixed(1)} s' : 'In sync',
           onTap: () => open('timing'),
@@ -426,6 +483,26 @@ class _PlayerMenuState extends State<PlayerMenu> {
 
   // The subtitle language page of a short screen: choosing one goes back to the settings.
   Widget get languageList => languages(false);
+
+  // A second language under the first: Off, or any language on offer other than the first.
+  Widget get secondLanguageList {
+    final now = prefs.get<String>('subLang2');
+    void choose(String lang) {
+      change({'subLang2': lang});
+      unawaited(page.showSecondSubtitles());
+      open('subtitles');
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        MenuOption(label: 'Off', chosen: now.isEmpty, onTap: () => choose('')),
+        for (final g in page.groups)
+          if (g.lang != page.chosen?.lang && g.lang != 'file' && g.lang != 'own')
+            MenuOption(label: g.name, chosen: g.lang == now, onTap: () => choose(g.lang)),
+      ],
+    );
+  }
 
   // Off and each language, with a search box once there are enough to need one. [inBox] when
   // it scrolls inside a box of its own; on its own page the menu's scrolling does.
@@ -499,8 +576,40 @@ class _PlayerMenuState extends State<PlayerMenu> {
 
   Widget get timingList {
     final delay = prefs.delayOf(page.saveAs);
+    final auto = prefs.get<bool>('syncSubtitles');
     return _Pad(
       children: [
+        // Synced by ear (subtitle_sync.dart): to when the film's lines are spoken.
+        Row(
+          children: [
+            Expanded(
+              child: MenuButton(
+                label: page.syncing ? 'Syncing…' : 'Sync to the voices',
+                onTap: () => unawaited(page.syncSubtitles(asked: true)),
+              ),
+            ),
+            if (page.beforeSync != null) ...[
+              const SizedBox(width: Space.s2),
+              Expanded(
+                child: MenuButton(label: 'Undo sync', onTap: () => unawaited(page.undoSync())),
+              ),
+            ],
+          ],
+        ),
+        Text(
+          page.syncNote.isNotEmpty
+              ? page.syncNote
+              : 'Listens to the film and moves the subtitles to when its lines are spoken.',
+          style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.45),
+        ),
+        MenuButton(
+          label: auto ? 'Sync by itself: on' : 'Sync by itself: off',
+          on: auto,
+          onTap: () {
+            change({'syncSubtitles': !auto});
+            unawaited(page.engine.applySound().then((_) => page.startListening()));
+          },
+        ),
         Row(
           children: [
             Expanded(
@@ -666,6 +775,29 @@ class _PlayerMenuState extends State<PlayerMenu> {
           },
           show: _percent,
         ),
+        MenuSegments<bool>(
+          label: 'Clearer voices',
+          value: prefs.get<bool>('voiceBoost'),
+          options: const [false, true],
+          onChange: (on) => changeSound({'voiceBoost': on}),
+          show: (on) => on ? 'On' : 'Off',
+        ),
+        MenuSegments<bool>(
+          label: 'Night mode',
+          value: prefs.get<bool>('nightMode'),
+          options: const [false, true],
+          onChange: (on) => changeSound({'nightMode': on}),
+          show: (on) => on ? 'On' : 'Off',
+        ),
+        MenuSlider(
+          label: 'Sound delay',
+          value: prefs.number('audioDelay'),
+          min: -1,
+          max: 1,
+          step: 0.05,
+          onChange: (v) => changeSound({'audioDelay': (v * 100).round() / 100}),
+          show: (v) => v == 0 ? 'None' : '${v > 0 ? '+' : ''}${v.toStringAsFixed(2)} s',
+        ),
         MenuSegments<String>(
           label: 'Equaliser',
           value: presetName(eq),
@@ -825,7 +957,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
 
   Widget get infoList {
     final d = page.details;
-    final lane = FastLane.shared.playing;
+    final lane = Lane.shared.playing;
     final state = page.player.state;
     String value(String key, [String none = 'Unknown']) {
       final found = d[key] ?? '';
@@ -835,6 +967,8 @@ class _PlayerMenuState extends State<PlayerMenu> {
     return MenuFacts(
       facts: [
         ('Stream', page.stream?.name ?? 'Watcher'),
+        // From Play to the first frame drawn.
+        ('Started in', page.startSummary),
         ('Add-on', page.stream?.addon ?? 'None'),
         ('Kind', page.stream?.kind ?? 'file'),
         ('Picture', state.width == null ? 'Sound only' : '${state.width} × ${state.height}'),
@@ -864,7 +998,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  Widget get keysList => MenuFacts(facts: [for (final (key, what) in _keys) (what, key)]);
+  Widget get keysList => MenuFacts(facts: [for (final (key, what) in playerKeys) (what, key)]);
 
   Widget get body => switch (page.tab) {
     'main' => mainList,
@@ -887,6 +1021,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
     'subtitles' => subtitleList,
     'versions' => versionList,
     'sublang' => languageList,
+    'sublang2' => secondLanguageList,
     'timing' => timingList,
     'style' => styleList,
     'picture' => pictureList,
@@ -926,8 +1061,14 @@ class _PlayerMenuState extends State<PlayerMenu> {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    final phone = size.width <= phoneWidth;
+    final phone = phoneLayout(size);
+    // A phone's menu rises from the bottom at the right edge, only as wide as its rows need: the
+    // whole width only on a screen narrower than that. Narrower than the screen, it can stand
+    // taller, as a phone held sideways has little height.
+    final phoneWide = min(size.width, phoneMenuWidth);
+    final fullWidth = phoneWide >= size.width;
     final parent = menuParent[page.tab];
+    focusFirstRow();
     final panel = ClipRRect(
       borderRadius: phone
           ? const BorderRadius.vertical(top: Radius.circular(12))
@@ -935,9 +1076,11 @@ class _PlayerMenuState extends State<PlayerMenu> {
       child: BackdropFilter(
         filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
         child: Container(
-          width: phone ? size.width : 340,
+          width: phone ? phoneWide : menuWidth,
           constraints: BoxConstraints(
-            maxHeight: phone ? size.height * 0.72 : (size.height - 120).clamp(0, 560),
+            maxHeight: phone
+                ? size.height * (fullWidth ? 0.72 : 0.92)
+                : (size.height - 120).clamp(0, 560),
           ),
           decoration: BoxDecoration(
             color: const Color.fromRGBO(20, 20, 19, 0.92),
@@ -948,36 +1091,46 @@ class _PlayerMenuState extends State<PlayerMenu> {
           ),
           child: Material(
             type: MaterialType.transparency,
-            child: ListenableBuilder(
-              listenable: Listenable.merge([prefs, app.netSpeed]),
-              builder: (_, _) => Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  MenuHead(
-                    title: _titles[page.tab] ?? '',
-                    note: page.tab == 'stream' ? app.netSpeed.label : null,
-                    onBack: parent == null ? null : () => open(parent),
-                    onClose: close,
-                    on: page.tab == 'subtitles' ? page.chosen != null : null,
-                    onSwitch: page.setSubtitles,
-                  ),
-                  Flexible(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.symmetric(vertical: Space.s1),
-                      child: body,
+            child: FocusScope(
+              node: scope,
+              child: ListenableBuilder(
+                listenable: Listenable.merge([prefs, app.netSpeed]),
+                builder: (_, _) => Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    MenuHead(
+                      title: _titles[page.tab] ?? '',
+                      note: page.tab == 'stream' ? app.netSpeed.label : null,
+                      onBack: parent == null ? null : () => open(parent),
+                      onClose: close,
+                      on: page.tab == 'subtitles' ? page.chosen != null : null,
+                      onSwitch: page.setSubtitles,
                     ),
-                  ),
-                ],
+                    Flexible(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.symmetric(vertical: Space.s1),
+                        child: body,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
         ),
       ),
     );
-    return Positioned(right: phone ? 0 : Space.s5, bottom: phone ? 0 : 84, child: panel);
+    return Positioned(right: phone ? 0 : menuRight, bottom: phone ? 0 : menuBottom, child: panel);
   }
 }
+
+// Where the menu sits off a phone: this wide, this far in from the right and up from the bottom.
+// Skip intro and Next episode sit just left of it while it's open (watch_page.dart's _SkipCorner).
+const menuWidth = 340.0;
+const phoneMenuWidth = 360.0;
+const menuRight = Space.s5;
+const menuBottom = 84.0;
 
 class _Pad extends StatelessWidget {
   const _Pad({required this.children});
@@ -1037,18 +1190,20 @@ class _Field extends StatelessWidget {
       border: Border.all(color: Tone.ruleStrong),
       borderRadius: BorderRadius.circular(6),
     ),
-    child: TextField(
-      controller: controller,
-      onChanged: onChanged,
-      onSubmitted: onSubmit,
-      cursorColor: Tone.print,
-      cursorWidth: 1,
-      style: textStyle(size: TypeSize.fs15, height: 1.3),
-      decoration: InputDecoration(
-        isCollapsed: true,
-        border: InputBorder.none,
-        hintText: hint,
-        hintStyle: textStyle(size: TypeSize.fs15, height: 1.3, color: Tone.silver),
+    child: ArrowsLeave(
+      child: TextField(
+        controller: controller,
+        onChanged: onChanged,
+        onSubmitted: onSubmit,
+        cursorColor: Tone.print,
+        cursorWidth: 1,
+        style: textStyle(size: TypeSize.fs15, height: 1.3),
+        decoration: InputDecoration(
+          isCollapsed: true,
+          border: InputBorder.none,
+          hintText: hint,
+          hintStyle: textStyle(size: TypeSize.fs15, height: 1.3, color: Tone.silver),
+        ),
       ),
     ),
   );

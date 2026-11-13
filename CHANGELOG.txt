@@ -3,6 +3,213 @@ What's new in Watcher
 Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
 
 
+1.0.18  (13 November)
+
+- Films start sooner. The copy Play will use starts loading while the title page is open, a
+  film you resume starts from just before your place, and torrents start on 12 seconds of film
+  rather than waiting for a steady speed.
+- On phones, films that took up to a minute to start now start quickly. A network setting new
+  in 1.0.17 could leave each copy waiting before the next was tried.
+- Every copy is checked at once when the list arrives, rather than a few at a time.
+- Phones play through Watcher's own up-to-date player, which checks secure connections
+  properly.
+- The phone app is about a third of the size: each phone now updates to the version made for
+  it (about 21 MB rather than 62).
+- Subtitles: C turns them on at once, the subtitle is downloaded as soon as a film starts, and a
+  C pressed before any arrived turns them on when they do.
+- Subtitles can sync themselves to the voices: Watcher listens to the film and moves the lines
+  to when they're spoken, and picks the subtitle that fits best. Sync to the voices, Undo and
+  the switch are in the subtitles' Timing menu.
+- A second subtitle language can show under the first (Subtitles, Second language).
+- Sound: a Sound delay for headphones that lag, Clearer voices, and Night mode, which keeps loud
+  parts down.
+- Downloads keep their subtitles beside the film, so they show offline.
+- The loading circle no longer shows over a film that's playing.
+- The player's controls hide again when the mouse is still, also after dragging the window or
+  pausing and playing with a key.
+- The arrow keys, Space, C and the other keys work after Alt+Tab or a notification, and a menu
+  opened with the mouse leaves the keyboard to the player.
+- Space or Play during "Next episode starts in" plays the next episode; seeking back or Back
+  stays in the finished one. The mini player shows the countdown and "Still watching?" too.
+- Skip intro, Skip recap and Next episode stay for the whole part, and move beside the menu when
+  it's open.
+- The line over the timeline (how much is loaded, how fast it's coming) shows on every stream.
+- On phones the player is always sideways, with no fullscreen button, and its menu is only as
+  wide as it needs.
+- The sleep timer carries on into the next episode, and a brightness you swiped stays too.
+- A copy that can't skip ahead no longer loses your place when you pause it.
+- Timeline previews show while the film plays, and cost far less on 4K films.
+- Torrents: no longer stop with several connections open at once, stop downloading when you
+  close the player, and pause with their download.
+- HLS and DASH: no runaway retries on expired links, and very large DASH tracks play directly
+  rather than filling a phone's memory.
+- Android 14 and newer: downloads finish in the background without Android's six-hour limit,
+  and carry on by themselves when Wi-Fi is back.
+- Android TV: the screen switches to the film's frame rate, and films you're watching show in
+  the TV's Continue watching row.
+- Home scrolls more smoothly and uses less battery, and Watcher opens a little sooner.
+- Signing in: a friend can no longer be locked out by someone else's wrong passwords, and a lost
+  connection while renewing no longer signs a device out.
+- Linux: opening Watcher just after closing it works, as on Windows.
+
+
+1.0.17  (11 November)
+
+- HLS streams step up to a sharper picture as your speed allows (before, they stayed on the
+  lowest).
+- Live streams go through Watcher's fast path and start 3 to 5 times sooner. Encrypted HLS
+  streams go through it too, so they also step up in picture.
+- After a skip, the part the film needs comes over several connections at once, so it plays
+  again sooner.
+- When a film opens, a host that doesn't answer is passed over at once, and a slow start moves
+  to a faster copy. The next film from the same host starts at full speed.
+- Torrents: up to 4 times faster from far-away peers, more peers found, a skip ahead plays
+  sooner, and a film you resume starts at your place at once.
+- A torrent peer that drops is tried again within 2 minutes, not after up to an hour.
+- A torrent download with no one sharing it says "Waiting for peers" and waits, rather than
+  failing.
+- Downloads: about a third faster from links that redirect, busy hosts are waited for rather
+  than failing, and a failed download tries again by itself after 1, 5 and 15 minutes.
+- HLS and DASH downloads are 3 to 4 times faster and need about half the disk space.
+- On Android phones you can save downloads to a folder you choose, on the phone or an SD card
+  (Change folder, in Downloads' settings). Finished films show in gallery and file apps.
+- Copies in Hindi come first, then English; anime in Japanese first, then Hindi, then English.
+  The same order picks the sound track in a film and in downloads.
+- Picture in picture is now a mini player inside Watcher: the film keeps playing in a corner
+  while you browse, and you can drag it to any corner. "Small window on top of other apps" is
+  in the player's menu. Not on TVs.
+- Skip intro and Next episode grow with the window, so they're easy to see on a big screen,
+  and no longer start their time over when the controls show or hide.
+- C turns subtitles on in English (or the language you chose last), and English subtitles are
+  listed first.
+- On a TV remote, OK during "Next episode starts in" or "Still watching?" plays the next
+  episode, rather than starting the finished one again.
+- Windows: in fullscreen, the taskbar no longer stays over the film after the Start menu.
+- A new device keeps your list in step from its first session, and Watcher opens within a few
+  seconds on a slow connection.
+- Try again works when the catalogue fails to load, and a search with a typo no longer
+  freezes.
+- The Quality page's heading shows just the speed.
+
+
+1.0.16  (10 November)
+
+- Films start sooner: the list of copies comes faster, the best two or three are tried
+  together, and the film's first part is fetched with its check.
+- Films play at your connection's full speed, from several connections and mirrors at once,
+  and get going again within a few seconds when a host stalls.
+- HLS and DASH streams open about twice as fast, with the picture and sound track chosen for
+  you, and step sharper or softer as your speed allows.
+- Better choice of copies: a sharper MKV is no longer passed over for an MP4, your speed is
+  remembered for each network, and Watcher changes host less often.
+- A link that expires mid-film is fetched again and the film plays on.
+- Torrents find peers more easily, start once enough has arrived, and keep ahead of where
+  you're watching.
+- The Play button says what it will play ("Play, 1080p, Hindi"), and the player shows how much
+  is loaded ahead, with a green, amber or red light.
+- On a computer, resting the pointer on the loaded part of the timeline shows a still from the
+  film.
+- On Android, films stream over HTTP/2 and HTTP/3 where the host offers them. On computers,
+  films played straight from a host can use HTTP/3.
+- Load ahead while paused, and Use full speed on mobile data, in Settings. The Quality page
+  shows how much data the film has used.
+- Downloads of HLS streams are about 5 times faster, and one slow connection no longer holds
+  up the end of a download.
+- Home has "Because you watched" and "New on Watcher" shelves, and search remembers what you
+  looked for.
+- A poster's options float in a half circle beside it, and the moving shelf stops while
+  they're open.
+- Search results show as posters (rows are a click away, and remembered).
+- Fullscreen covers the whole screen at any scaling, F11 and Alt+Enter go fullscreen, the
+  small picture-in-picture window lands on the right screen, a window closed maximized opens
+  maximized, and the player's buttons fit any window size.
+- Closing Watcher is instant.
+- On Android you can open video files with Watcher from your file manager or other apps, and
+  it remembers where you left off.
+- Android's Data Saver is respected: films load only a little ahead, smaller copies come
+  first, and nothing downloads on its own.
+- On screens that don't show HDR, Watcher picks ordinary copies over HDR ones, so colours
+  don't look washed out.
+
+
+1.0.15  (10 November)
+
+- Hold a poster (or hold OK on a remote, or right click on a computer) for its options: Play
+  or Resume, My list, Download, Details, Trailer, Mark as watched. Nothing changes until one
+  is picked.
+- Search results, the full lists, My list and folders can show as a list or as posters, with
+  the same details. Each remembers its choice on this device.
+- My list can be sorted, narrowed (Movies, Series, Not started, In progress, Finished and
+  more) and edited several at a time: remove (with Undo), mark as watched, download, move to
+  the top. A series in progress says where you are, such as "Season 2, episode 4".
+- Better filters: what you've chosen shows above the results, each with an x, and Clear all.
+  Options keep their place and counts, and ones that would give nothing are dimmed.
+- Pick a filter option twice, or hold it, to leave it out ("not Horror").
+- New filters: years as a range, a film's length, a series' seasons, original language,
+  network, rating, and Not seen yet. Long lists of options have a search box.
+- Sort by Highest rated or Recently added. Posters and title pages show each title's score.
+- Movies, Series and Anime remember their last filters on this device.
+- Filter opens ready, and works with a keyboard or remote.
+- While Watcher starts or gets its catalogue, the screen shows just the logo.
+
+
+1.0.14  (9 November)
+
+- Watcher works with a TV remote and on Android TV, where it now appears in the TV's apps.
+  Every page, button and menu is reached with the arrows and OK, and Back goes back.
+- Headphone and Bluetooth buttons, the lock screen and the keyboard's media keys play, pause
+  and skip, even when Watcher isn't in front. Taking headphones out pauses the film.
+- In the player, a remote's Channel, Captions, Audio and Info buttons work, and a game
+  controller's buttons too. On a TV, the volume stays the TV's.
+- Hold OK on a poster, or press and hold it, to add it to My list.
+- Press / to search from anywhere, and the Menu key for filters. Settings has a Controls page
+  listing every key and button.
+- Watcher now tests the copies beside the film, never holding it up: how fast each one comes,
+  including streams that arrive in pieces, and which sound languages they have.
+- On Auto, if the film starts falling behind, Watcher moves to a copy it found faster, at the
+  same moment, and says so. Not in the first half minute, and not more than once every few
+  minutes.
+- Before opening a torrent, Watcher checks whether anyone is sharing it. A copy or torrent
+  that just failed isn't tried again for a few minutes, and one that just worked opens without
+  a wait.
+- Downloads suggest copies from hosts that are working well, and leave out ones known to be
+  gone.
+- The phone's top bar is the same height on every page, and a phone turned sideways keeps the
+  phone's layout.
+- Franchise folders show their own poster and description where there is one.
+
+
+1.0.13  (9 November)
+
+- Franchises on Movies: Marvel, the YRF Spy films, Fast & Furious and 800 more, each a folder
+  of its films in order, that can be saved to My list on its own.
+- Search knows about 3,000 popular titles' common misspellings and short names ("ddlj", "k3g",
+  "avengers 4", "kabi kushi kabi gam"), and finds names however they're spelt in English:
+  "bulbul" finds Bulbbul, "dhum" finds Dhoom, and one typo in a longer word is forgiven.
+- Films start sooner: a copy opens without waiting on a slow check, the host is asked once
+  instead of twice, and hosts that just failed are tried last for a day.
+- Smoother playback: the work of bringing a film in now runs beside the picture instead of on
+  the same thread, so drawing the screen and loading the film no longer hold each other up.
+- The Download button says "Already in Downloads" for a film, episode, season or series that's
+  downloading or downloaded, and opens Downloads.
+- Each series remembers its own sound and subtitle language, so an anime in Japanese doesn't
+  change what a Hindi film plays in.
+- After three episodes in a row with no tap or key, Watcher asks "Still watching?" before
+  starting the next.
+- Sign out and Change password, in Settings. A new password signs your other devices out.
+- The search box keeps the cursor while the page scrolls, and searches once typing pauses.
+- The header no longer shifts between pages: Back keeps its place, the Filter button its
+  width.
+- IMDb ratings of new films keep up as votes come in, instead of staying at their first day's.
+
+
+1.0.12  (6 November)
+
+- On Android, the part that plays torrents now runs inside Watcher instead of as a separate
+  program, which Google Play Protect could mistake for something harmful. Updates always ask
+  before installing.
+
+
 1.0.11  (5 November)
 
 - New films and shows arrive sooner, including new Indian releases, often before they're out.
@@ -11,6 +218,8 @@ Watcher updates itself. If yours is open, it'll ask to restart when a new versio
 - Films by torrent no longer leave you waiting on a torrent nobody is sharing. Watcher checks
   how many people are sharing it and how fast it arrives, and moves to another source within
   half a minute if it won't play smoothly.
+- A film or episode is downloaded only once. If it's already in Downloads, Watcher says so
+  instead of adding a second copy in another quality.
 - A new sign-in screen. Joining with an invite now has its own two steps: the code goes in
   four boxes and is checked as you type, then you choose your username and password, with
   each rule ticked as you meet it.

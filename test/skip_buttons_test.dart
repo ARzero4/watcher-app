@@ -1,9 +1,13 @@
+import 'dart:ui' show Size;
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:watcher/player/watch_page.dart' show skipScale;
 import 'package:watcher/player/segments.dart';
 
 void main() {
   test('chapters named for the intro, recap and credits give their times', () {
-    const json = '[{"title":"Previously on","time":0},{"title":"Opening Credits","time":62.5},'
+    const json =
+        '[{"title":"Previously on","time":0},{"title":"Opening Credits","time":62.5},'
         '{"title":"Chapter 2","time":150},{"title":"End Credits","time":2500}]';
     final t = chapterTimes(json, 2600);
     expect(t.recap, (start: 0.0, end: 62.5));
@@ -49,31 +53,42 @@ void main() {
     expect(nextAt(SkipTimes.none, 20, 40), isNull, reason: 'a clip too short to have an end');
   });
 
-  test('a button shows once for its part, until the viewer goes back before it', () {
+  test('a button shows for its whole part, and once used, not until the viewer goes back', () {
     const t = SkipTimes(intro: (start: 30, end: 90));
     final b = SkipButtons();
     expect(b.follow(t, 10, 1300, hasNext: true), isFalse);
     expect(b.follow(t, 31, 1300, hasNext: true), isTrue);
     final offer = b.skip!;
-    expect(b.shown(offer, controls: false), offer);
-    // Its time ran out with the controls showing: it stays until they hide.
-    b.expire(offer, controls: true);
-    expect(b.shown(offer, controls: true), offer);
-    b.controlsHidden();
-    expect(b.shown(offer, controls: true), isNull);
+    expect(b.shown(offer), offer);
+    // Still there well into the part, and gone as it ends.
+    b.follow(t, 85, 1300, hasNext: true);
+    expect(b.shown(b.skip), offer);
+    b.follow(t, 89.5, 1300, hasNext: true);
+    expect(b.shown(b.skip), isNull);
+    // Used: gone for the rest of the part.
+    b.follow(t, 40, 1300, hasNext: true);
+    b.used(offer);
     b.follow(t, 50, 1300, hasNext: true);
-    expect(b.shown(b.skip, controls: false), isNull);
+    expect(b.shown(b.skip), isNull);
     // Back before the intro: it can show again.
     b.follow(t, 5, 1300, hasNext: true);
     b.follow(t, 31, 1300, hasNext: true);
-    expect(b.shown(b.skip, controls: false), offer);
-    b.used(offer);
-    expect(b.shown(b.skip, controls: true), isNull);
+    expect(b.shown(b.skip), offer);
     // No next episode, no Next button.
     b.follow(t, 1290, 1300, hasNext: false);
     expect(b.next, isNull);
     b.follow(t, 1290, 1300, hasNext: true);
     expect(b.next, isNotNull);
     expect(b.clear(), isTrue);
+  });
+
+  test('Skip intro and Next episode grow with the window, up to twice', () {
+    expect(skipScale(const Size(390, 844)), 1);
+    expect(skipScale(const Size(1280, 720)), 1);
+    expect(skipScale(const Size(1920, 1080)), 1.5);
+    expect(skipScale(const Size(2560, 1440)), 2);
+    expect(skipScale(const Size(3840, 2160)), 2);
+    // A wide but short window goes by its height.
+    expect(skipScale(const Size(3440, 720)), 1);
   });
 }

@@ -1,5 +1,7 @@
-# Builds libmpv-2.dll for Windows: FFmpeg with every sound decoder, and mpv on top. It stays
-# LGPL by leaving out FFmpeg's and mpv's GPL parts.
+# Builds libmpv-2.dll for Windows: FFmpeg with every sound decoder, libcurl for mpv's network
+# backend, and mpv on top. It stays LGPL by leaving out FFmpeg's and mpv's GPL parts; curl,
+# nghttp2, ngtcp2 and nghttp3 are under MIT-style licences, OpenSSL under the Apache License 2.0
+# (FFmpeg's configure, too, allows OpenSSL 3 in an LGPL build).
 #   docker build -f engine/windows.Dockerfile --output engine/out/windows engine
 FROM ubuntu:24.04 AS build
 
@@ -54,7 +56,12 @@ RUN git clone --depth 1 --recurse-submodules --shallow-submodules -b v7.387.0 ht
        -Ddemos=false -Dtests=false -Dlcms=disabled -Dlibdovi=disabled -Ddovi=disabled -Dxxhash=disabled \
     && ninja -C build install
 
-RUN git clone --depth 1 -b n9.0.2 https://github.com/FFmpeg/FFmpeg && cd FFmpeg \
+# FFmpeg's release/9.0 branch as of 11 Nov 2026 (n9.0.2 and 57 fixes since, among them HLS
+# byte-range segments after the first, a DXVA2 data race with frame threading and an AAC null
+# dereference). Pinned to the commit, so a rebuild gets the same source.
+ARG FFMPEG_COMMIT=d838f9f9aeb0e09b4d068e2af20a46a12640696f
+RUN git init -q FFmpeg && cd FFmpeg \
+    && git fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg $FFMPEG_COMMIT && git checkout -q FETCH_HEAD \
     && ./configure --prefix=$PREFIX --enable-cross-compile --target-os=mingw32 --arch=x86_64 \
        --cross-prefix=$HOST- --pkg-config=$HOST-pkg-config --extra-cflags=-I$PREFIX/include \
        --extra-ldflags=-L$PREFIX/lib --enable-static --disable-shared --disable-programs \
@@ -63,17 +70,100 @@ RUN git clone --depth 1 -b n9.0.2 https://github.com/FFmpeg/FFmpeg && cd FFmpeg 
        --enable-d3d11va --enable-dxva2 \
     && make -j"$(nproc)" && make install
 
+# libcurl, for mpv's own network backend: HTTP/2 through nghttp2, HTTP/3 (QUIC) through ngtcp2
+# and nghttp3, connections kept and reused, retries. Only what mpv opens (HTTP, HTTPS, FTP) is
+# built in. curl's QUIC can't use Schannel, and curl allows one TLS library when HTTP/3 is on,
+# so its TLS is OpenSSL 3.5 (the long-term support line). Certificates still come from Windows'
+# own store: mpv asks curl for the native CA store, which loads Windows' ROOT and CA stores
+# into OpenSSL. FFmpeg's own HTTPS keeps Schannel. HTTP/3 is used only when mpv's
+# --curl-http-version is 3 (QUIC first, falling back to HTTP/2 or 1.1 over TCP).
+COPY windows-cross.cmake /opt/cross.cmake
+RUN git clone --depth 1 -b v1.71.0 https://github.com/nghttp2/nghttp2 && cd nghttp2 \
+    && cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/cross.cmake -DCMAKE_INSTALL_PREFIX=$PREFIX \
+       -DCMAKE_BUILD_TYPE=Release -DENABLE_LIB_ONLY=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON \
+       -DENABLE_DOC=OFF -DBUILD_TESTING=OFF -DENABLE_FAILMALLOC=OFF \
+    && ninja -C build install
+
+# Only the libraries; no engines, loadable modules or legacy algorithms, and no openssl.cnf is
+# read at start. Ciphers and protocols HTTPS and QUIC don't use are left out, to keep the DLL
+# smaller (engine/macos/build.sh leaves out the same).
+RUN git clone --depth 1 -b openssl-3.5.9 https://github.com/openssl/openssl && cd openssl \
+    && ./Configure mingw64 --cross-compile-prefix=$HOST- --prefix=$PREFIX --libdir=lib \
+       no-shared no-module no-engine no-legacy no-apps no-docs no-tests no-autoload-config \
+       no-dtls no-srp no-srtp no-ct no-cms no-ts no-cmp no-http no-ocb no-ui-console \
+       no-camellia no-aria no-sm2 no-sm3 no-sm4 no-whirlpool no-idea no-seed no-rc2 no-rc4 \
+       no-mdc2 no-cast no-bf no-gost no-siv no-ec2m no-scrypt no-argon2 no-blake2 no-rmd160 \
+       no-slh-dsa no-ml-dsa \
+    && make -j"$(nproc)" build_libs && make install_dev
+
+RUN git clone --depth 1 --recurse-submodules --shallow-submodules -b v1.19.0 https://github.com/ngtcp2/nghttp3 && cd nghttp3 \
+    && cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/cross.cmake -DCMAKE_INSTALL_PREFIX=$PREFIX \
+       -DCMAKE_BUILD_TYPE=Release -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON \
+       -DBUILD_TESTING=OFF \
+    && ninja -C build install
+
+# ngtcp2's crypto library for OpenSSL 3.5's own QUIC interface ("ossl").
+RUN git clone --depth 1 -b v1.26.0 https://github.com/ngtcp2/ngtcp2 && cd ngtcp2 \
+    && cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/cross.cmake -DCMAKE_INSTALL_PREFIX=$PREFIX \
+       -DCMAKE_BUILD_TYPE=Release -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON \
+       -DBUILD_TESTING=OFF -DENABLE_OPENSSL=ON -DENABLE_GNUTLS=OFF \
+       -DOPENSSL_ROOT_DIR=$PREFIX -DOPENSSL_USE_STATIC_LIBS=ON \
+    && ninja -C build install \
+    && test -f $PREFIX/lib/pkgconfig/libngtcp2_crypto_ossl.pc
+
+RUN git clone --depth 1 -b curl-8_23_0 https://github.com/curl/curl && cd curl \
+    && cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=/opt/cross.cmake -DCMAKE_INSTALL_PREFIX=$PREFIX \
+       -DCMAKE_BUILD_TYPE=Release \
+       -DCMAKE_C_FLAGS="-DNGHTTP2_STATICLIB -DNGTCP2_STATICLIB -DNGHTTP3_STATICLIB" \
+       -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF \
+       -DBUILD_EXAMPLES=OFF -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF \
+       -DCURL_USE_PKGCONFIG=ON -DCURL_USE_SCHANNEL=OFF -DCURL_USE_OPENSSL=ON \
+       -DOPENSSL_ROOT_DIR=$PREFIX -DOPENSSL_USE_STATIC_LIBS=ON -DCURL_DISABLE_OPENSSL_AUTO_LOAD_CONFIG=ON \
+       -DUSE_NGHTTP2=ON -DUSE_NGTCP2=ON \
+       -DCURL_ZLIB=ON -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF \
+       -DCURL_USE_LIBSSH2=OFF -DCURL_CA_BUNDLE=none -DCURL_CA_PATH=none -DCURL_CA_NATIVE=ON \
+       -DCURL_DISABLE_CA_SEARCH=ON \
+       -DCURL_DISABLE_LDAP=ON -DCURL_DISABLE_LDAPS=ON -DCURL_DISABLE_DICT=ON -DCURL_DISABLE_GOPHER=ON \
+       -DCURL_DISABLE_IMAP=ON -DCURL_DISABLE_MQTT=ON -DCURL_DISABLE_POP3=ON -DCURL_DISABLE_RTSP=ON \
+       -DCURL_DISABLE_SMTP=ON -DCURL_DISABLE_TELNET=ON -DCURL_DISABLE_TFTP=ON -DCURL_DISABLE_IPFS=ON \
+       -DCURL_DISABLE_WEBSOCKETS=ON -DCURL_DISABLE_FILE=ON \
+    && ninja -C build install \
+    && grep -q '#define USE_NGTCP2 1' build/lib/curl_config.h && grep -q '#define USE_OPENSSL 1' build/lib/curl_config.h \
+    && grep -q 'CURL_STATICLIB' $PREFIX/lib/pkgconfig/libcurl.pc && grep '^Requires\|^Libs' $PREFIX/lib/pkgconfig/libcurl.pc
+
 # libplacebo is C++, and its pkg-config file doesn't say so.
 RUN sed -i '/^Libs.private:/d' $PREFIX/lib/pkgconfig/libplacebo.pc \
     && echo 'Libs.private: -l:libstdc++.a' >> $PREFIX/lib/pkgconfig/libplacebo.pc \
-    && git clone --depth 1 -b v0.41.0 https://github.com/mpv-player/mpv && cd mpv \
+    && git clone --depth 1 -b v0.42.0 https://github.com/mpv-player/mpv && cd mpv \
+    # mpv 0.42 builds its D3D11 video filter with hardware decoding, but its helpers only with the
+    # D3D11 or ANGLE outputs, which this build leaves out; the link then fails. Build them too.
+    && sed -i "s/^if features\['d3d11'\] or features\['egl-angle-win32'\] or (features\['vulkan'\] and win32)$/& or (win32 and get_option('d3d-hwaccel').allowed())/" meson.build \
+    && grep -q "or (win32 and get_option('d3d-hwaccel').allowed())" meson.build \
     && meson setup build --cross-file /opt/cross.ini --prefix $PREFIX --buildtype release \
-       -Dlibmpv=true -Dcplayer=false -Dgpl=false -Dlua=disabled -Djavascript=disabled \
+       -Dlibmpv=true -Dcplayer=false -Dgpl=false -Dlua=disabled -Djavascript=disabled -Dlibcurl=enabled \
        -Dvulkan=disabled -Dshaderc=disabled -Dspirv-cross=disabled -Dd3d11=disabled \
        -Dd3d-hwaccel=enabled -Dwasapi=enabled -Dgl=enabled -Dgl-win32=enabled \
        -Dlibarchive=disabled -Drubberband=disabled -Dmanpage-build=disabled -Dhtml-build=disabled \
+    && grep -q '#define HAVE_GPL 0' build/config.h && grep -q '#define HAVE_LIBCURL 1' build/config.h \
     && ninja -C build \
     && $HOST-strip build/libmpv-2.dll
 
+# The library and the licences of what's inside it.
+RUN mkdir -p /out/licences && cp /src/mpv/build/libmpv-2.dll /out/ \
+    && cp /src/mpv/LICENSE.LGPL /out/licences/mpv-LGPL.txt \
+    && cp /src/FFmpeg/COPYING.LGPLv2.1 /out/licences/FFmpeg-LGPL.txt \
+    && cp /src/libass/COPYING /out/licences/libass.txt \
+    && cp /src/libplacebo/LICENSE /out/licences/libplacebo.txt \
+    && cp /src/dav1d/COPYING /out/licences/dav1d.txt \
+    && cp /src/harfbuzz/COPYING /out/licences/harfbuzz.txt \
+    && cp /src/fribidi/COPYING /out/licences/fribidi.txt \
+    && cp /src/freetype/LICENSE.TXT /out/licences/freetype.txt \
+    && cp /src/zlib/LICENSE /out/licences/zlib.txt \
+    && cp /src/curl/COPYING /out/licences/curl.txt \
+    && cp /src/nghttp2/COPYING /out/licences/nghttp2.txt \
+    && cp /src/ngtcp2/COPYING /out/licences/ngtcp2.txt \
+    && cp /src/nghttp3/COPYING /out/licences/nghttp3.txt \
+    && cp /src/openssl/LICENSE.txt /out/licences/openssl.txt
+
 FROM scratch
-COPY --from=build /src/mpv/build/libmpv-2.dll /
+COPY --from=build /out/ /

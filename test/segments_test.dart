@@ -24,9 +24,7 @@ void main() {
           'recap_end REAL, credits_start REAL, credits_end REAL, '
           'PRIMARY KEY (slug, season, episode)) WITHOUT ROWID',
         )
-        ..execute(
-          "INSERT INTO segments VALUES ('show', 1, 2, 30, 95.5, NULL, NULL, 1300, 1380)",
-        )
+        ..execute("INSERT INTO segments VALUES ('show', 1, 2, 30, 95.5, NULL, NULL, 1300, 1380)")
         ..execute("INSERT INTO segments VALUES ('film', 0, 0, NULL, NULL, NULL, NULL, 5400, 5350)");
     }
     db.close();

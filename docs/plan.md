@@ -820,3 +820,1461 @@ Each batch ends the same way:
 - run `flutter analyze`, the app tests, `node --test` and `cargo test`, adding tests that each fix makes possible
 - rebuild the Windows release
 - update this file
+
+## 1.0.13 (packaged 9 Nov, after 1.0.12 was published)
+
+Also in it: the Download button says "Already in Downloads" once a film, episode, season or
+series is downloading or downloaded, and opens Downloads (save_best.dart `SaveButton.saves`).
+Needs the service's `POST /v1/password` deployed before it's published. Changelog lines for it:
+
+- Smoother playback: the work of bringing a film in now runs beside the picture instead of on
+  the same thread, so drawing the screen and loading the film no longer hold each other up.
+- Sign out and Change password, in Settings. A new password signs your other devices out.
+- Each series remembers its own sound and subtitle language, so an anime in Japanese doesn't
+  change what a Hindi film plays in.
+- After three episodes in a row with no tap or key, Watcher asks "Still watching?" before
+  starting the next.
+- IMDb ratings of new films keep up as votes come in, instead of staying at their first day's.
+- Search finds names however they're spelt in English: "bulbul" finds Bulbbul, "dhum" finds
+  Dhoom, and one typo in a longer word is forgiven.
+- Search knows about 3,000 popular titles' common misspellings and short names ("ddlj", "k3g",
+  "avengers 4", "kabi kushi kabi gam"), and more letters written two ways (z/j, q/k, x/ks).
+- The search box keeps the cursor while the page scrolls, and searches once typing pauses.
+- The header no longer shifts between pages: Back keeps its place, the Filter button its width.
+- Franchises on Movies: Marvel, the YRF Spy films, Fast & Furious and 800 more, each a folder
+  of its films in order, that can be saved to My list on its own.
+- Films start sooner: a copy opens without waiting on a slow check, the host is asked once
+  instead of twice, and hosts that just failed are tried last for a day.
+
+## Planned: one stream tester (asked 8 Nov)
+
+Today each copy gets a one-byte check (lib/player/streams.dart:368), the lane sends another
+(fast_lane.dart:234), downloads and the service have their own (downloads.dart:666,
+addons.js:206), each with different rules (a 403 is "unknown" in the player, "gone" in
+downloads). Nothing measures a copy's own speed: one app-wide number comes from the first two
+hosts (net_speed.dart:113). HLS and DASH are never followed to their segments, torrents are
+tried one at a time after opening, results are forgotten between episodes, and playback waits
+for up to two checks in a row before starting.
+
+Build, in order, keeping today's behaviour at each step:
+1. One first-byte request (`rangeHead`) used by the player, the lane and downloads.
+2. A verdict per copy (answers, seeks, size, bitrate needed, speed, time to first byte, audio
+   languages) and one `rate()` giving good, tight, slow or dead, replacing the scattered
+   0.8/0.85/0.6/one-third pass marks.
+3. Results remembered per host (fading over a day) and per copy (10 minutes), so the next
+   episode starts with what's known.
+4. Real speed tests: timed reads from the middle of a file, counting the wait for the first
+   byte; HLS/DASH read the manifest and time a segment or two, and read the audio languages.
+5. Torrent verdicts from the helper's health readings; later, counting peers without opening.
+6. Testing on its own thread, the current copy and the next 2–3 at once, one test per host,
+   within a data budget. Playback never waits: only a copy already known dead is skipped.
+7. While playing: when the buffer falls behind what the film needs, warm the best good copy and
+   switch to it.
+8. Downloads pick copies from the same verdicts; the service's seek check becomes a hint.
+
+Tests: tables for `rate()` and the manifest readers, a fake clock and client for the queue,
+local test servers (capped speed, no ranges, 403, an HTML page, slow first byte, slow HLS
+segments), and the torrent watch readings.
+
+## Planned: search box and header fixes (asked 8 Nov)
+
+Why the search box loses focus: the header is built as a plain bar when the page is at the top
+and wrapped in a blur when scrolled (header.dart:161-164, phone 438-441). Each switch builds a
+new search box with its own focus. It switches on the first letter typed on a scrolled page
+(main.dart:353 resets `raised`), on any scroll while typing (main.dart:383-386), when going Back
+(reset, then the scroll is restored), and when the phone's Search tab scrolls to the top.
+
+Why the nav bar moves between pages:
+- The Back arrow is put in front of the wordmark on every page but Home (header.dart:90-93), so
+  above 1400px every nav link jumps about 48px; below, the wordmark and search do.
+- The search box and the Filter count badge change width (header.dart:788-801).
+- The phone bar is a different bar per page: 56px on Home, 104px on Search, see-through on a
+  title page, a gradient on some and solid on others (header.dart:331-433).
+- The header's height is guessed (134px), then corrected after the first frame
+  (header.dart:73-76, main.dart:565-604), so pages start low and jump up.
+- A phone turned sideways and Android TV get the computer's header, chosen by width alone
+  (main.dart:511); TV gets phone scaling and touch-size links, so the header takes about a
+  quarter of the screen, with no overscan margin.
+- On desktop the window buttons are drawn twice in the player (main.dart:312, watch_page.dart:2082).
+
+Other layout bugs found: focused rows scroll under the header on TV and keyboard; the Back
+button sits at a different place on each screen; gaps under the header differ (24 vs 32px);
+Settings, Add-ons and Downloads have different widths; Add-ons pushes the page down as it loads.
+
+Other search bugs: a rebuilt box resets the cursor and drops a trailing space (header.dart:931);
+every key changes the route and searches the whole catalogue on the screen's thread, with no
+pause; the first letter typed from Home can let a waiting catalogue take over, showing
+"Loading the catalogue…" under the results heading.
+
+Fix, in order:
+1. One header tree whatever the scroll: always the blur wrapper, with only its strength
+   changing; set `raised` only when it changes. Keep the search box's focus and text in the
+   shell, so no rebuild can lose them.
+2. Fixed slots: a 48px Back slot always kept (empty on Home), a fixed-width search box, the
+   Filter count as a corner badge, fixed heights per layout instead of the guess.
+3. One phone bar template, always 56px, with the chips in the same place on Home and Search.
+4. Layout by device: phone layout whenever the shorter side is under 600; a TV layout with an
+   overscan margin and normal-size links.
+5. Window buttons drawn once; the player hides them with its controls.
+6. A shared page frame (margin, top gap, width, loading placeholder) for every page, and
+   focused items scrolled clear of the header.
+7. Search: a 150ms pause before searching, cursor kept, no catalogue swap while typing.
+
+Tests: each page at phone, phone-sideways, laptop, big screen and TV sizes has the same header
+position; no jump between the first frame and settled; focus kept through scrolling, Back,
+resizing and a catalogue swap.
+
+## Planned: franchise folders on Movies (asked 8 Nov)
+
+TMDB's collection (id and name) is already collected for every film; 870 collections have 3+
+films in the catalogue (James Bond 26, Fast & Furious 11, Saw 10, Star Wars 9, Harry Potter 8,
+Mission: Impossible 8 …). It's dropped on the way to Watcher (Watcher/scripts/build-data.mjs).
+Universes spanning several collections come from a short curated file: MCU, DCEU, YRF Spy
+Universe, Cop Universe, The Conjuring, MonsterVerse, Wizarding World, Star Wars.
+
+1. Collector (VPS redeploy): fetch each collection once for its poster, backdrop and overview,
+   about 3,700 requests the first time, then only new ones. Until then, a folder uses its most
+   popular film's poster.
+2. Watcher's build-data: `scripts/franchises.json` (curated universes) plus every film
+   collection with 3+ films; writes the folders, in release order, and each country's order.
+3. build-db: a `franchises` page (no new table, so patches keep working and older apps ignore
+   it), and the file counted in the catalogue version.
+4. App: a "Franchises" shelf above Action on Movies, one card per folder (poster, name,
+   "11 films"); a folder page with its backdrop, overview, Add to my list and its films.
+5. My List: a folder saved as `franchise:<id>` in the same list, so it syncs with no service
+   change and older apps keep it without showing it; shown as its own section above titles.
+6. Tests: the shelf and its order, an old catalogue with no folders, the patch, the list sync.
+
+## Done on 8 Nov, and what's left of these plans
+
+Done: search box focus, pause before searching, no catalogue swap while typing; the header's
+Back slot and Filter width; header height remembered per layout; window buttons once in the
+player; franchise folders (shelf, folder page, all folders, My list); one host probe for the
+player, lane and downloads; host memory; the lane told what the check found; a quick start;
+speed tests from the middle of the file, per host; one set of pass marks (`fitOf`).
+
+Done on 9 Nov (the rest of the stream tester, lib/player/tester.dart): HLS and DASH lists read,
+one or two segments from the middle timed (speed and wait for the first byte, 4 MB at most a
+test) and their sound languages read onto the copy; torrent verdicts from the helper's readings,
+so a torrent no one shares isn't opened again for ten minutes; verdicts kept per copy for ten
+minutes and fed to the host memory; tests on a short-lived thread of their own, the copy playing
+and the next three, one test per host, 24 MB a film at most, starting 5s after the film does
+(playback never waits: a copy known dead is passed over, one known to answer opens at once);
+the switch when a film falls behind (KeepingUp, keepUp in watch_page.dart); downloads ordering
+copies by the same verdicts (gone left out, too slow and troubled hosts after the rest), and
+downloads' answers counted in the host memory; the service's seek check now only orders copies
+(can't skip ahead, then not on their host, last), which the app follows (`hostLacks`). The
+service change needs a deploy to take effect; until then the app works as before.
+
+Done on 9 Nov (layout): the phone's bar is 56px on every page, the search chips moved into the
+search page; phone pages decided by `phoneLayout` (a narrow window, or a phone or small tablet
+sideways; never a TV); a TV layout (one-row header with search as an icon, 5% overscan margin,
+computer sizes, no touch targets); focused items scrolled clear of the header and the bottom bar
+(main.dart `keepClear`); Settings and Add-ons share `PageColumn` (720 wide), and Add-ons keeps
+room while it loads. Torrents are now looked at before opening (helper `/peek`: joins with no
+files wanted, counts peers, leaves; a torrent already playing or downloading is only read);
+nobody heard of after 10 s counts as nobody sharing. Folder posters: the collector fetches each
+TMDB collection once (MoviePedia `tmdb-collections.js`), build-data and build-db carry poster,
+backdrop and overview, and the app shows them; needs the collector redeployed on the VPS.
+
+Left: the VPS steps (collector redeploy for folder posters; service deploy for Change password
+and the seek-check order); macOS Now Playing, with the Mac build.
+
+## Planned: remotes, headphones and other controls (asked 9 Nov)
+
+Today the player hears keys only while its own window has focus (watch_page.dart `onKey`):
+arrows, Space, Enter/Select for Skip intro and Next, media Play/Pause, Fast forward, Rewind and
+Next track. Nothing is registered with the system, so headphone buttons, the lock screen, a car,
+a smartwatch, Windows' media overlay and Linux's media keys don't reach Watcher, and an Android
+TV remote only half works (no TV launcher entry, no remote-friendly focus outside the player).
+
+1. One "media session" per platform, fed by the player (title, episode, poster, position,
+   playing or paused), and turning the system's commands into the player's own:
+   - Android: a MediaSession (androidx.media) in MainActivity, over the existing channel. Gives
+     headphone and Bluetooth buttons (one press play/pause, two next episode, three back 10s),
+     lock-screen and notification controls, Android Auto/watch controls, and keeps working in
+     picture-in-picture and with the screen off.
+   - Windows: System Media Transport Controls from the runner (C++), so headset buttons, the
+     keyboard's media keys and the volume overlay's controls work even when Watcher isn't in
+     front.
+   - Linux: MPRIS over D-Bus (pure Dart), for media keys and desktop media widgets.
+   - macOS: Now Playing and remote commands, with the Mac build.
+2. Headphones out: pause when wired or Bluetooth headphones disconnect (Android's "becoming
+   noisy"; Windows and Linux when the default output device changes), never resume by itself.
+3. Android TV:
+   - Listed in the TV launcher (leanback launcher entry and banner; touchscreen not required).
+   - A TV layout: the computer's pages at a TV's size, a 5% overscan margin, one-row header
+     with search as an icon, visible focus everywhere, and focused rows kept clear of the header.
+   - Remote in the browse pages: D-pad moves between posters and rows, OK opens, Back goes
+     back, long OK on a poster adds to My list, Menu opens Filter.
+   - Remote in the player: OK shows the controls or plays/pauses, Left/Right seek (held: faster),
+     Up opens the menu row, Down shows the timeline; the remote's own keys too: Play/Pause,
+     Rewind/Fast forward, Next/Previous, Channel up/down (next/previous episode), Captions
+     (subtitles on/off), Audio track (next language), Info (what's playing), number keys.
+   - Volume stays the TV's: Up/Down don't change Watcher's volume on a TV.
+4. Game controllers (TV boxes, computers): A = OK, B = Back, X = play/pause, shoulder buttons
+   skip, Start = menu. Flutter maps most of these already; check and fill in.
+5. More:
+   - Keyboard: the same keys in the browse pages (/ to search, Esc to clear it, Tab order
+     that follows rows).
+   - Phones: double-tap left/right edge to skip 10s (if not already), a swipe on the right for
+     volume and left for brightness (check what exists first).
+   - Settings: a "Controls" page listing every key and button per device.
+
+Tests: key maps per device (TV, phone, computer) as tables; the session's commands reaching the
+player (fake channel); headphones out pausing; D-pad focus order on Home and Movies at TV size;
+nothing on a TV changes Watcher's own volume.
+
+Done on 9 Nov: all of the above but macOS (with the Mac build) and phone swipes (already there).
+Android: MediaControls.kt (MediaSession, "becoming noisy"), TV launcher entry and banner, `isTv`.
+Windows: windows/runner/media_controls.cpp (SMTC, output device changes; the runner is C++20 for
+C++/WinRT). Linux: MPRIS in lib/player/system_media.dart. Every text box lets Up and Down leave it
+(`ArrowsLeave`), the sign-in buttons take focus (`KeyTap`), the player's menu takes focus when it
+opens, posters add to My list on a held OK or a long press (`Tap.onHold`).
+
+## 1.0.14 (packaged 9 Nov, after 1.0.13 was published)
+
+- Watcher works with a TV remote and on Android TV, where it now appears in the TV's apps. Every
+  page, button and menu is reached with the arrows and OK, and Back goes back.
+- Headphone and Bluetooth buttons, the lock screen and the keyboard's media keys play, pause and
+  skip, even when Watcher isn't in front. Taking headphones out pauses the film.
+- In the player, a remote's Channel, Captions, Audio and Info buttons work, and a game
+  controller's buttons too. On a TV, the volume stays the TV's.
+- Hold OK on a poster, or press and hold it, to add it to My list.
+- Settings has a Controls page listing every key and button.
+- Press / to search from anywhere, and the Menu key for filters.
+- Before opening a torrent, Watcher checks whether anyone is sharing it.
+- The phone's top bar is the same height on every page, and a phone turned sideways keeps the
+  phone's layout.
+- Franchise folders get their own posters and descriptions.
+
+- Watcher now tests the copies beside the film, never holding it up: how fast each one comes,
+  including streams that arrive in pieces, and which sound languages they have.
+- On Auto, if the film starts falling behind, Watcher moves to a copy it found faster, at the same
+  moment, and says so. Not in the first half minute, and not more than once every few minutes.
+- A copy or torrent that just failed isn't tried again for a few minutes, and one that just
+  worked opens without a wait.
+- Downloads suggest copies from hosts that are working well, and leave out ones known to be gone.
+- Copies that can't skip ahead, or that weren't found on their host, are still offered, after
+  the others.
+
+## Planned for 10 Nov: better filters, and a list or posters view for results (asked 9 Nov)
+
+Today the filter panel (filter_sheet.dart, data/filters.dart) has Type, Genre, Decade, Format,
+Country and Your viewing, plus six sorts. Results are one view only: the index rows (title, type,
+director or cast, year, length, a small picture) in browse_page.dart `IndexSliver`/`IndexRow`.
+
+Filters, better:
+1. What's chosen shows above the results as chips, each with an x, and "Clear all"; the panel's
+   own button says how many results ("Show 1,240 titles") instead of just closing.
+2. Each option keeps its count, and options that would give nothing are dimmed, not hidden,
+   so choices don't jump about as others are picked.
+3. Years as a range (from, to) with the decades as quick picks; length as Under 90 minutes,
+   90 to 120, Over 2 hours (films), and episodes or seasons for series.
+4. New filters from what the catalogue already has: original language (`language`), network
+   for series (`networks`), and "Not seen yet" / "In my list" under Your viewing. A rating
+   filter (6+, 7+, 8+) needs ratings in the catalogue first: the app has none today. They'd come
+   from MoviePedia's collected data as a catalogue page (no new table, so patches keep working),
+   once IMDb's licence terms are checked for showing them in Watcher.
+5. Leave out: a long-press or a second tap on an option excludes it ("not Horror"), shown struck
+   through.
+6. Genre and Country get a search box once they're long, and the most used ones first.
+7. Sorts: Recently added (`at`), and Highest rated once ratings are in; Most popular in my
+   country stays first.
+8. The last filters on Movies, Series and Anime are remembered on this device; a phone's chips
+   and the panel agree.
+9. Keyboard and remote: the panel opens on its first group, the arrows move through options,
+   OK picks, Back closes; Menu opens it (done).
+
+A list or posters, for search results and every full list:
+1. A two-way switch beside the results' heading: List (today's rows) and Posters (a grid).
+   Remembered per device, and in the address (`view=posters`) so Back keeps it.
+2. Posters show the same facts, bigger: poster, title, year, type (on All), length or seasons,
+   director or the first actors, the rating once there are ratings, and the watched line where
+   there's one. Hover or
+   focus shows the one-line overview.
+3. Sizes: about 5 to 7 columns on a computer, 4 on a tablet, 2 or 3 on a phone, at TV size large
+   enough to read across the room; the grid loads pages as it scrolls, as the list does.
+4. Folders (Franchises) and My list use the same switch.
+5. Remote and keyboard: the arrows move by row and column, held OK adds to My list (done for
+   posters), the focused card stays clear of the header (done).
+
+Tests: each filter's results, the chips and Clear all, exclusions, remembered filters, the
+address round trip; the grid's columns at each size, the same facts in both views, the switch
+kept through Back, D-pad movement across the grid.
+
+## Planned for 10 Nov: options in My list, and a poster's own options (asked 9 Nov)
+
+Today My list (my_list_page.dart) is folders, then titles, in the order they were added, with
+nothing to do there but open one. Holding a poster (long press on a phone, held OK on a remote,
+`Tap.onHold`) adds it to My list or takes it off at once, with only a note to say which; a tap
+by mistake on a phone changes the list.
+
+A poster's own options, instead of adding straight away:
+1. A long press on a phone, held OK on a remote, or a right click on a computer shows a small
+   row of icons floating over the poster, each with its name under it: Play (or Resume),
+   My list (add or remove, ticked when it's in), Download, Details, Trailer (when there is
+   one), and Mark as watched. The poster dims a little behind them.
+2. Tapping outside, Back, or scrolling closes it; the arrows move between the icons and OK picks
+   one. Nothing happens to the list until My list is picked.
+3. The same row on every poster: shelves, the moving shelf on Home, results in the posters view,
+   folders (where Play becomes Open and Download goes), Continue watching (with Remove from
+   Continue watching).
+4. A phone feels the long press (a short vibration), and a screen reader offers the same
+   options by name.
+
+Options in My list:
+1. Sort: Recently added (today's), Title A to Z, Year, Not started first, Recently watched.
+2. Filter chips: All, Movies, Series, Anime, Folders, Not started, In progress, Finished.
+3. The List or Posters switch (from the results plan), remembered for My list on its own.
+4. Edit: a Select button (or a long press on a row) picks several; then Remove from my list,
+   Mark as watched, Download. Undo for a few seconds after removing.
+5. Each row or poster keeps the progress line, and a series says where you are ("Season 2,
+   episode 4").
+6. Moving one to the top, by hand, if the sort is Recently added (keyboard: Alt+Up; phone: drag
+   in Edit).
+7. Empty: what My list is for, and a way to Home, as today.
+
+Tests: the floating row opens on long press, held OK and right click, and adds to My list only
+when picked; its icons per kind of card; My list's sorts, filters, Select and Remove with Undo,
+and that all of it syncs as the list does today.
+
+## Done on 9 Nov, from the plans for 10 Nov
+
+Filters (lib/browse/chosen_filters.dart, filter_sheet.dart, data/filters.dart, data/filter_memory.dart):
+chips with an x and Clear all above results (the heading now gives only the count), counts kept
+and empty options dimmed, years as From and To with decade picks, length for films and seasons
+for series, language, network and Not seen yet (marked watched counts as seen), leaving out
+("not Horror", `genre=-horror`), a search box in long groups, filters remembered per kind, and
+the panel worked by remote. Ratings since: the site's build writes ratings.json (TMDB's score
+and vote count, an anime's own score with -1 votes), build-db carries it as the `ratings` page
+and the day each title first came in as `added` (kept in tool/cache/first-seen.json; the first
+build dated all 79,249 titles 9 Nov). The app has a Rating filter (6, 7, 8 and up; 50 votes at
+least), Highest rated and Recently added, and shows the score on posters and title pages.
+
+Rows or posters (lib/browse/results_view.dart, data/view_choice.dart): a List | Posters switch on
+results, the full lists, My list and folders, each remembered on the device.
+
+Poster options (lib/home/poster_options.dart): a long press, held OK or right click on any
+poster or row shows Play or Resume, My list, Download, Details, Trailer, Mark as watched (and
+Remove in Continue watching, Open for a folder); nothing changes until one is picked. Watched is a
+synced mark (`#seen/<slug>`), set by hand or by a film played to its end.
+
+My list (my_list_page.dart): sort, filter chips, the switch, Select to remove (with Undo), mark as
+watched, download or move to the top; a series in progress says where you are.
+
+## 1.0.15 (packaged 10 Nov, after 1.0.14 was published)
+
+- Filter opens ready: Watcher reads the catalogue a few seconds after it starts, instead of
+  when Filter or search is first opened.
+- While Watcher starts or gets its catalogue, the screen shows just the logo.
+- Hold a poster (or press OK and hold on a remote, or right click on a computer) for its options:
+  Play or Resume, My list, Download, Details, Trailer, Mark as watched. Nothing changes until one
+  is picked.
+- Search results, the full lists, My list and folders can show as a list or as posters, with the
+  same details; each remembers its choice on this device.
+- My list can be sorted, narrowed (Movies, Series, Not started, In progress, Finished and more),
+  and edited several at a time: remove (with Undo), mark as watched, download, move to the top.
+- A series in progress says where you are, such as "Season 2, episode 4".
+- The filters you've chosen show above the results, each with an x to take it off, and Clear all.
+- Filter options keep their place and their counts; ones that would give nothing are dimmed
+  instead of hidden.
+- Pick an option twice, or hold it, to leave it out ("not Horror"), shown struck through.
+- Years as a range, from and to, with the decades as quick picks; a film's length (under 90
+  minutes, 90 to 120, over 2 hours) and a series' seasons.
+- New filters: original language, network for series, and Not seen yet under Your viewing.
+- Long lists of options (genres, countries, languages, networks) have a search box, and the most
+  used come first.
+- Movies, Series and Anime remember their last filters on this device, and bring them back when
+  Filter is opened there; a phone's chips share them.
+- With a keyboard or remote, Filter opens on its first option: the arrows move, OK picks, Back
+  closes.
+- A Rating filter, and Highest rated and Recently added to sort by. Posters and title pages show
+  each title's score.
+
+## 1.0.16 (packaged 10 Nov, after 1.0.15 was published): this and everything below it
+
+- A poster's options are now round buttons floating in a half circle beside it, on whichever side
+  has room, each with a soft glow. The moving shelf on Home stops while they're open.
+
+## Planned: only the best streams, at the connection's full speed, and more UI (asked 10 Nov)
+
+Where things stand: the fast lane (fast_lane.dart) reads a web file in 4 MB parts, 4 at once
+(up to 12 for a host that caps each connection), and only about 48 MB ahead of the player; it
+stops when the film is paused. HLS and DASH don't go through it at all: ffmpeg fetches their
+segments one at a time. The player keeps up to 1 GB ahead on disk (engine.dart). Copies are
+tested 5 s after the film starts, 4 at most (tester.dart); Auto picks from the add-ons' order
+and those tests. Torrents run with the helper's defaults, without DHT (still waiting on a yes or
+no).
+
+### A. Only the best streams
+
+1. Test before Play, not after: when a title page opens (streams_ahead.dart already finds the
+   copies then), test the best 6 straight away, so Play starts on a copy known to be good.
+   Episodes: the next episode's copies are tested near the end of this one, as they're found.
+2. One score per copy: picture (resolution, HDR this screen can show, a codec this device
+   decodes in hardware), sound (language wanted, channels), size against length (bitrate),
+   measured speed and time to first byte, the host's record, and the release (a camera copy or
+   telesync ranks last). The Quality list and Auto both sort by it.
+3. Hide the poor ones: the Quality list shows the copies that would play well, "Best for you"
+   first, and folds the rest under "Show N more" (dead, too slow, camera copies, the same file
+   from another add-on). Downloads offer the same.
+4. Known-good memory: a copy that played a film through is remembered for a week; the next time
+   that title (or the next episode from the same pack) opens, it's tried first.
+5. A slow start is never waited out: if the first copy hasn't started in 4 s and another tested
+   one is faster, it switches before the film begins (today the stall wait is 20 s).
+6. Torrents: count peers before showing them (done in 1.0.14), hide those nobody shares, and
+   order by peers and speed; with DHT (if you say yes), many more peers.
+
+### B. The connection's full speed
+
+1. More at once, sooner: start every web file at 8 connections (12 on a computer) instead of 4,
+   in 8 MB parts once the first parts show the host is fast; open the first two parts and the
+   file's index (an MP4's moov) together so the picture appears sooner.
+2. Read far ahead: keep fetching while the film plays until the player's store is full (1 GB on
+   a computer, 512 MB on a phone), not only 48 MB ahead; and keep going while paused, so a
+   pause fills the store. A setting, "Load ahead while paused", on by default on Wi-Fi.
+3. HLS and DASH through the lane: segments fetched several at once and a few ahead, from the
+   start of the variant the player chose; the lane hands them to the player as a local playlist.
+   Most add-on streams are HLS, so this is the biggest gain.
+4. Mirrors as one: where the same file is on two or three hosts (found today, used only as a
+   fallback), read different parts from each at once.
+5. Connection set-up: keep connections to a host open between parts (and between episodes),
+   look up the host's address once, and ask for HTTP/2 where the host offers it.
+6. Phones on mobile data: full speed only on Wi-Fi unless chosen in Settings ("Use full speed on
+   mobile data"), with how much a film has used shown in the player's stream page.
+7. The player's own settings: a bigger first fill before starting on a slow connection
+   (cache-pause-initial), and seeking within what's already fetched without asking the host again.
+
+### C. UI
+
+1. Player: a small health line in the controls (speed against what the film needs, and how
+   many minutes are loaded ahead), and the loaded part drawn on the timeline.
+2. Seek previews: a still from near the point under the finger or pointer on the timeline,
+   from the part already fetched (no extra requests).
+3. Title page: the play button says what it will play ("Play, 1080p, Hindi") once tests are in,
+   and a "Choose" link opens the short list from A.3.
+4. Loading: shapes the size of what's coming (poster and row placeholders) instead of the
+   spinner, so pages don't jump as they fill.
+5. Home: "Because you watched X" shelves from your own history, on the device; "New on
+   Watcher" from Recently added.
+6. Search: suggestions as you type (titles, people, genres) and your recent searches.
+7. Downloads: smart episodes (the next two of a series you're watching download by themselves
+   on Wi-Fi, and watched ones are removed after a week, if you turn it on).
+
+Tests: the score on a table of copies (resolution, codec, language, speed, camera copy); the lane
+against a local server that caps each connection (full speed reached with more connections),
+fetching while paused up to the limit, an HLS playlist served locally through the lane, two
+mirrors read together; the phone's mobile-data rule; placeholders keeping each page's height.
+
+Order: B.3 (HLS through the lane) and A.1 (test before Play) first, as they change the most;
+then B.1, B.2, A.2, A.3, B.4; then the UI.
+- Home has "Because you watched" (titles like the last one you watched) and "New on Watcher".
+- The search box offers your recent searches, and on a computer or TV the titles and genres your
+  words match as you type.
+- Lists show grey placeholder rows while the catalogue loads, instead of a line of text.
+- Smart downloads, in Download settings: the next episodes of a series you're watching download
+  by themselves, and ones you finished more than a week ago are removed.
+- Opening a title page tests its best copies straight away (a couple of megabytes each, less on
+  mobile data), so Play starts on one known to be good. The next episode's copies are tested
+  near the end of the one playing.
+- Each copy gets one score from its picture, its sound language, how squeezed it is, how fast it
+  came in its test, how long its host takes to answer, and whether it's a cinema recording. Auto
+  and the Quality list go by it.
+- The Quality list shows the copies that would play well, "Best for you" first. The rest (not
+  answering, too slow here, cinema recordings, the same file from another add-on) are under
+  "Show N more". Download offers do the same.
+- A copy that played a film most of the way through is tried first for a week, and for the next
+  episode from the same pack.
+- A copy that hasn't started after 4 seconds is left for a faster tested one, before the film
+  begins, instead of waiting 20 seconds.
+- Torrents nobody shares aren't listed, and torrents go in order of how many share them and how
+  fast they came.
+- HLS streams (most add-on streams) now come through the fast lane: their segments are fetched
+  several at once and a few ahead, instead of one after another. On a host that caps each
+  connection, that's several times faster.
+- Every film starts on 8 connections (12 on a computer) instead of 4, and a fast host is asked
+  for two parts at a time. A film's start, the part after it and an MP4's index are asked for
+  together, so the picture appears sooner.
+- Load ahead while paused (Settings, on by default): a paused film keeps loading into its store
+  on this device, up to half of it, so the film plays on without stopping. On a phone, on Wi-Fi.
+- On a phone's mobile data, films load as before (4 connections, not far ahead) unless "Use full
+  speed on mobile data" is on in Settings. The Quality page shows how much data the film has used.
+- The same file on two or three hosts is checked against all of them at once, so they're read
+  together sooner.
+- Connections to a host stay open between parts, and between episodes, instead of a new one for
+  each part.
+- On a connection slower than the copy needs, the film waits for a few more seconds to load
+  before it starts. Skipping back or ahead within what's loaded doesn't ask the host again.
+- Fixed: after a skip, the lane went on fetching the rest of the film for the reader the player
+  had let go.
+- The Play button says what it will play once the copies are tested ("Play, 1080p, Hindi").
+- The player shows how much is loaded ahead and how fast it's coming, over the timeline.
+- On a computer, resting the pointer on the loaded part of the timeline shows a still from there.
+
+Done on 10 Nov from "only the best streams, at the connection's full speed, and more UI": all of
+A (best_copies.dart, streams_ahead.dart; no HDR screen detection yet, every screen counts as
+SDR; Auto's moves during a film still go by speed alone), B but DASH through the lane (HLS is,
+lane_hls.dart; HTTP/2 isn't possible in dart:io), and all of C (for_you.dart,
+recent_searches.dart, PlaceholderRows, smart_downloads.dart, the health line, seek_preview.dart).
+Not yet tried on a real film: HLS through the lane (seeking, another sound track, an encrypted
+stream), a seek on a big web file, and the timeline stills.
+
+## Planned: fullscreen, maximized and windowed bugs (asked 10 Nov)
+
+From a read of window_bar.dart, watch_page.dart, main.dart, header.dart, tokens.dart, host.dart
+and the Windows runner (window_manager 0.5.1 and screen_retriever 0.2.2 read too). Checked and
+confirmed in the code: 1, 2, 3, 18.
+
+Fullscreen and picture in picture (most serious first):
+1. In fullscreen the player's top bar still moves the window, and a double-click there maximizes
+   it (watch_page.dart:2578 WindowDrag): taskbar shows, the app still thinks it's fullscreen,
+   leaving it restores a half-maximized window. Fix: WindowDrag does nothing in fullscreen, and in
+   the player a double-click there toggles fullscreen.
+2. Double-clicking the small always-on-top window (desktop PiP) sends it fullscreen and breaks
+   PiP; leaving PiP from there leaves `fullscreen` stuck true (no window buttons, f does nothing).
+   Fix: in PiP a double-click and f go back to the full window.
+3. The session ending mid-film (sign-in needed again) leaves the window fullscreen, on top, with
+   no buttons, over the sign-in screen (dispose skips leaving fullscreen while the address is
+   still /watch). Fix: the shell leaves fullscreen and resets orientation when it closes.
+4. PiP on a second monitor with other scaling lands off screen and comes back the wrong size
+   (positions in logical units, monitor under the pointer). Fix: place PiP and save/restore the
+   window in screen pixels through the runner's frame/monitor/place channel.
+5. PiP from a maximized window stays maximized (can't be resized; dragging restores it huge).
+   Fix: unmaximize first, maximize again after.
+6. PiP can be toggled twice at once (no busy guard), restoring a tiny window. Fix: a guard.
+7. The next episode drops desktop PiP back to the big window, and on Android draws the full
+   controls inside the system's small window. Fix: carry PiP across episodes as fullscreen is.
+8. A 1-pixel gap at the right or bottom in fullscreen at 125/150/175% and similar (rounding of
+   logical to physical size). Fix: the runner sets the fullscreen bounds in pixels.
+9. A window closed maximized probably opens un-maximized on Windows (ShowWindow(SW_SHOWNORMAL)
+   after the posted maximize). Fix: show with SW_SHOW when zoomed, or maximize after first frame.
+10. Linux never remembers the window's size or place (window_manager emits resize/move there,
+    not resized/moved). Fix: listen to both, the 600 ms wait already covers it.
+11. Leaving fullscreen or PiP after the monitor changed (Win+Shift+Arrow, undocked) restores to
+    the wrong size or off screen. Fix: as 4, with `place`, which checks the monitor exists.
+12. macOS and Linux: the system's own fullscreen (green button, shortcuts) isn't followed. Fix:
+    onWindowEnterFullScreen / onWindowLeaveFullScreen set `fullscreen`.
+13. Linux and macOS: PiP straight from fullscreen saves the fullscreen size (the change isn't
+    finished when bounds are read). Fix: wait for the leave event.
+14. macOS: the player's Back arrow sits under the traffic lights. Fix: macButtonsWidth inset.
+15. A triple click toggles fullscreen twice. Fix: reset the last click after a double.
+
+Layout at the sizes a window can be dragged to:
+16. The player's bottom row overflows at the smallest window (about 40 px too wide for a series,
+    worse at Display size Larger or on a phone with the volume open). Fix: drop the aspect and
+    sound buttons under about 420 px (they're in the menu), or let the row scroll.
+17. The two-row header's tools may overflow between about 721 and 850 px (country picker,
+    search, Filter, icons, window buttons). Fix: Country moves to Settings only below about 900.
+18. A TV that reports 640 x 360 (720p) gets the phone layout (phoneLayout doesn't exclude TVs).
+    Fix: `!onTv &&` in phoneLayout, and TV checked first in the header.
+19. The phone bar and the two-row header share one remembered height, so widening past 720 lays
+    the page out under the header for a frame. Fix: key heights by layout.
+20. A player opened for a title that's gone shows "not found" with no Back and no window buttons
+    on a computer. Fix: show it with the header.
+21. Cosmetic: a long title runs under the window buttons in the player; the maximize button
+    shows the wrong icon for a frame; entering fullscreen from maximized animates twice.
+
+Android:
+22. Leaving the player from split screen or PiP can lock a tablet upright for the session
+    (orientation measured from the small window). Fix: use the device's smallest width.
+
+Small: no F11 / Alt+Enter for fullscreen; Esc in desktop PiP leaves the film instead of going
+back to the full window; Esc while a fullscreen change runs is dropped; window buttons and drag
+strip are under an open dialog's barrier; the sign-in screen's drag strip blocks clicks and the
+wheel under it; a PiP enlarged past 600 x 400 is saved as the next start size; a resize closed
+within 600 ms isn't saved; Win+Arrow snaps aren't saved; macOS doesn't remember the window;
+Wayland ignores PiP placement and always-on-top (say so in the PiP button's tip there).
+
+Tests: the fullscreen and PiP state machine with a fake window (every path in and out, double
+clicks, next episode, session end), the bottom row and header at 344, 721, 850 px and each
+Display size, phoneLayout on a 640 x 360 TV, and the remembered window on Linux events.
+
+## Planned: streaming, from the sources to the picture (asked 10 Nov)
+
+From a read of the whole path (service add-ons, app streams, tests, fast lane / HLS lane /
+torrent helper, mpv, downloads) and the research report in the Watcher folder,
+reports/Fast video streaming for Watcher.md. Confirmed in the code: 1.1 (subtitles wait),
+3.5 (gzip asked for), 5.1 (MP4 above MKV), 6.1 (DHT and listening off). Values are starting
+points from mature players (ExoPlayer, hls.js, Shaka, dash.js, aria2, libtorrent), to be
+measured on Watcher.
+
+### 1. The service (the biggest wait before anything starts)
+1. Streams don't wait for subtitle add-ons or the slowest add-on: answer once the first add-on
+   with streams has answered plus about 3 s; subtitles come in a second call (addons.js:36,
+   881-892, ANSWER_MS 10 s).
+2. Failures and timeouts cached for 2 to 5 minutes, so one dead add-on doesn't cost 10 s on
+   every title (only successes are cached today, :713).
+3. The seek check uses only what's already known, and checks the rest after (today up to
+   2.5 s more, :944).
+4. Stream answers kept at most about 10 minutes (signed links expire); a host looked up once
+   per request, not twice.
+
+### 2. Opening a copy (time to the first picture)
+1. One opening request: the lane asks for the first 4 MB on its own pooled connection, and that
+   answer is the check (alive, sends parts, size). No separate check and probe on throwaway
+   clients; the tester's verdict passed in as known.
+2. Priority at open, resume and seek: only the part the player waits for and the next, until 1
+   to 2 MB have arrived, then wider; one warm connection kept free for urgent reads.
+3. Prefetch where the film resumes, and the end of an MKV (its index), as an MP4's is.
+4. Keep the final address after redirects for the next parts (debrid links redirect every part
+   today), back to the original on 403/404.
+5. Overlap: streams asked for while the engine starts, the lane's thread started when a title
+   page opens, the title page asks ahead after 0.5 s, not 2.
+6. Nothing else tested while a copy opens: not the opening copy itself, other tests after the
+   first picture, at most about 6 checks at once.
+7. mpv: hr-seek=default (not exact on every seek), network-timeout 15 to 20 s for direct
+   streams.
+
+### 3. Speed while playing
+1. Mirrors weighted by measured speed: the parts near the playhead go to the fastest host, slow
+   hosts get far-ahead parts only.
+2. A stall watchdog: about 3 s with no progress on the part the player waits for, and the rest
+   of that range is asked for in parallel on another connection or mirror; connections far
+   below the median speed are cut.
+3. After a seek, fetches at the old place stop and the queue refills at the new one.
+4. Connections grow while the speed rises by 10 to 15 %, up to 8 a host (4 on debrid hosts,
+   which ban for many), fewer on 429/503 and tried again after a minute; 2 to 8 MB parts on a
+   computer, 1 to 2 MB on a phone (memory).
+5. No compression asked for on range requests (autoUncompress off everywhere).
+6. One cache, not two: mpv's own store in memory when the lane already keeps parts on disk
+   (every byte is written twice today), and mpv's disk store, if used, kept within its limit
+   (it only grows).
+7. Desktop engine to mpv 0.42 (our own build, now 0.41): its HTTP backend has connection reuse,
+   retries, HTTP/2 and HTTP/3 for copies played directly.
+8. Phones: Cronet (HTTP/2 and 3, QUIC) for the lane on Android if it works from the lane's
+   thread; a test build first.
+
+### 4. HLS and DASH
+1. The lane offers the player one variant (chosen by speed and screen) and its sound track,
+   not every list, so mpv starts in about a second instead of probing each rendition.
+2. First segments fetched before the player asks; 30 to 60 s kept ready, 2 to 4 at once a host;
+   the lane retries failed segments (ffmpeg's own retry is off by default).
+3. Quality inside a stream: the lane steps a variant up or down (speed averaged fast and slow,
+   up only at 0.7 of the speed with 10 s loaded, never down with 25 s loaded, 8 s apart).
+4. DASH through the lane by turning it into an HLS list of the same fMP4 segments (ffmpeg's
+   DASH reader opens a connection per segment, reads one Period and no sidx).
+
+### 5. Choosing copies
+1. The browser-playability flag out of the order (streams.dart:234): today any MP4 sorts above a
+   1080p or 4K MKV.
+2. The connection's speed kept per network (each Wi-Fi, mobile), fading with age, and lowered
+   when the lane runs flat out; today it only goes up and follows you to a slow network.
+3. A speed test that hit its byte limit counts as "at least this", never as slow; its first
+   300 ms left out; its size from what the copy needs.
+4. Race the top 2 to 3 copies 250 ms apart with a small read when Play is pressed and nothing is
+   tested yet; the first good one plays.
+5. Changing host stays rare: never with 25 s or more loaded, at least a minute or two on a copy,
+   a 1.3 times margin, longer waits after each move away (2, 5, 15 minutes).
+6. An expired link (403/410 mid-film) asked for again and matched to the same file, rather than
+   skipped.
+7. A computer without hardware decoding for 4K AV1/HEVC ranks those copies lower.
+
+### 6. Torrents
+1. Peers: a default list of good trackers added to every magnet; DHT and a listening port (with
+   UPnP) when you say yes (still waiting on that); magnets with only dht: sources then get their
+   metadata.
+2. Time limits in the helper (no metadata in 30 to 45 s, no peers in about 30 s), and a
+   magnet's metadata fetched once, not again after the peer check.
+3. Streaming order (librqbit patches): the first and last 2 MB first; a read-ahead sized by the
+   film's bitrate (30 to 60 s, not a fixed 32 MB, which is seconds of a 4K film); the pieces
+   just past the playhead asked of the fastest peers, and of another if slow;
+   max_request_window about 32; the fix for losing pieces on pause (rqbit #735).
+4. Start once the start and end are in and it arrives at 1.2 to 1.5 times the bitrate.
+5. Faster code on phones (opt-level 3 for hashing and TLS); the right Content-Type per file.
+
+### 7. Every kind of input
+Web files (direct or through the lane); debrid links (a few connections, deep read-ahead,
+re-asked when expired); HLS and DASH (through the lane, as 4); torrents (helper, as 6); YouTube
+trailers (opened in YouTube or the browser, as yt-dlp keeps breaking); archives (stored RAR/ZIP
+through mpv's archive://; compressed ones need downloading first); Usenet (an add-on's own
+streaming server, played as a web file); live streams (direct, no prefetch, nothing kept past
+the live edge); local files and downloads (direct; content:// on Android through fd://);
+external links and DRM (shown as "open in browser", or not offered). An add-on's proxyHeaders
+always sent; notWebReady never means converting.
+
+### 8. Downloads
+One kept-open connection per job for HLS/DASH segments (a new TLS connection per segment
+today); web files from a shared queue of 8 to 16 MB parts, so no slow part holds up the end;
+writes gathered to about 1 MB.
+
+### 9. Health and phones
+1. Track the time to the first picture, stalls (count and share of watch time), loaded ahead,
+   and speed against what the copy needs; feed each film's results into the host memory.
+2. A small traffic light in the controls, by the health line.
+3. Android: metered or not, and the downlink estimate, from the system rather than only
+   "Wi-Fi"; the Wi-Fi low-latency lock only while a film plays; 1 GB TV boxes keep media
+   buffers small (15 to 25 MB); mediacodec-copy where 10-bit matters (plain mediacodec cuts it
+   to 8-bit).
+4. Timeline stills read only what's fetched, without fetching ahead around every point.
+
+Order: 1 (service) and 5.1 (MKV order) first, as they're small and the biggest wins; then 2.1,
+2.2, 3.2, 3.3, 4.1-4.2, 5.2, 6.1-6.2; then the rest. Each measured before and after with the
+local test hosts (capped connections, slow first byte, mirrors, HLS) and on real films.
+
+## Done on 10 Nov: the service part of streaming (1.1 to 1.4)
+
+Needs a service deploy (server/deploy/deploy.ps1) before it takes effect; the app works with the
+old service and the new one either way. Changelog lines:
+- The list of copies comes sooner: it no longer waits for subtitle add-ons, or for a slow add-on
+  once another has found copies (about 3 seconds after the first).
+- Subtitles from add-ons arrive on their own, a moment after the list, and go on by themselves
+  if the film is already playing.
+- An add-on that's down is skipped for a few minutes for that title, instead of costing up to
+  10 seconds each time.
+- The check for copies that can't skip ahead no longer holds up the list; it runs after, and
+  sorts them last from the next look on.
+- Stream lists are kept for at most 10 minutes, so expired links aren't handed out.
+- 3.7: the desktop engine is mpv 0.42 on Windows and Linux, with its curl network backend
+  (HTTP/2, kept connections, retries); the Mac recipe is on 0.42 without curl for now.
+
+## Done on 10 Nov: fullscreen, maximized and windowed fixes (1 to 22 and the small ones)
+
+Changelog lines:
+- In fullscreen the player's top bar no longer moves the window; a double click there goes in
+  and out of fullscreen, as on the picture.
+- In the small picture-in-picture window, a double click, f or Esc goes back to the full window,
+  and the next episode stays in it, on Android too.
+- Signing in again mid-film brings back the whole window, with its buttons.
+- Picture in picture lands in the corner of the screen the window is on, at the right size on
+  any scaling, also from a maximized window, and comes back maximized.
+- Fullscreen covers the screen with no gap at 125%, 150% or 175% scaling, and no longer
+  animates twice from a maximized window.
+- A window closed maximized opens maximized. Linux and macOS remember the window too, and
+  Windows remembers a window snapped with Win and an arrow, or closed straight after a resize.
+- Leaving fullscreen or picture in picture after the monitors changed puts the window on a
+  screen that's there.
+- macOS and Linux follow the system's own fullscreen; Back sits clear of a Mac's buttons.
+- Three quick clicks no longer go fullscreen and straight back.
+- The player's buttons fit at every window size and display size; the ones also in the menu
+  give way first.
+- The header no longer crowds between 721 and 900 px: Country is in Settings there.
+- A 720p TV gets the TV's pages, not a phone's.
+- A tablet is no longer held upright after leaving a film from split screen or the small window.
+- A film that's gone shows "not found" with the header and the window's buttons.
+- F11 and Alt+Enter go fullscreen; Esc pressed while it changes isn't lost.
+- The window's buttons stay in reach over a dialog, and the sign-in page's top edge no longer
+  blocks clicks or the wheel.
+- On Wayland, the picture-in-picture button says the system keeps the window where it is.
+
+## Done on 10 Nov: torrents (6.1 to 6.5)
+
+Changelog lines:
+- Every torrent and magnet gets a built-in list of 14 public trackers, so magnets with few
+  trackers, or only DHT, still find peers and their description. DHT and a listening port stay
+  off, one switch in the helper (OPEN_TO_NETWORK) when you decide.
+- The helper gives up on a torrent's description after 40 s and on starting it after 15 s, keeps
+  descriptions for 30 minutes so a peek and the open after it fetch one once, and lets go of a
+  torrent the app stopped waiting for.
+- Streaming (our copy of librqbit 9.1.0 in torrent/vendor): the pieces at the playhead first,
+  then the film's first and last 2 MB, then 45 s of the film ahead (32 to 256 MB by its bitrate,
+  64 MB when its length isn't known); a slow peer loses a piece at the playhead after twice
+  another peer's piece time; 32 requests a peer for a film that plays; pieces kept on pause.
+- /health says whether both ends are here and whether the film can start (1.3 times its
+  bitrate); TorrentWatch.untilReady waits for that, at most 20 s. Needs a call in watch_page.
+- Films are served as their own type (MKV, WebM, MP4...); phones build hashing and TLS for
+  speed (the android profile).
+
+## Done on 10 Nov: opening, choosing copies, every kind of input, health (2.5-2.7, 3.6, 5, 7, 9.1-9.3)
+
+Changelog lines:
+- Play starts sooner: the list is asked for while the player starts, a title page asks ahead
+  after half a second (not 2), and the fast lane's thread starts with it.
+- Nothing is speed-tested while a film opens; tests wait for the first picture, and at most 6
+  copies are checked at once. A copy already known to answer opens without another check.
+- When nothing is known yet, Play asks the best 2 or 3 copies a quarter second apart and plays
+  the first to answer well (2 on metered data).
+- An MP4 no longer sorts above a sharper MKV just because a browser could play it.
+- The speed is kept per network (each Wi-Fi, mobile data), fades as it ages, and goes down
+  when the fast lane runs flat out. A test that hit its byte limit at once counts as "at least
+  this", its first 300 ms are left out, and each test reads what the copy needs.
+- Moving to another copy stays rare: never with 25 s loaded, at least 90 s on a copy, a copy
+  1.3 times as fast, and waits of 2, 5, then 15 minutes after each move.
+- A link that expires mid-film (403/410) is asked for again and the same file plays on.
+- A computer that decoded 4K HEVC or AV1 without its graphics ranks those copies lower.
+- Every kind of input is told apart: web files, HLS/DASH, torrents, live streams (played
+  directly, from the live edge), files on this device, stored RAR/ZIP (through mpv's
+  archive://, when the engine has it), YouTube and web links (Open in browser), and protected
+  (DRM) or Usenet streams, which aren't offered. An add-on's proxyHeaders are always sent.
+- The player's settings: one store (in memory when the fast lane already keeps parts on disk;
+  on disk only for a direct copy that fits), sized per device (512 MB on a computer, 96 MB on
+  a phone, 64 MB on a TV, 24 MB on a 1 GB box), a 20 s timeout (30 on phones), retries on 429
+  and 5xx but never on 403/404, near-keyframe skips, ten-bit copies decoded with
+  mediacodec-copy on phones.
+- A small light by the health line: green, amber, red. The time to the first picture and the
+  stops to load go into each host's record, and rank its copies next time.
+- Android tells the app whether the network is metered and its speed estimate.
+- Downloads keep their connections open: an HLS or DASH download reuses a few connections for
+  every piece instead of opening one (and a TLS handshake) per piece. Measured on a local host
+  with 60 ms per new connection, 150 pieces: 151 connections and 3.1 to 9.8 s before, 4
+  connections and 0.6 to 1.1 s now.
+- A web file comes in parts of 8 to 16 MB, taken in turn by its connections (boost); when none
+  are left, an idle connection takes the back half of the slowest part, so one slow connection
+  no longer holds up the end. 48 MB with one connection at 1 MB/s (others 6 MB/s): 12.0 s
+  before, 3.1 s now; with its first 12 MB slow: 12.0 s before, 4.8 s now.
+- Downloads ask for nothing compressed, write in about 1 MB at a time, keep the film open from
+  one part to the next, and join finished parts in the saved list. The list keeps its format,
+  so a download started before carries on after the update (tested), and the other way round.
+- Films start sooner through the fast lane: its first request for the film is also the check
+  (is the copy there, does it send parts, how big), on a connection kept open for the host, so
+  there's no separate check first. On a host that takes 300 ms to answer: first picture data
+  after about 0.38 s, was 0.69 s.
+- While a film opens, resumes or after a skip, the lane fetches only the part you're waiting on
+  and the next until the first 1.5 MB are in. Where a film resumes, and an MKV's index (as an
+  MP4's), are fetched with its start.
+- A host that redirects every part (debrid links) is asked directly after the first part, and
+  goes back to the original link if that address expires: 1 redirect for a film, was one per
+  part.
+- Mirrors are used by speed: the parts you need soonest come from the fastest host, a slow one
+  only gets parts far ahead. Fast and slow mirror together: 96 MB in about 5 s, was 24 s.
+- A part that goes quiet for 3 seconds is asked of another connection (or mirror), and one far
+  slower than the others is replaced: 48 MB with a 25 s stall in about 5 s, was 21 s.
+- After a skip, what was being fetched at the old place stops.
+- Connections per host start at 4 and grow while each helps by a tenth or more, up to 8 (3
+  plus one kept free on debrid hosts); fewer after a 429/503, tried again a minute later. A
+  host refusing more than 4: 64 MB in about 10 s with 2 refusals, was 20 s with 28. Parts are
+  2 MB on phones (memory), 4 MB on computers.
+- Nothing compressed is asked for, by the lane or the copy checks.
+- HLS: the player is offered one picture (for your connection and screen) and one sound track
+  (in your language), so it opens without trying every one: first picture segment after about
+  2.2 s, was 4.8 s (7.5 s directly), on a stream with 4 pictures and 5 sound tracks. Segments
+  are fetched 30 to 60 s ahead, up to 4 at once a host, and a failed one is tried again.
+- HLS: the lane steps to a sharper or softer picture as the speed allows, where the pictures
+  line up (MPEG-TS with the same streams, no keys).
+- DASH now goes through the lane too, turned into the same kind of list: 8 segments of picture
+  and sound in 0.48 s, was 1.43 s directly. Streams of several parts (Periods) and ones kept as
+  one file (sidx) play whole. Protected or live DASH still plays directly.
+- Timeline stills read only what's already loaded: nothing is fetched around the points you
+  hover (was 172 MB in one test).
+- Not done: Cronet (HTTP/2 and 3) for the lane on Android (3.8). It needs the cronet_http
+  package, a different client API than the lane's, and testing on a phone that its native
+  library runs on the lane's own thread; left for a test build.
+
+## Done on 10 Nov: what was left (Cronet, HTTP/3, the Mac's curl, HDR, files from other apps, Data Saver), and more asked for
+- Android: the fast lane's requests go through Cronet (Play Services' copy, nothing added to
+  the app) on its own thread, with HTTP/2 and HTTP/3 where a host offers them; a host answering
+  in HTTP/1.1 goes back to dart:io, and so does everything on a device without Play Services.
+  Proven on an emulator (HTTP/3 to a Cloudflare host, and the fallback), not yet on a phone.
+  Off with --dart-define=laneCronet=false; no Settings switch yet.
+- Windows and Linux engines: curl with HTTP/3 (ngtcp2, nghttp3; OpenSSL 3.5 on Windows, still
+  trusting the Windows store; GnuTLS on Linux). A copy played straight from an https host tries
+  HTTP/3 first, then HTTP/2 or 1.1. Windows libmpv about 5 MB bigger.
+- macOS engine script: curl with OpenSSL, HTTP/2 and HTTP/3, and its licences. Not run yet.
+- HDR: Android and Windows say whether the screen shows HDR; on one that doesn't (or hasn't
+  said), HDR copies rank lower. Linux and macOS count as not HDR. No HDR passthrough
+  (media_kit's texture is ordinary colour).
+- Android: video files open from file managers and other apps (fd://, the file kept open by the
+  app); the place is kept on the device by name and size. Watcher is now one activity
+  (singleTask), so Back from such a film goes to Home.
+- Android Data Saver: no asking ahead, 32 MB ahead at most, 720p aimed for, smaller tests, no
+  smart downloads or updates by themselves; a line in Settings says so.
+- Search results show as posters until rows are chosen.
+- Closing on Windows: the window goes at once and a film stops; the account is still sent what
+  changed, and anything still shutting down after 3 s is cut short. Opening Watcher while one is
+  closing waits for it instead of doing nothing.
+- Test: the timeline stills test's points moved past where the lane's own reading ahead gets.
+
+Changelog lines:
+- Closing Watcher is instant.
+- Search results show as posters (rows are a click away, and remembered).
+- On Android, films stream over HTTP/2 and HTTP/3 where the host offers them, which holds up
+  better on weak mobile connections.
+- On computers, films played straight from a host can use HTTP/3.
+- You can open video files from your file manager or other apps with Watcher on Android, and it
+  remembers where you left off.
+- Android's Data Saver is respected: films load only a little ahead, smaller copies come first,
+  and nothing downloads on its own.
+- On screens that don't show HDR, Watcher picks ordinary copies over HDR ones, so colours don't
+  look washed out.
+
+## 1.0.17 (packaged 11 Nov, after 1.0.16 was published): this and everything below it
+
+- Skip intro, Skip recap and Next episode grow with the window (1.5 times at 1920 by 1080, twice
+  at 2560 by 1440), so they're easy to see on a big monitor.
+- Picture in picture is now a mini player: the film shrinks into a corner of Watcher and keeps
+  playing while you browse, search and open other pages. Drag it to any corner; tap it to go
+  back to full. The old whole-window small mode is in the player's menu as "Small window on top
+  of other apps". Not on TVs.
+- C turns subtitles on in English (or the language you last chose), not just the first on offer.
+- Skip intro and Next episode no longer start their time over when the controls show or hide, or
+  the menu opens.
+- Subtitles list English first, then your own files, then the rest A to Z.
+- The Quality page's heading shows the speed only, and "Quality" stays on one line.
+- Copies are looked for in Hindi first, then English; anime in Japanese first, then Hindi, then
+  English. The same order picks the sound track inside a film, in downloads of HLS and DASH, and
+  the language on the Play button. A sound track picked while a series plays still comes first
+  for that series. (Fixes the Hindi preference never matching once a track had been picked.)
+- Windows: in fullscreen, the taskbar no longer stays over the film after the Start menu (the
+  window is marked fullscreen for the taskbar).
+- Phones (Android): Downloads' settings have Change folder, with Android's own folder picker:
+  the phone's storage or an SD card. Download (and folders in it) works at once from Android 11;
+  anywhere else Watcher first explains, then Android asks for storage access ("All files access"
+  from Android 11, the storage permission before). A cloud's folder is refused with why. "Use
+  Watcher's storage" goes back. New downloads go to the folder, ones already saved stay put, and
+  finished films show in gallery and file apps. Not on TVs. (Built as plain paths with storage
+  access, rather than the folder-provider file descriptors first planned: the downloads keep
+  writing parts in place, with nothing moved after.) Untested on a real phone.
+- Torrents also find peers through the DHT, as a read-only node (BEP 43): it asks, and is never
+  asked, so only answers arrive and Windows has nothing to ask about. No listening port, no
+  router port, no local discovery, nothing kept. On 11 Nov it found 16 to 19 peers for a thin
+  torrent where trackers alone found 14 (24 before it was read-only).
+- A torrent peer that drops is tried again within 2 minutes, not after up to an hour, so a long
+  film or download keeps its peers.
+- A torrent download that goes quiet says "Waiting for peers, N connected" and waits, rather
+  than failing with "The host stopped answering" after a few minutes.
+- Deep dive, 11 Nov (six read-only reviews, then fixes). Done so far:
+  - Service: the 3-second wait for slower add-ons starts only once an add-on has sent something
+    playable (links or unreviewed torrents no longer cut the others short), and asking afresh
+    keeps that wait instead of waiting up to 10 s for every add-on. Needs a service deploy.
+  - Copies tested before Play aren't tested once Play has taken the list, so they don't share
+    the connection with the opening film; a phone learns what it decodes at start.
+  - A host that doesn't answer at all in the lane's time is skipped at once, not handed to the
+    player for another 20-30 s. The quick read at Play records its speed, so a slow start can
+    move to a faster copy. A first byte over 3 s weighs more in choosing a copy.
+  - OK on a remote during "Next episode starts in" or "Still watching?" plays the next episode
+    (it restarted the finished one); Back stays.
+  - A new device's first session syncs with the account (it never did until the next start);
+    signing out waits a few seconds for the last changes; signing in clears "offline".
+  - "Try again" on a failed catalogue load works; a search with a typo no longer freezes the
+    page; folder shelves and My list don't decode the catalogue's folders on every redraw.
+  - Volume swipes and pinch-zoom save the player's settings once they settle, not at every step.
+  - A slow network no longer holds the app on its logo at start: after 4 s it opens (offline
+    until the renewal answers). Settings' catalogue check waits for an open film to close.
+  - Fast lane: after a seek each part near the player has its own connection (16 MB in 2.0 s,
+    was 3.4 s); narrowing only for a fresh reader; pairing parts on Android too (+20% simulated
+    with a slow first byte); a stalled connection is cut at once and frees its slot; what a host
+    took (connections, speed) carries to the next film from it for 10 minutes (debrid stays 3).
+  - HLS/DASH: quality steps up while mpv reads ahead (it never did: stuck on the lowest picture);
+    resuming fetches mpv's first two segments ahead and nothing twice (2.9 s, was 4.2 s);
+    segments aren't thrown away on a pause; DASH reads only the played tracks' indexes; subtitle
+    lists don't hold up the start; lists that can't step start at half the speed. mpv: curl
+    connect timeout 10 s, the right cache-unlink option, 120 s network timeout for torrents.
+  - Torrents: librqbit's own request window (12.4 MB/s from a peer 150 ms away, was 3.1); a
+    stolen piece fetches only its missing chunks and only by a peer that would finish sooner,
+    and the old holder stops asking for it; the start gate judges speed over 5 s; a peek counts
+    seeders and keeps the torrent 2 minutes for Play; 4 s connect timeout; /open takes the
+    resume point (first byte there at once, was 1.8 s); the timeline preview leaves torrents.
+  - Downloads: a resolver link is resolved once, not per part (28.5 MB/s, was 20.9); debrid
+    hosts at most 3 connections across all downloads; 429/503 waits (Retry-After) instead of
+    failing; a failing part goes to another connection; failed downloads try again after 1, 5
+    and 15 min; Content-Range total and If-Range checked, and only flushed bytes counted;
+    a peerless torrent gives its slot up after 10 min; HLS/DASH pieces 6-12 at once (boost 1:
+    4.7 s, was 20.1 s) and a DASH single-file track in parts (4.0 s, was 14.2 s); smart downloads
+    run while others download and resume a failed episode rather than starting it over; the
+    phone's wake lock is taken again after 6 h, and Android 15's time limit pauses downloads
+    with a reason.
+
+## Done on 11 Nov: the bigger changes the deep dive found (in 1.0.17)
+- Fast lane: the part the player waits for after a seek or open comes over several connections
+  at once, nearest first (first 2 MB in 0.14 s, was 0.69 s, at 3 MB/s a connection); not on
+  hosts that cap the total; debrid stays at 3.
+- Torrents: a peer takes on the piece the player needs between chunks of the one it's on, so a
+  seek doesn't wait for that piece (first byte after a seek 3.1 s, was 4.3 s, 4 MiB pieces).
+- HLS: live streams go through the lane, one picture from the live edge (start 0.35 s, was
+  1.1-1.8 s); the lane unlocks AES-128 itself (pointycastle), so those streams step quality.
+- Downloads: HLS and DASH pieces are joined as they arrive (the wait after the last piece
+  ~15 ms, was 1.3-1.9 s; disk about one copy of the film, was two).
+
+## Planned next
+- Android: read ahead over several dart:io connections beside Cronet on HTTP/2 or 3 hosts that
+  limit each connection. Left out of 1.0.17: a guess that can only be measured on a phone.
+- Torrents: the remaining wait on a seek is the peer's queue of requests already sent (~1 s at
+  2 MB/s); cancelling them would waste some data. A decision, not built.
+
+## Planned: films start within 1-2 s of Play, and the deep dive of 12 Nov
+Six read-only reviews (player, streaming, downloads and Android, torrent helper, app and service,
+upgrades) and a timing of the path from Play to the first picture. Top items checked against the
+code before going in here. Order is the order to build in.
+
+### Start within 1-2 s
+Today, measured and estimated: about 1.7-2.5 s when the title page was open long enough and the
+copy was tested; 3-6 s on a quick Play; more on a resume; torrents 4-5 s warm, 6-10 s cold, magnets
+10-40 s. Opening a copy the lane had already warmed took 48 ms, against 1.3 s cold (measured with
+the fake host at about 50 Mbit and 120 ms). The aim: 0.6-1.2 s for a tested HTTP copy, under 2 s
+for a quick Play, about 2 s for a warmed torrent.
+- S10. Measure what's felt first: from the Play press to the first frame drawn (not to the length
+  being known), shown in Info. Needed to prove the rest. S.
+- S1. Warm the start copy on the title page: once the copies are tested, Lane.open the one Play
+  would start (with the resume point), and for HLS/DASH wrapHls; discard it when the page closes or
+  after 3 min. The player already reuses a warmed copy. Not on metered networks or Data Saver;
+  debrid at most its 3 connections. Saves 1.0-1.3 s (measured). M.
+- S2. Resume on a keyframe: hr-seek=no for the opening seek, back to default once started. Saves
+  0.3-3 s on resumes; starts a few seconds before the saved place. S.
+- S3. Don't wait for engine.start() (about 40 settings, and Android's video surface) before ranking
+  and opening the lane: do them side by side, the HDR check too. Saves 0.1-0.5 s. S.
+- S4. Shorter wait for the list: the service's grace for slower add-ons 3 s to 1 s once a playable
+  copy is in; the title page asks after 200 ms, not 500, and on a poster's focus or hover after a
+  short pause. Saves 1-2.5 s on a quick Play. S (needs a service deploy).
+- S5. Race at Play through the lane's own connections (Lane.open the top two or three, discard the
+  losers), so the winner's connection and first part are used, not fetched again. 0.2-0.6 s. M.
+- S6. Faster opening of HLS, .ts and .avi: demuxer-lavf-analyzeduration=1, probesize 1 MB, falling
+  back to the defaults when a track is missing. 0.2-0.8 s on those; MP4 and MKV already skip it. S.
+- S7. Torrents: the start gate takes the ends plus 10-15 s of film, or a 1 s speed reading, not 3 s
+  of steady speed; the app reads it every 250 ms, not every second. Saves 2-3 s. S.
+- S8. Torrents: the peek of the top torrent on the title page fetches both ends and the resume
+  span and keeps its peers while the page is open (Wi-Fi only). Saves 1-3 s. M.
+- S9. cache-pause-wait 6 s to 3 s on slow lines. Saves about 3 s there; more pauses later. S.
+- Limits: a Play pressed before the list has come can't beat the slowest useful add-on (1-3 s)
+  plus the file. A line slower than the film must buffer. A cold torrent, a magnet still looking
+  for its description, or few seeders won't reach 2 s.
+
+### Bugs, most serious first
+Torrent helper
+- B1. The helper deadlocks with 8 film connections open (one download at Boost 8, or two at 4):
+  each /film read holds one of librqbit's 8 blocking permits, and writing pieces needs one too.
+  Set runtime_worker_threads to 64 and cap /film streams below it. Confirmed. S.
+- B2. A film keeps downloading (and uploading) after the player closes or moves to another kind
+  of copy, until the next torrent opens. Add /stop and call it from the player. M.
+- B3. Pausing a torrent download, or Wi-Fi going with "Only on Wi-Fi", doesn't stop the torrent. M.
+- B4. A passing /open failure (slow description, timeout) fails a torrent download for good. S.
+- B5. Downloading and watching at once: each download connection counts as a playhead and takes
+  urgent pieces. Mark download reads as background. M.
+- B6. Two torrents with the same file name share one path (no sub_folder by hash). S.
+- Smaller: speed judged on the whole torrent when two files are wanted; approved sites fixed when
+  the helper starts; stale addresses after a helper restart; a second peek reads "nobody"; a
+  piece asked twice; magnets with dn= refused; trackers told port 4240.
+
+Streaming
+- B7. A DASH track with no index becomes one segment the size of the film, and the lane sets
+  aside that much memory (1-3 GB): a phone runs out. Play such tracks directly. S.
+- B8. An HLS segment answering 403/404 is retried in a tight loop (an expired CDN token hammers
+  the host). Back off, and don't restart a failed segment until the player asks. S.
+- B9. A segment of a stepped-to picture that fails reaches mpv as an error; fall back to the
+  offered picture and stop stepping to the broken one. S.
+- B10. The speed reading compares bytes with a count of parts, so the line's speed is never
+  lowered while playing through the lane (Auto keeps picking too heavy a copy). Confirmed. S.
+- B11. Auto's step up reads demuxer-cache-duration directly (0 on some copies, so it never steps
+  up); use readAhead. Confirmed. S.
+- B12. A speed of 0 keeps the last good reading, so a rescue picks a copy only a little lighter. S.
+- B13. A timed-out request isn't aborted and holds its connection; getUrl has no timeout. S.
+- B14. A 403 (expired link) is taken as "too many connections" and remembered for 10 minutes. S.
+- B15. A part is asked again 3 s after starting even before its first byte could come (slow hosts
+  take 12 s to seek). Wait for the first byte. S.
+- Smaller: the debrid cap is per film, not per account; HLS stops stepping up with a full buffer;
+  the HLS picture chosen by the screen's height, not its short side; AES segments can double
+  memory; parts waiting for a slow SD card pile up; stepping switched off by a short first
+  sample; warming counted in the speed; a wrong size skips the test; the resume part guessed
+  from the catalogue's running time.
+
+Player
+- B16. With the menu opened by mouse, the keyboard goes to the menu: Space opens a row, arrows
+  don't seek, F/M/C do nothing until it closes. Move focus in only when opened by a key. S.
+- B17. Space (or Play) during "Next episode starts in" restarts the finished episode; route it to
+  the next episode, as Enter does. Same in the mini player. S.
+- B18. Pausing once on a copy that can't skip ahead saves the pause point over the real resume
+  point (40:00 becomes 1:00). S.
+- B19. Dragging the timeline or volume with a mouse hides the controls after 2 s, ending the
+  drag. S.
+- B20. C pressed before any subtitles arrived does nothing when they come before the film starts
+  or are inside the file; check again on start and when the tracks come. S.
+- B21. Timeline stills show only while paused (the 180 ms timer restarts with each position). S.
+- B22. Tapping the copy already playing in Quality reloads it. S.
+- B23. Seeking back during "Next episode starts in" doesn't cancel it; Android's Back there leaves
+  the player rather than staying. S.
+- B24. The sleep timer stays shown after it fires and is lost at the next episode. S.
+- Smaller: subtitles picked before the file's tracks are known; the next episode resets a swiped
+  brightness on Android; a subtitle landing during a copy switch may not show; "Still watching?"
+  missing in the mini player; setState after dispose in onStarted; Cmd/Ctrl+letter also acts on
+  the letter; the system media position stale after a seek.
+
+Downloads and Android
+- B25. Auto-retry doesn't run in the background (the service stops while a retry waits; Android
+  12+ won't start it again from the background). Count waiting retries as waiting. S.
+- B26. Retries are forgotten on restart, while the message still says "Trying again in 5 min". S.
+- B27. Android 15's six-hour pause undoes itself (retries and smart downloads restart). S.
+- B28. Waiting for Wi-Fi uses up the six hours. Stop the service while nothing moves. M.
+- B29. A download paused during its last step is finished but marked paused, and Resume downloads
+  it all again over the finished file. S.
+- B30. Possible crash: the service stopped before startForeground when Android refuses it. S.
+- Smaller: "Keep the file" on a phone leaves a film no app can reach; SD card folders before
+  Android 11 can't work; an odd negative speed after a restart; DASH one-file tracks sit at 0%;
+  the pause reason lost on restart; the gallery scan goes by the current folder and includes the
+  .sound file; HLS resume from zero on hosts with tokens in the path; If-Range on load-balanced
+  hosts; a finished .tmp piece stuck on 416; an encrypted range piece takes the whole file;
+  Downloads subfolders going to the root; the best HLS picture not checked against the phone's
+  decoders; an encrypted init segment saved encrypted; some phone settings restart the app
+  (configChanges); the update copied on the main thread; malformed playlists give the wrong
+  message; a metered hotspot counts as Wi-Fi.
+
+App and service
+- B31. Anyone who knows a friend's username can keep them from signing in (the per-name count is
+  checked before the password). Key it by name and address, or let a right password through.
+  Confirmed. S.
+- B32. A lost renewal reply signs the device out after 2 minutes and alerts the admin; any
+  non-5xx answer to /v1/renew (a proxy's 403, a deploy's 404) throws the sign-in away. S.
+- B33. A refused renewal mid-session doesn't go back to sign-in for up to 8 minutes. S.
+- B34. A bad new catalogue file can leave every page broken with no way back; check it before use
+  and drop it if it won't open at start. M.
+- B35. Switching accounts on a device while the first one's changes are unsent loses them. M.
+- B36. Every progress save (every 5 s) makes the open page redo search, filters and shelves and
+  writes the store on the screen's thread: stutter while browsing beside the mini player. M.
+- Smaller: one long series stalls skip times for everyone (and repeats every 14 days); fresh=1 has
+  no limit of its own; a pending search pulls you off a title just opened; reopening Watcher just
+  after closing can do nothing; a failed refresh hides an add-on's good cached answer; the sign-in
+  gate redraws for each catalogue chunk; a self-update quits without the closing save; a broken
+  saved poster stays blank; sync is last-writer-wins.
+
+### Upgrades
+- U1. Node base image 24.22.2 to 24.22.3 (16 CVEs, HTTP/TLS). With the next service deploy. S.
+- U2. media_kit fixes merged but not released: #1440 (Linux frame stalls), #1446 (leaks). Take
+  them by git ref if anyone uses Linux. S.
+- U3. FFmpeg: pin release/9.0 at the next engine rebuild (HLS byte-range, a DXVA2 race on Windows,
+  an AAC crash). S.
+- U4. Cargo minor updates (21, newer root certificates) at the next helper build. S.
+- U5. Android's engine is media_kit's 2023 build (FFmpeg 6.0, old mbedTLS): build our own (F128).
+  L.
+- Later: Flutter 3.50 with window_manager 0.7 (wait for 3.50.1); mpv's D3D11 path for HDR on
+  Windows (L).
+- Features worth having: subtitles saved with downloads (M); refresh-rate matching on Android TV
+  (S-M); a sound delay setting (S); two subtitle languages at once (S); night mode or voice boost
+  (S); Android TV's Continue watching row (S-M); downloads that finish in the background on
+  Android 14+ (M).
+
+## Planned: phones (asked 12 Nov)
+Phones take almost a minute to start a film. Cause found in the code (not yet seen on a phone):
+on Android the lane's requests go through Cronet (new in 1.0.17, tested only on an emulator),
+while the copy tests before Play go through dart:io. Where Cronet hangs rather than failing (QUIC
+let through but stalled, as on some mobile networks), the lane's first request for a copy waits
+its full 10 s, the player takes the host for dead ("The host isn't answering") and moves to the
+next copy, and the same happens again: five or six copies, about a minute. The fallback to
+dart:io only ran on an error, never on silence. Fixed (see "Waiting for the next release").
+- P1. Check on a phone: Info's network line says "cronet stalled" or "cronet off: no answer from
+  any host" where this was the cause. If a phone still takes long with that fixed, its logcat
+  (watcher-lane lines) from Play to the first frame, with S10's timer.
+- P2, P3 (a Cronet switch; testing through the lane's network): not needed now that Cronet is
+  off by default and every device uses dart:io for both.
+- P4. No fullscreen button on phones (it turns the phone upright, and that path has bugs), and
+  double-tap and F do nothing there. A phone turns sideways the moment a film plays (first open,
+  the next episode, back from the mini player, back from the system's small window), whatever
+  its rotation lock says, and upright again when the player closes or shrinks to the mini
+  player. Tablets and TVs keep the button and turn freely. Today the first open already turns
+  sideways; the button and the next episode's "as the screen was" go. S.
+- P5. The player's menu on a phone only as wide as it needs: today it takes the whole screen's
+  width, which sideways is most of the screen. 360 at most (the screen's width when narrower),
+  at the right edge, still rising from the bottom. S.
+
+## Planned: subtitle syncer (asked 12 Nov)
+Each subtitle offered is compared with when people actually speak in the film, the best one
+chosen, and its times moved to match. Most subtitles are off by a fixed delay (another cut,
+another release), some run at another frame rate (23.976 against 25: drifts by 4%), and some have
+a cut in the middle (an extra scene, ad breaks).
+- Speech from the film:
+  - What has already played is listened to for free: an mpv audio filter (lavfi astats or a
+    voice band filter) gives the loudness of speech every 10 ms, read through af-metadata.
+  - To sync before or soon after the start, a second engine with no picture and no sound out
+    decodes the sound of a few stretches across the film (six of 90 s, about 6% of the film's
+    bytes through the lane, Wi-Fi only on phones), to 16 kHz mono.
+  - No speech recogniser and no voice model: dialogue is found as spikes in the sound. The
+    sound is narrowed to the voice band (about 300-3400 Hz), its loudness taken every 10 ms,
+    and a stretch counts as speech where it rises clearly above the film's own background
+    level for that minute (so music and effects under it don't count). Plain Dart.
+- From each subtitle: where it says someone speaks (its cues).
+- The comparison: slide the subtitle's timeline over the speech timeline and score the overlap
+  for every delay at once (FFT cross-correlation, as ffsubsync does), at the usual frame-rate
+  ratios too. For a cut in the middle, split into pieces and align each (alass's method; alass
+  itself is GPL, so our own version). Every offered subtitle in the viewer's language is scored,
+  and the best-scoring one wins, not the add-on's first.
+- Applied: a fixed delay through mpv's sub-delay; a frame rate or cuts by rewriting the cue
+  times before the subtitle is added. Shown as "Subtitles synced, moved 2.3 s later" with Undo,
+  and in the subtitle menu a Sync now row and the ± delay by hand (also missing today).
+- Kept per film and subtitle on the device, so it's done once. Shared through the service later
+  (needs the VPS go-ahead).
+- Size: M-L.
+
+## Planned: C shows subtitles at once (asked 12 Nov)
+Why it's slow now: the first C of a film starts the work. A subtitle from an add-on is downloaded
+from the service then (a second or more on a slow line). A track inside the file makes mpv read the
+film again from where it is (a refresh seek over the network). After either, a line shows only at
+the next spoken line.
+- Keep the likely subtitle ready, hidden: once the film plays and the list is known, the one C
+  would pick (subtitlesToTurnOn: the last language, then English, then the first) is put in the
+  player straight away, not drawn (chosen stays null; the drawing is already gated on it). C then
+  only starts drawing: no download, no re-read, and the line being spoken shows at once, as the
+  player already has it.
+- Add-on subtitles: download the likely one as soon as the list arrives (one small file, about
+  50-150 KB; not under Data Saver until C), and add it with mpv's sub-add as a track, so C is a
+  switch of tracks from a file on this device.
+- Track inside the file: select it as the copy opens (before the first picture, when it costs no
+  re-read), drawn only after C. Moving to another copy re-picks it there, as restoreSubtitles does.
+- Off then on keeps working as now (only the drawing changes).
+- Always, as a hidden track costs almost nothing. Under Data Saver an add-on's file is fetched
+  only on C, which then says "Loading subtitles".
+- Tests: C after the list arrives draws on the next frame (no fetch); the film isn't re-read on C
+  (no seek sent); a copy switch keeps the hidden track ready.
+- Effort: about half a day. Untested parts: a real slow line, TV remote's subtitle key.
+
+## Planned: a smaller phone app, and a lighter, faster app (asked 12 Nov)
+Nothing a viewer can do or see changes. Measured on a release build with our own engine:
+the universal APK carries three sets of libraries (arm64, 32-bit ARM, x86_64); one phone uses
+one. For an arm64 phone: engine (libmpv) 10.9 MB in the APK (23.1 unpacked), Flutter 5.5
+(11.8), torrent helper 4.2 (10.3), the app's code 3.8 (9.4), SQLite 0.9, the rest about 1.6:
+about 27 MB of the APK. Libraries are kept compressed in the APK (smaller download) and
+unpacked on install, so Settings shows the APK plus about 57 MB. Data on top: the catalogue
+file is 180 MB (64 MB of it each title's details as JSON) and the picture cache up to 300 MB.
+
+### Size, biggest first
+- Z1. One APK per kind of phone: arm64 (nearly every phone and TV from the last eight years),
+  32-bit ARM (older and cheaper TV boxes run a 32-bit system on a 64-bit chip), x86_64
+  (Chromebooks, emulators). Self-update asks Android which the device runs
+  (Build.SUPPORTED_ABIS) and fetches that one ('android-arm64' etc. in publish-update.ps1 and
+  update_check.dart), falling back to the universal one, which stays for first installs where
+  unsure. Same signing and version: a phone moves from universal to its own on its next update.
+  Download about 72 MB to about 27 MB. S-M.
+- Z2. The engine with only what films need (engine/android): FFmpeg's decoders, demuxers,
+  parsers, protocols and filters chosen rather than all of them (encoders and muxers are
+  already out). Kept: every video codec a film or episode comes in (H.264, HEVC, AV1 with
+  dav1d, VP8/9, MPEG-1/2/4 and the DivX/Xvid family, VC-1/WMV, H.263, MJPEG), every audio
+  codec (AAC, AC-3, E-AC-3, DTS, TrueHD, MP3, MP2, Opus, Vorbis, FLAC, ALAC, PCM, WMA), every
+  subtitle format (SRT, ASS, WebVTT, mov_text, PGS, DVB, VobSub), the containers (MP4/MOV,
+  MKV/WebM, TS, HLS, DASH, AVI, FLV, Ogg, WAV, the audio-only ones and subtitle files), http,
+  https, tls, tcp, crypto, file, data, and the filters mpv and the app use (ebur128, equalizer,
+  acompressor, alimiter, aresample, aformat, scale, format, deinterlacing, crop/pad/rotate). TLS
+  through mbedTLS (as media_kit's engine had) rather than OpenSSL, with the same certificate
+  check against Android's store; or OpenSSL built without its legacy and unused parts if
+  mbedTLS can't do something FFmpeg needs. Link-time trimming (LTO, unused sections) across
+  the lot. A test plays one file of each codec and container above (generated in the build)
+  on the emulator before the switch. libmpv about 10.9 MB to about 5-6 MB in the APK (23 to
+  about 12 unpacked). M.
+- Z3. The torrent helper: TLS through ring alone (aws-lc is large and only a second provider),
+  tokio with only the parts used rather than "full", one codegen unit and full LTO, the hashing
+  and TLS crates still at full speed. About 4.2 MB to about 2.5 MB. S-M.
+- Z4. The app's code: release builds with --split-debug-info (symbols kept beside each
+  release for crash reports) and --obfuscate; Cronet removed entirely (off by default now, and
+  with it the jni and http packages); cupertino_icons dropped (unused, 258 KB). About 0.8 MB.
+  S.
+- Z5. Data kept on the phone:
+  - The catalogue's details stored compressed per title (unpacked when a title page opens),
+    and the facts the library filters read put in columns of their own (see O8): 180 MB to
+    about 120 MB, and faster to open. M (catalogue build and reader; the service builds it).
+  - The picture cache on phones and TVs 300 MB to 150 MB (computers keep 300); pictures fetched
+    again when needed, as now when the cache trims.
+- Result for an arm64 phone: download about 72 (universal) / 27 MB to about 16 MB; installed
+  app about 84 MB to about 50 MB; data about 120 MB rather than 180 for the catalogue.
+- Not changed: libraries stay compressed in the APK (a smaller download, which matters for
+  self-updates); Flutter's own engine (5.5 MB) can't be made smaller.
+
+### Faster and lighter (from a read-only review; costs estimated from the code unless measured)
+Biggest felt gains first:
+- O1. Home's moving shelves redraw and re-blur their trails at the screen's full rate (30-72
+  times a second each, a full-width blur): draw the trail 15-20 times a second, and blur it
+  small (a tenth of the size) once per draw, shown as a plain image. The largest battery and
+  heat saving while browsing, most on TVs and phones (no layer cache there). S then M.
+- O2. Home's glow behind the shelves is blurred again every frame: blurred once into a small
+  image. M.
+- O3. Timeline stills are taken at the film's full size and made into JPEGs in Dart (0.5-2 s of
+  CPU and 30-60 MB per still on a 4K film): the preview player scales to 320 wide and hands over
+  raw pixels. S-M.
+- O4. The downloads list is written and synced on the screen's thread every 5 s while anything
+  downloads: written off it, and only when it changed. S.
+- O5. The device volume is followed by starting a program every second on Linux and macOS
+  (osascript, pactl): follow its events instead, or ask every 3-5 s while the controls are
+  hidden. S-M.
+- O6. Start: what runs before the first frame runs one step after another; run the
+  independent ones together, and read the Windows device ID without starting reg.exe. 30-100
+  ms on computers, more on TV boxes. S.
+- O7. Home's shelves are read from the catalogue in its first frame (25-60 ms on a phone): read
+  while the start screen waits for the sign-in check. S.
+- O8. The library reads all 64 MB of title details at every start to build its filters (225 ms
+  on this PC, 1-2.5 s of CPU on a TV box): those facts kept in columns by the catalogue build.
+  M (goes with Z5).
+Then the small ones:
+- O9. The player's reads of mpv while playing (about 12 a second, on the screen's thread):
+  skip the health reads while the controls are hidden, follow the sound track by observing
+  rather than asking each second, and in time make these reads on a thread of their own. S, M.
+- O10. The fast lane copies each part it hands mpv in pieces (a copy per write): hand whole
+  parts, or slices of 64 KB. S, measured first.
+- O11. The lane's timers tick twice a second while nothing plays: only while it has films. S.
+- O12. The lane works out what to fetch next on every 64 KB read: only when the part changes.
+  S.
+- O13. The Android download notification is rebuilt every second: only when what it says
+  changes, or every 3-5 s in the background. S.
+- O14. A downloaded film playing still holds the Wi-Fi low-latency lock: only for network
+  copies. S.
+- O15. The torrent helper hashes pieces at a size-first setting on computers: the speed setting
+  phones already use (1.5-2x faster hashing). S.
+- O16. Downloads sync each connection's file every 3 s (up to 2.7 syncs a second at Boost 8):
+  once per download every 10 s. M.
+- O17. Downloads wait on their speed limiter for every 64 KB even with no limit set: not then.
+  S. Moving download bytes off the screen's thread: L, later.
+- O18. mpv holds 512 MB ahead in memory on computers for copies the lane already keeps on disk:
+  64 MB ahead there, with the lane's own store raised to match (about 500 MB less memory on a
+  computer, 80 MB on a phone); the health line and Auto then count the lane's store too. M-L.
+- O19. The torrent helper stays running after any torrent was looked at: it ends after 10 idle
+  minutes and starts again when needed. M.
+- Cheap extras: the featured poster decoded at its shown size, not 780x1170; a smaller picture
+  memory on low-memory TV boxes; My list's titles not looked up again on every redraw; "Because
+  you watched" picks its top few without sorting the whole catalogue; the torrent health check
+  not polled while paused, on one connection.
+- O18 not done: cutting mpv's own store for lane copies would lower read-ahead on mobile data,
+  with Load ahead off and under Data Saver (the lane reads far ahead only at full speed), make
+  "loaded ahead" an estimate from bytes on films of varying bitrate, and make skips within the
+  last minutes reopen the stream instead of being instant. It needs a lane figure of bytes held
+  ahead without gaps and a read-ahead of its own in every mode first; a choice for later.
+- O21. The player's controls sometimes stayed up with nothing moving (asked 12 Nov), fixed:
+  a press whose release never came (one that began dragging the window by the top bar, which
+  Windows takes over) kept the pressed count at 1, so the controls never hid (from B19's
+  "stay up while dragging"); now each press is kept by its pointer, and a plain mouse move from
+  that device clears it. Windows reports a mouse move when the cursor is hidden as the controls
+  go, which brought them back: only a move of 2 px or more counts. And the hide timer gave up
+  when it fired while paused or with the menu open, so after a pause ended by a key, the remote
+  or the system's controls they stayed until the mouse moved: it now looks again a moment later.
+- O20. Subtitles fetched the moment a film starts (asked 12 Nov): the subtitle the film would
+  show (the one in use, or the one C turns on) and the second language's, downloaded as soon as
+  the list comes, while the copy is still opening, rather than after the film is under way or
+  on C. One fetch per subtitle, kept for the film: C, restoring the language at the start, a
+  copy switch, the second language and the syncer all use it. Not under Data Saver unless
+  subtitles are on. S.
+- Order: Z1 and Z4 first (small work, most of the size), then O1-O7, then Z2 and Z3 (engine and
+  helper rebuilds), then O9-O17, then Z5 with O8, O18, O19. Home's drawing measured before and
+  after O1-O2 on a TV box and a 120 Hz phone (flutter run --profile, DevTools).
+
+## Waiting for the next release
+(Nothing yet.)
+
+## 1.0.18 (packaged 13 Nov, after 1.0.17 was published): this and everything below it
+- Built on 12 Nov, third round: the smaller phone app and the lighter, faster app (Z1-Z5,
+  O1-O17, O19-O21; O18 not done, see the plan). Nothing committed.
+  - Size, for an arm64 phone: its own APK 20.8 MB (was 61.5 universal; universal now 60.7 with
+    the new engine). libmpv 6.4 MB in the APK (13.4 unpacked; was 10.9 / 23.1), chosen FFmpeg
+    parts, OpenSSL slimmed (mbedTLS would need FFmpeg's LGPL v3 switch: not done), checked
+    with 42 sample files on the emulator. Torrent helper 3.4 MB (7.7 unpacked; was 4.4 / 10.4):
+    TLS through ring; aws-lc kept, as it does the piece hashing. Cronet and cupertino_icons
+    removed. Release builds obfuscated, symbols kept in dist/symbols/<version>
+    (tool/package-android.ps1 makes all four APKs; self-update fetches the phone's own).
+  - Catalogue format 2 (columns for the library's facts, details and episodes compressed): 169
+    to 88 MB on the device, the library's read 850 to 484 ms. Built only with
+    update-catalogue.ps1 -Format 2, after this release is out (older apps can't read it).
+    Pictures kept: 150 MB on phones and TVs.
+  - Service: the update list takes the three per-phone APKs (server/src/viewer.js); needs a
+    deploy before they're offered.
+  - Checks: 547 Dart tests (lane speed tests pass alone; they miss their bar in a full run while
+    the running Watcher loads the PC); service 94/94; helper 26 and librqbit 62; the engine's
+    format test; Windows release, Android debug and per-ABI release builds.
+- Built on 12 Nov, second round (for the next release; nothing committed):
+  - The loading circle: shown once a film plays only when it should be moving and its time
+    hasn't for 0.6 s (WatchPageState.checkStall), and the waits and health line go by the same.
+    media_kit's "buffering" follows mpv's core-idle, which is also on while a track or copy
+    starts, after a seek, and in moments the picture goes on, so the circle often sat over a
+    playing film (asked 12 Nov). Before the film starts, media_kit's still says it's loading.
+  - Sound: a sound delay (-1 to +1 s, for the device), Clearer voices (the speech band lifted)
+    and Night mode (loud parts pressed down, a limiter); after the syncer's meter in the chain.
+  - A second subtitle language under the first, smaller (mpv's secondary subtitle; a track in
+    the file in it, or the first an add-on offers).
+  - Syncer: Sync to the voices early on hears four minutes ahead (a fifth, two, three and four
+    fifths in; a hidden second player decodes each minute to a 16 kHz file, its loudness taken
+    as the meter's; not on metered networks or torrents). A delay that changes part way (a cut
+    with a scene more, breaks) is found stretch by stretch and written into the subtitle's times.
+  - Downloads: the subtitle in the viewer's language (and English) saved beside each film, used
+    offline and by the syncer. Android 14+: downloads run as a user-initiated data transfer job,
+    with no daily limit, carrying on by themselves when Wi-Fi comes back.
+  - Android TV: the screen switches to the film's frame rate (as the TV's setting allows),
+    given back on closing; titles in progress in the TV's Continue watching row, opening on tap.
+  - Engines: FFmpeg pinned to release/9.0 (d838f9f) for Windows, Linux and the Mac script;
+    Android on our own engine (engine/android.Dockerfile: mpv 0.42, FFmpeg release/9.0,
+    OpenSSL 3.5 checking certificates against Android's store, ebur128 and the other filters
+    media_kit's lacked, so syncing by ear works there now). APK about 11 MB bigger per ABI.
+    media_kit and media_kit_video from main (c533e44) for #1440 and #1446. Linux: one Watcher at
+    a time (a lock and a socket), a second launch bringing it forward or opening once the
+    closing one has gone, as on Windows.
+  - Checks: 544 Dart tests pass; the engines' smoke tests (Windows, Linux, Android 15
+    emulator incl. HTTPS and mediacodec-copy); Windows release, Linux and Android builds.
+  - Not tried on a real phone or TV. Desktop engines have no libxml2, so FFmpeg's own DASH
+    reader is off there (the lane makes DASH into HLS; only live DASH played directly is
+    affected).
+- Built on 12 Nov, from "films start within 1-2 s", the deep dive, phones, C at once and the
+  subtitle syncer (all for the next release; nothing deployed or committed):
+  - Start: Info's "Started in" (Play to the first frame drawn, with the list, opening and length
+    times; also logged as watcher-start for adb logcat). The copy Play would start on gets ready
+    on the title page (its start, end and resume stretch, through the lane; not on metered
+    networks; let go after 3 min). A resume lands on the keyframe before the saved place. The
+    engine's setup runs beside asking and ranking. Play's race goes through the lane's own
+    connections, the winner's kept. HLS, DASH, .ts and .avi open on a 1 s look at their tracks
+    (again with the full one if a track was missed). A slow line waits 3 s to start, not 6.
+    Torrents: ready on 12 s of film or 1.3x speed over 1 s, read every 250 ms; the top torrent
+    peeked warm (ends and resume span, peers kept) from the title page on Wi-Fi. Service: 1 s
+    grace for slower add-ons; the title page asks after 200 ms; a poster rested on 400 ms asks
+    for the list only (tests and getting ready wait for its page).
+  - Torrent helper: B1 (64 disk-read places, film connections capped at 40), B2 (/stop, called
+    8 s after the player closes, at once on moving to another kind of copy), B3 (/pause from
+    downloads paused, held or waiting for Wi-Fi), B4 (passing /open failures retried), B5
+    (download reads in the background), B6 (a folder per torrent), and the smaller list;
+    cargo updates (U4).
+  - Streaming: B7-B15 and the smaller list (lane agent; 109 lane tests); B10-B12, the HLS
+    picture by the screen's short side, and the resume part by the saved length, in the player.
+    A wrong size from an add-on no longer fails the speed test.
+  - Player: B16 (the menu takes the keyboard only when opened by a key), B17 (Play during the
+    countdown is the next episode, Space and media keys too), B18, B19, B21, B22, B23 (seeking
+    back cancels the countdown; Android Back stays), B24 (the sleep timer carries to the next
+    episode and clears when it fires), and the smaller list: Ctrl/Cmd/Alt+letter left to the
+    system, brightness kept for the next episode, "Still watching?" in the mini player, a
+    subtitle landing during a copy switch, the system's position after a seek, onStarted after
+    dispose.
+  - C at once: the subtitle C would turn on is put in the player hidden (an add-on's file
+    fetched ahead, not under Data Saver; a track in the file chosen as it opens), so C only
+    starts drawing. A C pressed before any came goes on once they do (B20).
+  - Phones: no fullscreen button; always sideways in the player, upright again on closing or the
+    mini player. The menu at most 360 wide at the right edge, taller when sideways.
+  - Subtitle syncer: FFmpeg's ebur128 meter in the sound's filters (sound untouched; checked on
+    the Windows engine, readings every 0.1 s as JSON, 0.3 s ahead of the playhead, corrected).
+    Speech is loudness well above the film's background. After 3 min heard (then each minute,
+    to 15 min) the subtitle in use and up to 5 others in its language are compared at every
+    delay to +-60 s and at the usual frame-rate ratios; the best sure fit is applied (sub-delay,
+    times rewritten for another frame rate, another subtitle only when clearly better), with
+    "Subtitles synced to the voices: moved 2.3 s later". Timing menu: Sync to the voices, Undo
+    sync, Sync by itself on/off. Not done: a cut in the middle (one delay for the whole film),
+    sampling stretches ahead of what's played, and checking the 0.3 s lead on Android.
+  - Downloads and Android: B25-B29 and the smaller list (downloads agent). B30 isn't a crash:
+    Android clears the "must call startForeground" flag before it refuses. B28 only on Android
+    15+: downloads waiting for Wi-Fi there carry on when Watcher is opened.
+  - App and service: B31 (sign-in count by name and address), B32 (a replaced renewal token
+    keeps working a day, until the new session is used; only the service's own refusal signs
+    out), B33, B34 (a new catalogue checked before use; a broken one dropped at start), B35
+    (unsent changes kept per account), B36 (repeat progress saves don't redraw pages; the store
+    written off the screen's thread; progress bars on cards catch up at the next real change),
+    and the smaller list (sync with If-Match, fresh=1 limit, skip times by turns, reopening on
+    Windows, broken saved posters, update's closing save, search not pulling off a title).
+    Node 24.22.3 (U1). Service migration #5 (adds devices.renewal_dropped). Needs a deploy.
+  - Checks: 531 Dart tests pass; server 94/94; helper 25 and vendored librqbit 62 pass; Windows
+    release and Android debug build. Nothing tried on a phone yet.
+- Cronet is off on Android by default: the lane uses dart:io there as on computers, the same
+  path the copy tests use. Built with --dart-define=laneCronet=true it comes back, with the
+  4 s fallback below.
+- Every copy is tested at once. The first-byte check of each copy in the player: all at once
+  (was six at a time). The speed tests before Play: every copy (was the best six, three on
+  mobile data), all hosts at once and two at a time on one host (one on a debrid host), each
+  reading its share of 24 MB (6 MB on mobile data), from 512 KB to 2 MB (256 KB to 1 MB).
+  Tests side by side share the line, so a copy that came near the fastest is kept as "at least
+  this fast", never folded away as too slow, and its speed isn't given to the host; a copy
+  well under the fastest was held back by its own host, and its speed stands. Torrents: the
+  first six looked at side by side (was two, one after the other, 10 s each).
+- Known: lane_speed_test's capped-connection case fails on this PC (10.2-10.7 MB/s against a
+  bar of 11.6), alone too; nothing changed today touches it. To look at.
+- Phones: Cronet that gives no answer within 4 s for a host it hasn't answered for before
+  hands the request to dart:io at once and leaves that host on dart:io; when no host has
+  ever answered over Cronet and two have stalled, Cronet is off for the session. Before, a
+  stalled Cronet waited out the lane's 10 s for each copy, which the player took for a dead
+  host, so a phone could try copy after copy for about a minute.
+- While the player's menu is open, Skip intro, Skip recap and Next episode sit just left of it,
+  level with its foot, rather than hiding (shrunk if the window is narrow). Phones still hide
+  them, as the menu covers the bottom there.
+- C (and the remote's subtitle key) says what it did: "Subtitles on, English" or "Subtitles
+  off". A line shows only while someone speaks, so a press in a quiet moment looked like nothing
+  and the next press turned them off. A subtitle that finishes downloading after Off or another
+  choice no longer replaces it; one that fails to load turns off, so the next press tries again;
+  a press before any subtitles arrived turns them on once they do.
+- The line over the timeline ("40 s loaded, coming in 3× as fast as it plays") is read every
+  second, and shows whatever the film is doing. It was read only by Auto's check every 5 s,
+  which skipped a paused film, one stopped to load, and every torrent, and it redrew only as
+  the film moved, so it often never showed, or showed the copy before's numbers.
+  When mpv's own figure for what's loaded is missing (its manual warns it often is, even with
+  plenty loaded), it's worked out from the end of what's loaded less where the picture is;
+  Auto's check uses the same, so it no longer reads 0 s ahead on those copies.
+- Skip intro, Skip recap and Next episode stay for the whole part (they went after 8 and 10 s).
+  The fill shows how far through the part the film is, following its place: it stands still
+  when paused and keeps step after a skip within the part. Used, a button stays gone until the
+  viewer goes back before its part.
+- The keys reach the player even when the keyboard's focus was lost (after Alt+Tab, the Start
+  menu, a notification or the switch to fullscreen, Flutter takes it away and gives it back
+  only in some cases): the key takes the focus back and works at once. The arrows also seek
+  when the volume slider holds the focus (Windows' accessibility tools give it that), rather
+  than changing the volume. Fixes the arrows, C and Space "often" doing nothing.

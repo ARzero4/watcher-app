@@ -1,6 +1,6 @@
-// Download a film or an episode in the quality the viewer picks: every copy that can be saved,
-// highest bitrate first, with the one the player would start marked. Used by the film page and each
-// episode row.
+// Download a film or an episode in the quality the viewer picks: the copies that can be saved,
+// best for this viewer first and marked, the poorer ones folded away. Used by the film page and
+// each episode row.
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -9,61 +9,93 @@ import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../design/tap.dart';
 import '../design/tokens.dart';
+import '../player/best_copies.dart' show Weighing, shortList;
 import '../player/menu_parts.dart';
+import '../player/probe.dart';
+import '../player/sound_order.dart';
 import '../player/stream_info.dart';
 import '../player/streams.dart';
+import '../player/tester.dart';
 import 'downloads.dart';
 
-// The copies of one film or episode that can be saved, checked, one line each, highest bitrate
-// first; or why there are none. While they're looked at, the connection is timed against their
-// hosts, again every few seconds until [watcher] stops it, so the speed shown is the speed now.
-Future<({List<(Stream, StreamInfo)> offers, Stream? suggested, String? error})> _offersFor(
+// A copy offered, and why it's folded away (null for one shown at once).
+typedef _Offer = (Stream, StreamInfo, String?);
+
+// The copies of one film or episode that can be saved, checked, one line each, best first; or
+// why there are none. While they're looked at, the connection is timed against their hosts,
+// again every few seconds until [watcher] stops it, so the speed shown is the speed now.
+Future<({List<_Offer> offers, Stream? suggested, String? error})> _offersFor(
   BuildContext context,
   data.Title movie,
   String? ep,
   Object watcher,
 ) async {
   final viewing = Viewing(
-    language: app.playerPrefs.get<String>('audioLang'),
+    languages: soundOrder(anime: movie.type == 'anime'),
+    anime: movie.type == 'anime',
     screen: View.of(context).display.size.shortestSide.round(),
     speed: app.netSpeed.value,
     minutes: movie.runtime,
   );
-  ({List<(Stream, StreamInfo)> offers, Stream? suggested, String? error}) none(String why) =>
+  ({List<_Offer> offers, Stream? suggested, String? error}) none(String why) =>
       (offers: const [], suggested: null, error: why);
   final found = await findStreams(app.api, movie, ep);
   if (found.error) return none('Couldn’t reach Watcher to find a copy. Try again in a moment.');
-  var order = playOrder(found.streams, null, null, viewing: viewing)
-      .where((s) => Downloads.canSave(s) && s.addon != 'This device')
-      .toList();
+  var order = _byVerdicts(
+    playOrder(
+      found.streams,
+      null,
+      null,
+      viewing: viewing,
+    ).where((s) => Downloads.canSave(s) && s.addon != 'This device').toList(),
+    movie.runtime,
+  );
   if (order.isEmpty) return none('There’s no copy of this that can be saved yet.');
   final hosts = order;
   app.netSpeed.keepTesting(watcher, () => hosts);
   // All checked at once: a host's answer also tells the size its add-on left out, and a copy
   // that's clearly gone isn't offered.
   final answers = await Future.wait([
-    for (final s in order) checkStream(s, limit: const Duration(seconds: 4)),
+    for (final s in order) checkStream(s, limit: const Duration(seconds: 4), heard: _heard(s)),
   ]);
-  order = [
+  // In order again: the checks may have found a host in trouble.
+  order = _byVerdicts([
     for (final (i, s) in order.indexed)
       if (answers[i] != false) s,
-  ];
+  ], movie.runtime);
   if (order.isEmpty) return none('None of the copies answered. Try again later.');
-  // The same file from several add-ons is listed once, as the one the player would try first.
-  final seen = <String>{};
-  final offers = [
-    for (final s in order)
-      if (seen.add(sameStream(s, StreamInfo.of(s)))) (s, StreamInfo.of(s)),
-  ];
-  final suggested = offers.first.$1;
-  offers.sort((a, b) => byBitrate(a.$2, b.$2));
-  return (offers: offers, suggested: suggested, error: null);
+  // As the player's Quality list: by each copy's whole score, the best first and suggested, and
+  // cinema recordings, copies this phone would stutter on and the same file from another add-on
+  // folded under "Show N more". How fast a copy comes doesn't fold it away here.
+  final list = shortList(order, Weighing.here(movie.slug, ep, viewing: viewing), forPlay: false);
+  final offers = <_Offer>[for (final c in list.best) (c.stream, c.info, null)];
+  final more = <_Offer>[for (final c in list.more) (c.stream, c.info, c.why)];
+  final suggested = (offers.firstOrNull ?? more.first).$1;
+  return (offers: [...offers, ...more], suggested: suggested, error: null);
 }
+
+// Copies by what the player has learnt of them and their hosts (tester.dart): those known to be
+// gone left out, those too slow for their own bitrate and those on hosts in trouble lately after
+// the rest, so the copy suggested and the one an episode gets are ones likely to come.
+List<Stream> _byVerdicts(List<Stream> copies, int? minutes) => byVerdicts(
+  copies,
+  (s) => s.url,
+  hosts: app.hosts,
+  tester: app.tester,
+  need: (s) => needOf(s, minutes, app.tester.of(s.url)),
+);
+
+// What a copy's check heard goes to its host's memory and the copy's verdict.
+void Function(HostAnswer) _heard(Stream s) => (a) {
+  app.hosts.heard(s.url, a);
+  app.tester.answered(s.url, a, kind: s.kind);
+};
 
 // What happened, for a note; empty when the viewer closed the list without choosing.
 Future<String> saveChosen(BuildContext context, data.Title movie, String? ep) async {
   final key = ep == null ? movie.slug : '${movie.slug}/$ep';
   if (app.downloads.copyOf(key) != null) return 'Already downloaded.';
+  if (app.downloads.entryFor(key) != null) return 'Already in Downloads.';
   final watcher = Object();
   final Stream? s;
   try {
@@ -75,8 +107,15 @@ Future<String> saveChosen(BuildContext context, data.Title movie, String? ep) as
     app.netSpeed.stopTesting(watcher);
   }
   if (s == null) return '';
-  if (app.downloads.has(s, ep: ep)) return 'Already in Downloads.';
-  await app.downloads.add(slug: movie.slug, title: movie.title, stream: s, ep: ep, year: movie.year, seasons: movie.seasons);
+  final added = await app.downloads.add(
+    slug: movie.slug,
+    title: movie.title,
+    stream: s,
+    ep: ep,
+    year: movie.year,
+    seasons: movie.seasons,
+  );
+  if (!added) return 'Already in Downloads.';
   final quality = StreamInfo.of(s).quality;
   return quality.startsWith('Unknown') ? 'Added to Downloads.' : 'Added to Downloads: $quality.';
 }
@@ -93,9 +132,9 @@ Future<String> saveEpisodes(
 ) async {
   final todo = [
     for (final ep in episodes)
-      if (app.downloads.copyOf('${movie.slug}/$ep') == null) ep,
+      if (app.downloads.entryFor('${movie.slug}/$ep') == null) ep,
   ];
-  if (todo.isEmpty) return 'Every episode of $what is already downloaded.';
+  if (todo.isEmpty) return 'Every episode of $what is already in Downloads.';
   final watcher = Object();
   final Stream? chosen;
   try {
@@ -116,16 +155,14 @@ Future<String> saveEpisodes(
   if (chosen == null || !context.mounted) return '';
   final messenger = ScaffoldMessenger.maybeOf(context);
   final quality = StreamInfo.of(chosen).quality;
-  if (!app.downloads.has(chosen, ep: todo.first)) {
-    await app.downloads.add(
-      slug: movie.slug,
-      title: movie.title,
-      stream: chosen,
-      ep: todo.first,
-      year: movie.year,
-      seasons: movie.seasons,
-    );
-  }
+  await app.downloads.add(
+    slug: movie.slug,
+    title: movie.title,
+    stream: chosen,
+    ep: todo.first,
+    year: movie.year,
+    seasons: movie.seasons,
+  );
   unawaited(_saveRest(movie, todo.skip(1).toList(), chosen, what, messenger));
   final named = quality.startsWith('Unknown') ? '' : ' in $quality';
   return 'Adding ${count(todo.length, 'episode')} of $what$named to Downloads.';
@@ -148,14 +185,21 @@ Future<void> _saveRest(
           for (final s in found.streams)
             if (Downloads.canSave(s) && s.addon != 'This device') s,
         ];
-        for (final s in sameQuality(chosen, saveable).take(4)) {
-          // A season pack offers every episode at one address: each is its own file in it.
-          if (app.downloads.has(s, ep: ep)) {
+        for (final s in _byVerdicts(sameQuality(chosen, saveable), movie.runtime).take(4)) {
+          // Added meanwhile (another tap, or a season pack's address): one download an episode.
+          if (app.downloads.has(s, ep: ep) || app.downloads.entryFor('${movie.slug}/$ep') != null) {
             added = true;
             break;
           }
-          if (await checkStream(s) == false) continue;
-          await app.downloads.add(slug: movie.slug, title: movie.title, stream: s, ep: ep, year: movie.year, seasons: movie.seasons);
+          if (await checkStream(s, heard: _heard(s)) == false) continue;
+          await app.downloads.add(
+            slug: movie.slug,
+            title: movie.title,
+            stream: s,
+            ep: ep,
+            year: movie.year,
+            seasons: movie.seasons,
+          );
           added = true;
           break;
         }
@@ -205,8 +249,9 @@ extension on String {
 
 // "38 GB", for a season's or series' estimated total: episodes run about the same length, so
 // the first one's size times their number.
-String _total(int bytes) =>
-    bytes >= 1e12 ? '${(bytes / 1e12).toStringAsFixed(1)} TB' : '${(bytes / 1e9).toStringAsFixed(bytes >= 1e10 ? 0 : 1)} GB';
+String _total(int bytes) => bytes >= 1e12
+    ? '${(bytes / 1e12).toStringAsFixed(1)} TB'
+    : '${(bytes / 1e9).toStringAsFixed(bytes >= 1e10 ? 0 : 1)} GB';
 
 // "about 12 min" to save a copy at the connection's speed, when its size is known.
 String? _timeToSave(StreamInfo i, [int times = 1]) {
@@ -222,7 +267,7 @@ String? _timeToSave(StreamInfo i, [int times = 1]) {
 // A sheet on a phone, a dialog on a computer, as the download settings are.
 Future<Stream?> _choose(
   BuildContext context,
-  List<(Stream, StreamInfo)> offers,
+  List<_Offer> offers,
   Stream suggested,
   int? minutes, {
   String? about,
@@ -230,30 +275,49 @@ Future<Stream?> _choose(
   // them come to.
   int times = 1,
 }) {
-  Widget list(BuildContext context) => ListenableBuilder(
-    listenable: app.netSpeed,
-    builder: (_, _) => Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        for (final (s, info) in offers)
-          MenuOption(
-            label: info.quality,
-            tag: s == suggested ? 'Suggested' : null,
-            detail: [
-              ?bitrateOf(info, minutes),
-              if (times > 1 && info.bytes != null)
-                'about ${_total(info.bytes! * times)} for all $times'
-              else
-                ?info.size,
-              ?_timeToSave(info, times),
-              ?info.source,
-              for (final l in info.languages) ?languageLabels[l],
-              if (s.addon.isNotEmpty) s.addon,
-            ].join(', ').nullIfEmpty,
-            chosen: false,
-            onTap: () => Navigator.of(context).pop(s),
-          ),
-      ],
+  Widget offer(BuildContext context, _Offer o) {
+    final (s, info, why) = o;
+    return MenuOption(
+      label: info.quality,
+      tag: why ?? (s == suggested ? 'Best for you' : null),
+      detail: [
+        ?bitrateOf(info, minutes),
+        if (times > 1 && info.bytes != null)
+          'about ${_total(info.bytes! * times)} for all $times'
+        else
+          ?info.size,
+        ?_timeToSave(info, times),
+        ?info.source,
+        for (final l in info.languages) ?languageLabels[l],
+        if (s.addon.isNotEmpty) s.addon,
+      ].join(', ').nullIfEmpty,
+      chosen: false,
+      onTap: () => Navigator.of(context).pop(s),
+    );
+  }
+
+  // The best ones at once; the rest folded under "Show N more", or shown when there's nothing
+  // else.
+  final shown = offers.where((o) => o.$3 == null).toList();
+  final folded = offers.where((o) => o.$3 != null).toList();
+  var showMore = shown.isEmpty;
+  Widget list(BuildContext context) => StatefulBuilder(
+    builder: (context, setState) => ListenableBuilder(
+      listenable: app.netSpeed,
+      builder: (_, _) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final o in shown) offer(context, o),
+          if (folded.isNotEmpty && shown.isNotEmpty)
+            MenuRow(
+              label: showMore ? 'Show fewer' : 'Show ${folded.length} more',
+              opens: false,
+              onTap: () => setState(() => showMore = !showMore),
+            ),
+          if (showMore)
+            for (final o in folded) offer(context, o),
+        ],
+      ),
     ),
   );
   final heading = Row(
@@ -280,11 +344,14 @@ Future<Stream?> _choose(
           children: [
             heading,
             const SizedBox(height: Space.s1),
-            Text(about, style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4)),
+            Text(
+              about,
+              style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
+            ),
           ],
         );
   final size = MediaQuery.sizeOf(context);
-  if (size.width <= phoneWidth) {
+  if (phoneLayout(size)) {
     return showModalBottomSheet<Stream>(
       context: context,
       backgroundColor: Tone.surface2,
@@ -345,18 +412,30 @@ Future<Stream?> _choose(
 }
 
 // Download as an icon (an episode row) or an icon with its name (a film page). While it looks
-// for a copy it turns, and then it says what happened.
+// for a copy it turns, and then it says what happened. Once everything it saves is in Downloads,
+// downloading or done, it says so instead, and opens Downloads.
 class SaveButton extends StatefulWidget {
   const SaveButton({
     super.key,
     required this.onSave,
     this.compact = false,
     this.label = 'Download',
+    this.saves = const [],
+    this.onOpen,
+    this.downloads,
   });
 
+  // The app's own, unless a test gives another.
+  final Downloads? downloads;
   final Future<String> Function() onSave;
   final bool compact;
   final String label;
+  // What it saves, as Downloads names it: "slug" for a film, "slug/2:5" for an episode.
+  final List<String> saves;
+  // Opens Downloads, for when it's all there already.
+  final VoidCallback? onOpen;
+
+  static const already = 'Already in Downloads';
 
   @override
   State<SaveButton> createState() => _SaveButtonState();
@@ -386,23 +465,39 @@ class _SaveButtonState extends State<SaveButton> {
           content: Text(said, style: textStyle(size: TypeSize.fs15, height: 1.3)),
           backgroundColor: Tone.surface3,
           behavior: SnackBarBehavior.floating,
-          width: MediaQuery.sizeOf(context).width > phoneWidth ? 420 : null,
+          width: !phoneLayout(MediaQuery.sizeOf(context)) ? 420 : null,
         ),
       );
   }
 
+  Downloads get _downloads => widget.downloads ?? app.downloads;
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => widget.saves.isEmpty
+      ? _button(false)
+      : ListenableBuilder(
+          listenable: _downloads,
+          builder: (context, _) =>
+              _button(widget.saves.every((k) => _downloads.entryFor(k) != null)),
+        );
+
+  Widget _button(bool inDownloads) {
+    final there = !working && inDownloads;
+    final label = there ? SaveButton.already : widget.label;
     final icon = working
         ? const SizedBox(
             width: 20,
             height: 20,
             child: CircularProgressIndicator(strokeWidth: 2, color: Tone.print),
           )
-        : const Icon(Icons.download_outlined, size: 22, color: Tone.print);
+        : Icon(there ? Icons.download_done : Icons.download_outlined, size: 22, color: Tone.print);
     return Tap(
-      onTap: working ? null : save,
-      label: widget.label,
+      onTap: working
+          ? null
+          : there
+          ? widget.onOpen
+          : save,
+      label: label,
       builder: (_, hover) => widget.compact
           ? Container(
               width: 44,
@@ -428,7 +523,7 @@ class _SaveButtonState extends State<SaveButton> {
                 children: [
                   icon,
                   const SizedBox(width: Space.s2),
-                  Text(widget.label, style: textStyle(weight: 600, height: 1.2)),
+                  Text(label, style: textStyle(weight: 600, height: 1.2)),
                 ],
               ),
             ),

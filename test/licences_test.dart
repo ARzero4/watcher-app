@@ -63,7 +63,9 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
-      const MaterialApp(home: SingleChildScrollView(child: AboutCard(version: '1.2.3'))),
+      const MaterialApp(
+        home: SingleChildScrollView(child: AboutCard(version: '1.2.3')),
+      ),
     );
     expect(find.textContaining('Version 1.2.3'), findsOneWidget);
     // Settings itself stays clear; the notices head the Licences page.

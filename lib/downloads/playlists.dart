@@ -1,12 +1,15 @@
 // What to fetch to save an HLS or DASH stream: the best picture's pieces in order, and the sound's
 // when it comes as its own track. Pieces joined in order make a file the player reads: MPEG-TS
 // pieces join as they are, and fragmented MP4 pieces follow their start piece.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:pointycastle/export.dart';
 import 'package:xml/xml.dart';
+
+import '../player/sound_order.dart';
 
 class Piece {
   const Piece(this.url, {this.from, this.to, this.key, this.iv});
@@ -18,11 +21,80 @@ class Piece {
 }
 
 class Track {
-  const Track(this.pieces, this.type, {this.start});
+  const Track(this.pieces, this.type, {this.start, this.id = ''});
 
   final Piece? start; // fMP4's initialisation piece
   final List<Piece> pieces;
   final String type; // file extension
+  // Which of the stream's pictures or sounds this is, as its list describes it ('' for a stream
+  // with only one): the same however the host's addresses change from one asking to the next.
+  final String id;
+
+  Track named(String id) => Track(pieces, type, start: start, id: id);
+}
+
+// Whether this device decodes a picture smoothly, by its codec (in the names
+// player/decoders.dart uses: "H.264", "HEVC", "AV1", "VP9"), its height, and whether it's in
+// ten-bit colour. What isn't known passes.
+typedef Fits = bool Function({String? codec, int? height, bool tenBit});
+
+// The rule player/decoders.dart's Decoders.decodes follows, without what playing has shown
+// lately: the hardware decodes that codec that tall, or it's small enough to decode without.
+bool decodesSmoothly(
+  Map<String, ({int height, int tenBitHeight})> hardware, {
+  String? codec,
+  int? height,
+  bool tenBit = false,
+}) {
+  if (height == null) return true;
+  final assumed = codec ?? (height >= 2160 ? 'HEVC' : 'H.264');
+  final chip = hardware[assumed];
+  final most = chip == null ? 0 : (tenBit ? chip.tenBitHeight : chip.height);
+  if (most == 0) return height <= 1080 && !tenBit;
+  return height <= most;
+}
+
+// The picture's codec and whether it's ten-bit, from a list's codecs ("avc1.640028,mp4a.40.2",
+// "hvc1.2.4.L150.B0", "av01.0.08M.10"); a null codec when none of them is a picture's.
+({String? codec, bool tenBit}) pictureCodec(String? codecs) {
+  for (final one in (codecs ?? '').split(',')) {
+    final parts = one.trim().toLowerCase().split('.');
+    String at(int i) => i < parts.length ? parts[i] : '';
+    switch (parts.first) {
+      case 'avc1' || 'avc3':
+        // High 10 is profile 110.
+        final profile = at(1).length >= 2 ? int.tryParse(at(1).substring(0, 2), radix: 16) : null;
+        return (codec: 'H.264', tenBit: profile == 110);
+      case 'hvc1' || 'hev1':
+        // Main 10 is profile 2, after any letter for its profile space.
+        return (codec: 'HEVC', tenBit: at(1).replaceAll(RegExp('[a-c]'), '') == '2');
+      case 'dvh1' || 'dvhe':
+        // Dolby Vision on HEVC is always ten-bit or more.
+        return (codec: 'HEVC', tenBit: true);
+      case 'av01':
+        return (codec: 'AV1', tenBit: (int.tryParse(at(3)) ?? 8) >= 10);
+      case 'vp09':
+        return (codec: 'VP9', tenBit: (int.tryParse(at(3)) ?? 8) >= 10);
+    }
+  }
+  return (codec: null, tenBit: false);
+}
+
+// What a list that doesn't follow its own rules (a line missing, a number that isn't one) says,
+// rather than an error that reads as the host not answering, which would be tried again.
+const _unreadable = PlaylistError('This stream’s list couldn’t be read.');
+
+T _read<T>(T Function() read) {
+  try {
+    return read();
+  } on PlaylistError {
+    rethrow;
+  } on FormatException {
+    throw _unreadable;
+  } on Error {
+    // A missing line or attribute, a number out of range.
+    throw _unreadable;
+  }
 }
 
 class Plan {
@@ -43,24 +115,36 @@ class PlaylistError implements Exception {
 typedef Fetched = ({String text, String url});
 typedef Fetch = Future<Fetched> Function(String url);
 
-Future<Fetched> fetchText(String url, Map<String, String> headers) async {
-  final http = HttpClient()..userAgent = 'libmpv';
+// On [client] when given (a download's kept-open connections, left open after), else on its own.
+Future<Fetched> fetchText(String url, Map<String, String> headers, {HttpClient? client}) async {
+  final http = client ?? (HttpClient()..userAgent = 'libmpv');
   try {
     final request = await http.getUrl(Uri.parse(url));
     headers.forEach(request.headers.set);
     final response = await request.close().timeout(const Duration(seconds: 30));
     if (response.statusCode >= 400) {
+      unawaited(response.drain<void>().catchError((Object _) {}));
       throw PlaylistError('The host answered ${response.statusCode}.');
     }
     var at = Uri.parse(url);
     for (final hop in response.redirects) {
       at = at.resolveUri(hop.location);
     }
+    // A client that leaves compressed answers as they came (a download's) has them undone here.
+    final body = response.compressionState == HttpClientResponseCompressionState.compressed
+        ? response.transform(gzip.decoder)
+        : response;
     // A host that sends the headers and then goes quiet stops the plan rather than holds it.
-    final text = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 30));
+    final String text;
+    try {
+      text = await body.transform(utf8.decoder).join().timeout(const Duration(seconds: 30));
+    } on FormatException {
+      // Not text at all.
+      throw _unreadable;
+    }
     return (text: text, url: at.toString());
   } finally {
-    http.close(force: true);
+    if (client == null) http.close(force: true);
   }
 }
 
@@ -72,41 +156,62 @@ Map<String, String> _attributes(String line) => {
 
 // --- HLS ---
 
-Future<Plan> planHls(String address, Fetch fetch, {String language = ''}) async {
+// The sharpest picture [fits] says the device decodes smoothly (any, without [fits]); when it
+// says none does, the lightest, which is likeliest to play.
+Future<Plan> planHls(String address, Fetch fetch, {String language = '', Fits? fits}) async {
   final (:text, :url) = await fetch(address);
-  if (!text.contains('#EXT-X-STREAM-INF')) return Plan(_hlsTrack(url, text));
-  final lines = const LineSplitter().convert(text);
-  var best = -1, bestUrl = '', group = '';
-  for (var i = 0; i < lines.length - 1; i++) {
-    if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
-    final a = _attributes(lines[i]);
-    final bandwidth = int.tryParse(a['BANDWIDTH'] ?? '') ?? 0;
-    final next = lines.skip(i + 1).firstWhere((l) => l.trim().isNotEmpty && !l.startsWith('#'));
-    if (bandwidth > best) {
-      best = bandwidth;
-      bestUrl = _resolve(url, next);
-      group = a['AUDIO'] ?? '';
+  if (!text.contains('#EXT-X-STREAM-INF')) return Plan(_read(() => _hlsTrack(url, text)));
+  final (bestUrl, group, sound, id) = _read(() {
+    final lines = const LineSplitter().convert(text);
+    final pictures = <({int bandwidth, String url, String group, bool fits, String id})>[];
+    for (var i = 0; i < lines.length - 1; i++) {
+      if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+      final a = _attributes(lines[i]);
+      final next = lines.skip(i + 1).firstWhere((l) => l.trim().isNotEmpty && !l.startsWith('#'));
+      final (:codec, :tenBit) = pictureCodec(a['CODECS']);
+      final height = int.tryParse((a['RESOLUTION'] ?? '').toLowerCase().split('x').last);
+      pictures.add((
+        bandwidth: int.tryParse(a['BANDWIDTH'] ?? '') ?? 0,
+        url: _resolve(url, next),
+        group: a['AUDIO'] ?? '',
+        fits: fits == null || fits(codec: codec, height: height, tenBit: tenBit),
+        id: [a['BANDWIDTH'], a['RESOLUTION'], a['CODECS']].map((v) => v ?? '').join('/'),
+      ));
     }
-  }
-  final sounds = [
-    for (final l in lines)
-      if (l.startsWith('#EXT-X-MEDIA') && l.contains('TYPE=AUDIO')) _attributes(l),
-  ].where((a) => a['GROUP-ID'] == group && a['URI'] != null).toList();
-  final sound =
-      sounds.where((a) => _speaks(a['LANGUAGE'], language)).firstOrNull ??
-      sounds.where((a) => a['DEFAULT'] == 'YES').firstOrNull ??
-      sounds.firstOrNull;
+    if (pictures.isEmpty) throw _unreadable;
+    final playable = pictures.where((p) => p.fits).toList();
+    final chosen = playable.isNotEmpty
+        ? playable.reduce((a, b) => b.bandwidth > a.bandwidth ? b : a)
+        : pictures.reduce((a, b) => b.bandwidth < a.bandwidth ? b : a);
+    final sounds = [
+      for (final l in lines)
+        if (l.startsWith('#EXT-X-MEDIA') && l.contains('TYPE=AUDIO')) _attributes(l),
+    ].where((a) => a['GROUP-ID'] == chosen.group && a['URI'] != null).toList();
+    final sound =
+        _inFirstLanguage(sounds, (a) => a['LANGUAGE'], language).firstOrNull ??
+        sounds.where((a) => a['DEFAULT'] == 'YES').firstOrNull ??
+        sounds.firstOrNull;
+    return (chosen.url, chosen.group, sound, chosen.id);
+  });
   final picture = await fetch(bestUrl);
-  final video = _hlsTrack(picture.url, picture.text);
+  final video = _read(() => _hlsTrack(picture.url, picture.text)).named(id);
   if (sound == null) return Plan(video);
   final heard = await fetch(_resolve(url, sound['URI']!));
-  return Plan(video, _hlsTrack(heard.url, heard.text));
+  final soundId = [group, sound['LANGUAGE'], sound['NAME']].map((v) => v ?? '').join('/');
+  return Plan(video, _read(() => _hlsTrack(heard.url, heard.text)).named(soundId));
 }
 
-bool _speaks(String? language, String wanted) {
-  if (language == null || wanted.isEmpty) return false;
-  final l = language.toLowerCase();
-  return l == wanted || l.startsWith(wanted.substring(0, 2));
+// The sound tracks in the first language of [order] ("hin,eng", most wanted first) that any of
+// them is in; empty when none is.
+List<T> _inFirstLanguage<T>(Iterable<T> tracks, String? Function(T) language, String order) {
+  for (final wanted in order.split(',')) {
+    final found = [
+      for (final t in tracks)
+        if (sameSound(language(t) ?? '', wanted)) t,
+    ];
+    if (found.isNotEmpty) return found;
+  }
+  return const [];
 }
 
 Track _hlsTrack(String url, String text) {
@@ -142,7 +247,15 @@ Track _hlsTrack(String url, String text) {
       final a = _attributes(line);
       final range = a['BYTERANGE'];
       final (f, t) = range == null ? (null, null) : _range(range, 0);
-      start = Piece(_resolve(url, a['URI']!), from: f, to: t);
+      // A key given before the start piece encrypts it too, and it's decrypted like the rest.
+      // The list must say its IV; one that doesn't gets the first piece's number, as a piece's.
+      start = Piece(
+        _resolve(url, a['URI']!),
+        from: f,
+        to: t,
+        key: key,
+        iv: key == null ? null : iv ?? _sequenceIv(sequence),
+      );
     } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
       (from, to) = _range(line.split(':')[1], next);
       next = to + 1;
@@ -196,14 +309,20 @@ Uint8List decrypt(Uint8List data, Uint8List key, Uint8List iv) {
 
 // --- DASH ---
 
-Future<Plan> planDash(String address, Fetch fetch, {String language = ''}) async {
+// The sharpest picture [fits] says the device decodes smoothly (any, without [fits]); when it
+// says none does, the lightest, which is likeliest to play.
+Future<Plan> planDash(String address, Fetch fetch, {String language = '', Fits? fits}) async {
   final (:text, :url) = await fetch(address);
   final XmlDocument mpd;
   try {
     mpd = XmlDocument.parse(text);
   } on XmlException {
-    throw const PlaylistError('This stream’s list couldn’t be read.');
+    throw _unreadable;
   }
+  return _read(() => _dashPlan(mpd, url, language, fits));
+}
+
+Plan _dashPlan(XmlDocument mpd, String url, String language, Fits? fits) {
   final root = mpd.rootElement;
   if (root.getAttribute('type') == 'dynamic') {
     throw const PlaylistError('This is a live stream, which has no end to save.');
@@ -233,29 +352,43 @@ Future<Plan> planDash(String address, Fetch fetch, {String language = ''}) async
         : type;
   }
 
-  (XmlElement, XmlElement)? best(Iterable<XmlElement> candidates) {
-    (XmlElement, XmlElement)? found;
-    var top = -1;
-    for (final set in candidates) {
-      for (final rep in set.findElements('Representation')) {
-        final bandwidth = int.tryParse(rep.getAttribute('bandwidth') ?? '') ?? 0;
-        if (bandwidth > top) {
-          top = bandwidth;
-          found = (set, rep);
-        }
-      }
-    }
-    return found;
+  int bandwidth(XmlElement rep) => int.tryParse(rep.getAttribute('bandwidth') ?? '') ?? 0;
+
+  // The highest bandwidth of those [fit] lets through, or the lowest when it lets none through.
+  (XmlElement, XmlElement)? best(
+    Iterable<XmlElement> candidates, [
+    bool Function(XmlElement set, XmlElement rep)? fit,
+  ]) {
+    final all = [
+      for (final set in candidates)
+        for (final rep in set.findElements('Representation')) (set, rep),
+    ];
+    if (all.isEmpty) return null;
+    final playable = all.where((c) => fit?.call(c.$1, c.$2) ?? true).toList();
+    return playable.isNotEmpty
+        ? playable.reduce((a, b) => bandwidth(b.$2) > bandwidth(a.$2) ? b : a)
+        : all.reduce((a, b) => bandwidth(b.$2) < bandwidth(a.$2) ? b : a);
   }
 
-  final video = best(sets.where((s) => kind(s) == 'video'));
+  bool decodes(XmlElement set, XmlElement rep) {
+    if (fits == null) return true;
+    final (:codec, :tenBit) = pictureCodec(
+      rep.getAttribute('codecs') ?? set.getAttribute('codecs'),
+    );
+    final height = int.tryParse(rep.getAttribute('height') ?? set.getAttribute('height') ?? '');
+    return fits(codec: codec, height: height, tenBit: tenBit);
+  }
+
+  String id(XmlElement rep) => '${rep.getAttribute('id') ?? ''}/${bandwidth(rep)}';
+
+  final video = best(sets.where((s) => kind(s) == 'video'), decodes);
   if (video == null) throw const PlaylistError('This stream has no picture to save.');
   final audioSets = sets.where((s) => kind(s) == 'audio').toList();
-  final spoken = audioSets.where((s) => _speaks(s.getAttribute('lang'), language));
+  final spoken = _inFirstLanguage(audioSets, (s) => s.getAttribute('lang'), language);
   final audio = best(spoken.isNotEmpty ? spoken : audioSets);
   return Plan(
-    _dashTrack(base, video.$1, video.$2, length),
-    audio == null ? null : _dashTrack(base, audio.$1, audio.$2, length),
+    _dashTrack(base, video.$1, video.$2, length).named(id(video.$2)),
+    audio == null ? null : _dashTrack(base, audio.$1, audio.$2, length).named(id(audio.$2)),
   );
 }
 

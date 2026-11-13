@@ -1,4 +1,6 @@
 // A moving shelf can be pushed by hand, forwards and back, without losing or repeating titles.
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/access/access_screen.dart';
@@ -101,5 +103,42 @@ void main() {
     await tester.pump(const Duration(milliseconds: 16));
     expect(opened?.title, shown[shown.length ~/ 2], reason: 'a click still opens a card');
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the trail drawn less often takes the steps it missed, and looks the same', (
+    tester,
+  ) async {
+    ui.Image poster(Color color) {
+      final r = ui.PictureRecorder();
+      Canvas(r).drawRect(const Rect.fromLTWH(0, 0, 40, 60), Paint()..color = color);
+      return r.endRecording().toImageSync(40, 60);
+    }
+
+    final posters = [poster(Colors.red), poster(Colors.teal)];
+    const band = Size(800, 400);
+    List<(ui.Image, Rect)> at(int step) => [
+      for (final (i, p) in posters.indexed) (p, Rect.fromLTWH(i * 300 + step * 0.9, 120, 160, 240)),
+    ];
+    // Every step drawn, as at 30 draws a second, and every other step drawn twice over.
+    final each = Trail(), paired = Trail();
+    addTearDown(each.dispose);
+    addTearDown(paired.dispose);
+    for (var step = 0; step < 200; step += 2) {
+      each.draw(band, at(step + 1));
+      each.draw(band, at(step + 1));
+      paired.draw(band, at(step + 1), steps: 2);
+    }
+    late List<int> a, b, shown;
+    await tester.runAsync(() async {
+      a = (await each.image!.toByteData())!.buffer.asUint8List();
+      b = (await paired.image!.toByteData())!.buffer.asUint8List();
+      shown = (await paired.shown!.toByteData())!.buffer.asUint8List();
+    });
+    expect(b, a);
+    expect(paired.shown!.width, paired.image!.width);
+    // Blurred and faded at its top and bottom: nothing at the very top, colour in the middle.
+    final w = paired.shown!.width, h = paired.shown!.height;
+    expect(shown[3], 0);
+    expect(shown[((h ~/ 2) * w + w ~/ 4) * 4 + 3], greaterThan(0));
   });
 }

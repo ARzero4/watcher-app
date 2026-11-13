@@ -5,10 +5,12 @@ import 'dart:ui' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 
 import '../data/catalogue.dart' hide Title;
+import 'poster_options.dart';
 import '../data/catalogue.dart' as data show Title;
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
+import '../title/ask_ahead.dart';
 
 // .film-title: long titles step down in size so they never run past three lines. A phone's
 // are a size of their own, 32 to 44 before the display size, rather than the computer's least.
@@ -377,11 +379,14 @@ class PosterCard extends StatefulWidget {
     required this.onTap,
     this.progress,
     this.onHover,
+    this.options = true,
   });
 
   final data.Title movie;
   final double width;
   final VoidCallback onTap;
+  // Holding OK on a remote, a long press or a right click shows its options (poster_options.dart).
+  final bool options;
   final double? progress;
   final ValueChanged<bool>? onHover;
 
@@ -390,14 +395,37 @@ class PosterCard extends StatefulWidget {
 }
 
 class _PosterCardState extends State<PosterCard> {
+  // Pointed at or focused a moment, its streams are asked for, so Play soon after needn't wait.
+  final asking = PosterAsk();
+  bool hovered = false, focused = false;
+
+  void rest() => asking.rest(widget.movie, hovered || focused);
+
+  @override
+  void dispose() {
+    asking.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final m = widget.movie;
     final pixels = (widget.width * MediaQuery.devicePixelRatioOf(context)).round();
     return Tap(
       onTap: widget.onTap,
+      onHold: widget.options
+          ? () => showPosterOptions(context, m, inContinue: widget.progress != null)
+          : null,
       ring: 0,
-      onHover: widget.onHover,
+      onHover: (on) {
+        hovered = on;
+        rest();
+        widget.onHover?.call(on);
+      },
+      onFocus: (on) {
+        focused = on;
+        rest();
+      },
       builder: (_, hover) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,

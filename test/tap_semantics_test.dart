@@ -8,11 +8,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: Center(
-          child: Tap(
-            label: 'Downloads, 2',
-            onTap: () {},
-            builder: (_, _) => const Text('2'),
-          ),
+          child: Tap(label: 'Downloads, 2', onTap: () {}, builder: (_, _) => const Text('2')),
         ),
       ),
     );

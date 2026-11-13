@@ -38,7 +38,12 @@ void main() {
     final hindi = stream('720p WEB-DL Hindi');
     final cam = stream('1080p HDCAM Hindi');
     final dv = stream('2160p DV WEB-DL Hindi');
-    final sorted = sortStreams([english, cam, dv, hindi], viewing: const Viewing(language: 'hin'));
+    final sorted = sortStreams([
+      english,
+      cam,
+      dv,
+      hindi,
+    ], viewing: const Viewing(languages: ['hin', 'eng']));
     expect(sorted, [hindi, english, dv, cam]);
     // Without a language preference, the cleaner, sharper copy leads.
     expect(sortStreams([hindi, english]).first, english);
@@ -134,7 +139,7 @@ void main() {
   test('the player tries a chosen stream first, then the best for this device', () {
     final english = stream('1080p BluRay English');
     final hindi = stream('720p WEB-DL Hindi');
-    const hin = Viewing(language: 'hin');
+    const hin = Viewing(languages: ['hin', 'eng']);
     expect(playOrder([english, hindi], null, null, viewing: hin), [hindi, english]);
     expect(playOrder([english, hindi], streamKey(english.url), null, viewing: hin), [
       english,

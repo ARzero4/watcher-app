@@ -3,6 +3,7 @@
 // anything not found is simply unknown.
 import 'dart:math';
 
+import 'sound_order.dart';
 import 'streams.dart';
 
 // How good each kind of source is, best last. A cinema recording is always the worst.
@@ -214,6 +215,12 @@ class StreamInfo {
       for (final e in _languageFlags.entries)
         if (text.contains(e.key)) e.value,
     };
+    // The sound languages an HLS or DASH list names, once the tester has read it (tester.dart).
+    final listed = [
+      for (final l in s.raw['soundLanguages'] as List? ?? const [])
+        if (l is String) l,
+    ];
+    languages.addAll(listed);
     return StreamInfo._(
       height: height,
       hdr: _hdr.hasMatch(text),
@@ -226,7 +233,7 @@ class StreamInfo {
       atmos: _atmos.hasMatch(text),
       bytes: bytes,
       languages: languages,
-      multiAudio: _multi.hasMatch(text),
+      multiAudio: _multi.hasMatch(text) || listed.length > 1,
       seeders: int.tryParse(_seeders.firstMatch(text)?[1] ?? ''),
     );
   }
@@ -332,6 +339,21 @@ String? bitrateOf(StreamInfo i, int? minutes) {
   return '${mbps.toStringAsFixed(mbps < 10 ? 1 : 0)} Mbps';
 }
 
+// How a copy's bitrate sits against the speed it can come at: the one place the pass marks
+// live, for Auto, "Best for you" and moving off a copy that stopped loading. Roomy leaves two
+// fifths of the speed spare; fine a fifth; tight a little; slow none, and it would pause.
+enum Fit { roomy, fine, tight, slow }
+
+Fit fitOf(double need, double speed) {
+  if (need <= speed * 0.6) return Fit.roomy;
+  if (need <= speed * 0.8) return Fit.fine;
+  if (need <= speed * 0.85) return Fit.tight;
+  return Fit.slow;
+}
+
+// Plays through without pausing, with room for the speed to dip.
+bool playsAt(double need, double speed) => fitOf(need, speed).index <= Fit.fine.index;
+
 // Auto quality: the copy this connection can play without pausing. The sharpest whose bitrate
 // leaves a fifth of the speed spare; when none does, the lightest. Copies with no size known
 // can't be weighed and are left out. On a phone, [most] is its screen's height: copies sharper
@@ -343,7 +365,7 @@ Stream? bestFor(List<(Stream, StreamInfo)> copies, double speed, int minutes, {i
   final weighed = (sized.any(fits) ? sized.where(fits).toList() : sized)
     ..sort((a, b) => need(b)!.compareTo(need(a)!));
   if (weighed.isEmpty) return null;
-  return weighed.where((c) => need(c)! <= speed * 0.8).firstOrNull?.$1 ?? weighed.last.$1;
+  return weighed.where((c) => playsAt(need(c)!, speed)).firstOrNull?.$1 ?? weighed.last.$1;
 }
 
 // Whether Auto should leave the copy playing, and for which. Going down needs a lighter copy;
@@ -390,7 +412,7 @@ Stream? rescueFrom(
   final timed = minutes != null && minutes > 0;
   final need = playing.bytes != null && timed ? playing.bytes! / (minutes * 60) : null;
   final hostSlow =
-      line > 0 && (need != null ? need <= line * 0.8 : arriving > 0 && arriving < line / 4);
+      line > 0 && (need != null ? playsAt(need, line) : arriving > 0 && arriving < line / 4);
   if (hostSlow) {
     final sharpest = [...pool]
       ..sort((a, b) {
@@ -470,9 +492,19 @@ bool inBand(StreamInfo i, String band) => switch (band) {
 // running time, which with a stream's size tells how fast it has to arrive. On a phone, also
 // whether it can decode a copy fast enough to play it smoothly.
 class Viewing {
-  const Viewing({this.language = '', this.screen, this.speed, this.minutes, this.decodes});
+  const Viewing({
+    this.languages = const [],
+    this.anime = false,
+    this.screen,
+    this.speed,
+    this.minutes,
+    this.decodes,
+  });
 
-  final String language;
+  // The sound languages wanted, most wanted first (sound_order.dart).
+  final List<String> languages;
+  // An anime's copy that names no language is taken to be in Japanese, as nearly all are.
+  final bool anime;
   final int? screen;
   final double? speed;
   final int? minutes;
@@ -491,16 +523,20 @@ int bestScore(StreamInfo i, [Viewing v = const Viewing()]) {
   if (v.decodes != null && !v.decodes!(i)) score += 400;
   final speed = v.speed, minutes = v.minutes, bytes = i.bytes;
   if (speed != null && speed > 0 && minutes != null && minutes > 0 && bytes != null) {
-    final needed = bytes / (minutes * 60);
-    if (needed > speed * 0.85) {
-      score += 300;
-    } else if (needed > speed * 0.6) {
-      score += 40;
+    switch (fitOf(bytes / (minutes * 60), speed)) {
+      case Fit.slow:
+        score += 300;
+      case Fit.fine || Fit.tight:
+        score += 40;
+      case Fit.roomy:
     }
   }
-  if (v.language.isNotEmpty) {
-    if (i.languages.contains(v.language)) {
-      score -= 200;
+  if (v.languages.isNotEmpty) {
+    // The first language wanted well before the rest; the next ones only above a language not
+    // wanted.
+    final place = placeIn(v.languages, heardIn(i, v));
+    if (place != null) {
+      score -= const [200, 40, 0][min(place, 2)];
     } else if (i.multiAudio) {
       score -= 120;
     } else if (i.languages.isNotEmpty) {
@@ -529,6 +565,18 @@ int bestScore(StreamInfo i, [Viewing v = const Viewing()]) {
   }
   return score;
 }
+
+// The languages a copy is heard in: what its name says, or Japanese for an anime's copy that
+// says none.
+Set<String> heardIn(StreamInfo i, Viewing v) =>
+    i.languages.isEmpty && !i.multiAudio && v.anime ? const {'jpn'} : i.languages;
+
+// A copy this viewer can listen to: in a language wanted, in several, or in one not said.
+bool heardWell(StreamInfo i, Viewing v) =>
+    v.languages.isEmpty ||
+    i.languages.isEmpty ||
+    i.multiAudio ||
+    placeIn(v.languages, i.languages) != null;
 
 // The streams in the chosen order, after the chosen narrowing. The original list order breaks
 // every tie, as add-ons put their best first.

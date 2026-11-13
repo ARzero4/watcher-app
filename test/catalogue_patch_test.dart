@@ -102,6 +102,29 @@ void main() {
     ]);
   });
 
+  test('packed values come as base64 and go in as bytes', () async {
+    final bytes = zlib.encode(utf8.encode('{"year":2021}'));
+    await applyPatch(
+      db,
+      patch([
+        ...good.where((l) => l['t'] == 'meta'),
+        {
+          't': 'details',
+          'columns': ['slug', 'record'],
+          'rows': [
+            [
+              'dune',
+              {'b': base64Encode(bytes)},
+            ],
+          ],
+        },
+      ]),
+      from: 'old',
+      to: 'new',
+    );
+    expect(rows("SELECT record FROM details WHERE slug = 'dune'").single.single, bytes);
+  });
+
   test('a cut-off, mismatched or unsafe patch changes nothing', () async {
     Future<void> refused(String path, {String from = 'old', String to = 'new'}) async {
       await expectLater(applyPatch(db, path, from: from, to: to), throwsA(isA<FormatException>()));
@@ -128,6 +151,22 @@ void main() {
           'columns': ['slug); DROP TABLE details; --'],
           'rows': [
             ['x'],
+          ],
+        },
+      ]),
+    );
+    // A value that's neither plain nor packed bytes.
+    await refused(
+      patch([
+        ...good,
+        {
+          't': 'details',
+          'columns': ['slug', 'record'],
+          'rows': [
+            [
+              'x',
+              {'b': 'AA==', 'more': 1},
+            ],
           ],
         },
       ]),

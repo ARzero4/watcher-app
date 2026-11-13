@@ -1,0 +1,18 @@
+# Public trackers added to every torrent and magnet the helper opens (not private ones), so peers
+# are found when a torrent names few trackers, or only DHT. Built into the helper; nothing is
+# fetched at run time. From ngosang/trackerslist's trackers_best (10 Nov 2026), long-running ones.
+# One address a line; lines starting with # are notes.
+udp://tracker.opentrackr.org:1337/announce
+udp://open.stealth.si:80/announce
+udp://tracker.torrent.eu.org:451/announce
+udp://open.demonii.com:1337/announce
+udp://open.tracker.cl:1337/announce
+udp://exodus.desync.com:6969/announce
+udp://explodie.org:6969/announce
+udp://tracker.qu.ax:6969/announce
+udp://tracker-udp.gbitt.info:80/announce
+udp://tracker.dler.org:6969/announce
+udp://tracker.gmi.gd:6969/announce
+udp://tracker.bittor.pw:1337/announce
+http://tracker.opentrackr.org:1337/announce
+http://tracker2.dler.org:80/announce

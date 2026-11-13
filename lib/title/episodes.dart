@@ -28,6 +28,8 @@ class Episodes extends StatefulWidget {
     this.onSaveSeason,
     this.remember,
     this.watching,
+    this.saveSlug,
+    this.onOpenDownloads,
   });
 
   final List<data.Season> seasons;
@@ -41,6 +43,14 @@ class Episodes extends StatefulWidget {
   final Future<String> Function(int season, int number)? onSave;
   // Saves every episode of a season, in one quality chosen once.
   final Future<String> Function(int season)? onSaveSeason;
+  // The series as Downloads names it, so a Download button can say its episode or season is
+  // already there; and opening Downloads from such a button.
+  final String? saveSlug;
+  final VoidCallback? onOpenDownloads;
+
+  // An episode as Downloads names it.
+  String? savedAs(int season, int? number) =>
+      saveSlug == null || number == null || number == 0 ? null : '$saveSlug/$season:$number';
 
   @override
   State<Episodes> createState() => _EpisodesState();
@@ -84,6 +94,8 @@ class _EpisodesState extends State<Episodes> {
             key: ValueKey('save-season-${season.number}'),
             label: 'Download season',
             onSave: () => widget.onSaveSeason!(season.number),
+            saves: [for (final e in episodes) ?widget.savedAs(season.number, e.number)],
+            onOpen: widget.onOpenDownloads,
           )
         : null;
     return Column(
@@ -149,6 +161,8 @@ class _EpisodesState extends State<Episodes> {
             onSave: season.number != 0 && e.number != null && widget.onSave != null
                 ? () => widget.onSave!(season.number, e.number!)
                 : null,
+            savedAs: widget.savedAs(season.number, e.number),
+            onOpenDownloads: widget.onOpenDownloads,
           ),
         if (episodes.length > shown) ...[
           const SizedBox(height: Space.s6),
@@ -178,8 +192,12 @@ class _Row extends StatelessWidget {
     required this.onTap,
     this.watched,
     this.onSave,
+    this.savedAs,
+    this.onOpenDownloads,
   });
 
+  final String? savedAs;
+  final VoidCallback? onOpenDownloads;
   final data.Episode episode;
   final bool pictured, timed, narrow;
   // How much of it was watched, 0 to 1, when there's a place to resume from.
@@ -281,7 +299,13 @@ class _Row extends StatelessWidget {
                         children: [numbered, if (meta.isNotEmpty) when],
                       ),
                     ),
-                    if (onSave != null) SaveButton(onSave: onSave!, compact: true),
+                    if (onSave != null)
+                      SaveButton(
+                        onSave: onSave!,
+                        compact: true,
+                        saves: [?savedAs],
+                        onOpen: onOpenDownloads,
+                      ),
                   ],
                 )
               : Row(
@@ -294,7 +318,12 @@ class _Row extends StatelessWidget {
                     when,
                     if (onSave != null) ...[
                       const SizedBox(width: Space.s3),
-                      SaveButton(onSave: onSave!, compact: true),
+                      SaveButton(
+                        onSave: onSave!,
+                        compact: true,
+                        saves: [?savedAs],
+                        onOpen: onOpenDownloads,
+                      ),
                     ],
                   ],
                 ),

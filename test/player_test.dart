@@ -33,7 +33,8 @@ void main() {
       stream('d', binge: 'x'),
       stream('e', kind: 'link'),
     ];
-    expect(playOrder(list, null, null).map((s) => s.url), ['c', 'd', 'b', 'a']);
+    // Whether a browser could play it doesn't count (b): only seeking and the host's answer do.
+    expect(playOrder(list, null, null).map((s) => s.url), ['b', 'c', 'd', 'a']);
     expect(playOrder(list, null, 'x').first.url, 'd');
     expect(playOrder(list, streamKey('a'), 'x').first.url, 'a');
   });
@@ -47,8 +48,8 @@ void main() {
     expect(odd.fileIdx, 2);
     expect(Stream({'url': 'u', 'fileIdx': 1e30}).fileIdx, isNull);
     expect(Stream({'url': 'u', 'fileIdx': 'three'}).fileIdx, isNull);
-    expect(odd.headers.keys, ['Referer', 'Bad\nName']);
-    // A header the request refuses answers "can't tell" at once instead of never.
+    // A name a request would refuse is left out, so it's never sent and the check still answers.
+    expect(odd.headers.keys, ['Referer']);
     final server = await HttpServer.bind('127.0.0.1', 0);
     addTearDown(() => server.close(force: true));
     server.listen((r) => r.response.close());
@@ -56,7 +57,7 @@ void main() {
       'url': 'http://127.0.0.1:${server.port}/film.mkv',
       'headers': {'Bad\nName': 'x'},
     });
-    expect(await checkStream(local, limit: const Duration(seconds: 2)), isNull);
+    expect(await checkStream(local, limit: const Duration(seconds: 2)), isTrue);
   });
 
   test('a size the add-on left out comes from the host, or from a number it sent', () async {
@@ -228,9 +229,9 @@ void main() {
     const b = Subtitle(id: '2', url: 'u', lang: 'eng', release: 'Film.2019.WEB-DL');
     const c = Subtitle(id: '3', url: 'u', lang: 'own', label: 'mine.srt');
     final groups = subtitleGroups([a, b, c], stream('Film 2019 WEB DL'));
-    expect(groups.first.name, 'Your files');
-    expect(groups.last.items.first.id, '2');
-    expect(groups.last.matched, isTrue);
+    expect(groups.last.name, 'Your files');
+    expect(groups.first.items.first.id, '2');
+    expect(groups.first.matched, isTrue);
   });
 
   test('picture and sound settings', () {
@@ -287,12 +288,34 @@ void main() {
     dir.deleteSync(recursive: true);
   });
 
-  test('subtitles in the film’s file are listed last, your own files first', () {
+  test('English subtitles first, your own files next, then by name, the film’s file last', () {
     const file = Subtitle(id: 'track:3', url: '', lang: 'file', label: 'English');
     const own = Subtitle(id: 'own-a', url: 'a.srt', lang: 'own', label: 'a.srt');
     const eng = Subtitle(id: 'e', url: '/x', lang: 'eng');
     const hin = Subtitle(id: 'h', url: '/y', lang: 'hin');
-    final names = [for (final g in subtitleGroups([file, hin, eng, own], null)) g.lang];
-    expect(names, ['own', 'eng', 'hin', 'file']);
+    const ara = Subtitle(id: 'a', url: '/z', lang: 'ara');
+    final names = [
+      for (final g in subtitleGroups([file, hin, eng, ara, own], null)) g.lang,
+    ];
+    expect(names, ['eng', 'own', 'ara', 'hin', 'file']);
+  });
+
+  test('C turns subtitles on in the last language, then English, then the first', () {
+    Subtitle sub(String id, String lang, [String? label]) =>
+        Subtitle(id: id, url: 'u$id', lang: lang, label: label);
+    final mixed = subtitleGroups([
+      sub('a', 'ara'),
+      sub('h', 'hin'),
+      sub('e', 'eng'),
+      sub('f', 'file', 'English (SDH)'),
+    ], null);
+    expect(subtitlesToTurnOn(mixed, 'eng')?.id, 'e');
+    expect(subtitlesToTurnOn(mixed, 'hin')?.id, 'h');
+    // A language that isn't on offer: English instead, not Arabic, which sorts first.
+    expect(subtitlesToTurnOn(mixed, 'fre')?.id, 'e');
+    final inFile = subtitleGroups([sub('a', 'ara'), sub('f', 'file', 'English (SDH)')], null);
+    expect(subtitlesToTurnOn(inFile, 'eng')?.id, 'f');
+    expect(subtitlesToTurnOn(subtitleGroups([sub('a', 'ara')], null), 'eng')?.id, 'a');
+    expect(subtitlesToTurnOn(const [], 'eng'), isNull);
   });
 }

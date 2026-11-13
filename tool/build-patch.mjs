@@ -10,6 +10,7 @@
 //   { t, key: [...], delete: [[...], ...] }      rows gone, by their key columns
 //   { t, columns: [...], rows: [[...], ...] }    rows to put in (insert or replace)
 //   { end: true, lines }                         last, so a cut-off file is refused
+// A packed value (format 2's details and episodes) goes as { b: <base64> }.
 import { createWriteStream, existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -47,6 +48,10 @@ const versionOf = (db) => db.prepare("SELECT value FROM meta WHERE key = 'versio
 const from = versionOf(oldDb)
 const to = versionOf(newDb)
 if (!from || from === to) finish('The previous catalogue is the same version: no patch.')
+// A device can't be patched from one shape of catalogue into another (format 2 packs what format
+// 1 kept as text): it downloads the whole file.
+const formatOf = (db) => db.prepare("SELECT value FROM meta WHERE key = 'format'").get()?.value ?? '1'
+if (formatOf(oldDb) !== formatOf(newDb)) finish('The catalogue changed format: no patch.')
 const tablesOf = (db) => new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name))
 const oldTables = tablesOf(oldDb)
 const newTables = tablesOf(newDb)
@@ -59,6 +64,13 @@ for (const t of newTables) {
 const lines = []
 lines.push({ from, to, format: info.format ?? 1 })
 const columnsOf = (db, t) => db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name)
+// A table sent whole is still put into the device's own, so its columns must be the same too.
+for (const t of WHOLE) {
+  if (newTables.has(t) && oldTables.has(t) && columnsOf(oldDb, t).join() !== columnsOf(newDb, t).join()) {
+    finish(`The ${t} table changed shape: no patch.`)
+  }
+}
+const cell = (v) => (v instanceof Uint8Array ? { b: Buffer.from(v).toString('base64') } : v)
 const put = (t, columns, rows) => {
   for (let i = 0; i < rows.length; i += CHUNK) lines.push({ t, columns, rows: rows.slice(i, i + CHUNK) })
 }
@@ -67,7 +79,7 @@ const counts = {}
 for (const t of WHOLE) {
   if (!newTables.has(t)) continue
   const columns = columnsOf(newDb, t)
-  const rows = newDb.prepare(`SELECT * FROM ${t}`).all().map((r) => columns.map((c) => r[c]))
+  const rows = newDb.prepare(`SELECT * FROM ${t}`).all().map((r) => columns.map((c) => cell(r[c])))
   lines.push({ t, clear: true })
   put(t, columns, rows)
   counts[t] = `${rows.length} whole`
@@ -81,11 +93,11 @@ for (const [t, key] of Object.entries(KEYED)) {
   // A table the device's copy doesn't have yet would need creating: then no patch.
   if (!oldTables.has(t)) finish(`The previous catalogue has no ${t} table: no patch.`)
   if (columnsOf(oldDb, t).join() !== columns.join()) finish(`The ${t} table changed shape: no patch.`)
-  for (const r of oldDb.prepare(`SELECT * FROM ${t}`).iterate()) seen.set(keyOf(r), JSON.stringify(columns.map((c) => r[c])))
+  for (const r of oldDb.prepare(`SELECT * FROM ${t}`).iterate()) seen.set(keyOf(r), JSON.stringify(columns.map((c) => cell(r[c]))))
   const changed = []
   for (const r of newDb.prepare(`SELECT * FROM ${t}`).iterate()) {
     const k = keyOf(r)
-    const row = columns.map((c) => r[c])
+    const row = columns.map((c) => cell(r[c]))
     if (seen.get(k) !== JSON.stringify(row)) changed.push(row)
     seen.delete(k)
   }

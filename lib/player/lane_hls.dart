@@ -1,0 +1,1916 @@
+// HLS through the fast lane. An HLS stream is a list of lists: the main one names the pictures
+// and sounds on offer, and each of those names its segments, a few seconds of film each. The
+// player fetches segments one at a time, so a host that caps each connection holds the film to
+// that cap; and as a stream opens, the player reads every list it's offered and the first
+// segment of each, to learn what they hold, which takes seconds on a stream with many.
+//
+// Here the lane offers the player one picture (chosen by the connection's speed and the screen)
+// and one sound track (in the language wanted), so it opens at once. Every address points back
+// to this server; the lane fetches the segments several at once, half a minute to a minute
+// ahead, and tries a failed one again rather than let the player skip it. While the film plays,
+// the lane can step to a sharper or softer picture when the speed allows or demands it: the
+// player keeps reading the same list, and the lane hands it the segment from the other picture.
+// That's done only where the pictures line up segment for segment and carry the same kinds of
+// streams, so the player can't tell.
+//
+// Segments locked with a plain AES-128 key are unlocked here as they come, and the player is
+// handed them plain, so those can be stepped between too. A live stream is offered the same way,
+// one picture and one sound, but starts at its live edge and has only the next segment or two
+// fetched ahead (see _Hls._goLive).
+//
+// Byte ranges, breaks between programmes and subtitles stay as the host wrote them; only the
+// addresses change. A stream with something the lane can't vouch for (one protected for other
+// players, a list that doesn't read, a live list of byte ranges) plays directly, as before.
+part of 'fast_lane.dart';
+
+// One segment or start piece: where it is, the bytes of it when only some are meant, how long it
+// plays, and the key and starting block (IV) it's locked with, if it is.
+class _Seg {
+  const _Seg(this.uri, [this.from, this.to, this.seconds = 0, this.key, this.iv]);
+
+  final Uri uri;
+  final int? from, to; // inclusive
+  final double seconds;
+  final Uri? key;
+  final Uint8List? iv;
+
+  int? get length => from == null || to == null ? null : to! - from! + 1;
+}
+
+// One of the stream's lists (a picture, a sound track or subtitles), as last read.
+class _List {
+  _List(this.uri, {this.frames = false});
+
+  final Uri uri;
+  // A list of single pictures for previews, which the player doesn't read.
+  final bool frames;
+  // Segments by number, and the start pieces (EXT-X-MAP) in the order found.
+  final segs = SplayTreeMap<int, _Seg>();
+  final starts = <_Seg>[];
+  // Where the player last asked, and whether it reads this list: only then is it fetched ahead.
+  int? at;
+  bool reading = false;
+  DateTime used = DateTime.now();
+  // The host's text as the lane read it before the player asked: used for the player's first
+  // ask (a live list's only while it's fresh), and always for a list that has ended (one that's
+  // not live doesn't change).
+  ({String text, Uri base})? _kept;
+  DateTime keptAt = DateTime.now();
+  ({String text, Uri base})? get kept => _kept;
+  set kept(({String text, Uri base})? got) {
+    _kept = got;
+    keptAt = DateTime.now();
+  }
+
+  bool ended = false;
+  // The segment numbers the list named when last read.
+  List<int> listed = const [];
+  // A live list: the last text that came, handed over again when the host has trouble; and,
+  // when the list marks where to start (EXT-X-START), the stretch it's cut to until the player
+  // reads from it, so the player starts there.
+  ({String text, Uri base})? last;
+  ({int from, int to})? window;
+  // The longest a segment plays, as the list says.
+  double longest = 6;
+  // Made rather than read: a DASH track's list, its segments found from its index only when
+  // it's wanted (lane_dash.dart).
+  Future<({String text, Uri base})?> Function()? make;
+  // A film resuming part-way: the player first reads the list's opening two segments to learn
+  // what it holds, then jumps. Until it asks for a segment from here on (or [resumeUntil]
+  // passes), the stretch from here is kept and fetched ahead, whatever it reads meanwhile.
+  int? resumeAt;
+  DateTime resumeUntil = DateTime.now();
+
+  int? get first => segs.isEmpty ? null : segs.firstKey();
+
+  // Where the film resumes, while the player hasn't got there yet.
+  int? resuming(DateTime now) {
+    if (resumeAt != null && now.isAfter(resumeUntil)) resumeAt = null;
+    return resumeAt;
+  }
+}
+
+// A picture on offer in the main list.
+class _Variant {
+  _Variant(this.list, this.line, Map<String, String> a)
+    : bandwidth =
+          int.tryParse(a['AVERAGE-BANDWIDTH'] ?? '') ?? int.tryParse(a['BANDWIDTH'] ?? '') ?? 0,
+      height = int.tryParse(a['RESOLUTION']?.split('x').last ?? ''),
+      codecs = a['CODECS'],
+      audio = a['AUDIO'],
+      subtitles = a['SUBTITLES'],
+      captions = a['CLOSED-CAPTIONS'];
+
+  final int list;
+  final String line;
+  // Bits a second: the average when the list gives it (the peak can be twice that).
+  final int bandwidth;
+  final int? height;
+  final String? codecs, audio, subtitles, captions;
+
+  // The kinds of streams it carries ("avc1", "mp4a"), without their profiles.
+  Set<String> get kinds =>
+      {for (final c in (codecs ?? '').split(',')) c.trim().split('.').first.toLowerCase()}
+        ..remove('');
+}
+
+// A sound track, subtitles or captions in the main list.
+class _Media {
+  _Media(this.line, Map<String, String> a, this.list)
+    : type = a['TYPE'] ?? '',
+      group = a['GROUP-ID'] ?? '',
+      language = (a['LANGUAGE'] ?? '').toLowerCase(),
+      main = a['DEFAULT'] == 'YES';
+
+  final String line, type, group, language;
+  final bool main;
+  // Its own list, when it has one (a sound track can be inside the picture's segments).
+  final int? list;
+}
+
+// What the host said instead of the bytes, passed on to the player as it is.
+class _HostSaid implements Exception {
+  const _HostSaid(this.status);
+
+  final int status;
+}
+
+// A segment from another picture turned out not to carry the same streams.
+class _Mismatch implements Exception {
+  const _Mismatch();
+}
+
+// A segment's bytes as they arrive. Its length is often known only once the host answers, or
+// once it's all here.
+class _Piece {
+  _Piece(this.seg, {this.list, this.number, this.variant});
+
+  // Where its bytes come from: for the picture, from whichever picture the lane chose when it
+  // was asked for.
+  _Seg seg;
+  // The list and number the player knows it by; null for keys and start pieces.
+  final int? list, number;
+  // The list its bytes come from.
+  int? variant;
+  Uint8List _bytes = Uint8List(0);
+  int filled = 0;
+  int? length;
+  // At most this long, when its length isn't known exactly: a locked segment, a little shorter
+  // once unlocked than the host's length for it. Its memory is set aside once, rather than
+  // doubled as it grows.
+  int? most;
+  int? status;
+  String? type;
+  bool started = false, done = false, dropped = false;
+  Object? _error;
+  Completer<void> _changed = Completer<void>();
+
+  bool get failed => _error != null;
+
+  void add(Uint8List chunk) {
+    final need = filled + chunk.length;
+    if (need > _bytes.length) {
+      final known = length ?? most;
+      final room = known != null && known >= need ? known : max(need, _bytes.length * 2);
+      _bytes = Uint8List(max(room, 256 * 1024))..setRange(0, filled, _bytes);
+    }
+    _bytes.setRange(filled, need, chunk);
+    filled = need;
+    _tell();
+  }
+
+  void answered(int status, String? type) {
+    this.status ??= status;
+    this.type ??= type;
+    _tell();
+  }
+
+  void finish() {
+    done = true;
+    length = filled;
+    // Memory set aside past its end (its length wasn't known as it came) is given back.
+    if (_bytes.length - filled > 256 * 1024) _bytes = Uint8List.fromList(view(0, filled));
+    _tell();
+  }
+
+  void fail(Object error) {
+    _error = error;
+    _tell();
+  }
+
+  void _tell() {
+    final was = _changed;
+    _changed = Completer<void>();
+    was.complete();
+  }
+
+  Future<void> _wait() async {
+    if (_error != null) throw _error!;
+    await _changed.future;
+  }
+
+  // Waits for the host's answer; throws if there was none, or it was a refusal.
+  Future<void> heard() async {
+    while (status == null) {
+      await _wait();
+    }
+  }
+
+  // Waits until there are bytes past [offset], or it's all here.
+  Future<void> beyond(int offset) async {
+    while (filled <= offset && !done) {
+      await _wait();
+    }
+  }
+
+  Future<void> whole() async {
+    while (!done) {
+      await _wait();
+    }
+  }
+
+  Uint8List view(int from, int to) => Uint8List.sublistView(_bytes, from, to);
+
+  // Bytes [from] to [to] on to the player (see _addBytes): with no copy when they're all of its
+  // memory.
+  void sendTo(IOSink sink, int from, int to) => _addBytes(sink, _bytes, from, to);
+}
+
+// What streams an MPEG-TS segment carries, from the tables at its start: each stream's kind and
+// number, as "27:256,15:257". Null when the start isn't MPEG-TS or doesn't say.
+String? tsStreams(Uint8List b) {
+  int? payload(int at) {
+    if (at + 188 > b.length || b[at] != 0x47) return null;
+    final control = b[at + 3] >> 4 & 3;
+    if (control == 0 || control == 2) return null;
+    var p = at + 4;
+    if (control == 3) p += 1 + b[at + 4];
+    return p < at + 188 ? p : null;
+  }
+
+  int pid(int at) => (b[at + 1] & 0x1f) << 8 | b[at + 2];
+  int? map;
+  for (var at = 0; at + 188 <= b.length; at += 188) {
+    if (b[at] != 0x47) return null;
+    final p = payload(at);
+    if (p == null || b[at + 1] & 0x40 == 0) continue;
+    // Past the pointer to where the table starts.
+    final t = p + 1 + b[p];
+    if (t + 8 > at + 188) continue;
+    final length = (b[t + 1] & 0x0f) << 8 | b[t + 2];
+    final end = min(t + 3 + length - 4, at + 188);
+    if (pid(at) == 0 && b[t] == 0x00) {
+      for (var q = t + 8; q + 4 <= end; q += 4) {
+        final programme = b[q] << 8 | b[q + 1];
+        if (programme != 0) {
+          map = (b[q + 2] & 0x1f) << 8 | b[q + 3];
+          break;
+        }
+      }
+    } else if (map != null && pid(at) == map && b[t] == 0x02) {
+      final info = (b[t + 10] & 0x0f) << 8 | b[t + 11];
+      final streams = <String>[];
+      for (var q = t + 12 + info; q + 5 <= end;) {
+        streams.add('${b[q]}:${(b[q + 1] & 0x1f) << 8 | b[q + 2]}');
+        q += 5 + ((b[q + 3] & 0x0f) << 8 | b[q + 4]);
+      }
+      return streams.isEmpty ? null : (streams..sort()).join(',');
+    }
+  }
+  return null;
+}
+
+class _Hls extends _Film {
+  _Hls(this.uri, this.headers, this.hint);
+
+  @override
+  final Uri uri;
+  final Map<String, String> headers;
+  final StreamHint hint;
+  // This film's address on the lane's server, without the slash after it.
+  String base = '';
+  final lists = <_List>[];
+  final _listOf = <Uri, int>{};
+  // Keys by address, each fetched once (a live stream that changes its key now and then keeps
+  // the last few).
+  final _keys = <Uri, Future<Uint8List>>{};
+  // The picture played is a live list.
+  bool _live = false;
+  final _pieces = <String, _Piece>{};
+  // Segments and start pieces whose fetch failed, by key: how many times in a row, what the host
+  // said, and until when the player asking again hears the same at once instead of the host
+  // being asked (a link whose token expired would otherwise be asked again and again). A failed
+  // one isn't fetched ahead again: only the player asking for it tries it again.
+  final _failed = <String, ({int times, int? status, DateTime until})>{};
+  // The main list, as the host sent it (or as made from a DASH stream's); null when the stream
+  // is a single list of segments.
+  ({String text, Uri base})? _main;
+  final _variants = <_Variant>[];
+  final _medias = <_Media>[];
+  // The list offered as the picture, the picture its segments come from now, and the sound
+  // track and subtitles offered with it.
+  int? _slot, _choice;
+  _Media? _sound;
+  // Pictures found not to line up with the one offered (or whose host wouldn't give a segment
+  // the lane stepped to), and what streams each carries.
+  final _unlike = <int>{};
+  final _streams = <int, String?>{};
+  // The speed of the last moments, in bytes a second, over a short and a longer memory; how much
+  // has been measured; and when the picture last changed.
+  double? _quick, _steady;
+  int _measured = 0, _sinceTick = 0;
+  // Segments being fetched now, since when any have been, and for how long in this second: the
+  // speed is the bytes over the time something was coming, so a quick burst counts as much as
+  // a second of steady fetching, and time with nothing to fetch doesn't count against it.
+  int _running = 0;
+  DateTime? _busySince;
+  Duration _busy = Duration.zero;
+  DateTime _switched = DateTime.now();
+  // Each new segment of the picture the player asked for: when, and how long it plays. A
+  // player that asks for more than twice the time that passes is getting segments faster than
+  // it plays them, whatever's held here (it reads as fast as they come until its own store is
+  // full, so the lane rarely has many ready).
+  final _asks = <(DateTime, double)>[];
+  int? _lastAsked;
+  // The other pictures' lists are read once two segments of the picture are here, so they
+  // don't hold up the first ones (or a few seconds after starting, whatever's here).
+  DateTime? _began;
+  int _picturesDone = 0;
+  bool _picturesAsked = false;
+  // What hosts asked to have sent back (cookies), by host, as a player keeps them.
+  final _cookies = <String, Map<String, String>>{};
+  final _asking = <LaneRequest>{};
+  bool _closed = false;
+  // Ticks from [begin], once segments are fetched, until the film is let go: before that there's
+  // nothing to measure or fetch, and a stream the lane can't carry never starts them.
+  Timer? _tidy;
+
+  // At full speed, segments fetched at once in all and from one host, and how many seconds are
+  // kept ready ahead of the player; otherwise as a player fetches them, with one more on the way.
+  static int get atOnce => !FastLane.full ? 2 : (Platform.isAndroid ? 6 : 8);
+  static int get perHost => !FastLane.full ? 2 : 4;
+  static double get target => !FastLane.full ? 20 : (Platform.isAndroid ? 30 : 60);
+  // The most held in memory at once, so 4K segments don't pile up on a phone.
+  static int get _most => (Platform.isAndroid ? 96 : 192) * 1024 * 1024;
+
+  String get address => '$base/m/${_name(uri, list: true)}';
+
+  @override
+  bool get busy => false;
+
+  @override
+  ({int hosts, int connections, int fetching, int ahead}) get summary => (
+    hosts: 1,
+    connections: atOnce,
+    fetching: _pieces.values.where((p) => p.started && !p.done && !p.failed).length,
+    ahead: _pieces.values
+        .where((p) => p.list != null && p.number! > (lists[p.list!].at ?? 1 << 40))
+        .fold(0, (n, p) => n + p.filled),
+  );
+
+  // Development only: the bandwidth of the picture offered, and of the one it comes from now.
+  (int, int)? get picture {
+    final slot = _slot, choice = _choice;
+    if (slot == null || choice == null) return null;
+    return (_variantOf(slot)!.bandwidth, _variantOf(choice)!.bandwidth);
+  }
+
+  _Variant? _variantOf(int list) => _variants.where((v) => v.list == list).firstOrNull;
+
+  // Reads the stream's lists before the player does, so it can be told whether the lane can
+  // carry it: the main list and the picture and sound chosen, several at once, kept for the
+  // player's first ask. False when it can't (see [_safe]). A DASH stream's list is turned into
+  // HLS lists first (lane_dash.dart). Subtitles' lists are read meanwhile, without waiting.
+  Future<bool> prepare() async {
+    final got = await _textOrNull(uri);
+    if (got == null) return false;
+    var main = got;
+    final dash = !got.text.trimLeft().startsWith('#EXTM3U');
+    if (dash) {
+      if (!got.text.contains('<MPD')) return false;
+      final made = await _dashToHls(got.text, got.base, _bytesOf);
+      if (made == null) return false;
+      main = (text: made.main, base: got.base);
+      for (final e in made.lists.entries) {
+        final make = e.value;
+        lists[_list(e.key)].make = () async {
+          final text = await make();
+          return text == null ? null : (text: text, base: got.base);
+        };
+      }
+    }
+    if (!main.text.contains('#EXT-X-STREAM-INF')) {
+      // A single list of segments.
+      _listOf[uri] = 0;
+      lists.add(_List(uri)..kept = main);
+      if (!_safe(main.text, main.base)) return false;
+      _rewriteList(0, main.text, main.base, base);
+      return _goLive([0]);
+    }
+    _main = main;
+    _readMain(main.text, main.base);
+    if (_variants.isEmpty) return false;
+    // The lane can step only between pictures of MPEG-TS segments (plain, or locked with a key
+    // it unlocks) in a film with an end; on any other kind the first picture is the one it
+    // plays, so it's chosen with more room to spare. DASH is known not to step; an HLS list is
+    // known only once read, so both pictures' lists are read at once and the one to play chosen
+    // after.
+    final bold = _choose(0.7), careful = _choose(0.5);
+    final pictures = dash ? [careful] : {bold, careful}.toList();
+    final read = {
+      for (final p in pictures) ...[p.list, ?_soundFor(p)?.list],
+    }.toList();
+    final texts = await _readLists(read);
+    // A DASH track's list is the lane's own: one it couldn't make (its index didn't read) has no
+    // host to ask instead, so the stream plays directly.
+    if (dash && texts.contains(null)) return false;
+    final unsafe = <int>{};
+    for (final (i, t) in texts.indexed) {
+      // A list that didn't come is the player's to ask for, and the host's answer is passed on.
+      if (t == null) continue;
+      if (!_safe(t.text, t.base)) {
+        unsafe.add(read[i]);
+        continue;
+      }
+      lists[read[i]].kept = t;
+      _rewriteList(read[i], t.text, t.base, base);
+    }
+    final bolder = lists[bold.list];
+    final picture = pictures.length == 1 || bolder.kept == null || _steppable(bold.list)
+        ? pictures.first
+        : careful;
+    _slot = _choice = picture.list;
+    _sound = _soundFor(picture);
+    final sound = _sound?.list;
+    if (sound != null && !read.contains(sound)) {
+      // A sound track in another group than the other picture's: read now.
+      final [t] = await _readLists([sound]);
+      if (t != null && !_safe(t.text, t.base)) unsafe.add(sound);
+      if (t != null && !unsafe.contains(sound)) {
+        lists[sound].kept = t;
+        _rewriteList(sound, t.text, t.base, base);
+      }
+    }
+    if (unsafe.contains(picture.list) || (sound != null && unsafe.contains(sound))) return false;
+    if (!_goLive([picture.list, ?sound])) return false;
+    for (final m in _medias) {
+      if (m.type == 'SUBTITLES' && m.group == picture.subtitles && m.list != null) {
+        unawaited(_readAside(m.list!));
+      }
+    }
+    return true;
+  }
+
+  // A live stream (its picture's list has no end): where the player starts in each list played
+  // is found, at its live edge, so those segments come first. False for a live list the lane
+  // won't carry: one of byte ranges (each segment a stretch of a file that grows).
+  bool _goLive(List<int> playing) {
+    for (final n in playing) {
+      final list = lists[n];
+      final kept = list.kept;
+      if (list.ended || kept == null) continue;
+      if (kept.text.contains('#EXT-X-BYTERANGE')) return false;
+      _live = true;
+      final (:number, :marked) = _liveStart(list, kept.text) ?? (number: null, marked: false);
+      if (number == null) continue;
+      list.at = number - 1;
+      // A player starts three segments from the end; cut to three from the start marked, it
+      // starts there.
+      if (marked) list.window = (from: number, to: number + 2);
+    }
+    return true;
+  }
+
+  // The segment a player starts a live list at: where the list marks (EXT-X-START, from its
+  // start or, below zero, from its end), else three segments from the end, as mpv is set to
+  // (live_start_index=-3). Whether it was marked. Null when the list names no segments.
+  static ({int number, bool marked})? _liveStart(_List list, String text) {
+    final numbers = list.listed;
+    if (numbers.isEmpty) return null;
+    final line = const LineSplitter()
+        .convert(text)
+        .map((l) => l.trim())
+        .where((l) => l.startsWith('#EXT-X-START:'))
+        .firstOrNull;
+    final offset = line == null ? null : double.tryParse(_attributes(line)['TIME-OFFSET'] ?? '');
+    if (offset == null) return (number: numbers[max(0, numbers.length - 3)], marked: false);
+    double length(int n) {
+      final s = list.segs[n]?.seconds ?? 0;
+      return s > 0 ? s : list.longest;
+    }
+
+    final total = numbers.fold(0.0, (t, n) => t + length(n));
+    final at = (offset < 0 ? total + offset : offset).clamp(0.0, total);
+    var start = 0.0;
+    for (final n in numbers) {
+      start += length(n);
+      if (at < start) return (number: n, marked: true);
+    }
+    return (number: numbers.last, marked: true);
+  }
+
+  // Lists [read], several at once. One that's slow is left for the player to ask for, so it
+  // doesn't hold up the rest.
+  Future<List<({String text, Uri base})?>> _readLists(List<int> read) => Future.wait([
+    for (final n in read)
+      lists[n].kept != null
+          ? Future.value(lists[n].kept)
+          : (lists[n].make?.call() ?? _textOrNull(lists[n].uri)).timeout(
+              const Duration(seconds: 8),
+              onTimeout: () => null,
+            ),
+  ]);
+
+  // Reads list [n] while the film starts, kept for when the player asks; one that doesn't come
+  // (or the lane couldn't vouch for) is read when the player asks, as before.
+  Future<void> _readAside(int n) async {
+    final list = lists[n];
+    if (list.kept != null) return;
+    final t = await _textOrNull(list.uri);
+    if (t == null || _closed || list.kept != null || !_safe(t.text, t.base)) return;
+    list.kept = t;
+    _rewriteList(n, t.text, t.base, base);
+  }
+
+  // The picture to start on: the sharpest the screen can show and the connection can carry
+  // with room to spare (taking no more than [share] of the speed); with nothing known, the
+  // sharpest of all, as the player would choose.
+  _Variant _choose(double share) {
+    final byRate = [..._variants]..sort((a, b) => a.bandwidth - b.bandwidth);
+    final height = hint.height;
+    var fits = [
+      for (final v in byRate)
+        if (height == null || v.height == null || v.height! <= height) v,
+    ];
+    if (fits.isEmpty) fits = [byRate.first];
+    final speed = hint.bitsPerSecond;
+    if (speed == null) return fits.last;
+    return fits.lastWhere((v) => v.bandwidth <= speed * share, orElse: () => fits.first);
+  }
+
+  // The sound track for [picture]: in the first language wanted that's on offer, else the one
+  // the stream marks as its own, else the first.
+  _Media? _soundFor(_Variant picture) {
+    final sounds = [
+      for (final m in _medias)
+        if (m.type == 'AUDIO' && m.group == picture.audio) m,
+    ];
+    if (sounds.isEmpty) return null;
+    for (final wanted in hint.languages) {
+      final found = sounds.where((m) => sameSound(m.language, wanted));
+      if (found.isNotEmpty) return found.first;
+    }
+    return sounds.where((m) => m.main).firstOrNull ?? sounds.first;
+  }
+
+  // The pictures and tracks on offer in the main list; each list is given its number here.
+  void _readMain(String text, Uri at) {
+    final lines = const LineSplitter().convert(text);
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i].trim();
+      if (line.startsWith('#EXT-X-STREAM-INF:')) {
+        final next = lines
+            .skip(i + 1)
+            .map((l) => l.trim())
+            .firstWhere((l) => l.isNotEmpty && !l.startsWith('#'), orElse: () => '');
+        final u = at.resolve(next);
+        if (next.isEmpty || !_web(u)) continue;
+        _variants.add(_Variant(_list(u), line, _attributes(line)));
+      } else if (line.startsWith('#EXT-X-MEDIA:')) {
+        final a = _attributes(line);
+        final address = a['URI'];
+        final u = address == null ? null : at.resolve(address);
+        _medias.add(_Media(line, a, u != null && _web(u) ? _list(u) : null));
+      }
+    }
+  }
+
+  // Once the lane has this film's address: the first segments of the picture and sound (from
+  // where the film resumes), their start pieces and keys are fetched before the player asks.
+  // Resuming part-way, the opening two segments of each come too, as the player reads those
+  // first to learn what the list holds. The other pictures' lists are read once the first
+  // segments are here, for stepping between them. A live list starts at its live edge, found
+  // in [_goLive], and resumes nowhere.
+  void begin() {
+    final now = DateTime.now();
+    _began = now;
+    _tidy ??= Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+    final resuming = (hint.start ?? Duration.zero) > Duration.zero;
+    for (final n in [?_slot ?? (lists.isEmpty ? null : 0), ?_sound?.list]) {
+      final list = lists[n];
+      final first = list.first;
+      if (first == null) continue;
+      final live = !list.ended && list.at != null;
+      final at = live ? list.at! : _numberAt(list, hint.start) - 1;
+      list
+        ..at = at
+        ..reading = true
+        ..used = now;
+      for (final (j, s) in list.starts.indexed) {
+        _early('i$n/$j', s);
+      }
+      if (resuming && !live && at > first) {
+        list
+          ..resumeAt = at
+          ..resumeUntil = now.add(const Duration(seconds: 15));
+        for (final number in list.segs.keys.take(2)) {
+          final key = 's$n/$number';
+          final piece = _pieces[key] ??= _newPiece(n, number);
+          if (!piece.started) _start(key, piece);
+        }
+      }
+    }
+    _pump();
+  }
+
+  // Reads the other pictures' lists once two segments of the picture are here, or a few
+  // seconds after starting, so they don't take the connection from the first segments.
+  void _readLater() {
+    final began = _began;
+    if (_picturesAsked || _closed || began == null) return;
+    final slot = _slot;
+    if (slot == null || !_steppable(slot)) {
+      _picturesAsked = true;
+      return;
+    }
+    if (_picturesDone < 2 && DateTime.now().difference(began) < const Duration(seconds: 6)) {
+      return;
+    }
+    _picturesAsked = true;
+    unawaited(_readPictures());
+  }
+
+  void _early(String key, _Seg seg) {
+    final piece = _pieces[key] ??= _Piece(seg);
+    if (!piece.started) _start(key, piece);
+  }
+
+  // The number of the segment playing at [start] into the list; its first with none.
+  int _numberAt(_List list, Duration? start) {
+    var left = (start?.inMilliseconds ?? 0) / 1000;
+    for (final e in list.segs.entries) {
+      left -= e.value.seconds;
+      if (left < 0) return e.key;
+    }
+    return list.first!;
+  }
+
+  // Whether the picture in list [n] can be stepped from: a film with an end, its segments
+  // MPEG-TS with no start piece, so a segment from another picture can stand in. Segments locked
+  // with a key are handed over unlocked, so they can stand in too.
+  bool _steppable(int n) {
+    final list = lists[n];
+    return list.ended && list.starts.isEmpty && list.segs.isNotEmpty;
+  }
+
+  // Reads the other pictures' lists, one host request each, all at once.
+  Future<void> _readPictures() async {
+    final slot = _variantOf(_slot!)!;
+    await Future.wait([
+      for (final v in _variants)
+        if (v.list != slot.list && v.audio == slot.audio && lists[v.list].kept == null)
+          () async {
+            final t = await _textOrNull(lists[v.list].uri);
+            if (t == null || _closed || !_safe(t.text, t.base)) return;
+            lists[v.list].kept = t;
+            _rewriteList(v.list, t.text, t.base, base);
+          }(),
+    ]);
+  }
+
+  // Whether picture [m] lines up with the one offered: as many segments, each as long, the same
+  // kinds of streams, no keys and no start pieces.
+  bool _aligned(int m) {
+    final slot = lists[_slot!], other = lists[m];
+    if (!_steppable(m) || other.segs.length != slot.segs.length) return false;
+    final a = _variantOf(_slot!)!.kinds, b = _variantOf(m)!.kinds;
+    if (a.isNotEmpty && b.isNotEmpty && (a.length != b.length || !a.containsAll(b))) return false;
+    final x = slot.segs.values.toList(), y = other.segs.values.toList();
+    for (var i = 0; i < x.length; i++) {
+      if ((x[i].seconds - y[i].seconds).abs() > 0.5) return false;
+    }
+    return true;
+  }
+
+  // The pictures the lane can step between, softest first; none when the one offered can't.
+  List<_Variant> _ladder() {
+    final slot = _slot;
+    if (slot == null || !_steppable(slot) || _streams[slot] == null) return const [];
+    final seen = <int>{};
+    return [
+      for (final v in _variants)
+        if (seen.add(v.list) && (v.list == slot || (!_unlike.contains(v.list) && _aligned(v.list))))
+          v,
+    ]..sort((a, b) => a.bandwidth - b.bandwidth);
+  }
+
+  // Seconds of the picture here ahead of where the player reads.
+  double _loaded() {
+    final slot = _slot;
+    if (slot == null) return 0;
+    final list = lists[slot];
+    final at = list.at;
+    if (at == null) return 0;
+    var seconds = 0.0;
+    for (final e in list.segs.entries.where((e) => e.key > at)) {
+      final p = _pieces['s$slot/${e.key}'];
+      if (p == null || !p.done) break;
+      seconds += e.value.seconds;
+    }
+    return seconds;
+  }
+
+  // Each second: the speed is measured while segments are coming, the picture stepped when it
+  // should be, and segments fetched as connections come free.
+  void _tick() {
+    if (_closed) return;
+    final now = DateTime.now();
+    if (_busySince != null) {
+      _busy += now.difference(_busySince!);
+      _busySince = now;
+    }
+    final took = _busy.inMicroseconds / 1e6;
+    final bytes = _sinceTick;
+    _busy = Duration.zero;
+    _sinceTick = 0;
+    if (bytes >= 16 * 1024 && took >= 0.05) {
+      final rate = bytes / took;
+      // With half of [target] here (and at least 25 seconds, below which the picture steps
+      // down), segments are fetched only as the player moves on, one or two at a time, which on
+      // a host that caps each connection reads lower than the line is: then the readings may
+      // rise but don't fall, or a full store would hold the picture down for good.
+      final full = _loaded() >= max(25.0, target / 2);
+      // Two memories: half of the short one fades in 3 seconds, of the long one in 9.
+      double blend(double? old, double half) {
+        final keep = pow(0.5, took / half).toDouble();
+        if (old == null) return rate;
+        final next = old * keep + rate * (1 - keep);
+        return full ? max(old, next) : next;
+      }
+
+      _quick = blend(_quick, 3);
+      _steady = blend(_steady, 9);
+      _measured += bytes;
+    }
+    _step(now);
+    _readLater();
+    _pump();
+  }
+
+  // Seconds of the picture the player asked for in the last 10 seconds.
+  double _askedLately(DateTime now) {
+    _asks.removeWhere((a) => now.difference(a.$1) > const Duration(seconds: 10));
+    return _asks.fold(0.0, (n, a) => n + a.$2);
+  }
+
+  // The player asked for segment [number] of the picture: a new one further on is counted.
+  void _asked(_List list, int number) {
+    final last = _lastAsked;
+    _lastAsked = number;
+    if (last == null || number <= last) return;
+    final seconds = list.segs[number]?.seconds ?? 0;
+    final now = DateTime.now();
+    _askedLately(now);
+    _asks.add((now, seconds > 0 ? seconds : list.longest));
+  }
+
+  // Steps the picture up or down. Up when a sharper one would take no more than 0.7 of the
+  // speed and either 10 seconds are here or the player has asked for more than twice the time
+  // that passed (it reads as fast as segments come, so few are ever held here): to the
+  // sharpest that fits, not one step at a time. Down one when this one takes more than 0.9 of
+  // the speed and less than 25 seconds are here, at once when less than 5 are. Never twice
+  // within 8 seconds.
+  void _step(DateTime now) {
+    final quick = _quick, steady = _steady;
+    if (quick == null || steady == null || _measured < 128 * 1024) return;
+    final ladder = _ladder();
+    if (ladder.length < 2) return;
+    final i = ladder.indexWhere((v) => v.list == _choice);
+    if (i < 0) return;
+    final speed = min(quick, steady) * 8;
+    final loaded = _loaded();
+    final since = now.difference(_switched);
+    final height = hint.height;
+    var to = i;
+    final now_ = ladder[i].bandwidth;
+    if (i > 0 && loaded < 5 && now_ > speed * 0.9 && since > const Duration(seconds: 2)) {
+      to = i - 1;
+    } else if (since >= const Duration(seconds: 8)) {
+      var top = i;
+      for (var j = i + 1; j < ladder.length; j++) {
+        final up = ladder[j];
+        if (height != null && up.height != null && up.height! > height) break;
+        if (up.bandwidth > speed * 0.7) break;
+        top = j;
+      }
+      final hungry = _askedLately(now) > 2 * 10;
+      if (top > i && (loaded >= 10 || hungry)) {
+        to = top;
+      } else if (i > 0 && now_ > speed * 0.9 && loaded < 25) {
+        to = i - 1;
+      }
+    }
+    if (to == i) return;
+    _choice = ladder[to].list;
+    _switched = now;
+  }
+
+  // Whether the lane can carry a list as it is: its keys are plain AES-128 from a web address
+  // (or none), which the lane unlocks, and its segments are on the web. Anything else, such as
+  // a stream protected for other players (SAMPLE-AES, a key in another format), is left to the
+  // player.
+  static bool _safe(String text, Uri base) {
+    for (final raw in const LineSplitter().convert(text)) {
+      final line = raw.trim();
+      if (line.startsWith('#EXT-X-KEY:') || line.startsWith('#EXT-X-SESSION-KEY:')) {
+        final a = _attributes(line);
+        final method = a['METHOD'] ?? 'NONE';
+        if (method == 'NONE') continue;
+        if (method != 'AES-128') return false;
+        final format = a['KEYFORMAT'];
+        if (format != null && format != 'identity') return false;
+        final key = a['URI'];
+        if (key == null || !_web(base.resolve(key))) return false;
+      } else if (line.isNotEmpty && !line.startsWith('#') && !_web(base.resolve(line))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _web(Uri u) => u.isScheme('http') || u.isScheme('https');
+
+  static Map<String, String> _attributes(String line) => {
+    for (final m in RegExp(r'([A-Z0-9-]+)=("([^"]*)"|[^,]*)').allMatches(line))
+      m[1]!: m[3] ?? m[2]!,
+  };
+
+  // The last part of an address, as the player would see it: players judge a segment by its
+  // ending, so the lane's addresses keep the host's. A list's always ends in .m3u8.
+  static String _name(Uri u, {bool list = false}) {
+    var name = u.pathSegments.where((s) => s.isNotEmpty).lastOrNull ?? (list ? 'index' : 'seg');
+    if (list && !RegExp(r'\.m3u8?$', caseSensitive: false).hasMatch(name)) name = '$name.m3u8';
+    return Uri.encodeComponent(name);
+  }
+
+  // A segment's name as the player sees it. Players check a segment's ending, and some hosts
+  // disguise theirs (".jpg", ".html", or none, as DASH templates often have): those get the
+  // ending of what they are.
+  static String _segName(Uri u, {required bool fmp4}) {
+    final name = _name(u);
+    final ending = RegExp(r'\.([A-Za-z0-9]+)$').firstMatch(name)?[1]?.toLowerCase();
+    if (_endings.contains(ending)) return name;
+    return '$name.${fmp4 ? 'm4s' : 'ts'}';
+  }
+
+  static const _endings = {
+    'ts',
+    'm2t',
+    'm2ts',
+    'mts',
+    'mpg',
+    'mpeg',
+    'm4s',
+    'mp4',
+    'm4a',
+    'm4v',
+    'aac',
+    'ac3',
+    'ec3',
+    'mp3',
+    'vtt',
+    'webvtt',
+    'cmfv',
+    'cmfa',
+    'cmft',
+    'fmp4',
+    'mkv',
+    'webm',
+    'srt',
+  };
+
+  int _list(Uri u, {bool frames = false}) => _listOf.putIfAbsent(u, () {
+    lists.add(_List(u, frames: frames));
+    return lists.length - 1;
+  });
+
+  static final _uriAttribute = RegExp(r'URI="([^"]*)"');
+
+  // The main list the player is offered: the stream's own settings, the picture chosen, its
+  // sound track (marked as the one to play), its subtitles and captions, every list pointing
+  // here. [at] is this film's address on the lane (for the stills, a different one).
+  String _mainText(String at) {
+    final main = _main!;
+    final picture = _variantOf(_slot!)!;
+    final out = StringBuffer('#EXTM3U\n');
+    String here(Map<String, String> a, String line) => line.replaceFirstMapped(_uriAttribute, (m) {
+      final u = main.base.resolve(m[1]!);
+      return _web(u) ? 'URI="$at/l/${_list(u)}/${_name(u, list: true)}"' : 'URI="$u"';
+    });
+    for (final raw in const LineSplitter().convert(main.text)) {
+      final line = raw.trim();
+      if (!line.startsWith('#EXT-X-') ||
+          line.startsWith('#EXT-X-STREAM-INF:') ||
+          line.startsWith('#EXT-X-MEDIA:') ||
+          line.startsWith('#EXT-X-I-FRAME-STREAM-INF:')) {
+        continue;
+      }
+      out.writeln(_absolute(line, main.base));
+    }
+    final sound = _sound;
+    if (sound != null) {
+      var line = here(_attributes(sound.line), sound.line);
+      for (final flag in ['DEFAULT', 'AUTOSELECT']) {
+        line = line.contains('$flag=')
+            ? line.replaceFirst(RegExp('$flag=(YES|NO)'), '$flag=YES')
+            : '$line,$flag=YES';
+      }
+      out.writeln(line);
+    }
+    for (final m in _medias) {
+      final subtitles = m.type == 'SUBTITLES' && m.group == picture.subtitles;
+      final captions = m.type == 'CLOSED-CAPTIONS' && m.group == picture.captions;
+      if (subtitles || captions) out.writeln(here(_attributes(m.line), m.line));
+    }
+    out.writeln(picture.line);
+    final u = lists[picture.list].uri;
+    out.writeln('$at/l/${picture.list}/${_name(u, list: true)}');
+    return '$out';
+  }
+
+  // Any other address in a tag, made whole, as it no longer sits beside the host's list.
+  static String _absolute(String line, Uri at) =>
+      line.replaceFirstMapped(_uriAttribute, (m) => 'URI="${at.resolve(m[1]!)}"');
+
+  // A list of segments with each segment and start piece pointing to [here]. Byte ranges go:
+  // each of the lane's segments is just those bytes. Keys go too: the lane unlocks each segment
+  // with the key in force where it's listed, starting from the list's IV or, with none, its
+  // number in the list (as players do).
+  String _rewriteList(int n, String text, Uri at, String here) {
+    final list = lists[n];
+    final out = StringBuffer();
+    var number = 0;
+    var seconds = 0.0;
+    int? from, to;
+    Uri? key;
+    Uint8List? iv;
+    Uint8List? ivFor(int number) => key == null ? null : iv ?? _sequenceIv(number);
+    // Where a range with no start begins: after the last one from the same file.
+    final next = <Uri, int>{};
+    final listed = <int>{};
+    for (final raw in const LineSplitter().convert(text)) {
+      final line = raw.trim();
+      if (line.isEmpty) continue;
+      if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+        number = int.tryParse(line.substring(22).trim()) ?? 0;
+        out.writeln(line);
+      } else if (line.startsWith('#EXT-X-TARGETDURATION:')) {
+        list.longest = double.tryParse(line.substring(22).trim()) ?? list.longest;
+        out.writeln(line);
+      } else if (line.startsWith('#EXTINF:')) {
+        seconds = double.tryParse(line.substring(8).split(',').first.trim()) ?? 0;
+        out.writeln(line);
+      } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
+        (from, to) = _range(line.substring(17), null);
+      } else if (line.startsWith('#EXT-X-MAP:')) {
+        final a = _attributes(line);
+        final u = at.resolve(a['URI'] ?? '');
+        if (!_web(u)) {
+          out.writeln(_absolute(line, at));
+          continue;
+        }
+        final (f, t) = a['BYTERANGE'] == null ? (null, null) : _range(a['BYTERANGE']!, 0);
+        // Locked with the key in force, as the following segment is (mpv does the same).
+        final start = _Seg(u, f, t, 0, key, ivFor(number));
+        var j = list.starts.indexWhere((s) => s.uri == u && s.from == f && s.to == t);
+        if (j < 0) {
+          list.starts.add(start);
+          j = list.starts.length - 1;
+        }
+        out.writeln('#EXT-X-MAP:URI="$here/i/$n/$j/${_name(u)}"');
+      } else if (line.startsWith('#EXT-X-KEY:')) {
+        final a = _attributes(line);
+        final method = a['METHOD'] ?? 'NONE';
+        if (method == 'AES-128' && a['URI'] != null) {
+          key = at.resolve(a['URI']!);
+          iv = a['IV'] == null ? null : _hex(a['IV']!);
+        } else if (method == 'NONE') {
+          key = iv = null;
+        } else {
+          // Not reached: a list with any other key plays directly (_safe).
+          out.writeln(_absolute(line, at));
+        }
+      } else if (!line.startsWith('#')) {
+        final u = at.resolve(line);
+        if (from != null && to == null) {
+          // A range with only a length: from where the last one ended.
+          final length = from;
+          from = next[u] ?? 0;
+          to = from + length - 1;
+        }
+        if (to != null) next[u] = to + 1;
+        if (_web(u)) {
+          list.segs[number] = _Seg(u, from, to, seconds, key, ivFor(number));
+          listed.add(number);
+          out.writeln('$here/s/$n/$number/${_segName(u, fmp4: list.starts.isNotEmpty)}');
+        } else {
+          out.writeln('$u');
+        }
+        number++;
+        from = to = null;
+        seconds = 0;
+      } else {
+        out.writeln(_absolute(line, at));
+      }
+    }
+    list.ended = text.contains('#EXT-X-ENDLIST');
+    list.listed = listed.toList()..sort();
+    // A live list moves on: segments it no longer names are forgotten, past a few.
+    if (listed.isNotEmpty) {
+      final oldest = listed.reduce(min) - 8;
+      list.segs.removeWhere((k, _) => k < oldest);
+    }
+    return '$out';
+  }
+
+  // "length@start" or "length". With no start, [from] here is the length and [to] null, and the
+  // segment line works out the start; for a start piece [next] is where it begins.
+  static (int?, int?) _range(String text, int? next) {
+    final [length, ...at] = text.trim().split('@');
+    final n = int.tryParse(length);
+    if (n == null) return (null, null);
+    final start = at.isEmpty ? next : int.tryParse(at.first);
+    if (start == null) return (n, null);
+    return (start, start + n - 1);
+  }
+
+  // A list's text from its host, and where it came from in the end (after any redirect), which
+  // the addresses in it are found from. Null when it didn't come; a refusal throws _HostSaid.
+  Future<({String text, Uri base})?> _textOrNull(Uri u) async {
+    try {
+      return await _text(u);
+    } on Object {
+      return null;
+    }
+  }
+
+  Future<({String text, Uri base})?> _text(Uri u) async {
+    final got = await _whole(u);
+    return got == null
+        ? null
+        : (text: utf8.decode(got.bytes, allowMalformed: true), base: got.base);
+  }
+
+  // A key for segments locked with AES-128: its 16 bytes, fetched once however many segments
+  // it locks. One that doesn't come is asked for again next time.
+  Future<Uint8List> _keyFor(Uri u) {
+    final had = _keys[u];
+    if (had != null) return had;
+    if (_keys.length >= 32) _keys.remove(_keys.keys.first);
+    final key = () async {
+      final got = await _whole(u);
+      if (got == null || got.bytes.length != 16) throw const HttpException('No key');
+      return got.bytes;
+    }();
+    _keys[u] = key;
+    unawaited(
+      key.then<void>(
+        (_) {},
+        onError: (Object _) {
+          if (identical(_keys[u], key)) _keys.remove(u);
+        },
+      ),
+    );
+    return key;
+  }
+
+  // A small file whole (a list or a key), and where it came from in the end. Null when it
+  // didn't come; a refusal throws _HostSaid.
+  Future<({Uint8List bytes, Uri base})?> _whole(Uri u) async {
+    LaneRequest? request;
+    try {
+      request = await _laneGet(FastLane._clientFor(u), u);
+      _asking.add(request);
+      _ask(request, u);
+      final response = await _laneAnswer(request, const Duration(seconds: 15));
+      _heard(response, u);
+      if (response.statusCode >= 400) {
+        FastLane._discard(response);
+        throw _HostSaid(response.statusCode);
+      }
+      final at = response.movedTo ?? u;
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in response.timeout(const Duration(seconds: 15))) {
+        bytes.add(chunk);
+        FastLane.shared._count(chunk.length);
+        // No list is this long: something else was sent.
+        if (bytes.length > 16 * 1024 * 1024) return null;
+      }
+      var body = bytes.takeBytes();
+      // A host that compresses lists whatever it's asked.
+      if (_packed(response)) body = Uint8List.fromList(gzip.decode(body));
+      return (bytes: body, base: at);
+    } on _HostSaid {
+      rethrow;
+    } on Object catch (e) {
+      if (e is TimeoutException) request?.abort(const HttpException('No answer'));
+      return null;
+    } finally {
+      if (request != null) _asking.remove(request);
+    }
+  }
+
+  static bool _packed(LaneResponse r) => r.packed;
+
+  // [from] to [to] of [u], for a DASH stream's index; null when it doesn't come.
+  Future<Uint8List?> _bytesOf(Uri u, int from, int to) async {
+    LaneRequest? request;
+    try {
+      request = await _laneGet(FastLane._clientFor(u), u);
+      _asking.add(request);
+      _ask(request, u);
+      request.set(HttpHeaders.rangeHeader, 'bytes=$from-$to');
+      final response = await _laneAnswer(request, const Duration(seconds: 15));
+      _heard(response, u);
+      final range = response.header(HttpHeaders.contentRangeHeader) ?? '';
+      if (response.statusCode != 206 || !range.startsWith('bytes $from-')) {
+        FastLane._discard(response);
+        return null;
+      }
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in response.timeout(const Duration(seconds: 15))) {
+        bytes.add(chunk);
+        if (bytes.length > to - from + 1) break;
+      }
+      return bytes.takeBytes();
+    } on Object catch (e) {
+      if (e is TimeoutException) request?.abort(const HttpException('No answer'));
+      return null;
+    } finally {
+      if (request != null) _asking.remove(request);
+    }
+  }
+
+  void _ask(LaneRequest request, Uri u) {
+    headers.forEach(request.set);
+    request.set(HttpHeaders.acceptEncodingHeader, 'identity');
+    final cookies = _cookies[u.host];
+    if (cookies != null &&
+        cookies.isNotEmpty &&
+        !headers.keys.any((k) => k.toLowerCase() == 'cookie')) {
+      request.set(
+        HttpHeaders.cookieHeader,
+        cookies.entries.map((e) => '${e.key}=${e.value}').join('; '),
+      );
+    }
+  }
+
+  void _heard(LaneResponse response, Uri u) {
+    try {
+      for (final c in response.cookies) {
+        (_cookies[u.host] ??= {})[c.name] = c.value;
+      }
+    } on Object {
+      // A cookie that doesn't read is left out, as a player would.
+    }
+  }
+
+  // The player asks for a list, a segment or a start piece. For the timeline's stills
+  // ([still]), segments are handed over only when the lane has them already; none is fetched.
+  // A live stream has no timeline to take stills along.
+  Future<void> serve(HttpRequest request, List<String> path, {bool still = false}) async {
+    final response = request.response;
+    final here = still ? '$base${FastLane._still}' : base;
+    try {
+      final kind = path.firstOrNull;
+      final n = path.length > 1 ? int.tryParse(path[1]) : null;
+      switch (still && _live ? null : kind) {
+        case 'm':
+          if (_main == null) return await _sendList(request, 0, here);
+          return await _sendText(request, _mainText(here));
+        case 'l' when n != null && n < lists.length:
+          return await _sendList(request, n, here);
+        case 's' when n != null && n < lists.length && path.length > 2:
+          final number = int.tryParse(path[2]);
+          final list = lists[n];
+          final seg = number == null ? null : list.segs[number];
+          if (seg == null) break;
+          final key = 's$n/$number';
+          var piece = _pieces[key];
+          if (still) {
+            if (piece == null || piece.failed) break;
+            return await _send(request, piece);
+          }
+          _reading(list, number!);
+          // At the stretch the film resumes from: the opening segments read first are let go.
+          if (number >= (list.resumeAt ?? 1 << 62)) list.resumeAt = null;
+          // A live list cut to where it starts is handed over whole from now on.
+          list.window = null;
+          if (n == _slot) _asked(list, number);
+          if (piece == null && await _refuse(request, key)) return;
+          piece ??= _pieces[key] = _newPiece(n, number);
+          if (!piece.started) _start(key, piece);
+          _pump();
+          return await _send(request, piece);
+        case 'i' when n != null && n < lists.length && path.length > 2:
+          final j = int.tryParse(path[2]);
+          final starts = lists[n].starts;
+          if (j == null || j >= starts.length) break;
+          final key = 'i$n/$j';
+          if (_pieces[key] == null && await _refuse(request, key)) return;
+          final piece = _pieces[key] ??= _Piece(starts[j]);
+          if (!piece.started) _start(key, piece);
+          return await _send(request, piece);
+      }
+      response.statusCode = HttpStatus.notFound;
+      await response.close();
+    } on Object {
+      try {
+        await response.close();
+      } on Object {
+        // Already gone.
+      }
+    }
+  }
+
+  // A segment that failed a moment ago is answered as it was then, without asking the host:
+  // after its first failure for 2 s, then 4, 8, 16, and 30 at most. True when it was answered.
+  Future<bool> _refuse(HttpRequest request, String key) async {
+    final failed = _failed[key];
+    if (failed == null || !DateTime.now().isBefore(failed.until)) return false;
+    request.response.statusCode = failed.status ?? HttpStatus.badGateway;
+    await request.response.close();
+    return true;
+  }
+
+  // Segment [number] of list [n], from the picture the lane has chosen when [n] is the picture
+  // offered.
+  _Piece _newPiece(int n, int number) {
+    final seg = lists[n].segs[number]!;
+    final slot = _slot, choice = _choice;
+    if (slot != null && n == slot && choice != null && choice != slot) {
+      final mine = lists[slot], theirs = lists[choice];
+      final other = theirs.segs[theirs.first! + number - mine.first!];
+      if (other != null) return _Piece(other, list: n, number: number, variant: choice);
+    }
+    return _Piece(seg, list: n, number: number, variant: n);
+  }
+
+  // The player reads segment [number] of [list]: the list is fetched ahead from there.
+  void _reading(_List list, int number) {
+    list
+      ..used = DateTime.now()
+      ..reading = true
+      ..at = number;
+  }
+
+  Future<void> _sendList(HttpRequest request, int n, String here) async {
+    final list = lists[n];
+    var got = list.kept;
+    // A live list is read fresh each time the player asks, as a player would (the one read
+    // before it asked only while it's younger than a segment); one that has ended is read once.
+    final stale = DateTime.now().difference(list.keptAt).inMilliseconds > list.longest * 1000;
+    if (!list.ended && stale) got = null;
+    if (got == null || !list.ended) list.kept = null;
+    try {
+      got ??= list.make != null ? await list.make!() : await _text(list.uri);
+    } on _HostSaid catch (e) {
+      // A live list's host in trouble for a moment: the last list again, which the player
+      // reads as nothing new yet, rather than an error that can end the stream.
+      if (list.ended || e.status < 500 || list.last == null) {
+        request.response.statusCode = e.status;
+        await request.response.close();
+        return;
+      }
+    }
+    if (got == null && !list.ended) got = list.last;
+    if (got == null) {
+      request.response.statusCode = HttpStatus.badGateway;
+      await request.response.close();
+      return;
+    }
+    var text = _rewriteList(n, got.text, got.base, here);
+    if (list.ended) {
+      list.kept = got;
+    } else {
+      list.last = got;
+      final w = list.window;
+      if (w != null) text = _window(text, w.from, w.to);
+    }
+    await _sendText(request, text);
+  }
+
+  // A live list cut to its segments [from] to [to], for a player that starts three from the
+  // end to start at [from]. The start piece in force is kept, and breaks cut away are counted
+  // in the list's break number (EXT-X-DISCONTINUITY-SEQUENCE), as a host does when segments
+  // fall off its list. Where to start isn't marked again.
+  static String _window(String text, int from, int to) {
+    const whole = {
+      '#EXTM3U',
+      '#EXT-X-VERSION',
+      '#EXT-X-TARGETDURATION',
+      '#EXT-X-PLAYLIST-TYPE',
+      '#EXT-X-INDEPENDENT-SEGMENTS',
+      '#EXT-X-ALLOW-CACHE',
+      '#EXT-X-PART-INF',
+      '#EXT-X-SERVER-CONTROL',
+      '#EXT-X-DEFINE',
+      '#EXT-X-ENDLIST',
+    };
+    final head = <String>[], body = <String>[];
+    var pending = <String>[];
+    var number = 0, breaks = 0, cut = 0;
+    String? map;
+    for (final raw in const LineSplitter().convert(text)) {
+      final line = raw.trim();
+      if (line.isEmpty) continue;
+      final tag = line.split(':').first;
+      if (tag == '#EXT-X-MEDIA-SEQUENCE') {
+        number = int.tryParse(line.substring(22).trim()) ?? 0;
+      } else if (tag == '#EXT-X-DISCONTINUITY-SEQUENCE') {
+        breaks = int.tryParse(line.substring(30).trim()) ?? 0;
+      } else if (tag == '#EXT-X-START') {
+        continue;
+      } else if (whole.contains(tag)) {
+        head.add(line);
+      } else if (line.startsWith('#')) {
+        pending.add(line);
+        if (tag == '#EXT-X-MAP') map = line;
+      } else {
+        if (number >= from && number <= to) {
+          if (body.isEmpty && map != null && !pending.contains(map)) body.add(map);
+          body
+            ..addAll(pending)
+            ..add(line);
+        } else if (number < from) {
+          cut += pending.where((l) => l == '#EXT-X-DISCONTINUITY').length;
+        }
+        pending = [];
+        number++;
+      }
+    }
+    // The stretch has fallen off the list: the list as it is.
+    if (body.isEmpty) return text;
+    return [
+      ...head,
+      '#EXT-X-MEDIA-SEQUENCE:$from',
+      if (breaks + cut > 0) '#EXT-X-DISCONTINUITY-SEQUENCE:${breaks + cut}',
+      ...body,
+      '',
+    ].join('\n');
+  }
+
+  Future<void> _sendText(HttpRequest request, String text) async {
+    final bytes = utf8.encode(text);
+    request.response
+      ..statusCode = HttpStatus.ok
+      ..headers.set(HttpHeaders.contentTypeHeader, 'application/vnd.apple.mpegurl')
+      ..headers.set(HttpHeaders.cacheControlHeader, 'no-cache')
+      ..contentLength = bytes.length;
+    if (request.method != 'HEAD') request.response.add(bytes);
+    await request.response.close();
+  }
+
+  // Hands a piece to the player as it arrives, the whole of it or the range it asked for.
+  Future<void> _send(HttpRequest request, _Piece piece) async {
+    final response = request.response;
+    try {
+      await piece.heard();
+    } on _HostSaid catch (e) {
+      response.statusCode = e.status;
+      await response.close();
+      return;
+    } on Object {
+      response.statusCode = HttpStatus.badGateway;
+      await response.close();
+      return;
+    }
+    final m = RegExp(r'^bytes=(\d+)-(\d*)$')
+        .firstMatch(request.headers.value(HttpHeaders.rangeHeader)?.trim() ?? '');
+    var from = 0;
+    int? to;
+    if (m != null) {
+      from = int.parse(m[1]!);
+      to = int.tryParse(m[2]!);
+    }
+    final ranged = from > 0 || to != null;
+    // A range needs the whole length to answer with.
+    if (ranged && piece.length == null) {
+      try {
+        await piece.whole();
+      } on Object {
+        response.statusCode = HttpStatus.badGateway;
+        await response.close();
+        return;
+      }
+    }
+    final length = piece.length;
+    if (ranged && from >= length!) {
+      response
+        ..statusCode = HttpStatus.requestedRangeNotSatisfiable
+        ..headers.set(HttpHeaders.contentRangeHeader, 'bytes */$length');
+      await response.close();
+      return;
+    }
+    final last = length == null ? null : min(to ?? length - 1, length - 1);
+    response.statusCode = ranged ? HttpStatus.partialContent : HttpStatus.ok;
+    response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    if (piece.type != null) response.headers.set(HttpHeaders.contentTypeHeader, piece.type!);
+    if (last != null) response.contentLength = last - from + 1;
+    if (ranged) response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $from-$last/$length');
+    if (request.method == 'HEAD') {
+      await response.close();
+      return;
+    }
+    var at = from;
+    try {
+      while (true) {
+        await piece.beyond(at);
+        final end = last == null ? piece.filled : min(piece.filled, last + 1);
+        if (end > at) {
+          piece.sendTo(response, at, end);
+          await response.flush();
+          at = end;
+        }
+        if ((last != null && at > last) || (piece.done && at >= piece.filled)) break;
+      }
+      await response.close();
+    } on Object {
+      // The player let go, or the host failed: the player asks again.
+      try {
+        await response.close();
+      } on Object {
+        // Already gone.
+      }
+    }
+  }
+
+  void _start(String key, _Piece piece) {
+    if (_closed) return;
+    piece.started = true;
+    if (_running++ == 0) _busySince = DateTime.now();
+    unawaited(
+      _fetch(piece)
+          .then((_) {
+            _failed.remove(key);
+            if (piece.list != null && piece.list == _slot) _picturesDone++;
+          })
+          .catchError((Object e) {
+            // Asked for again when the player asks, not fetched ahead again (see _failed).
+            if (identical(_pieces[key], piece)) _pieces.remove(key);
+            if (!_closed && !piece.dropped) {
+              final times = (_failed[key]?.times ?? 0) + 1;
+              _failed[key] = (
+                times: times,
+                status: e is _HostSaid ? e.status : null,
+                until: DateTime.now().add(Duration(seconds: min(30, 1 << times))),
+              );
+            }
+            piece.fail(e);
+          })
+          .whenComplete(() {
+            if (--_running == 0 && _busySince != null) {
+              _busy += DateTime.now().difference(_busySince!);
+              _busySince = null;
+            }
+            _readLater();
+            _pump();
+          }),
+    );
+  }
+
+  // The last segment number of [list] within [seconds] past segment [at].
+  int _until(_List list, int at, double seconds) {
+    var left = seconds;
+    var last = at;
+    for (final e in list.segs.entries.where((e) => e.key > at)) {
+      if (left <= 0) break;
+      left -= e.value.seconds > 0 ? e.value.seconds : list.longest;
+      last = e.key;
+    }
+    return last;
+  }
+
+  // Lets go of segments no one will read (behind the player or far past it), and fetches those
+  // ahead of it, soonest to play first, as connections come free: up to [target] seconds ahead
+  // of each list read, [perHost] at once from any one host. A segment that's here stays while
+  // the player isn't reading (paused, or its own store full): it's let go only past the most
+  // held in memory, from a list not read lately, furthest ahead first. While a film resuming
+  // part-way hasn't got there, the stretch it resumes from is kept and fetched, and so are the
+  // list's opening segments the player reads first. A live list has only the next [liveAhead]
+  // segments fetched: there's little past the live edge, and the player reads at its pace. A
+  // segment that failed isn't fetched again here, only when the player asks (see _failed).
+  static const liveAhead = 2;
+
+  void _pump() {
+    if (_closed) return;
+    final now = DateTime.now();
+    bool idle(_List l) => now.difference(l.used) > const Duration(seconds: 20);
+    void drop(String key, _Piece p) {
+      _pieces.remove(key);
+      p
+        ..dropped = true
+        ..fail(const HttpException('Let go'));
+    }
+
+    for (final e in _pieces.entries.toList()) {
+      final p = e.value;
+      if (p.list == null) continue;
+      final list = lists[p.list!];
+      final number = p.number!;
+      bool within(int? at) =>
+          at != null &&
+          number >= at - 1 &&
+          number <= (list.ended ? _until(list, at, target * 1.5) : at + liveAhead + 1);
+      final resume = list.resuming(now);
+      final near =
+          within(list.at) ||
+          (resume != null && (within(resume) || list.segs.keys.take(2).contains(number)));
+      if (!near) drop(e.key, p);
+    }
+    var held = _pieces.values.fold(0, (n, p) => n + p.filled);
+    if (held > _most) {
+      final spare =
+          _pieces.entries
+              .where((e) => e.value.done && e.value.list != null && idle(lists[e.value.list!]))
+              .toList()
+            ..sort(
+              (a, b) =>
+                  (b.value.number! - (lists[b.value.list!].at ?? 0)) -
+                  (a.value.number! - (lists[a.value.list!].at ?? 0)),
+            );
+      for (final e in spare) {
+        if (held <= _most) break;
+        held -= e.value.filled;
+        drop(e.key, e.value);
+      }
+    }
+    final live = _pieces.values.where((p) => p.started && !p.done && !p.failed).toList();
+    var running = live.length;
+    final byHost = <String, int>{};
+    String hostOf(Uri u) => '${u.host}:${u.port}';
+    for (final p in live) {
+      byHost.update(hostOf(p.seg.uri), (n) => n + 1, ifAbsent: () => 1);
+    }
+    if (running >= atOnce || held >= _most) return;
+    final waiting = <(double, String, int, int)>[];
+    for (final (n, list) in lists.indexed) {
+      final at = list.resuming(now) ?? list.at;
+      if (!list.reading || at == null || idle(list)) continue;
+      var ahead = 0.0;
+      for (final e in list.segs.entries.where((e) => e.key > at)) {
+        if (ahead >= target || (!list.ended && e.key > at + liveAhead)) break;
+        final number = e.key;
+        final when = ahead;
+        ahead += e.value.seconds > 0 ? e.value.seconds : list.longest;
+        final have = _pieces['s$n/$number'];
+        if (have != null && have.started) continue;
+        if (_failed.containsKey('s$n/$number')) continue;
+        waiting.add((when, 's$n/$number', n, number));
+      }
+    }
+    waiting.sort((a, b) => a.$1.compareTo(b.$1));
+    for (final (_, key, n, number) in waiting) {
+      if (running >= atOnce || held >= _most) break;
+      final piece = _pieces[key] ?? _newPiece(n, number);
+      final host = hostOf(piece.seg.uri);
+      if ((byHost[host] ?? 0) >= perHost) continue;
+      _pieces[key] = piece;
+      _start(key, piece);
+      running++;
+      byHost.update(host, (n) => n + 1, ifAbsent: () => 1);
+      // A guess, so a run of big segments doesn't all start at once on a phone.
+      final bits = _variantOf(piece.variant ?? -1)?.bandwidth ?? 0;
+      held += piece.seg.length ?? (bits > 0 ? (bits * piece.seg.seconds / 8).round() : 0);
+      if (piece.seg.length == null && bits == 0) held += 2 * 1024 * 1024;
+    }
+  }
+
+  // Fetches one piece, carrying on after a dropped connection from the byte it reached, and
+  // trying again after a failure, waiting longer each time (half a second up to 8), rather than
+  // let the player skip it. A host that ignores the range sends the whole file, and the bytes
+  // before the piece are passed over. A segment from another picture than the one offered is
+  // checked to carry the same streams before any of it is handed over; one that doesn't is
+  // fetched from the picture offered instead, and that picture isn't used again. A segment
+  // locked with a key is unlocked as it comes (its key fetched alongside), all but its last
+  // block, which holds the padding and is unlocked once it's all here.
+  Future<void> _fetch(_Piece piece) async {
+    var tries = 0;
+    Object? last;
+    // For a locked segment: how much of it has come (a retry carries on from there, as the
+    // unlocking does), and its length once known.
+    _Unlock? unlock;
+    _Seg? unlocking;
+    var got = 0;
+    int? size;
+    while (!piece.done) {
+      final seg = piece.seg;
+      if (_closed || piece.dropped) throw const HttpException('Stopped');
+      // A picture stepped to whose segment keeps failing: the picture offered instead.
+      if (tries >= 2 && _fallBack(piece)) tries = 0;
+      if (tries >= 6) throw last ?? const HttpException('Stopped');
+      if (tries > 0) {
+        await Future<void>.delayed(Duration(milliseconds: min(8000, 500 << (tries - 1))));
+      }
+      final locked = seg.key != null;
+      // Nothing handed over yet, or another segment now: it's unlocked from its start.
+      if (piece.filled == 0 || !identical(unlocking, seg)) {
+        unlock = unlocking = size = null;
+        got = 0;
+      }
+      final keyBytes = locked ? _keyFor(seg.key!) : null;
+      final before = piece.filled;
+      final start = (seg.from ?? 0) + (locked ? got : piece.filled);
+      final slot = _slot;
+      // Checked before it's handed over: a segment from another picture.
+      final check = piece.list != null && piece.list == slot && piece.variant != slot;
+      // Learned from the first segment of the picture offered.
+      final learn = piece.list != null && piece.list == slot && piece.variant == slot;
+      LaneRequest? request;
+      try {
+        request = await _laneGet(FastLane._clientFor(seg.uri), seg.uri);
+        _asking.add(request);
+        if (_closed) {
+          request.abort();
+          throw const HttpException('Stopped');
+        }
+        _ask(request, seg.uri);
+        if (start > 0 || seg.to != null) {
+          request.set(HttpHeaders.rangeHeader, 'bytes=$start-${seg.to ?? ''}');
+        }
+        final response = await _laneAnswer(request, const Duration(seconds: 15));
+        _heard(response, seg.uri);
+        final status = response.statusCode;
+        final range = response.header(HttpHeaders.contentRangeHeader) ?? '';
+        final ranged = status == 206 && range.startsWith('bytes $start-');
+        final packed = _packed(response);
+        if ((!ranged && status != 200) || (packed && (start > 0 || seg.to != null))) {
+          FastLane._discard(response);
+          // A refusal that asking again won't change is the player's to hear; others are tried
+          // again.
+          if (status >= 400 && status < 500 && status != 408 && status != 429) {
+            throw _HostSaid(status);
+          }
+          throw HttpException('Host answered $status');
+        }
+        var skip = ranged ? 0 : start;
+        final total = int.tryParse(range.split('/').last);
+        final length =
+            seg.length ??
+            (ranged
+                ? (total == null ? null : total - (seg.from ?? 0))
+                : (response.contentLength >= 0 ? response.contentLength - (seg.from ?? 0) : null));
+        if (locked) {
+          // Unlocked, it's a little shorter: its length is known once it's all here.
+          if (unlock == null) {
+            final Uint8List key;
+            try {
+              key = await keyBytes!;
+            } on Object {
+              request.abort(const HttpException('Let go'));
+              rethrow;
+            }
+            unlock = _Unlock(key, seg.iv!);
+            unlocking = seg;
+          }
+          if (!packed) size ??= length;
+          piece.most = size;
+        } else if (piece.length == null && !packed) {
+          piece.length = length;
+        }
+        final opener = unlock;
+        final type = response.contentType?.toString();
+        // Bytes held back until the segment's streams are checked.
+        BytesBuilder? waiting = check && before == 0 ? BytesBuilder(copy: false) : null;
+        void pass(Uint8List c) {
+          final length = piece.length;
+          if (length != null) {
+            final room = length - piece.filled;
+            if (room <= 0) return;
+            if (c.length > room) c = Uint8List.sublistView(c, 0, room);
+          }
+          piece.add(c);
+          // Read from as much of its start as a segment from another picture is checked by
+          // ([release]): a shorter first look can miss the tables, and stepping would be off for
+          // the whole film.
+          if (learn && !_streams.containsKey(slot) && piece.filled >= 188 * 20) {
+            _streams[slot!] = tsStreams(piece.view(0, 188 * 20));
+          }
+        }
+
+        void release() {
+          final held = waiting!.takeBytes();
+          waiting = null;
+          if (!_closed && slot != null && tsStreams(held) != _streams[slot]) {
+            throw const _Mismatch();
+          }
+          piece.answered(200, type);
+          if (held.isNotEmpty) pass(held);
+        }
+
+        void take(Uint8List c) {
+          if (waiting != null) {
+            waiting!.add(c);
+            if (waiting!.length >= 188 * 20) release();
+            return;
+          }
+          pass(c);
+        }
+
+        if (waiting == null) piece.answered(200, type);
+        var cut = false;
+        final body = packed
+            ? response.cast<List<int>>().transform(gzip.decoder)
+            : response.cast<List<int>>();
+        await for (final chunk in body.timeout(const Duration(seconds: 20))) {
+          if (_closed || piece.dropped) {
+            cut = true;
+            break;
+          }
+          FastLane.shared._count(chunk.length);
+          _sinceTick += chunk.length;
+          var c = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
+          if (skip > 0) {
+            if (c.length <= skip) {
+              skip -= c.length;
+              continue;
+            }
+            c = Uint8List.sublistView(c, skip);
+            skip = 0;
+          }
+          if (opener != null) {
+            final room = size == null ? null : size - got;
+            if (room != null && room <= 0) {
+              // More than the segment: the rest isn't wanted.
+              cut = true;
+              break;
+            }
+            if (room != null && c.length > room) c = Uint8List.sublistView(c, 0, room);
+            got += c.length;
+            c = opener.add(c);
+            if (c.isEmpty) continue;
+          } else if (piece.length != null &&
+              piece.filled + (waiting?.length ?? 0) >= piece.length!) {
+            // More than the piece: the rest isn't wanted.
+            cut = true;
+            break;
+          }
+          take(c);
+        }
+        if (cut) request.abort(const HttpException('Let go'));
+        // A locked segment all here: its last block, without the padding.
+        final opened =
+            opener != null && !_closed && !piece.dropped && (size != null ? got >= size : !cut);
+        if (opened) take(opener.close());
+        if (waiting != null) release();
+        final whole = piece.length;
+        if (opener != null ? opened : (whole != null ? piece.filled >= whole : !cut)) {
+          // A segment shorter than the look its streams are learned from.
+          if (learn && !_streams.containsKey(slot)) {
+            _streams[slot!] = tsStreams(piece.view(0, min(piece.filled, 188 * 20)));
+          }
+          piece.finish();
+        } else {
+          last = const HttpException('Came short');
+        }
+      } on _HostSaid {
+        // From a picture stepped to: the picture offered instead, rather than the player
+        // hearing a refusal for a segment it can have.
+        if (_fallBack(piece)) {
+          tries = 0;
+          continue;
+        }
+        rethrow;
+      } on _Mismatch {
+        // That picture doesn't carry the same streams: never again, and this segment comes from
+        // the picture offered.
+        if (_fallBack(piece)) continue;
+        rethrow;
+      } on Object catch (e) {
+        last = e;
+        // The host went quiet: the request is stopped, so it doesn't hold its connection.
+        if (e is TimeoutException) request?.abort(const HttpException('No answer'));
+      } finally {
+        if (request != null) _asking.remove(request);
+      }
+      if (piece.filled > before) {
+        tries = 0;
+      } else if (!piece.done) {
+        tries++;
+      }
+    }
+  }
+
+  // Segment [piece] of the picture offered, being fetched from a picture stepped to, comes from
+  // the picture offered instead, and the lane doesn't step to that picture again: its segments
+  // don't carry the same streams, or its host won't give them. False when there's nothing to
+  // fall back to: it is the picture offered, or some of it was handed over already.
+  bool _fallBack(_Piece piece) {
+    final slot = _slot, variant = piece.variant;
+    if (slot == null || piece.list != slot || variant == null || variant == slot) return false;
+    if (piece.filled > 0) return false;
+    final own = lists[slot].segs[piece.number!];
+    if (own == null) return false;
+    _unlike.add(variant);
+    if (_choice == variant) _choice = slot;
+    piece
+      ..seg = own
+      ..variant = slot
+      ..length = null
+      ..most = null;
+    return true;
+  }
+
+  @override
+  void close() {
+    _closed = true;
+    _tidy?.cancel();
+    for (final p in _pieces.values) {
+      p
+        ..dropped = true
+        ..fail(const HttpException('Stopped'));
+    }
+    _pieces.clear();
+    for (final r in _asking.toList()) {
+      r.abort(const HttpException('Stopped'));
+    }
+    _asking.clear();
+  }
+}
+
+// An IV written in a list ("0x" and 32 hex digits); null when it doesn't read.
+Uint8List? _hex(String text) {
+  final digits = text.trim().replaceFirst(RegExp('^0[xX]'), '');
+  if (digits.isEmpty || digits.length > 32 || !RegExp(r'^[0-9a-fA-F]+$').hasMatch(digits)) {
+    return null;
+  }
+  final whole = digits.padLeft(32, '0');
+  return Uint8List.fromList([
+    for (var i = 0; i < 32; i += 2) int.parse(whole.substring(i, i + 2), radix: 16),
+  ]);
+}
+
+// The IV of a segment whose key names none: its number in the list, as 16 bytes.
+Uint8List _sequenceIv(int number) {
+  final iv = Uint8List(16);
+  for (var i = 15, n = number; i >= 8 && n > 0; i--, n >>= 8) {
+    iv[i] = n & 0xff;
+  }
+  return iv;
+}
+
+// One locked segment unlocked as its bytes come: whole blocks are unlocked at once, all but the
+// last, which may end in padding and waits for [close].
+// AES-128 in CBC, as HLS locks segments, from the package the downloads use too.
+class _Unlock {
+  _Unlock(Uint8List key, Uint8List iv)
+    : _cbc = CBCBlockCipher(AESEngine())..init(false, ParametersWithIV(KeyParameter(key), iv));
+
+  final CBCBlockCipher _cbc;
+  // Bytes short of a block, and the last block unlocked, held back.
+  final _short = Uint8List(16);
+  int _shortLength = 0;
+  Uint8List? _held;
+
+  // The next locked bytes; what's unlocked of them that can be handed over now.
+  Uint8List add(Uint8List c) {
+    final total = _shortLength + c.length;
+    final blocks = total ~/ 16;
+    if (blocks == 0) {
+      _short.setRange(_shortLength, total, c);
+      _shortLength = total;
+      return Uint8List(0);
+    }
+    final used = blocks * 16 - _shortLength;
+    final from = _shortLength == 0
+        ? c
+        : (Uint8List(blocks * 16)
+            ..setRange(0, _shortLength, _short)
+            ..setRange(_shortLength, blocks * 16, c));
+    final held = _held;
+    final out = Uint8List((held == null ? 0 : 16) + blocks * 16);
+    if (held != null) out.setRange(0, 16, held);
+    final into = held == null ? 0 : 16;
+    for (var b = 0; b < blocks; b++) {
+      _cbc.processBlock(from, b * 16, out, into + b * 16);
+    }
+    _shortLength = c.length - used;
+    _short.setRange(0, _shortLength, c, used);
+    _held = Uint8List.fromList(Uint8List.sublistView(out, out.length - 16));
+    return Uint8List.sublistView(out, 0, out.length - 16);
+  }
+
+  // The segment is all here: its last block, without the padding. Padding that doesn't read as
+  // padding is left on, rather than lose the segment.
+  Uint8List close() {
+    final held = _held;
+    _held = null;
+    if (held == null) return Uint8List(0);
+    final pad = held[15];
+    if (pad < 1 || pad > 16) return held;
+    for (var i = 16 - pad; i < 16; i++) {
+      if (held[i] != pad) return held;
+    }
+    return Uint8List.sublistView(held, 0, 16 - pad);
+  }
+}

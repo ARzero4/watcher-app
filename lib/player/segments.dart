@@ -94,44 +94,26 @@ Offer? nextAt(SkipTimes t, double at, double duration) {
   return (kind: 'credits', start: duration - 30, end: duration);
 }
 
-// Which buttons show. Each shows once for its part: when it's used, or its time runs out, it
-// doesn't come back unless the viewer goes back to before that part. One whose time ran out
-// while the controls were showing stays until they hide.
+// Which buttons show. Each shows for the whole of its part; once it's used, it doesn't come back
+// unless the viewer goes back to before that part.
 class SkipButtons {
   Offer? skip, next;
   final _spent = <Offer>{};
-  final _lingering = <Offer>{};
 
   // Where the film is now; true when what could show changed.
   bool follow(SkipTimes t, double at, double duration, {required bool hasNext}) {
     final before = (skip, next, _spent.length);
     _spent.removeWhere((o) => at < o.start);
-    _lingering.retainWhere(_spent.contains);
     skip = skipAt(t, at);
     next = hasNext ? nextAt(t, at, duration) : null;
     return before != (skip, next, _spent.length);
   }
 
-  // What shows of [offer], given whether the controls are showing.
-  Offer? shown(Offer? offer, {required bool controls}) {
-    if (offer == null) return null;
-    if (!_spent.contains(offer)) return offer;
-    return controls && _lingering.contains(offer) ? offer : null;
-  }
-
-  // Its time ran out.
-  void expire(Offer offer, {required bool controls}) {
-    _spent.add(offer);
-    if (controls) _lingering.add(offer);
-  }
+  // What shows of [offer]: all of it, until it's used.
+  Offer? shown(Offer? offer) => offer == null || _spent.contains(offer) ? null : offer;
 
   // Tapped, or its key pressed.
-  void used(Offer offer) {
-    _spent.add(offer);
-    _lingering.remove(offer);
-  }
-
-  void controlsHidden() => _lingering.clear();
+  void used(Offer offer) => _spent.add(offer);
 
   // The setting turned off, or another film.
   bool clear() {

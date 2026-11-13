@@ -3,12 +3,18 @@ package dev.abhiman.watcher
 import android.Manifest
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
+import android.content.ContentResolver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.AudioManager
+import android.media.MediaScannerConnection
 import android.media.MediaCodecInfo.CodecProfileLevel
 import android.media.MediaCodecList
 import android.net.ConnectivityManager
@@ -18,8 +24,14 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.storage.StorageManager
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Rational
 import android.view.KeyEvent
@@ -42,9 +54,14 @@ private const val INSTALL_CHANNEL = "watcher/install"
 private const val INSTALL_TOKEN = "dev.abhiman.watcher.INSTALL_TOKEN"
 private const val PREFS = "watcher"
 
+// Answers from the folder picker and the storage access question.
+private const val CHOOSE_FOLDER = 51
+private const val ASK_STORAGE = 52
+
 // What Dart can't reach on its own: the device's ID, picture in picture, screen brightness, the
-// media volume and its buttons, links, the connection type, the downloads notification and
-// installing updates.
+// media volume and its buttons, links, the connection type and Data Saver, the downloads
+// notification, video files other apps open Watcher with, whether the screen shows HDR, and
+// installing updates, and a folder of the phone's own for downloads.
 // One channel, "watcher/android".
 class MainActivity : FlutterActivity() {
     // The phone's media volume, which its volume buttons change too, as 0 to 1, and whether
@@ -60,6 +77,7 @@ class MainActivity : FlutterActivity() {
 
     private var channel: MethodChannel? = null
     private var installs: MethodChannel? = null
+    private var media: MediaControls? = null
     // Whether Dart has said it's listening for install answers on this engine.
     private var listening = false
     private var autoPip = false
@@ -69,15 +87,32 @@ class MainActivity : FlutterActivity() {
     // straight to it, and a tap that came before that.
     private var askedDownloads = false
     private var downloadsWaiting = false
+    // Likewise for a title tapped in the TV's Continue watching row: its place in Watcher.
+    private var askedPlace = false
+    private var placeWaiting: String? = null
     // Told by the player: whether it's open, and whether its own boost is on.
     private var playerOpen = false
     private var boosted = false
     // The volume button whose press went to the player, so its repeats and release do too.
     private var taken: Int? = null
     private val main = Handler(Looper.getMainLooper())
+    // Video files other apps opened Watcher with, by Watcher's own number for each, kept open
+    // while the player reads them (openFile). Whether Dart has asked for one yet, and one that
+    // came before that.
+    private val files = HashMap<Int, ParcelFileDescriptor>()
+    private var nextFile = 1
+    private var askedFiles = false
+    private var fileWaiting: Map<String, Any>? = null
+    // Hears Data Saver turned on or off for Watcher while it's open.
+    private var saverWatch: BroadcastReceiver? = null
+    // A folder being chosen for downloads, and storage access being asked for: each answered when
+    // the picker, the settings page or the permission question comes back.
+    private var choosing: MethodChannel.Result? = null
+    private var asking: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        media = MediaControls(this, flutterEngine.dartExecutor.binaryMessenger)
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "watcher/android")
         channel = ch
         val install = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, INSTALL_CHANNEL)
@@ -102,6 +137,15 @@ class MainActivity : FlutterActivity() {
                 // The screen's shorter side in dp, as Android's settings have it from the start,
                 // before Flutter has measured its window.
                 "smallestWidth" -> result.success(resources.configuration.smallestScreenWidthDp)
+                // The whole screen's shorter side in dp, which split screen and picture in
+                // picture don't shrink, as they do the window's.
+                "deviceSmallestWidth" -> result.success(deviceSmallestWidth())
+                // A TV: its own layout, the remote's keys, and the TV's own volume.
+                "isTv" -> result.success(
+                    (getSystemService(UI_MODE_SERVICE) as android.app.UiModeManager)
+                        .currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+                        packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+                )
                 // Back on Home leaves Watcher in the background, as Home does, rather than
                 // ending it: downloads running in Dart carry on.
                 "toBack" -> result.success(moveTaskToBack(true))
@@ -112,7 +156,10 @@ class MainActivity : FlutterActivity() {
                 }.start()
                 "nativeLibraryDir" -> result.success(applicationInfo.nativeLibraryDir)
                 "launchSettings" -> result.success(launchSettings())
-                "installApk" -> result.success(installApk(call.argument<String>("path") ?: ""))
+                "installApk" -> installApk(call.argument<String>("path") ?: "", result)
+                // The kind of processor this device's system runs on first (arm64-v8a,
+                // armeabi-v7a, x86_64), so an update fetches the APK built for it alone.
+                "primaryAbi" -> result.success(Build.SUPPORTED_ABIS.firstOrNull())
                 "openLink" -> {
                     val url = call.argument<String>("url") ?: ""
                     try {
@@ -141,10 +188,12 @@ class MainActivity : FlutterActivity() {
                     window.attributes = attributes
                     result.success(null)
                 }
+                // [network]: the film comes over the network, so Wi-Fi is kept quick too. A
+                // downloaded one only keeps the screen on.
                 "keepScreenOn" -> {
                     if (call.argument<Boolean>("on") == true) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        holdWifi(true)
+                        holdWifi(call.argument<Boolean>("network") != false)
                     } else {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         holdWifi(false)
@@ -164,6 +213,62 @@ class MainActivity : FlutterActivity() {
                     result.success(downloadsWaiting)
                     downloadsWaiting = false
                 }
+                // Likewise for a video file another app started Watcher with.
+                // And for a title opened from the TV's Continue watching row.
+                "placeAsked" -> {
+                    askedPlace = true
+                    result.success(placeWaiting)
+                    placeWaiting = null
+                }
+                // Android TV's Continue watching row, as Watcher's own is now.
+                "watchNext" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val entries = (call.argument<List<Any?>>("entries") ?: emptyList())
+                        .filterIsInstance<Map<String, Any?>>()
+                    WatchNext.publish(this, entries)
+                    result.success(null)
+                }
+                "openedFile" -> {
+                    askedFiles = true
+                    result.success(fileWaiting)
+                    fileWaiting = null
+                }
+                // The player is done with an opened file.
+                "closeFile" -> {
+                    call.argument<Int>("id")?.let { closeFile(it) }
+                    result.success(null)
+                }
+                "hdrScreen" -> result.success(hdrScreen())
+                // A TV's screen at a refresh rate the film's frames fit, and back.
+                "matchFrameRate" -> result.success(matchFrameRate(call.argument<Double>("fps") ?: 0.0))
+                "clearFrameRate" -> {
+                    clearFrameRate()
+                    result.success(null)
+                }
+                // A folder for downloads, from Android's own folder picker: its path, "" for one
+                // that isn't on the phone or its SD card (a cloud's), or null when none was chosen.
+                // Before Android 11 an SD card can be written only in Watcher's own folder there,
+                // so a folder on one comes back as that folder, marked "card:".
+                "chooseFolder" -> {
+                    choosing?.success(null)
+                    choosing = result
+                    try {
+                        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), CHOOSE_FOLDER)
+                    } catch (e: ActivityNotFoundException) {
+                        choosing = null
+                        result.success(null)
+                    }
+                }
+                // Access to write outside Watcher's own storage: the storage permission before
+                // Android 11, "All files access" from then on. True once it's held.
+                "askStorage" -> askStorage(result)
+                // A finished download, shown in gallery and file apps.
+                "scanFile" -> {
+                    call.argument<String>("path")?.let {
+                        MediaScannerConnection.scanFile(this, arrayOf(it), null, null)
+                    }
+                    result.success(null)
+                }
                 "setVolume" -> {
                     val audio = getSystemService(AUDIO_SERVICE) as AudioManager
                     call.argument<Double>("level")?.let { level ->
@@ -181,6 +286,7 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "wifi" -> result.success(onWifi())
+                "networkInfo" -> result.success(networkInfo())
                 "askNotifications" -> {
                     if (Build.VERSION.SDK_INT >= 33 &&
                         checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
@@ -198,6 +304,8 @@ class MainActivity : FlutterActivity() {
                         call.argument<String>("text") ?: "",
                         call.argument<Int>("progress") ?: -1,
                         call.argument<Boolean>("busy") != false,
+                        call.argument<Boolean>("idle") == true,
+                        call.argument<Boolean>("wifiOnly") == true,
                     )
                     result.success(null)
                 }
@@ -205,6 +313,15 @@ class MainActivity : FlutterActivity() {
             }
         }
         watchNetwork()
+        // The downloads' job, started by Android once its network is there, has Dart look at the
+        // network again, so the queue moves at once.
+        if (Build.VERSION.SDK_INT >= 34) {
+            DownloadJob.dartRunning = true
+            DownloadJob.started = {
+                channel?.invokeMethod("network", onWifi())
+                channel?.invokeMethod("networkInfo", networkInfo())
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -217,38 +334,63 @@ class MainActivity : FlutterActivity() {
             }
         }
         network = null
+        saverWatch?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (e: Exception) {
+                // Already gone.
+            }
+        }
+        saverWatch = null
+        // The player went with Dart: its files are let go.
+        for (id in files.keys.toList()) closeFile(id)
+        fileWaiting = null
+        askedFiles = false
+        media?.clear()
+        media = null
         channel = null
         installs = null
         listening = false
         askedDownloads = false
+        askedPlace = false
         playerOpen = false
         boosted = false
         // Closing for good takes Dart, and the downloads in it, with it: the notification and
         // its locks go too, rather than staying frozen.
         if (isFinishing) DownloadService.show(this, false, "", "", -1, false)
+        if (Build.VERSION.SDK_INT >= 34) {
+            DownloadJob.dartRunning = false
+            DownloadJob.started = null
+        }
         super.onDestroy()
     }
 
     // Hands a downloaded update to Android's installer. The first time, Android asks to allow
     // installs from Watcher; after that it asks to confirm, and from Android 12 an app that
-    // installed itself updates without asking at all.
-    private fun installApk(path: String): String {
+    // installed itself updates without asking at all. The update (tens of megabytes) is copied to
+    // the installer off the main thread, which would otherwise hold the screen still meanwhile.
+    private fun installApk(path: String, result: MethodChannel.Result) {
         val file = java.io.File(path)
-        if (!file.isFile) return "missing"
+        if (!file.isFile) return result.success("missing")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             startActivity(
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
             )
-            return "permission"
+            return result.success("permission")
         }
+        Thread {
+            val said = copyToInstaller(file)
+            main.post { result.success(said) }
+        }.start()
+    }
+
+    private fun copyToInstaller(file: java.io.File): String {
         val installer = packageManager.packageInstaller
         var created: Int? = null
         return try {
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
             params.setAppPackageName(packageName)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
-            }
+            // Android asks the viewer to confirm each update: Watcher never installs silently.
             val id = installer.createSession(params)
             created = id
             installer.openSession(id).use { session ->
@@ -290,6 +432,8 @@ class MainActivity : FlutterActivity() {
         if (savedInstanceState == null && !again) {
             installStatus(intent)
             openDownloads(intent)
+            openPlace(intent)
+            openFile(intent)
         }
     }
 
@@ -297,6 +441,179 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         installStatus(intent)
         openDownloads(intent)
+        openPlace(intent)
+        openFile(intent)
+    }
+
+    // Data Saver may have been turned on or off while Watcher was away, and Wi-Fi come or gone
+    // while Android held the app still.
+    override fun onResume() {
+        super.onResume()
+        channel?.invokeMethod("network", onWifi())
+        channel?.invokeMethod("networkInfo", networkInfo())
+    }
+
+    // A video file another app opened Watcher with ("Open with Watcher" in a file manager, the
+    // VIEW filters in the manifest). Watcher may read it only through Android, so it's opened
+    // here, and the player reads it as fd://N, a file descriptor libmpv reads directly. It stays
+    // open, held here, until the player says it's done ("closeFile"): the player may open the
+    // film again mid-way (after a hiccup), so libmpv mustn't close it after the first time, as
+    // fdclose:// would. Dart gets its number, its name and size; on a cold start it waits until
+    // Dart asks ("openedFile"). A file Android won't hand over is said by name, so Dart can say
+    // it couldn't be opened.
+    private fun openFile(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val uri = intent.data ?: return
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT && uri.scheme != ContentResolver.SCHEME_FILE) {
+            return
+        }
+        var name = uri.lastPathSegment?.substringAfterLast('/') ?: ""
+        var size = -1L
+        if (uri.scheme == ContentResolver.SCHEME_CONTENT) {
+            try {
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null,
+                )?.use { row ->
+                    if (row.moveToFirst()) {
+                        val n = row.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (n >= 0 && !row.isNull(n)) name = row.getString(n)
+                        val s = row.getColumnIndex(OpenableColumns.SIZE)
+                        if (s >= 0 && !row.isNull(s)) size = row.getLong(s)
+                    }
+                }
+            } catch (e: Exception) {
+                // Named by its address instead.
+            }
+        }
+        if (name.isBlank()) name = "Video"
+        val said: Map<String, Any> = try {
+            val held = contentResolver.openFileDescriptor(uri, "r")
+                ?: throw java.io.FileNotFoundException()
+            // A pipe (a file still arriving from the cloud) has no size; it plays, without skips.
+            if (size <= 0) size = held.statSize
+            val id = nextFile++
+            files[id] = held
+            mapOf("id" to id, "url" to "fd://${held.fd}", "name" to name, "size" to size)
+        } catch (e: Exception) {
+            mapOf("failed" to true, "name" to name)
+        }
+        val dart = channel
+        if (askedFiles && dart != null) {
+            dart.invokeMethod("openFile", said)
+        } else {
+            // Only the newest waits; one opened before it is let go.
+            (fileWaiting?.get("id") as? Int)?.let { closeFile(it) }
+            fileWaiting = said
+        }
+    }
+
+    private fun closeFile(id: Int) {
+        try {
+            files.remove(id)?.close()
+        } catch (e: Exception) {
+            // Already closed.
+        }
+    }
+
+    // Whether this screen shows HDR (Android 8 and later): it says it takes some kind of HDR. On
+    // Android 14 and later the mode it's in now is asked too (a TV lists its HDR kinds there),
+    // and whether it can show HDR brighter than ordinary white. Before Android 8, no.
+    private fun hdrScreen(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        return try {
+            val shown = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return false
+            if (Build.VERSION.SDK_INT >= 34) {
+                shown.mode.supportedHdrTypes.isNotEmpty() ||
+                    shown.isHdrSdrRatioAvailable ||
+                    shown.isHdr
+            } else {
+                shown.isHdr
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    // Whether Watcher asked the screen for a mode of its own, for a film's frame rate.
+    private var modeAsked = false
+
+    // A TV's screen switched to a refresh rate the film's frames divide into evenly (24 Hz for a
+    // film at 24 frames a second, 50 for 25), so no frame shows longer than the others and pans
+    // don't judder. Only as the TV's own setting for matching the content's frame rate allows
+    // (Android 12 on): never, only where the switch is seamless, or always. A screen already at a
+    // rate that fits (120 Hz for 24) is left as it is, without the moment of black a switch
+    // costs. Only the refresh rate changes, never the resolution. True when the screen fits the
+    // film now, or will once it has switched.
+    private fun matchFrameRate(fps: Double): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !fps.isFinite() || fps < 10 || fps > 144) {
+            return false
+        }
+        return try {
+            val shown = display ?: return false
+            val now = shown.mode
+            var seamlessOnly = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val displays = getSystemService(android.hardware.display.DisplayManager::class.java)
+                when (displays.matchContentFrameRateUserPreference) {
+                    android.hardware.display.DisplayManager.MATCH_CONTENT_FRAMERATE_NEVER -> return false
+                    android.hardware.display.DisplayManager.MATCH_CONTENT_FRAMERATE_SEAMLESSS_ONLY ->
+                        seamlessOnly = true
+                }
+            }
+            if (fits(now.refreshRate, fps)) return true
+            val seamless = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                now.alternativeRefreshRates
+            } else {
+                FloatArray(0)
+            }
+            val best = shown.supportedModes
+                .filter {
+                    it.physicalWidth == now.physicalWidth &&
+                        it.physicalHeight == now.physicalHeight &&
+                        fits(it.refreshRate, fps) &&
+                        (!seamlessOnly || seamless.any { r -> kotlin.math.abs(r - it.refreshRate) < 0.01f })
+                }
+                // The closest fit (23.976 Hz before 24 for a film at 23.976), then the lowest rate.
+                .minWithOrNull(compareBy({ miss(it.refreshRate, fps) }, { it.refreshRate }))
+                ?: return false
+            val attributes = window.attributes
+            attributes.preferredDisplayModeId = best.modeId
+            window.attributes = attributes
+            modeAsked = true
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    // How far a refresh rate is from showing each frame a whole number of times.
+    private fun miss(rate: Float, fps: Double): Double {
+        val times = rate / fps
+        return kotlin.math.abs(times - kotlin.math.round(times))
+    }
+
+    private fun fits(rate: Float, fps: Double) = rate / fps >= 0.99 && miss(rate, fps) < 0.002
+
+    // The screen back at the mode the system chooses, once the player closes.
+    private fun clearFrameRate() {
+        if (!modeAsked) return
+        modeAsked = false
+        try {
+            val attributes = window.attributes
+            attributes.preferredDisplayModeId = 0
+            window.attributes = attributes
+        } catch (e: Exception) {
+            // The window has gone with the activity.
+        }
     }
 
     // A tap on the downloads notification opens Downloads. On a cold start Dart isn't listening
@@ -307,6 +624,18 @@ class MainActivity : FlutterActivity() {
         val dart = channel
         if (askedDownloads && dart != null) dart.invokeMethod("openDownloads", null)
         else downloadsWaiting = true
+    }
+
+    // A title tapped in the TV's Continue watching row (WatchNext) opens where it was left. On a
+    // cold start Dart isn't listening yet, so it waits until Dart asks. Dart checks the place is
+    // one of its own before going there, as any app could send this.
+    private fun openPlace(intent: Intent?) {
+        if (intent?.action != WatchNext.OPEN_PLACE) return
+        val place = intent.getStringExtra(WatchNext.PLACE) ?: return
+        intent.removeExtra(WatchNext.PLACE)
+        val dart = channel
+        if (askedPlace && dart != null) dart.invokeMethod("openPlace", place)
+        else placeWaiting = place
     }
 
     // While the player is open, the volume buttons go to it once they'd do nothing more on their
@@ -337,9 +666,9 @@ class MainActivity : FlutterActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    // While a film plays, Wi-Fi stays out of power saving, which otherwise slows it mid-film.
-    // Android 10 and later take the low-latency lock (the high-performance one does nothing from
-    // Android 14); it holds while Watcher is on screen, as it is while a film plays.
+    // While a film from the network plays, Wi-Fi stays out of power saving, which otherwise slows
+    // it mid-film. Android 10 and later take the low-latency lock (the high-performance one does
+    // nothing from Android 14); it holds while Watcher is on screen, as it is while a film plays.
     private var wifiLock: WifiManager.WifiLock? = null
 
     private fun holdWifi(on: Boolean) {
@@ -497,6 +826,21 @@ class MainActivity : FlutterActivity() {
         return found
     }
 
+    // The largest window the app could have on this screen now: the whole screen, or the half of
+    // a foldable that's open, whatever size the window itself is.
+    private fun deviceSmallestWidth(): Int {
+        val pixels = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val whole = windowManager.maximumWindowMetrics.bounds
+            minOf(whole.width(), whole.height())
+        } else {
+            val size = android.graphics.Point()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealSize(size)
+            minOf(size.x, size.y)
+        }
+        return (pixels / resources.displayMetrics.density).roundToInt()
+    }
+
     private fun model(): String {
         val maker = Build.MANUFACTURER ?: ""
         val name = Build.MODEL ?: ""
@@ -506,6 +850,148 @@ class MainActivity : FlutterActivity() {
 
     // A self-test build reads its WATCHER_ settings from the launch intent, as a desktop reads
     // them from the environment. Dart ignores them unless it was built for self-testing.
+    private fun hasStorage(): Boolean = if (Build.VERSION.SDK_INT >= 30) {
+        Environment.isExternalStorageManager()
+    } else {
+        checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun askStorage(result: MethodChannel.Result) {
+        if (hasStorage()) return result.success(true)
+        asking?.success(hasStorage())
+        asking = result
+        if (Build.VERSION.SDK_INT < 30) {
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), ASK_STORAGE)
+            return
+        }
+        // Watcher's own line in the list if the phone has it, else the whole list.
+        val own = Intent(
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.parse("package:$packageName"),
+        )
+        for (page in listOf(own, Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))) {
+            try {
+                startActivityForResult(page, ASK_STORAGE)
+                return
+            } catch (e: ActivityNotFoundException) {
+                // The next.
+            }
+        }
+        asking = null
+        result.success(false)
+    }
+
+    // The path of a folder the picker chose: on the phone's own storage, an SD card, or the
+    // picker's Downloads. Null for anything else (a cloud's folder).
+    private fun folderPath(tree: Uri): String? {
+        val id = try {
+            DocumentsContract.getTreeDocumentId(tree)
+        } catch (e: Exception) {
+            return null
+        }
+        if (tree.authority == "com.android.providers.downloads.documents") {
+            return if (id.startsWith("raw:")) id.removePrefix("raw:") else downloadsFolder(tree, id)
+        }
+        if (tree.authority != "com.android.externalstorage.documents") return null
+        val volume = id.substringBefore(':')
+        val rest = id.substringAfter(':', "").trim('/')
+        val primary = volume.equals("primary", ignoreCase = true)
+        val base = if (primary) Environment.getExternalStorageDirectory().path else volumeRoot(volume)
+        val path = if (rest.isEmpty()) base else "$base/$rest"
+        // Before Android 11 an app may write to an SD card only in its own folder there, whatever
+        // access it's given: that folder instead, marked so Dart can say why.
+        if (!primary && Build.VERSION.SDK_INT < 30) {
+            val own = getExternalFilesDirs(null).filterNotNull()
+                .firstOrNull { it.path.startsWith("$base/") } ?: return path
+            if (path == own.path || path.startsWith("${own.path}/")) return path
+            return "card:${own.path}/Watcher"
+        }
+        return path
+    }
+
+    // A folder the picker found through its Downloads, named by Android's number for it rather
+    // than by its path. Android's media list says where it is, when Watcher may see that; else
+    // it's taken by its name as a folder straight inside Downloads, where the picker shows them.
+    // Downloads itself is "downloads". Null when it can't be told, rather than Downloads itself.
+    private fun downloadsFolder(tree: Uri, id: String): String? {
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).path
+        if (id == "downloads") return downloads
+        val number = id.substringAfter(':', "").toLongOrNull()
+        if (number != null && Build.VERSION.SDK_INT >= 29) {
+            try {
+                contentResolver.query(
+                    MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL),
+                    arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME),
+                    "${MediaStore.MediaColumns._ID} = ?",
+                    arrayOf("$number"),
+                    null,
+                )?.use { row ->
+                    if (row.moveToFirst()) {
+                        val within = row.getString(0)?.trim('/')
+                        val name = row.getString(1)
+                        if (!within.isNullOrEmpty() && !name.isNullOrEmpty()) {
+                            return "${Environment.getExternalStorageDirectory().path}/$within/$name"
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                // Not Watcher's to see: by its name instead.
+            }
+        }
+        val name = try {
+            contentResolver.query(
+                DocumentsContract.buildDocumentUriUsingTree(tree, id),
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { row -> if (row.moveToFirst()) row.getString(0) else null }
+        } catch (e: Exception) {
+            null
+        }
+        return if (name.isNullOrBlank() || name.contains('/')) null else "$downloads/$name"
+    }
+
+    // Where an SD card (or other storage) with this ID is.
+    private fun volumeRoot(uuid: String): String {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val storage = getSystemService(StorageManager::class.java)
+            for (v in storage.storageVolumes) {
+                if (v.uuid.equals(uuid, ignoreCase = true)) v.directory?.path?.let { return it }
+            }
+        }
+        return "/storage/$uuid"
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        when (requestCode) {
+            CHOOSE_FOLDER -> {
+                val tree = if (resultCode == RESULT_OK) data?.data else null
+                choosing?.success(tree?.let { folderPath(it) ?: "" })
+                choosing = null
+            }
+            ASK_STORAGE -> {
+                asking?.success(hasStorage())
+                asking = null
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == ASK_STORAGE) {
+            asking?.success(hasStorage())
+            asking = null
+        }
+    }
+
     private fun launchSettings(): Map<String, String> {
         val extras = intent?.extras ?: return emptyMap()
         val found = HashMap<String, String>()
@@ -582,20 +1068,86 @@ class MainActivity : FlutterActivity() {
         return wifiLike(caps)
     }
 
+    // What the player weighs about the connection: whether Android counts it as metered (its
+    // transport is a poor guide to that), whether Data Saver is on for Watcher there, Android's
+    // own estimate of the speed down, and a short name for this network that keeps its speed
+    // apart from other networks'. Wi-Fi's own name needs the location permission, so the name is
+    // a hash of its gateways, name servers and domain instead; mobile data is one network.
+    private fun networkInfo(): Map<String, Any> {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return emptyMap()
+        val n = cm.activeNetwork
+            ?: return mapOf("key" to "none", "metered" to false, "dataSaver" to false)
+        val caps = cm.getNetworkCapabilities(n) ?: return emptyMap()
+        return networkInfo(cm, n, caps)
+    }
+
+    private fun networkInfo(
+        cm: ConnectivityManager,
+        n: Network,
+        caps: NetworkCapabilities,
+    ): Map<String, Any> {
+        val free = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ||
+            (Build.VERSION.SDK_INT >= 30 &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED))
+        val kind = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "wired"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "mobile"
+            else -> "other"
+        }
+        val key = if (kind == "mobile") kind else try {
+            val link = cm.getLinkProperties(n)
+            val gateways = link?.routes.orEmpty()
+                .mapNotNull { it.gateway?.hostAddress }
+                .filter { it != "0.0.0.0" && it != "::" }
+                .sorted()
+            val servers = link?.dnsServers.orEmpty().mapNotNull { it.hostAddress }.sorted()
+            val seen = listOf(gateways.joinToString(","), servers.joinToString(","), link?.domains ?: "")
+            "$kind:${Integer.toHexString(seen.joinToString("|").hashCode())}"
+        } catch (e: Exception) {
+            kind
+        }
+        return mapOf(
+            "key" to key,
+            "metered" to !free,
+            "dataSaver" to (!free && dataSaverOn(cm)),
+            "down" to caps.linkDownstreamBandwidthKbps,
+        )
+    }
+
+    // Android's Data Saver (Android 7 and later), on for Watcher: on, and Watcher isn't one of
+    // the apps let through it. It only counts on a metered network.
+    private fun dataSaverOn(cm: ConnectivityManager): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
+
+    // Wi-Fi or a cable, and not metered: another phone's hotspot is Wi-Fi to this one, but its
+    // data is that phone's mobile data, and Android says so by counting it as metered.
     private fun wifiLike(caps: NetworkCapabilities) =
-        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) &&
+            (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ||
+                (Build.VERSION.SDK_INT >= 30 &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED)))
 
     private fun watchNetwork() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(n: Network, caps: NetworkCapabilities) {
                 val wifi = wifiLike(caps)
-                main.post { channel?.invokeMethod("network", wifi) }
+                val info = networkInfo(cm, n, caps)
+                main.post {
+                    channel?.invokeMethod("network", wifi)
+                    channel?.invokeMethod("networkInfo", info)
+                }
             }
 
             override fun onLost(n: Network) {
-                main.post { channel?.invokeMethod("network", onWifi()) }
+                val info = networkInfo()
+                main.post {
+                    channel?.invokeMethod("network", onWifi())
+                    channel?.invokeMethod("networkInfo", info)
+                }
             }
         }
         try {
@@ -603,6 +1155,26 @@ class MainActivity : FlutterActivity() {
             network = callback
         } catch (e: Exception) {
             // Without the callback, Dart asks once at the start.
+        }
+        // Data Saver turned on or off, or Watcher let through it, while Watcher is open. Android
+        // tells only receivers registered by an app that's running; on coming back, onResume asks.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val saver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    channel?.invokeMethod("networkInfo", networkInfo())
+                }
+            }
+            val filter = IntentFilter(ConnectivityManager.ACTION_RESTRICT_BACKGROUND_CHANGED)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(saver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    registerReceiver(saver, filter)
+                }
+                saverWatch = saver
+            } catch (e: Exception) {
+                // Heard on coming back to Watcher instead.
+            }
         }
     }
 }

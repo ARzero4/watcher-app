@@ -92,7 +92,6 @@ class _AddonsPageState extends State<AddonsPage> {
   @override
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
-    final g = gutter(width);
     final mine = part('mine');
     final extras = part('recommended').where((r) => r['installed'] != true).toList();
     final site = part('site');
@@ -109,92 +108,95 @@ class _AddonsPageState extends State<AddonsPage> {
               'trust: they see which titles you look up.',
             ),
           ),
-          Padding(
-            padding: EdgeInsets.symmetric(horizontal: g),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 720),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // The button stands as tall as the box, whatever the text size.
-                  IntrinsicHeight(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(
-                          child: _Paste(controller: url, onSubmit: submit),
-                        ),
-                        const SizedBox(width: Space.s3),
-                        _Add(
-                          label: busy ? 'Adding…' : 'Add',
-                          onTap: busy || url.text.trim().isEmpty ? null : submit,
-                        ),
-                      ],
-                    ),
+          PageColumn(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // The button stands as tall as the box, whatever the text size.
+                IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Expanded(
+                        child: _Paste(controller: url, onSubmit: submit),
+                      ),
+                      const SizedBox(width: Space.s3),
+                      _Add(
+                        label: busy ? 'Adding…' : 'Add',
+                        onTap: busy || url.text.trim().isEmpty ? null : submit,
+                      ),
+                    ],
                   ),
-                  if (problem.isNotEmpty) ...[
-                    const SizedBox(height: Space.s4),
-                    Semantics(liveRegion: true, child: Text(problem, style: textStyle())),
-                  ],
-                  if (mine.isNotEmpty)
-                    _Part(
-                      title: 'Yours',
-                      rows: [
-                        for (final a in mine)
-                          _Row(
-                            name: '${a['name']}${a['enabled'] == true ? '' : ' (off)'}',
-                            note: (a['warnings'] as List?)?.firstOrNull as String? ?? _offering(a),
-                            narrow: width <= phoneWidth,
-                            actions: [
-                              FilterButton(
-                                label: checking == a['key'] ? 'Checking…' : 'Check',
-                                onTap: checking == a['key'] ? null : () => check(a),
-                              ),
-                              FilterButton(
-                                label: a['enabled'] == true ? 'Turn off' : 'Turn on',
-                                onTap: () =>
-                                    change(a['key'] as String, a['enabled'] == true ? 'off' : 'on'),
-                              ),
-                              FilterButton(
-                                label: 'Remove',
-                                onTap: () => change(a['key'] as String, 'remove'),
-                              ),
-                            ],
-                          ),
-                      ],
-                    ),
-                  if (extras.isNotEmpty)
-                    _Part(
-                      title: 'Recommended',
-                      rows: [
-                        for (final r in extras)
-                          _Row(
-                            name: r['name'] as String,
-                            note: r['note'] as String? ?? '',
-                            narrow: width <= phoneWidth,
-                            actions: [
-                              FilterButton(
-                                label: 'Add',
-                                onTap: busy ? null : () => add(r['url'] as String),
-                              ),
-                            ],
-                          ),
-                      ],
-                    ),
-                  if (site.isNotEmpty)
-                    _Part(
-                      title: 'Already on Watcher',
-                      rows: [
-                        for (final a in site)
-                          _Row(
-                            name: a['name'] as String,
-                            note: _offering(a),
-                            narrow: width <= phoneWidth,
-                          ),
-                      ],
-                    ),
+                ),
+                // Room kept for the lists while they load, so the page doesn't jump down
+                // under the reader when they arrive.
+                if (data == null && problem.isEmpty) ...[
+                  const SizedBox(height: Space.s8),
+                  Text('Loading your add-ons…', style: textStyle(color: Tone.silver)),
+                  const SizedBox(height: Space.s24 * 2),
                 ],
-              ),
+                if (problem.isNotEmpty) ...[
+                  const SizedBox(height: Space.s4),
+                  Semantics(liveRegion: true, child: Text(problem, style: textStyle())),
+                ],
+                if (mine.isNotEmpty)
+                  _Part(
+                    title: 'Yours',
+                    rows: [
+                      for (final a in mine)
+                        _Row(
+                          name: '${a['name']}${a['enabled'] == true ? '' : ' (off)'}',
+                          note: (a['warnings'] as List?)?.firstOrNull as String? ?? _offering(a),
+                          narrow: width <= phoneWidth,
+                          actions: [
+                            FilterButton(
+                              label: checking == a['key'] ? 'Checking…' : 'Check',
+                              onTap: checking == a['key'] ? null : () => check(a),
+                            ),
+                            FilterButton(
+                              label: a['enabled'] == true ? 'Turn off' : 'Turn on',
+                              onTap: () =>
+                                  change(a['key'] as String, a['enabled'] == true ? 'off' : 'on'),
+                            ),
+                            FilterButton(
+                              label: 'Remove',
+                              onTap: () => change(a['key'] as String, 'remove'),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+                if (extras.isNotEmpty)
+                  _Part(
+                    title: 'Recommended',
+                    rows: [
+                      for (final r in extras)
+                        _Row(
+                          name: r['name'] as String,
+                          note: r['note'] as String? ?? '',
+                          narrow: width <= phoneWidth,
+                          actions: [
+                            FilterButton(
+                              label: 'Add',
+                              onTap: busy ? null : () => add(r['url'] as String),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+                if (site.isNotEmpty)
+                  _Part(
+                    title: 'Already on Watcher',
+                    rows: [
+                      for (final a in site)
+                        _Row(
+                          name: a['name'] as String,
+                          note: _offering(a),
+                          narrow: width <= phoneWidth,
+                        ),
+                    ],
+                  ),
+              ],
             ),
           ),
         ],
@@ -245,20 +247,22 @@ class _PasteState extends State<_Paste> {
     ),
     child: Material(
       type: MaterialType.transparency,
-      child: TextField(
-        controller: widget.controller,
-        focusNode: focus,
-        autocorrect: false,
-        enableSuggestions: false,
-        onSubmitted: (_) => widget.onSubmit(),
-        cursorColor: Tone.print,
-        cursorWidth: 1,
-        style: textStyle(height: 1.3),
-        decoration: InputDecoration(
-          isCollapsed: true,
-          border: InputBorder.none,
-          hintText: 'https://…/manifest.json',
-          hintStyle: textStyle(height: 1.3, color: Tone.silver),
+      child: ArrowsLeave(
+        child: TextField(
+          controller: widget.controller,
+          focusNode: focus,
+          autocorrect: false,
+          enableSuggestions: false,
+          onSubmitted: (_) => widget.onSubmit(),
+          cursorColor: Tone.print,
+          cursorWidth: 1,
+          style: textStyle(height: 1.3),
+          decoration: InputDecoration(
+            isCollapsed: true,
+            border: InputBorder.none,
+            hintText: 'https://…/manifest.json',
+            hintStyle: textStyle(height: 1.3, color: Tone.silver),
+          ),
         ),
       ),
     ),

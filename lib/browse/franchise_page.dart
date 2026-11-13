@@ -1,0 +1,174 @@
+// Franchise folders: one folder's films in the order they came out, and every folder.
+import 'dart:math';
+
+import 'package:flutter/material.dart';
+
+import '../app.dart';
+import '../data/catalogue.dart' as data;
+import '../design/picture.dart';
+import '../design/tokens.dart';
+import '../home/widgets.dart' show MoreText;
+import '../shell/router.dart';
+import 'browse_page.dart';
+
+class FranchisePage extends StatefulWidget {
+  const FranchisePage({super.key, required this.id, required this.router});
+
+  final String id;
+  final AppRouter router;
+
+  @override
+  State<FranchisePage> createState() => _FranchisePageState();
+}
+
+class _FranchisePageState extends State<FranchisePage> {
+  late final data.Franchise? folder = app.catalogue.franchise(widget.id);
+  late final List<data.Title> films = folder == null
+      ? const []
+      : app.catalogue.titlesAt(folder!.films);
+
+  @override
+  void initState() {
+    super.initState();
+    app.store.addListener(refresh);
+  }
+
+  @override
+  void dispose() {
+    app.store.removeListener(refresh);
+    super.dispose();
+  }
+
+  void refresh() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final f = folder;
+    if (f == null) {
+      return SliverToBoxAdapter(
+        child: PageHeading(
+          title: 'No such franchise',
+          phoneTitle: true,
+          intro: Intro(
+            'The catalogue no longer has it.',
+            action: 'Browse films',
+            onAction: () => widget.router.go('/movies'),
+          ),
+        ),
+      );
+    }
+    final saved = app.store.list.contains(f.slug);
+    final width = MediaQuery.sizeOf(context).width;
+    final phone = width <= phoneWidth;
+    final line = Intro(
+      '${f.count}, in the order they came out.',
+      action: saved ? 'Remove from my list' : 'Add to my list',
+      onAction: () => app.store.toggleList(f.slug),
+    );
+    // The folder's own words, when the catalogue has them (TMDB's collection's): a phone shows
+    // the first few lines, and the rest on "More".
+    final overview = f.overview;
+    final words = overview == null
+        ? null
+        : phone
+        ? MoreText(overview, style: textStyle(size: TypeSize.fs17, height: 1.55))
+        : Text(overview, style: textStyle(size: TypeSize.fs17, height: 1.55));
+    return SliverMainAxisGroup(
+      slivers: [
+        if (f.backdrop != null) SliverToBoxAdapter(child: _Backdrop(f.backdrop!)),
+        SliverToBoxAdapter(
+          child: PageHeading(
+            title: f.name,
+            phoneTitle: true,
+            intro: words == null
+                ? line
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      words,
+                      const SizedBox(height: Space.s4),
+                      line,
+                    ],
+                  ),
+          ),
+        ),
+        IndexSliver(
+          movies: films,
+          kind: 'movies',
+          router: widget.router,
+          place: 'folders',
+          empty: 'None of its films are in the catalogue now.',
+        ),
+      ],
+    );
+  }
+}
+
+// A folder's wide picture above its name, within the page's margins and at most 960 wide. Asked
+// for at TMDB's address, which the picture loader turns into Watcher's own picture service's.
+class _Backdrop extends StatelessWidget {
+  const _Backdrop(this.path);
+
+  final String path;
+
+  static const _widest = 960.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final g = gutter(width);
+    final shown = min(width - 2 * g, _widest);
+    final pixels = (shown * MediaQuery.devicePixelRatioOf(context)).round();
+    return Padding(
+      padding: EdgeInsets.fromLTRB(g, Space.s8, g, 0),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: SizedBox(
+          width: shown,
+          child: Picture(
+            url: data.imageUrl(path, pixels > 780 ? 1280 : 780),
+            aspect: 16 / 9,
+            decodeWidth: pixels,
+            eager: true,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// Every franchise folder, most popular in this country first: the Franchises shelf's whole list.
+class FranchisesPage extends StatelessWidget {
+  const FranchisesPage({super.key, required this.router});
+
+  final AppRouter router;
+
+  @override
+  Widget build(BuildContext context) {
+    final folders = app.catalogue.folderCards(app.store.region);
+    return SliverMainAxisGroup(
+      slivers: [
+        SliverToBoxAdapter(
+          child: PageHeading(
+            title: 'Franchises',
+            intro: Intro(
+              folders.isEmpty
+                  ? 'This catalogue has no franchises yet.'
+                  : '${folders.length} film universes and series, each in one folder.',
+            ),
+          ),
+        ),
+        IndexSliver(
+          movies: folders,
+          kind: 'movies',
+          router: router,
+          place: 'folders',
+          empty: 'They arrive with the next catalogue.',
+        ),
+      ],
+    );
+  }
+}

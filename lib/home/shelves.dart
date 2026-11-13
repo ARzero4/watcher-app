@@ -72,7 +72,7 @@ class _MovingShelvesState extends State<MovingShelves> {
                 seen: seen,
                 direction: i.isOdd ? -1 : 1,
                 trail: trails[i],
-                onOpen: (m) => widget.router.go('/title/${m.slug}'),
+                onOpen: (m) => widget.router.go(data.hrefOf(m)),
                 onHead: s.href == null ? null : () => widget.router.go(s.href!),
               ),
             ],

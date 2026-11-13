@@ -1,0 +1,477 @@
+// Only the best copies (best_copies.dart): one score per copy on a table of copies, the copy a
+// film starts on, the short Quality list, the copy remembered once it played a film through, the
+// move off a slow start, and the tests made before Play. Nothing here reaches the internet: tests
+// are fakes, and the clock is fixed.
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:watcher/data/catalogue.dart' as data;
+import 'package:watcher/player/best_copies.dart';
+import 'package:watcher/player/decoders.dart';
+import 'package:watcher/player/hosts.dart';
+import 'package:watcher/player/prefs.dart';
+import 'package:watcher/player/stream_info.dart';
+import 'package:watcher/player/streams.dart';
+import 'package:watcher/player/streams_ahead.dart';
+import 'package:watcher/player/tester.dart';
+
+final _at = DateTime(2026, 11, 10, 20);
+const _gb = 1000000000;
+
+Stream copy(
+  String url,
+  String name, {
+  int? bytes,
+  String kind = 'file',
+  String addon = 'Add-on',
+  String? binge,
+  String? file,
+}) => Stream({
+  'url': url,
+  'name': name,
+  'kind': kind,
+  'addon': addon,
+  'size': ?bytes,
+  if (binge != null || file != null) 'behaviorHints': {'bingeGroup': ?binge, 'filename': ?file},
+});
+
+// Comes fast: a 2-hour film of 4 GB needs about 555 kB a second.
+Verdict fast({int ms = 300}) => Verdict(
+  at: _at,
+  alive: true,
+  speed: 9e6,
+  firstByte: Duration(milliseconds: ms),
+);
+Verdict slow() =>
+    Verdict(at: _at, alive: true, speed: 5e5, firstByte: const Duration(milliseconds: 300));
+Verdict gone() => Verdict(at: _at, alive: false);
+
+Weighing weighing(
+  Map<String, Verdict> verdicts, {
+  Viewing viewing = const Viewing(languages: ['hin', 'eng'], screen: 1080, minutes: 120),
+  GoodCopy? good,
+  String? ep,
+  bool hdrScreen = false,
+  bool Function(StreamInfo)? hardware,
+  Hosts? hosts,
+}) => Weighing(
+  viewing: viewing,
+  verdictOf: (url) => verdicts[url],
+  good: good,
+  ep: ep,
+  hdrScreen: hdrScreen,
+  hardware: hardware,
+  hosts: hosts,
+);
+
+void main() {
+  group('the score', () {
+    test('on a table of copies: language, speed, cinema recordings and the gone', () {
+      final hindi = copy('https://a.example/1', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      final english = copy('https://b.example/2', '1080p BluRay English', bytes: 4 * _gb);
+      final slowHindi = copy('https://c.example/3', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      final untested = copy('https://d.example/4', '720p WEB-DL Hindi', bytes: 2 * _gb);
+      final cam = copy('https://e.example/5', '1080p HDCAM Hindi', bytes: 2 * _gb);
+      final telesync = copy('https://e.example/6', 'Film 2026 TELESYNC Hindi', bytes: 2 * _gb);
+      final dead = copy('https://f.example/7', '2160p WEB-DL Hindi', bytes: 9 * _gb);
+      final w = weighing({
+        hindi.url: fast(),
+        english.url: fast(),
+        slowHindi.url: slow(),
+        cam.url: fast(),
+        telesync.url: fast(),
+        dead.url: gone(),
+      });
+      expect(w.sorted([dead, cam, telesync, slowHindi, english, untested, hindi]), [
+        hindi,
+        untested,
+        english,
+        slowHindi,
+        cam,
+        telesync,
+        dead,
+      ]);
+    });
+
+    test(
+      'a codec this phone decodes in hardware goes first; HDR only on a screen that shows it',
+      () {
+        final h264 = copy('https://a.example/1', '1080p WEB-DL x264 Hindi', bytes: 4 * _gb);
+        final hevc = copy('https://a.example/2', '1080p WEB-DL x265 Hindi', bytes: 4 * _gb);
+        final chip = Decoders({'H.264': (height: 1080, tenBitHeight: 0)});
+        expect(weighing({}, hardware: chip.inHardware).sorted([hevc, h264]), [h264, hevc]);
+        // A computer says nothing of its chip: the add-on's order stays.
+        expect(weighing({}).sorted([hevc, h264]), [hevc, h264]);
+        final hdr = copy('https://a.example/3', '1080p WEB-DL HDR Hindi', bytes: 4 * _gb);
+        final sdr = copy('https://a.example/4', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+        // A screen that doesn't show HDR (or hasn't said): the ordinary copy first, whatever the
+        // add-on's order.
+        expect(weighing({}).sorted([sdr, hdr]), [sdr, hdr]);
+        expect(weighing({}).sorted([hdr, sdr]), [sdr, hdr]);
+        // One that does: either is as good, so the add-on's order stays.
+        expect(weighing({}, hdrScreen: true).sorted([sdr, hdr]), [sdr, hdr]);
+        expect(weighing({}, hdrScreen: true).sorted([hdr, sdr]), [hdr, sdr]);
+        // Dolby Vision is HDR too.
+        final dv = copy('https://a.example/5', '1080p WEB-DL DV HDR10 Hindi', bytes: 4 * _gb);
+        expect(weighing({}).sorted([dv, sdr]), [sdr, dv]);
+      },
+    );
+
+    test('HDR on screens that show it and screens that don’t, by the score alone', () {
+      final hdr = StreamInfo.of(copy('https://a.example/1', '2160p WEB-DL HDR10 Hindi'));
+      final sdr = StreamInfo.of(copy('https://a.example/2', '2160p WEB-DL Hindi'));
+      final s = copy('https://a.example/1', '2160p WEB-DL HDR10 Hindi');
+      expect(copyScore(s, hdr) - copyScore(s, sdr), 25);
+      expect(copyScore(s, hdr, hdrScreen: true) - copyScore(s, sdr, hdrScreen: true), 0);
+    });
+
+    test('a quick first byte, surround sound and a clean bitrate count', () {
+      final quick = copy('https://a.example/1', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      final waits = copy('https://b.example/2', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      expect(weighing({quick.url: fast(), waits.url: fast(ms: 3500)}).sorted([waits, quick]), [
+        quick,
+        waits,
+      ]);
+      final stereo = copy('https://a.example/3', '1080p WEB-DL Hindi 2.0', bytes: 4 * _gb);
+      final surround = copy('https://a.example/4', '1080p WEB-DL Hindi DDP5.1', bytes: 4 * _gb);
+      expect(weighing({}).sorted([stereo, surround]), [surround, stereo]);
+      // 700 MB for two hours of 1080p is squeezed: blocks in every dark scene.
+      final squeezed = copy('https://a.example/5', '1080p WEB-DL Hindi', bytes: 700000000);
+      final clean = copy('https://a.example/6', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      expect(weighing({}).sorted([squeezed, clean]), [clean, squeezed]);
+    });
+
+    test('a host in trouble goes after one that answers', () {
+      final hosts = Hosts(null, () => _at);
+      final bad = copy('https://bad.example/1', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      final fine = copy('https://fine.example/2', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      hosts.stuck(bad.url);
+      hosts.stuck(bad.url);
+      expect(weighing({}, hosts: hosts).sorted([bad, fine]), [fine, bad]);
+    });
+
+    test('torrents by peers and speed', () {
+      Stream torrent(String id) =>
+          copy('magnet:?xt=urn:btih:$id', '1080p WEB-DL Hindi', kind: 'torrent', bytes: 4 * _gb);
+      final few = torrent('few'), many = torrent('many'), some = torrent('some');
+      final quick = torrent('quick');
+      final w = weighing({
+        few.url: Verdict(at: _at, alive: true, peers: 2),
+        many.url: Verdict(at: _at, alive: true, peers: 25),
+        some.url: Verdict(at: _at, alive: true, peers: 6),
+        quick.url: Verdict(at: _at, alive: true, peers: 25, speed: 9e6),
+      });
+      expect(w.sorted([few, some, many, quick]), [quick, many, some, few]);
+    });
+
+    test('a copy remembered for this title goes first', () {
+      final best = copy('https://a.example/1', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      final mine = copy('https://b.example/2', '720p WEB Hindi', bytes: 2 * _gb);
+      final good = GoodCopy(at: _at, url: mine.url);
+      expect(weighing({}).sorted([best, mine]), [best, mine]);
+      expect(weighing({}, good: good).sorted([best, mine]), [mine, best]);
+    });
+
+    test('Auto starts on the best tested copy, through the player\'s order', () {
+      final hindi = copy('https://a.example/1', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      final english = copy('https://b.example/2', '1080p BluRay English', bytes: 4 * _gb);
+      final w = weighing({hindi.url: fast(), english.url: fast()});
+      final ranked = playOrder([english, hindi], null, null, viewing: w.viewing, weigh: w.score);
+      expect(ranked, [hindi, english]);
+      expect(w.startOn(ranked), hindi);
+    });
+  });
+
+  group('the copy a film starts on', () {
+    test('the remembered one, then the first tested good in a language wanted, else none', () {
+      final english = copy('https://a.example/1', '1080p English', bytes: 4 * _gb);
+      final hindi = copy('https://b.example/2', '1080p Hindi', bytes: 4 * _gb);
+      final untested = copy('https://c.example/3', '1080p Hindi', bytes: 4 * _gb);
+      final verdicts = {english.url: fast(), hindi.url: fast()};
+      // English tested good isn't started on while a Hindi copy is offered, untested or not;
+      // with no Hindi on offer, it is.
+      expect(weighing({english.url: fast()}).startOn([english, untested]), isNull);
+      expect(weighing({english.url: fast()}).startOn([english]), english);
+      final tamil = copy('https://d.example/4', '1080p Tamil', bytes: 4 * _gb);
+      expect(weighing({tamil.url: fast()}).startOn([tamil]), isNull);
+      expect(weighing(verdicts).startOn([english, hindi, untested]), hindi);
+      expect(weighing({}).startOn([english, hindi, untested]), isNull);
+      final good = GoodCopy(at: _at, url: untested.url);
+      expect(weighing(verdicts, good: good).startOn([english, hindi, untested]), untested);
+      // Remembered but gone since: the tested one instead.
+      expect(
+        weighing({...verdicts, untested.url: gone()}, good: good).startOn([hindi, untested]),
+        hindi,
+      );
+    });
+
+    test('from the release the episode before came from, while it\'s offered', () {
+      final a = copy('https://a.example/1', '1080p Hindi', bytes: 4 * _gb, binge: 'pack-a');
+      final b = copy('https://b.example/2', '1080p Hindi', bytes: 4 * _gb, binge: 'pack-b');
+      final w = weighing({a.url: fast(), b.url: fast()});
+      expect(w.startOn([a, b], binge: 'pack-b'), b);
+      expect(w.startOn([a, b], binge: 'pack-c'), a);
+      // Its release is offered but not tested yet: Auto's own rule picks, as before.
+      expect(weighing({a.url: fast()}).startOn([a, b], binge: 'pack-b'), isNull);
+    });
+  });
+
+  group('the short list', () {
+    test('plays-well copies first, the rest folded with why, a dead torrent not at all', () {
+      final best = copy('https://a.example/1', '1080p WEB-DL Hindi', bytes: 4 * _gb, file: 'f.mkv');
+      final twin = copy('https://b.example/2', '1080p WEB Hindi', bytes: 4 * _gb, file: 'F.mkv');
+      final other = copy('https://c.example/3', '720p WEB-DL Hindi', bytes: 2 * _gb);
+      final cam = copy('https://d.example/4', 'HDCAM Hindi');
+      final crawl = copy('https://e.example/5', '1080p WEB-DL Hindi', bytes: 5 * _gb);
+      final down = copy('https://f.example/6', '1080p WEB-DL Hindi', bytes: 3 * _gb);
+      final checking = copy('https://g.example/7', '1080p WEB-DL Hindi');
+      final nobody = copy('magnet:?xt=urn:btih:x', '1080p Hindi', kind: 'torrent');
+      final all = [cam, crawl, other, twin, best, down, checking, nobody];
+      final w = weighing({
+        best.url: fast(),
+        twin.url: fast(ms: 900),
+        crawl.url: slow(),
+        nobody.url: gone(),
+      });
+      final list = shortList(all, w, gone: (s) => s == down, waiting: (s) => s == checking);
+      expect([for (final c in list.best) c.stream], [best, other]);
+      expect(
+        {for (final c in list.more) c.stream: c.why},
+        {
+          twin: 'Same file from another add-on',
+          crawl: 'May pause to load',
+          cam: 'Cinema recording',
+          down: 'Not answering',
+        },
+      );
+      // The index is the player's own, for choosing.
+      expect(list.best.first.index, all.indexOf(best));
+      // The one playing always shows, first, whatever it is.
+      final playing = shortList(all, w, playing: all.indexOf(cam), waiting: (s) => s == checking);
+      expect(playing.best.first.stream, cam);
+      // Downloads don't fold a copy away for its speed.
+      final saving = shortList(all, w, forPlay: false, waiting: (s) => s == checking);
+      expect([for (final c in saving.best) c.stream], contains(crawl));
+    });
+
+    test('this connection too slow for a copy folds it too', () {
+      final big = copy('https://a.example/1', '2160p WEB-DL Hindi', bytes: 20 * _gb);
+      final small = copy('https://b.example/2', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      final w = weighing(
+        {},
+        viewing: const Viewing(languages: ['hin', 'eng'], screen: 2160, speed: 1e6, minutes: 120),
+      );
+      final list = shortList([big, small], w);
+      expect([for (final c in list.best) c.stream], [small]);
+      expect(list.more.single.why, 'May pause to load');
+    });
+  });
+
+  group('known good', () {
+    late Directory dir;
+    setUp(() => dir = Directory.systemTemp.createTempSync('watcher-good'));
+    tearDown(() => dir.deleteSync(recursive: true));
+
+    test('remembered once most of a film played, for a week, on this device', () {
+      var now = _at;
+      final prefs = PlayerPrefs(File('${dir.path}/player.json'));
+      final good = GoodCopies(prefs, () => now);
+      final film = copy('https://a.example/1', '1080p WEB-DL Hindi', file: 'Film.2026.mkv');
+      good.played('film', null, film, 3000, 7200);
+      expect(good.of('film'), isNull);
+      good.played('film', null, film, 6000, 7200);
+      expect(good.of('film')?.label, '1080p, Hindi');
+      // Kept in the player's settings, so it's there after Watcher starts again.
+      final again = GoodCopies(PlayerPrefs(File('${dir.path}/player.json')), () => now);
+      expect(again.of('film')?.url, film.url);
+      // The same file from a fresh address is still the one.
+      final fresh = copy(
+        'https://a.example/new-token',
+        '1080p WEB-DL Hindi',
+        file: 'film.2026.MKV',
+      );
+      expect(again.of('film')!.matches(fresh, null), isTrue);
+      expect(
+        again.of('film')!.matches(copy('https://x/2', '1080p', file: 'Other.mkv'), null),
+        isFalse,
+      );
+      now = now.add(const Duration(days: 8));
+      expect(again.of('film'), isNull);
+    });
+
+    test('the next episode, from the same pack and add-on; a copy that failed is let go', () {
+      final good = GoodCopies(null, () => _at);
+      final e1 = copy('https://a.example/e1', '1080p', addon: 'A', binge: 'pack|1080p');
+      good.played('show', '1:1', e1, 1500, 1500);
+      final e2 = copy('https://a.example/e2', '1080p', addon: 'A', binge: 'pack|1080p');
+      final elsewhere = copy('https://b.example/e2', '1080p', addon: 'B', binge: 'pack|1080p');
+      final mine = good.of('show')!;
+      expect(mine.matches(e2, '1:2'), isTrue);
+      expect(mine.matches(elsewhere, '1:2'), isFalse);
+      // Things on this device aren't remembered: they're always first anyway.
+      good.played('film', null, copy('/films/a.mkv', 'Downloaded', addon: 'This device'), 1, 1);
+      expect(good.of('film'), isNull);
+      good.failed('show', '1:2', e2);
+      expect(good.of('show'), isNull);
+    });
+  });
+
+  group('a slow start', () {
+    test('moves to a copy tested good and faster, never back to one it left', () {
+      final opening = copy('https://a.example/1', '1080p Hindi', bytes: 4 * _gb);
+      final quick = copy('https://b.example/2', '1080p Hindi', bytes: 4 * _gb);
+      final waits = copy('https://c.example/3', '1080p Hindi', bytes: 4 * _gb);
+      final torrent = copy('magnet:?xt=urn:btih:t', '1080p Hindi', kind: 'torrent');
+      final w = weighing({quick.url: fast(), waits.url: fast(ms: 2500), torrent.url: fast()});
+      final others = [torrent, waits, quick];
+      expect(fasterStart(others, opening, w), quick);
+      expect(fasterStart(others, opening, w, left: {quick.url}), isNull);
+      // The one opening already tested as fast: nothing is faster by enough.
+      final known = weighing({opening.url: fast(), quick.url: fast()});
+      expect(fasterStart([quick], opening, known), isNull);
+      // Nothing tested: wait, as before.
+      expect(fasterStart(others, opening, weighing({})), isNull);
+    });
+  });
+
+  group('tested before Play', () {
+    test('every copy at once, a share of 24 MB each; of 6 MB on mobile data', () async {
+      const mb = 1024 * 1024;
+      final asked = <String>[];
+      final caps = <int>[];
+      var running = 0, most = 0;
+      final tester = Tester(
+        clock: () => _at,
+        run: (o) async {
+          asked.add(o.url);
+          caps.add(o.cap);
+          most = max(most, ++running);
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          running--;
+          // One host slower than its share of the line: its speed is its own.
+          final speed = o.url.contains('h3.') ? 5e5 : 4e6;
+          return Verdict(at: _at, alive: true, speed: speed, read: o.cap);
+        },
+      );
+      final copies = [
+        copy('/films/mine.mkv', 'Downloaded', addon: 'This device'),
+        for (var i = 0; i < 9; i++) copy('https://h$i.example/$i', '1080p Hindi'),
+        copy('https://cam.example/c', 'HDCAM Hindi'),
+      ];
+      final spent = await testBeforePlay(copies, tester: tester);
+      expect(asked, hasLength(10));
+      expect(most, 10);
+      expect(asked, isNot(contains('/films/mine.mkv')));
+      expect(caps, everyElement(2 * mb));
+      expect(spent, 20 * mb);
+      // Each had a share of the line: the fast ones are "at least", the slow one as it was.
+      expect(tester.of('https://h0.example/0')!.atLeast, isTrue);
+      expect(tester.of('https://h3.example/3')!.atLeast, isFalse);
+      final phone = Tester(
+        clock: () => _at,
+        run: (o) async {
+          caps.add(o.cap);
+          return Verdict(at: _at, alive: true, read: o.cap);
+        },
+      );
+      caps.clear();
+      await testBeforePlay(copies, tester: phone, metered: true);
+      expect(caps, hasLength(10));
+      expect(caps, everyElement(6 * mb ~/ 10));
+    });
+
+    test('two at a time on one host, one at a time on a debrid host', () async {
+      final running = <String, int>{}, most = <String, int>{};
+      final tester = Tester(
+        clock: () => _at,
+        run: (o) async {
+          final h = Uri.parse(o.url).host;
+          running[h] = (running[h] ?? 0) + 1;
+          most[h] = max(most[h] ?? 0, running[h]!);
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          running[h] = running[h]! - 1;
+          return Verdict(at: _at, alive: true, read: o.cap);
+        },
+      );
+      await testBeforePlay([
+        for (var i = 0; i < 4; i++) copy('https://one.example/$i', '1080p Hindi'),
+        for (var i = 0; i < 3; i++) copy('https://x.real-debrid.com/d/$i', '1080p Hindi'),
+      ], tester: tester);
+      expect(most['one.example'], 2);
+      expect(most['x.real-debrid.com'], 1);
+    });
+
+    test(
+      'a title page\'s copies are tested as soon as they\'re found, and kept to say so',
+      () async {
+        final movie = data.Title(
+          slug: 'a-film',
+          title: 'A Film',
+          year: 2026,
+          type: 'movie',
+          genres: const [],
+          runtime: 120,
+          episodes: null,
+          director: const [],
+          cast: const [],
+          poster: null,
+        );
+        final tested = <List<Stream>>[];
+        StreamsAhead.testing = (m, ep, copies) async => tested.add(copies);
+        addTearDown(() => StreamsAhead.testing = null);
+        final film = copy('https://a.example/1', '1080p Hindi');
+        var asks = 0;
+        final ticks = StreamsAhead.changes.value;
+        StreamsAhead.askWith(
+          () async {
+            asks++;
+            return StreamAnswer(streams: [film]);
+          },
+          movie,
+          null,
+        );
+        // Asked again while fresh: not asked twice.
+        StreamsAhead.askWith(
+          () async {
+            asks++;
+            return StreamAnswer(streams: [film]);
+          },
+          movie,
+          null,
+        );
+        await pumpEventQueue();
+        expect(asks, 1);
+        expect(tested.single, [film]);
+        expect(StreamsAhead.found('a-film', null), [film]);
+        expect(StreamsAhead.changes.value, ticks + 2);
+        // Play takes the answer; the copies stay for the Play button.
+        expect(await StreamsAhead.take('a-film', null), isA<StreamAnswer>());
+        expect(StreamsAhead.found('a-film', null), [film]);
+        // Play taking the list before it came: no tests beside the opening film.
+        final slow = Completer<StreamAnswer>();
+        StreamsAhead.askWith(() => slow.future, movie, '2:1');
+        final taken = StreamsAhead.take('a-film', '2:1');
+        slow.complete(StreamAnswer(streams: [film]));
+        await taken;
+        await pumpEventQueue();
+        expect(tested, hasLength(1));
+        // A failed answer isn't kept or tested.
+        StreamsAhead.askWith(() async => const StreamAnswer(error: true), movie, '1:1');
+        await pumpEventQueue();
+        expect(StreamsAhead.take('a-film', '1:1'), isNull);
+        expect(tested, hasLength(1));
+      },
+    );
+  });
+
+  test('the Play button\'s words: the picture and the sound language', () {
+    StreamInfo info(String name) => StreamInfo.of(copy('https://x/1', name));
+    expect(describe(info('1080p WEB-DL Hindi'), const ['hin', 'eng']), '1080p, Hindi');
+    expect(describe(info('2160p Hindi English'), const ['hin', 'eng']), '4K, Hindi');
+    expect(describe(info('720p Tamil'), const ['hin', 'eng']), '720p, Tamil');
+    expect(describe(info('1080p Tamil Telugu'), const ['hin', 'eng']), '1080p');
+    expect(describe(info('Plain'), const ['hin', 'eng']), isNull);
+  });
+}

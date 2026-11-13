@@ -101,13 +101,66 @@ void main() {
     expect(search('1999', '', [title('a'), title('b', year: 1999)]).map((t) => t.slug), ['b']);
   });
 
+  test('a film saving its place again changes no page, but still reaches the account', () async {
+    final s = Store(File('${dir.path}/watcher.json'), away: true);
+    var told = 0, ticks = 0;
+    s.addListener(() => told++);
+    s.progressTicks.addListener(() => ticks++);
+    s.saveProgress('film', 600, 6000);
+    final shape = s.shape;
+    expect(told, 1, reason: 'a title just started changes what pages show');
+    s.saveProgress('film', 605, 6000);
+    s.saveProgress('film', 610, 6000);
+    expect(told, 1);
+    expect(ticks, 2);
+    expect(s.shape, shape);
+    expect(s.unsent, isTrue);
+    expect(s.resumeOf('film')?['time'], 610);
+    s.saveProgress('other', 600, 6000);
+    expect(told, 2, reason: 'another title is now the one watched last');
+    // Nothing new from the account leaves the pages alone too.
+    s.merge({'progress': const {}, 'list': const [], 'region': 'IN'});
+    expect(told, 2);
+    await s.flush();
+    final saved = jsonDecode(File('${dir.path}/watcher.json').readAsStringSync()) as Map;
+    expect(
+      (saved['progress'] as Map)['film']['time'],
+      610,
+      reason: 'written, off the screen’s thread',
+    );
+  });
+
+  test(
+    'switching accounts keeps what the first one never sent, for when it signs in again',
+    () async {
+      final s = fresh()..belongTo('ravi');
+      s.toggleList('dune');
+      s.saveProgress('heat', 600, 6000);
+      expect(s.unsent, isTrue);
+      s.belongTo('sita');
+      expect(s.list, isEmpty);
+      expect(s.progress, isEmpty);
+      expect(s.unsent, isFalse);
+      s.toggleList('alien');
+      s.markSent();
+      s.belongTo('ravi');
+      expect(s.list, ['dune']);
+      expect(s.resumeOf('heat'), isNotNull);
+      expect(s.unsent, isTrue, reason: 'sent now');
+      expect(s.onlyProgress, isFalse);
+      await s.flush();
+      final again = fresh();
+      expect(again.parked.keys, isEmpty, reason: 'sita had nothing waiting');
+      again.belongTo('sita');
+      expect(again.list, isEmpty, reason: 'what sita sent is on her account, not kept here');
+    },
+  );
+
   test('"In progress" follows changes to the store', () {
     final s = fresh();
     final rows = [title('a'), title('b')];
-    List<String> inProgress() => browse('all', {'viewing': 'in-progress'}, s, rows, 1)
-        .results
-        .map((t) => t.slug)
-        .toList();
+    List<String> inProgress() =>
+        browse('all', {'viewing': 'in-progress'}, s, rows, 1).results.map((t) => t.slug).toList();
     expect(inProgress(), isEmpty);
     s.saveProgress('b/1:2', 600, 6000);
     expect(inProgress(), ['b']);

@@ -1,9 +1,14 @@
 // The site's header (src/components/Header.jsx).
+import 'dart:async';
 import 'dart:math';
 import 'dart:ui';
 
 import 'package:flutter/material.dart'
     show Icon, Icons, InputBorder, InputDecoration, Material, MaterialType, TextField;
+
+import '../data/catalogue.dart' as data;
+import '../design/picture.dart' show Picture;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart' show TextInputAction;
@@ -14,6 +19,7 @@ import '../browse/dropdown.dart';
 import '../browse/filter_sheet.dart';
 import '../data/filters.dart';
 import '../data/library.dart';
+import '../data/recent_searches.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import 'router.dart';
@@ -70,15 +76,27 @@ class Header extends StatelessWidget {
   final ValueListenable<Offset?> pointer;
 
   // How much of the window the header takes, for the page to start beneath it.
-  static double heightFor(double width) {
-    if (width > headerWraps) return 72;
-    return (width > phoneWidth ? 134 : phoneBarHeight);
+  // A TV is asked first: its screen can be small in points, but it never gets a phone's bar.
+  static double heightFor(Size size) {
+    if (onTv) return tvHeaderHeight;
+    if (phoneLayout(size)) return phoneBarHeight;
+    return size.width > headerWraps ? 72 : 134;
   }
+
+  // Which of the three headers a screen this size gets, so each keeps its own measured height.
+  static String layoutFor(Size size) => onTv
+      ? 'tv'
+      : phoneLayout(size)
+      ? 'phone'
+      : size.width > headerWraps
+      ? 'one row'
+      : 'two rows';
 
   @override
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
-    final phone = width <= phoneWidth;
+    if (onTv) return _TvBar(router: router, raised: raised, pointer: pointer);
+    final phone = phoneLayout(MediaQuery.sizeOf(context));
     // A phone keeps one slim bar up here; its places are in the bar along the bottom.
     if (phone) return _PhoneBar(router: router, raised: raised, pointer: pointer);
     final mark = Padding(
@@ -86,11 +104,14 @@ class Header extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // A computer gets a Back arrow once there's somewhere to go.
-          if (router.canGoBack) ...[
-            BackArrow(onTap: router.back),
-            const SizedBox(width: Space.s2),
-          ],
+          // A computer gets a Back arrow once there's somewhere to go. Its place is kept on
+          // Home too, so the wordmark and the links never shift from page to page.
+          SizedBox(
+            width: 40,
+            height: 40,
+            child: router.canGoBack ? BackArrow(onTap: router.back) : null,
+          ),
+          const SizedBox(width: Space.s2),
           Wordmark(size: TypeSize.fs42, pointer: pointer, onTap: () => router.go('/')),
         ],
       ),
@@ -158,11 +179,104 @@ class Header extends StatelessWidget {
         ],
       ),
     );
-    if (!raised) return bar;
-    return ClipRect(
-      child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: bar),
+    return Frosted(raised: raised, child: bar);
+  }
+}
+
+// A TV's header is one row, so it takes little of a screen seen from across the room: Back,
+// the wordmark and the links, then Search, Downloads and Settings as icons. On the search page
+// the box takes the links' place. Every part is reached with the remote's arrows.
+const tvHeaderHeight = 72.0;
+
+class _TvBar extends StatelessWidget {
+  const _TvBar({required this.router, required this.raised, required this.pointer});
+
+  final AppRouter router;
+  final bool raised;
+  final ValueListenable<Offset?> pointer;
+
+  @override
+  Widget build(BuildContext context) {
+    final search = router.path == '/all';
+    return Frosted(
+      raised: raised,
+      child: AnimatedContainer(
+        duration: _duration,
+        curve: ease,
+        height: tvHeaderHeight,
+        decoration: BoxDecoration(
+          color: raised ? Tone.surface1Glass : const Color(0x00000000),
+          boxShadow: raised
+              ? const [BoxShadow(color: Tone.edgeSide, offset: Offset(0, 1))]
+              : const [],
+        ),
+        child: ListenableBuilder(
+          listenable: Listenable.merge([app.library, app.store, _unfinished]),
+          builder: (context, _) => Row(
+            children: [
+              SizedBox(
+                width: 40,
+                height: 40,
+                child: router.canGoBack ? BackArrow(onTap: router.back) : null,
+              ),
+              const SizedBox(width: Space.s2),
+              Wordmark(size: TypeSize.fs28, pointer: pointer, onTap: () => router.go('/')),
+              const SizedBox(width: Space.s6),
+              if (search) ...[
+                Expanded(child: SearchBox(router: router)),
+                const SizedBox(width: Space.s2),
+                FilterButton(
+                  label: 'Filter',
+                  keepRoom: true,
+                  count: _chosenFilters(router),
+                  onTap: () => _openFilters(context, router),
+                ),
+              ] else ...[
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: _Nav(router: router, gap: Space.s5),
+                  ),
+                ),
+                _IconTap(icon: Icons.search, label: 'Search', onTap: () => router.go('/all')),
+              ],
+              const SizedBox(width: Space.s2),
+              _IconTap(
+                icon: router.path == '/downloads' ? Icons.download : Icons.download_outlined,
+                label: 'Downloads',
+                count: _unfinished.value,
+                onTap: () => router.go('/downloads'),
+              ),
+              _IconTap(
+                icon: router.path == '/settings' ? Icons.settings : Icons.settings_outlined,
+                label: 'Settings',
+                onTap: () => router.go('/settings'),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
+}
+
+// Over the page, the bar frosts what's beneath it. The wrapper is always there, only switched
+// on and off: swapping it in and out would build the whole bar anew, search box and all, which
+// took the cursor out of the box as the page scrolled.
+class Frosted extends StatelessWidget {
+  const Frosted({super.key, required this.raised, required this.child});
+
+  final bool raised;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => ClipRect(
+    child: BackdropFilter(
+      enabled: raised,
+      filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+      child: child,
+    ),
+  );
 }
 
 // Back to the previous page: just the arrow, a little dimmer until the pointer is on it.
@@ -195,10 +309,9 @@ const phoneNavHeight = 60.0;
 // bar. The bar is see-through over it until the page scrolls on.
 bool pictureOnTop(String path) => path == '/' || path.startsWith('/title/');
 
-// The room a phone's bar takes at the top of the screen: the status bar, the bar, and on the
-// search page the chips' row under the box.
-double phoneBarSpace(BuildContext context, [String path = '']) =>
-    MediaQuery.paddingOf(context).top + phoneBarHeight + (path == '/all' ? touchTarget : 0);
+// The room a phone's bar takes at the top of the screen: the status bar and the bar, the same
+// on every page.
+double phoneBarSpace(BuildContext context) => MediaQuery.paddingOf(context).top + phoneBarHeight;
 
 // How many filters the search has chosen, for the Filter button's count. The chip lit under
 // the box isn't counted: it shows already.
@@ -232,6 +345,20 @@ ValueNotifier<int> _countUnfinished() {
 // it is, when the tab opened an empty search.
 final _searchAsked = ValueNotifier<int>(0);
 bool _focusWhenShown = false;
+
+// "/" from anywhere: the cursor in the search box, opening search first where the box is only
+// there (a TV, a phone). The words typed before stay.
+void focusSearch(AppRouter router) {
+  if (_searchFocus.context != null) {
+    _searchAsked.value++;
+    return;
+  }
+  _focusWhenShown = true;
+  router.go(_lastSearch?.toString() ?? '/all');
+}
+
+// The Menu key, on a page with a list: its filters.
+void openFiltersFor(BuildContext context, AppRouter router) => _openFilters(context, router);
 // The last search, which the Search tab comes back to.
 Uri? _lastSearch;
 
@@ -244,6 +371,8 @@ const _barNames = {
   '/downloads': 'Downloads',
   '/settings': 'Settings',
   '/addons': 'Add-ons',
+  '/franchises': 'Franchises',
+  '/controls': 'Controls',
 };
 // The tabs' own pages. Back from one goes Home, so they need no Back arrow.
 const _tabPages = {'/', '/list', '/downloads', '/settings'};
@@ -298,22 +427,7 @@ class _PhoneBarState extends State<_PhoneBar> {
     router.canGoBack ? router.back() : router.go('/');
   }
 
-  // From Home a chip opens search with that type chosen. On the search page it swaps the type
-  // in place, and the lit one takes it off again.
-  void pick(String type) {
-    final router = widget.router;
-    if (router.path != '/all') return router.go('/all?type=$type');
-    final next = {...router.here.queryParameters};
-    if (next['type'] == type) {
-      next.remove('type');
-    } else {
-      next['type'] = type;
-    }
-    router.go(
-      Uri(path: '/all', queryParameters: next.isEmpty ? null : next).toString(),
-      replace: true,
-    );
-  }
+  void pick(String type) => pickType(widget.router, type);
 
   @override
   Widget build(BuildContext context) {
@@ -333,7 +447,7 @@ class _PhoneBarState extends State<_PhoneBar> {
         children: [
           _IconTap(icon: Icons.arrow_back, label: 'Close search', onTap: closeSearch),
           const SizedBox(width: Space.s1),
-          Expanded(child: _Search(router: router, phone: true)),
+          Expanded(child: SearchBox(router: router, phone: true)),
           const SizedBox(width: Space.s1),
           ListenableBuilder(
             listenable: Listenable.merge([app.library, app.store]),
@@ -423,23 +537,45 @@ class _PhoneBarState extends State<_PhoneBar> {
               ),
             ],
           ),
-          if (search)
-            Padding(
-              padding: EdgeInsets.only(left: left),
-              child: SizedBox(
-                height: touchTarget,
-                child: _ChipRow(type: router.here.queryParameters['type'], onPick: pick),
-              ),
-            ),
         ],
       ),
     );
     // Over the page, the bar frosts what's beneath it, as the computer's header does.
-    if (!widget.raised) return bar;
-    return ClipRect(
-      child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: bar),
-    );
+    return Frosted(raised: widget.raised, child: bar);
   }
+}
+
+// From Home a chip opens search with that type chosen. On the search page it swaps the type
+// in place, and the lit one takes it off again.
+void pickType(AppRouter router, String type) {
+  if (router.path != '/all') return router.go('/all?type=$type');
+  final next = {...router.here.queryParameters};
+  if (next['type'] == type) {
+    next.remove('type');
+  } else {
+    next['type'] = type;
+  }
+  router.go(
+    Uri(path: '/all', queryParameters: next.isEmpty ? null : next).toString(),
+    replace: true,
+  );
+}
+
+// The chips at the top of a phone's search page, under its bar, so the bar itself is the one
+// height on every page.
+class SearchChips extends StatelessWidget {
+  const SearchChips({super.key, required this.router});
+
+  final AppRouter router;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: touchTarget,
+    child: _ChipRow(
+      type: router.here.queryParameters['type'],
+      onPick: (type) => pickType(router, type),
+    ),
+  );
 }
 
 // The three chips, scrolling sideways when large text needs more room than there is. The lit
@@ -749,6 +885,9 @@ class _NavItem extends StatelessWidget {
   );
 }
 
+// Below this width the header's row has no room for the country as well; it's in Settings.
+const countryInHeaderFrom = 900.0;
+
 // Country, search, the filter menu, then Downloads and Settings as icons.
 class _Tools extends StatelessWidget {
   const _Tools({required this.router});
@@ -769,31 +908,34 @@ class _Tools extends StatelessWidget {
       return Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Dropdown(
-            label: 'Country',
-            single: true,
-            searchable: true,
-            floating: true,
-            noun: 'countries',
-            fieldHeight: 40,
-            fieldMaxWidth: 160,
-            options: [for (final c in codes) Option(c, regionName(c), -1)],
-            chosen: [app.store.region],
-            onToggle: (code) {
-              app.store.setRegion(code);
-              app.library.rank(code);
-            },
-          ),
-          const SizedBox(width: Space.s2),
+          if (width >= countryInHeaderFrom) ...[
+            Dropdown(
+              label: 'Country',
+              single: true,
+              searchable: true,
+              floating: true,
+              noun: 'countries',
+              fieldHeight: 40,
+              fieldMaxWidth: 160,
+              options: [for (final c in codes) Option(c, regionName(c), -1)],
+              chosen: [app.store.region],
+              onToggle: (code) {
+                app.store.setRegion(code);
+                app.library.rank(code);
+              },
+            ),
+            const SizedBox(width: Space.s2),
+          ],
           Flexible(
             child: SizedBox(
               width: (width * 0.36).clamp(0, 300),
-              child: _Search(router: router),
+              child: SearchBox(router: router),
             ),
           ),
           const SizedBox(width: Space.s2),
           FilterButton(
             label: 'Filter',
+            keepRoom: true,
             count: view?.chosen ?? 0,
             onTap: () {
               app.library.load(app.store.region);
@@ -884,30 +1026,136 @@ class _Underline extends CustomPainter {
   bool shouldRepaint(_Underline old) => false;
 }
 
-class _Search extends StatefulWidget {
-  const _Search({required this.router, this.phone = false});
+class SearchBox extends StatefulWidget {
+  const SearchBox({super.key, required this.router, this.phone = false});
 
   final AppRouter router;
   // A phone's box has a clear button, and its keyboard's Search key puts the keyboard away.
   final bool phone;
 
   @override
-  State<_Search> createState() => _SearchState();
+  State<SearchBox> createState() => _SearchBoxState();
 }
 
-class _SearchState extends State<_Search> {
-  final focus = FocusNode();
-  final text = TextEditingController();
+// The box's text and focus outlive the box: when the bar is built anew (the window crossing to a
+// phone's width, or the phone's bar changing), the new box carries on with the same words, the
+// cursor where it was, and the keyboard up if it was.
+final _searchFocus = FocusNode(debugLabel: 'search');
+final _searchText = TextEditingController();
+bool _searchHadFocus = false;
+// A search typed but not yet looked for, waiting for a pause in the typing.
+Timer? _searchWait;
+const searchPause = Duration(milliseconds: 150);
+
+// Whether someone is typing a search, so nothing swaps the page out from under them.
+bool get typingSearch => _searchFocus.hasFocus || (_searchWait?.isActive ?? false);
+
+// The device's recent searches; a box shown on its own (in a test) keeps its own.
+final _ownSearches = RecentSearches();
+RecentSearches get _searches {
+  try {
+    return app.searches;
+  } on Error {
+    return _ownSearches;
+  }
+}
+
+class _SearchBoxState extends State<SearchBox> {
+  FocusNode get focus => _searchFocus;
+  TextEditingController get text => _searchText;
   bool hover = false;
+  // Under the box while it has the cursor: recent searches when it's empty, and on a computer
+  // or TV the titles and genres the words match as they're typed. A phone's results already
+  // fill the page below, so it gets only the recent searches.
+  final panel = OverlayPortalController();
+  final link = LayerLink();
+  List<data.Title> matches = const [];
+  List<(String, String)> genresFound = const [];
+  Timer? remember;
+
+  void showPanel() {
+    final want =
+        focus.hasFocus && (shownRecent.isNotEmpty || matches.isNotEmpty || genresFound.isNotEmpty);
+    if (want && !panel.isShowing) panel.show();
+    if (!want && panel.isShowing) panel.hide();
+  }
+
+  List<String> get shownRecent => text.text.trim().isEmpty ? _searches.words : const [];
+
+  // What the words match, worked out with the search itself, once the typing pauses.
+  void suggest(String value) {
+    final q = value.trim();
+    List<data.Title>? rows;
+    try {
+      rows = app.library.rows;
+    } on Error {
+      // A box shown on its own (in a test): no catalogue to suggest from.
+    }
+    if (widget.phone || q.length < 2 || rows == null) {
+      matches = const [];
+      genresFound = const [];
+    } else {
+      final found = search(q, '', rows);
+      final tiers = {for (final m in found.take(400)) m: searchTier(m, q)};
+      matches =
+          (tiers.keys.toList()..sort((a, b) {
+                final t = tiers[a]!.compareTo(tiers[b]!);
+                return t != 0 ? t : a.rank.compareTo(b.rank);
+              }))
+              .take(5)
+              .toList();
+      final f = fold(q);
+      genresFound = [
+        for (final g in app.catalogue.genres)
+          if (fold(genreLabel(g)).startsWith(f)) (slugOf(g), genreLabel(g)),
+      ].take(3).toList();
+    }
+    // Rested on long enough to count as a search done.
+    remember?.cancel();
+    if (q.length >= 2) remember = Timer(const Duration(seconds: 2), () => _searches.add(q));
+    if (mounted) setState(showPanel);
+  }
+
+  void openTitle(data.Title m) {
+    _searches.add(text.text);
+    _searchWait?.cancel();
+    focus.unfocus();
+    widget.router.go(data.hrefOf(m));
+  }
+
+  void openGenre(String slug) {
+    _searchWait?.cancel();
+    focus.unfocus();
+    widget.router.go('/all?genre=$slug');
+  }
+
+  void again(String words) {
+    text.value = TextEditingValue(
+      text: words,
+      selection: TextSelection.collapsed(offset: words.length),
+    );
+    _searchWait?.cancel();
+    look(words, widget.router);
+    suggest(words);
+  }
+
+  void refresh() {
+    if (mounted) setState(showPanel);
+  }
 
   @override
   void initState() {
     super.initState();
-    focus.addListener(() => setState(() {}));
+    focus.addListener(refresh);
+    _searches.addListener(refresh);
     widget.router.addListener(follow);
     follow();
+    if (_searchHadFocus) {
+      _searchHadFocus = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) => ask());
+    }
     if (!widget.phone) return;
-    text.addListener(() => setState(() {}));
+    text.addListener(refresh);
     _searchAsked.addListener(ask);
     // Only the Search tab opening an empty search brings the keyboard up; coming back to
     // results leaves it down.
@@ -923,20 +1171,41 @@ class _SearchState extends State<_Search> {
 
   void clear() {
     text.clear();
-    onInput('');
+    _searchWait?.cancel();
+    look('', widget.router);
     focus.requestFocus();
   }
 
-  // The box shows what the address says, so going back shows the earlier search.
+  // The box shows what the address says, so going back shows the earlier search. Not while a
+  // search is waiting to be looked for: the address hasn't caught up with the box yet.
   void follow() {
+    if (_searchWait?.isActive ?? false) return;
     final q = ListPlace(widget.router).params['q'] ?? '';
-    if (q != text.text.trim()) text.text = q;
+    if (q == text.text.trim()) return;
+    text.value = TextEditingValue(
+      text: q,
+      selection: TextSelection.collapsed(offset: q.length),
+    );
+  }
+
+  // The search runs once the typing pauses, not on every key, so a long catalogue on a slow
+  // phone or TV keeps up with the fingers. A title or page opened in that pause (a result
+  // tapped) isn't taken away again by the search coming after.
+  void onInput(String value) {
+    _searchWait?.cancel();
+    final router = widget.router;
+    final from = router.here;
+    _searchWait = Timer(searchPause, () {
+      if (router.here == from) look(value, router);
+      suggest(value);
+    });
+    if (value.trim().isEmpty) suggest('');
   }
 
   // Keeps whatever filters and sort are already chosen. Refining a list replaces its history
   // entry rather than stacking them.
-  void onInput(String value) {
-    final place = ListPlace(widget.router);
+  static void look(String value, AppRouter router) {
+    final place = ListPlace(router);
     final q = value.trim();
     final next = {...place.params};
     if (q.isEmpty) {
@@ -944,7 +1213,7 @@ class _SearchState extends State<_Search> {
     } else {
       next['q'] = q;
     }
-    widget.router.go(
+    router.go(
       Uri(path: '/${place.kind}', queryParameters: next.isEmpty ? null : next).toString(),
       replace: place.listing,
     );
@@ -954,13 +1223,40 @@ class _SearchState extends State<_Search> {
   void dispose() {
     widget.router.removeListener(follow);
     _searchAsked.removeListener(ask);
-    focus.dispose();
-    text.dispose();
+    focus.removeListener(refresh);
+    _searches.removeListener(refresh);
+    remember?.cancel();
+    text.removeListener(refresh);
+    // The next box takes the focus back, as this one goes only because the bar is built anew.
+    _searchHadFocus = focus.hasFocus;
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => OverlayPortal(
+    controller: panel,
+    overlayChildBuilder: (_) => CompositedTransformFollower(
+      link: link,
+      targetAnchor: Alignment.bottomLeft,
+      offset: const Offset(0, 6),
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: _Suggestions(
+          recent: shownRecent,
+          titles: matches,
+          genres: genresFound,
+          onRecent: again,
+          onForget: _searches.remove,
+          onClear: _searches.clear,
+          onTitle: openTitle,
+          onGenre: openGenre,
+        ),
+      ),
+    ),
+    child: CompositedTransformTarget(link: link, child: box(context)),
+  );
+
+  Widget box(BuildContext context) {
     final style = textStyle(size: TypeSize.fs15, height: 1.2);
     return MouseRegion(
       cursor: SystemMouseCursors.text,
@@ -989,20 +1285,22 @@ class _SearchState extends State<_Search> {
               const Positioned(left: 11, child: _SearchIcon()),
               Padding(
                 padding: EdgeInsets.only(left: 37, right: widget.phone ? 40 : Space.s3),
-                child: TextField(
-                  controller: text,
-                  onChanged: onInput,
-                  focusNode: focus,
-                  textInputAction: widget.phone ? TextInputAction.search : null,
-                  onSubmitted: widget.phone ? (_) => focus.unfocus() : null,
-                  style: style,
-                  cursorColor: Tone.print,
-                  cursorWidth: 1,
-                  decoration: InputDecoration(
-                    isCollapsed: true,
-                    border: InputBorder.none,
-                    hintText: 'Search titles',
-                    hintStyle: style.copyWith(color: Tone.silver),
+                child: ArrowsLeave(
+                  child: TextField(
+                    controller: text,
+                    onChanged: onInput,
+                    focusNode: focus,
+                    textInputAction: widget.phone ? TextInputAction.search : null,
+                    onSubmitted: widget.phone ? (_) => focus.unfocus() : null,
+                    style: style,
+                    cursorColor: Tone.print,
+                    cursorWidth: 1,
+                    decoration: InputDecoration(
+                      isCollapsed: true,
+                      border: InputBorder.none,
+                      hintText: 'Search titles',
+                      hintStyle: style.copyWith(color: Tone.silver),
+                    ),
                   ),
                 ),
               ),
@@ -1026,6 +1324,164 @@ class _SearchState extends State<_Search> {
     );
   }
 }
+
+// The panel under the search box: recent searches, or titles and genres the words match.
+class _Suggestions extends StatelessWidget {
+  const _Suggestions({
+    required this.recent,
+    required this.titles,
+    required this.genres,
+    required this.onRecent,
+    required this.onForget,
+    required this.onClear,
+    required this.onTitle,
+    required this.onGenre,
+  });
+
+  final List<String> recent;
+  final List<data.Title> titles;
+  final List<(String, String)> genres;
+  final ValueChanged<String> onRecent, onForget;
+  final VoidCallback onClear;
+  final ValueChanged<data.Title> onTitle;
+  final ValueChanged<String> onGenre;
+
+  @override
+  Widget build(BuildContext context) {
+    final head = textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4);
+    Widget row({
+      required Widget lead,
+      required String text,
+      String? note,
+      required VoidCallback onTap,
+      Widget? end,
+    }) => Tap(
+      onTap: onTap,
+      ring: 0,
+      label: text,
+      builder: (_, hover) => Container(
+        color: hover ? Tone.controlHover : null,
+        padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s2),
+        child: Row(
+          children: [
+            lead,
+            const SizedBox(width: Space.s3),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: textStyle(size: TypeSize.fs15, weight: 500, height: 1.3),
+                  ),
+                  if (note != null && note.isNotEmpty)
+                    Text(
+                      note,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.3),
+                    ),
+                ],
+              ),
+            ),
+            ?end,
+          ],
+        ),
+      ),
+    );
+    return Material(
+      type: MaterialType.transparency,
+      child: Container(
+        // As wide as the box allows, and never past a phone's edge.
+        width: min(340, MediaQuery.sizeOf(context).width - 72),
+        constraints: const BoxConstraints(maxHeight: 420),
+        padding: const EdgeInsets.symmetric(vertical: Space.s2),
+        decoration: BoxDecoration(
+          color: Tone.surface2,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: Tone.edgeTop),
+          boxShadow: const [
+            BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.55), offset: Offset(0, 12), blurRadius: 32),
+          ],
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (recent.isNotEmpty) ...[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(Space.s3, Space.s1, Space.s2, Space.s1),
+                  child: Row(
+                    children: [
+                      Expanded(child: Text('Recent searches', style: head)),
+                      Tap(
+                        onTap: onClear,
+                        label: 'Clear recent searches',
+                        builder: (_, hover) => Padding(
+                          padding: const EdgeInsets.all(Space.s1),
+                          child: Text(
+                            'Clear',
+                            style: head.copyWith(color: hover ? Tone.print : Tone.silver),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                for (final w in recent)
+                  row(
+                    lead: const Icon(Icons.history, size: 18, color: Tone.silver),
+                    text: w,
+                    onTap: () => onRecent(w),
+                    end: Tap(
+                      onTap: () => onForget(w),
+                      label: 'Forget $w',
+                      builder: (_, hover) =>
+                          Icon(Icons.close, size: 16, color: hover ? Tone.print : Tone.silver),
+                    ),
+                  ),
+              ],
+              for (final m in titles)
+                row(
+                  lead: SizedBox(
+                    width: 28,
+                    child: m.poster != null
+                        ? Picture(url: data.posterUrl(m.poster!, 92), aspect: 2 / 3)
+                        : const AspectRatio(
+                            aspectRatio: 2 / 3,
+                            child: ColoredBox(color: Tone.rule),
+                          ),
+                  ),
+                  text: m.title,
+                  note: [
+                    if (m.year != null) '${m.year}',
+                    if (m.type != 'movie') kindName(m.type),
+                  ].join(', '),
+                  onTap: () => onTitle(m),
+                ),
+              for (final (slug, label) in genres)
+                row(
+                  lead: const Icon(Icons.category_outlined, size: 18, color: Tone.silver),
+                  text: label,
+                  note: 'Genre',
+                  onTap: () => onGenre(slug),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+String kindName(String type) => switch (type) {
+  'series' => 'Series',
+  'anime' => 'Anime',
+  _ => 'Film',
+};
 
 // lucide's Search, as the site uses, at 16px.
 class _SearchIcon extends StatelessWidget {

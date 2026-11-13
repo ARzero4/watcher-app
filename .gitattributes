@@ -4,3 +4,4 @@
 engine/*-pkg-config text eol=lf
 *.Dockerfile text eol=lf
 Dockerfile text eol=lf
+engine/android/*.patch text eol=lf

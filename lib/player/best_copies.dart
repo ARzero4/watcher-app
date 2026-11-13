@@ -1,0 +1,578 @@
+// Only the best copies. Every copy gets one score from everything known of it: what its name
+// says (the picture, the sound, the source, as "Best for you" weighs it), how its bitrate sits
+// against the film's length, what its test measured (speed and the wait for the first byte),
+// its host's record, and whether it played a film through on this device lately. Auto, the
+// Quality list and the download offers all go by it. Lower is better, as with bestScore.
+//
+// Also here: the copies tested before Play, the copy a film starts on, the short list the
+// Quality page and downloads show, a copy remembered for a week once it played a film through,
+// and the move off a copy that's slow to start.
+import 'dart:math';
+import 'dart:ui' as ui;
+
+import '../app.dart';
+import 'decoders.dart';
+import 'hosts.dart';
+import 'net_speed.dart' show aimFor;
+import 'prefs.dart';
+import 'screen_hdr.dart';
+import 'sound_order.dart';
+import 'stream_info.dart';
+import 'streams.dart';
+import 'streams_ahead.dart';
+import 'tester.dart';
+
+// --- The score ---
+
+// The bitrate a picture of this height looks clean at, in megabits a second. Well under it, a
+// copy was squeezed to save space and shows blocks in dark and busy scenes.
+double _cleanAt(int height) => switch (height) {
+  >= 2160 => 12,
+  >= 1080 => 4,
+  >= 720 => 2,
+  _ => 1,
+};
+
+int _bitrateScore(StreamInfo i, int? minutes) {
+  final bytes = i.bytes, height = i.height;
+  if (bytes == null || height == null || minutes == null || minutes <= 0) return 0;
+  final mbps = bytes * 8 / (minutes * 60) / 1e6;
+  final ratio = mbps / _cleanAt(height);
+  if (ratio < 0.4) return 60;
+  if (ratio < 0.7) return 25;
+  if (ratio > 1.5) return -10;
+  return 0;
+}
+
+// What was measured of the copy and its host. A copy known to be gone goes after everything.
+int _measuredScore(Stream s, Verdict? v, {double? need, HostRecord? host, bool troubled = false}) {
+  if (v?.dead ?? false) return 5000;
+  var score = troubled ? 250 : 0;
+  final rating = v?.rate(need);
+  switch (rating) {
+    case Rating.good:
+      score -= 80;
+    case Rating.tight:
+      score += 60;
+    case Rating.slow:
+      score += 350;
+    case Rating.dead:
+      return 5000;
+    case null:
+      if (v?.alive == true) score -= 10;
+      // Not timed itself: how fast its host was lately says something.
+      final lately = host?.speed;
+      if (need != null && need > 0 && lately != null && lately > 0) {
+        score += switch (fitOf(need, lately)) {
+          Fit.slow => 120,
+          Fit.tight => 20,
+          Fit.roomy || Fit.fine => -20,
+        };
+      }
+  }
+  // How films played from its host lately: often stopping to load, or slow to show a picture.
+  final stalls = host?.stalls;
+  if (stalls != null) {
+    score += stalls >= 0.15
+        ? 120
+        : stalls >= 0.05
+        ? 40
+        : 0;
+  }
+  if ((host?.startMs ?? 0) > 10000) score += 20;
+  // The wait before the first byte is the wait before the picture, and after each skip ahead:
+  // over 3 seconds weighs more than a step down in sharpness, though less than the language.
+  final waited = v?.firstByte?.inMilliseconds ?? host?.waitMs?.round();
+  if (waited != null) {
+    if (waited > 3000) {
+      score += 120;
+    } else if (waited > 1500) {
+      score += 30;
+    } else if (waited < 500) {
+      score -= 10;
+    }
+  }
+  // A torrent: more people sharing it, faster and steadier.
+  final peers = v?.peers;
+  if (s.kind == 'torrent' && peers != null && peers > 0) {
+    score += peers < 3
+        ? 40
+        : peers < 10
+        ? -10
+        : -30;
+  }
+  return score;
+}
+
+// One copy's score. [verdict] is what its test found, [need] the speed it needs to play,
+// [host] and [troubled] its host's record. [goodBefore]: it played this title (or the episode
+// before, from the same pack) through on this device lately. [hdrScreen]: this screen shows
+// HDR (screen_hdr.dart), which no screen is assumed to until it's known. [hardware] says whether
+// this device's chip decodes the copy: on a phone, from what it reports; on a computer, from what
+// playing a codec showed (decoders.dart). A 4K copy it can't is ranked well down.
+int copyScore(
+  Stream s,
+  StreamInfo i, {
+  Viewing viewing = const Viewing(),
+  Verdict? verdict,
+  double? need,
+  HostRecord? host,
+  bool troubled = false,
+  bool goodBefore = false,
+  bool hdrScreen = false,
+  bool Function(StreamInfo)? hardware,
+}) {
+  var score = bestScore(i, viewing);
+  // On a screen that doesn't show HDR, the player turns an HDR copy down to ordinary colour,
+  // which costs work and can look washed out: an ordinary copy goes first. On one that does, an
+  // HDR copy is as good as any; it isn't put first, as the player can't hand HDR to the screen
+  // untouched (screen_hdr.dart).
+  if ((i.hdr || i.dolbyVision) && !hdrScreen) score += 25;
+  if (hardware != null && !hardware(i)) score += (i.height ?? 0) >= 2160 ? 120 : 30;
+  if (i.atmos) {
+    score -= 8;
+  } else if ((i.channels ?? 0) > 2) {
+    score -= 5;
+  }
+  score += _bitrateScore(i, viewing.minutes);
+  score += _measuredScore(s, verdict, need: need, host: host, troubled: troubled);
+  if (goodBefore) score -= 300;
+  return score;
+}
+
+// Everything the score weighs for one title on this device.
+class Weighing {
+  Weighing({
+    this.viewing = const Viewing(),
+    this.verdictOf,
+    this.hosts,
+    this.good,
+    this.ep,
+    this.hdrScreen = false,
+    this.hardware,
+  });
+
+  // On this device, for a title (and its episode, or null for a film).
+  factory Weighing.here(String slug, String? ep, {Viewing? viewing}) {
+    final chip = Decoders.here;
+    final prefs = app.playerPrefs;
+    return Weighing(
+      viewing: viewing ?? viewingFor(slug, ep),
+      verdictOf: app.tester.of,
+      hosts: app.hosts,
+      good: GoodCopies.shared.of(slug),
+      ep: ep,
+      hdrScreen: ScreenHdr.now,
+      hardware: chip?.inHardware ?? (i) => Decoders.computerDecodes(i, prefs),
+    );
+  }
+
+  final Viewing viewing;
+  final Verdict? Function(String url)? verdictOf;
+  final Hosts? hosts;
+  final GoodCopy? good;
+  final String? ep;
+  final bool hdrScreen;
+  final bool Function(StreamInfo)? hardware;
+
+  Verdict? verdict(Stream s) => verdictOf?.call(s.url);
+  bool dead(Stream s) => verdict(s)?.dead ?? false;
+  double? need(Stream s) => needOf(s, viewing.minutes, verdict(s));
+  Rating? rating(Stream s) => verdict(s)?.rate(need(s));
+  bool remembered(Stream s) => good?.matches(s, ep) ?? false;
+
+  int score(Stream s, [StreamInfo? info]) {
+    final v = verdict(s);
+    return copyScore(
+      s,
+      info ?? StreamInfo.of(s),
+      viewing: viewing,
+      verdict: v,
+      need: needOf(s, viewing.minutes, v),
+      host: hosts?.of(s.url),
+      troubled: hosts?.troubled(s.url) ?? false,
+      goodBefore: remembered(s),
+      hdrScreen: hdrScreen,
+      hardware: hardware,
+    );
+  }
+
+  // Best first; ties keep the order they came in, as add-ons put their best first.
+  List<Stream> sorted(List<Stream> copies) {
+    final scores = {for (final s in copies) s: score(s)};
+    final ranked = copies.indexed.toList()
+      ..sort((a, b) {
+        final by = scores[a.$2]! - scores[b.$2]!;
+        return by != 0 ? by : a.$1 - b.$1;
+      });
+    return [for (final r in ranked) r.$2];
+  }
+
+  // The copy this viewer can use: in the sound language wanted (or one not said, or several),
+  // and one this device decodes.
+  bool suits(StreamInfo i) => heardWell(i, viewing) && (viewing.decodes?.call(i) ?? true);
+
+  // The copy a film starts on, from [ranked] (the player's order): the one remembered for this
+  // title, while it isn't known to be gone; otherwise the first one tested and found good, from
+  // the release the episode before came from when it's offered. Null when neither is known: the
+  // player starts as it always has.
+  Stream? startOn(List<Stream> ranked, {String? binge}) {
+    final usable = [
+      for (final s in ranked)
+        if (s.addon != 'This device' && s.playsHere && !dead(s)) s,
+    ];
+    final mine = usable.where(remembered).firstOrNull;
+    if (mine != null) return mine;
+    // The episode before's release, while it's offered, keeps the series looking and sounding
+    // the same: a copy from another is only taken when none of it is.
+    final pack = binge != null && usable.any((s) => s.bingeGroup == binge);
+    // In the most wanted language on offer (or in several, or one not said): an English copy
+    // tested good isn't started on while a Hindi one is offered.
+    int? place(Stream s) => placeIn(viewing.languages, heardIn(StreamInfo.of(s), viewing));
+    final best = usable.map(place).nonNulls.fold<int?>(null, (a, b) => a == null || b < a ? b : a);
+    bool first(Stream s) {
+      final i = StreamInfo.of(s);
+      return best == null || i.languages.isEmpty || i.multiAudio || place(s) == best;
+    }
+
+    return usable
+        .where((s) => !pack || s.bingeGroup == binge)
+        .where((s) => s.kind != 'torrent' && rating(s) == Rating.good)
+        .where((s) => suits(StreamInfo.of(s)) && first(s))
+        .firstOrNull;
+  }
+}
+
+// What "Best for you" weighs for a title away from the player: this screen (no more than 720p
+// under Data Saver), the speed seen lately, the sound language, and how long the film or episode
+// runs.
+Viewing viewingFor(String slug, String? ep) {
+  int? screen;
+  try {
+    screen = ui.PlatformDispatcher.instance.views.firstOrNull?.display.size.shortestSide.round();
+  } on Object {
+    // No screen to ask (a test); 1080p is assumed.
+  }
+  final chip = Decoders.here;
+  final prefs = app.playerPrefs;
+  final anime = isAnime(slug);
+  return Viewing(
+    languages: soundOrder(anime: anime),
+    anime: anime,
+    screen: aimFor(screen, dataSaver: dataSaverNow()),
+    speed: app.netSpeed.value,
+    minutes: minutesOf(slug, ep),
+    decodes: chip == null ? null : (i) => chip.decodes(i, prefs),
+  );
+}
+
+// Whether a title is an anime, looked for in Japanese first.
+bool isAnime(String slug) {
+  try {
+    return app.catalogue.title(slug)?.type == 'anime';
+  } on Object {
+    // No catalogue (a test).
+    return false;
+  }
+}
+
+int? minutesOf(String slug, String? ep) {
+  final movie = app.catalogue.title(slug);
+  if (ep == null) return movie?.runtime;
+  final [season, number] = ep.split(':');
+  final episodes = app.catalogue
+      .seasons(slug)
+      .where((x) => '${x.number}' == season)
+      .firstOrNull
+      ?.episodes;
+  return episodes?.where((e) => '${e.number}' == number).firstOrNull?.runtime ?? movie?.runtime;
+}
+
+// --- Tested before Play ---
+
+// The copies a title page (or the episode coming next) found, tested straight away: every one,
+// all at once (two at a time on one host), each reading its share of 24 MB, from 512 KB to 2 MB.
+// On a phone away from Wi-Fi, a share of 6 MB, from 256 KB to 1 MB. Nothing on screen waits on
+// it.
+Future<int> testBeforePlay(
+  List<Stream> copies, {
+  required Tester tester,
+  Weighing? weighing,
+  bool metered = false,
+}) {
+  final w = weighing ?? Weighing(verdictOf: tester.of);
+  final ranked = w.sorted([
+    for (final s in copies)
+      if (s.playsHere && s.addon != 'This device') s,
+  ]);
+  const mb = 1024 * 1024;
+  final budget = metered ? 6 * mb : 24 * mb;
+  final testable = ranked.where(Tester.testable).length;
+  final each = testable == 0 ? budget : budget ~/ testable;
+  return tester.ahead(
+    ranked,
+    count: ranked.length,
+    cap: metered ? each.clamp(mb ~/ 4, mb) : each.clamp(mb ~/ 2, 2 * mb),
+    budget: budget,
+    perHost: 2,
+    need: w.need,
+  );
+}
+
+// --- The short list ---
+
+// A copy on a short list, with where it is in the player's order and, for those folded away,
+// why.
+typedef Listed = ({int index, Stream stream, StreamInfo info, String? why});
+
+// The copies that would play well, best first, and the rest, folded under "Show N more": those
+// not answering, too slow here, cinema recordings, those this phone would stutter on, and the
+// same file from another add-on. A torrent nobody shares isn't listed at all, nor a stream found
+// to be one the player can't show (a protected one). [playing] is the
+// index of the copy playing, which always stays on the list. [gone] says a copy didn't answer or
+// wouldn't play; [waiting], one still being checked, left out until it answers. For downloads
+// ([forPlay] false), the speed doesn't fold a copy away.
+({List<Listed> best, List<Listed> more}) shortList(
+  List<Stream> copies,
+  Weighing w, {
+  int? playing,
+  bool Function(Stream)? gone,
+  bool Function(Stream)? waiting,
+  bool forPlay = true,
+}) {
+  final all = [
+    for (final (i, s) in copies.indexed)
+      if (i == playing ||
+          (s.playsHere && !((s.kind == 'torrent' && w.dead(s)) || (waiting?.call(s) ?? false))))
+        (i, s, StreamInfo.of(s)),
+  ];
+  final scores = {for (final c in all) c.$1: w.score(c.$2, c.$3)};
+  all.sort((a, b) {
+    if (a.$1 == playing) return -1;
+    if (b.$1 == playing) return 1;
+    final by = scores[a.$1]! - scores[b.$1]!;
+    return by != 0 ? by : a.$1 - b.$1;
+  });
+  String? why(Stream s, StreamInfo i) {
+    if (w.dead(s) || (gone?.call(s) ?? false)) return 'Not answering';
+    if (i.camera) return 'Cinema recording';
+    if (!(w.viewing.decodes?.call(i) ?? true)) return 'May stutter on this phone';
+    if (forPlay &&
+        s.addon != 'This device' &&
+        (w.rating(s) == Rating.slow || tooSlowHere(i, w.viewing))) {
+      return 'May pause to load';
+    }
+    return null;
+  }
+
+  final best = <Listed>[], more = <Listed>[];
+  final seen = <String>{};
+  for (final (i, s, info) in all) {
+    final reason = i == playing ? null : why(s, info);
+    if (reason != null) {
+      more.add((index: i, stream: s, info: info, why: reason));
+      continue;
+    }
+    if (!seen.add(sameStream(s, info))) {
+      more.add((index: i, stream: s, info: info, why: 'Same file from another add-on'));
+      continue;
+    }
+    best.add((index: i, stream: s, info: info, why: null));
+  }
+  return (best: best, more: more);
+}
+
+// Whether a copy needs more than this connection brings in, by the margin "Best for you" counts
+// as stopping to buffer.
+bool tooSlowHere(StreamInfo i, Viewing v) {
+  final speed = v.speed, minutes = v.minutes, bytes = i.bytes;
+  if (speed == null || minutes == null || minutes <= 0 || bytes == null) return false;
+  return fitOf(bytes / (minutes * 60), speed) == Fit.slow;
+}
+
+// --- A slow start ---
+
+// How long the first copy has to start before a faster one is looked for.
+const slowStart = Duration(seconds: 4);
+
+// The copy to move to when [opening] hasn't started after [slowStart]: one tested and found
+// good, faster than what's known of the one opening (by half again), whose first byte came
+// quickly. [others] are in the player's order; [left] are copies already left for a slow start,
+// never gone back to, so the film never goes round in a circle. Null to keep waiting.
+Stream? fasterStart(
+  List<Stream> others,
+  Stream opening,
+  Weighing w, {
+  Set<String> left = const {},
+}) {
+  final now = w.verdict(opening)?.speed;
+  for (final s in others) {
+    if (s == opening || left.contains(s.url) || s.kind == 'torrent') continue;
+    if (s.addon == 'This device' || !s.playsHere) continue;
+    final v = w.verdict(s);
+    if (v == null || w.rating(s) != Rating.good || v.speed == null) continue;
+    if (now != null && v.speed! < now * 1.5) continue;
+    final waited = v.firstByte;
+    if (waited != null && waited > const Duration(seconds: 2)) continue;
+    if (!w.suits(StreamInfo.of(s))) continue;
+    return s;
+  }
+  return null;
+}
+
+// --- Known good ---
+
+// A copy that played a title through on this device. Matched again by its address, or the same
+// file; for another episode of a series, by the same pack from the same add-on.
+class GoodCopy {
+  const GoodCopy({
+    required this.at,
+    required this.url,
+    this.ep,
+    this.same,
+    this.binge,
+    this.addon = '',
+    this.label,
+  });
+
+  final DateTime at;
+  final String url, addon;
+  final String? ep, same, binge;
+  // "1080p, Hindi", for the Play button.
+  final String? label;
+
+  bool matches(Stream s, String? forEp) {
+    if (forEp == ep) {
+      if (s.url == url) return true;
+      if (same != null && !same!.startsWith('url:') && sameStream(s, StreamInfo.of(s)) == same) {
+        return true;
+      }
+    }
+    if (forEp == null || binge == null) return false;
+    return s.bingeGroup == binge && s.addon == addon;
+  }
+
+  Map<String, Object?> toJson() => {
+    'at': at.millisecondsSinceEpoch,
+    'url': url,
+    'ep': ?ep,
+    'same': ?same,
+    'binge': ?binge,
+    'addon': addon,
+    'label': ?label,
+  };
+
+  static GoodCopy? fromJson(Object? j) {
+    if (j is! Map || j['at'] is! int || j['url'] is! String) return null;
+    return GoodCopy(
+      at: DateTime.fromMillisecondsSinceEpoch(j['at'] as int),
+      url: j['url'] as String,
+      ep: j['ep'] as String?,
+      same: j['same'] as String?,
+      binge: j['binge'] as String?,
+      addon: j['addon'] as String? ?? '',
+      label: j['label'] as String?,
+    );
+  }
+}
+
+// Per title, the copy that last played it through (or most of it), kept a week on this device.
+class GoodCopies {
+  GoodCopies([this.prefs, DateTime Function()? clock]) : now = clock ?? DateTime.now {
+    final saved = prefs?.values['goodCopies'];
+    if (saved is Map) {
+      for (final e in saved.entries) {
+        final g = GoodCopy.fromJson(e.value);
+        if (g != null && fresh(g)) _known[e.key as String] = g;
+      }
+    }
+  }
+
+  static GoodCopies? _shared;
+  static GoodCopies get shared => _shared ??= GoodCopies(app.playerPrefs);
+
+  final PlayerPrefs? prefs;
+  final DateTime Function() now;
+  final _known = <String, GoodCopy>{};
+
+  static const keep = Duration(days: 7);
+  // Played this far, a copy has shown it carries a film.
+  static const most = 0.8;
+  static const _kept = 300;
+
+  bool fresh(GoodCopy g) => now().difference(g.at) < keep;
+
+  GoodCopy? of(String slug) {
+    final g = _known[slug];
+    return g != null && fresh(g) ? g : null;
+  }
+
+  // Called as the film's place is saved: once [position] passes most of [duration] (seconds),
+  // the copy is remembered for this title.
+  void played(String slug, String? ep, Stream s, double position, double duration) {
+    if (duration <= 0 || position / duration < most) return;
+    if (s.addon == 'This device' || !s.playsHere) return;
+    final before = of(slug);
+    if (before != null && before.url == s.url && before.ep == ep) return;
+    final info = StreamInfo.of(s);
+    _known.remove(slug);
+    _known[slug] = GoodCopy(
+      at: now(),
+      url: s.url,
+      ep: ep,
+      same: sameStream(s, info),
+      binge: s.bingeGroup,
+      addon: s.addon,
+      label: describe(info, soundOrder(anime: isAnime(slug))),
+    );
+    _save();
+  }
+
+  // The copy remembered wouldn't play this time: it's no longer tried first.
+  void failed(String slug, String? ep, Stream s) {
+    if (!(of(slug)?.matches(s, ep) ?? false)) return;
+    _known.remove(slug);
+    _save();
+  }
+
+  void _save() {
+    final p = prefs;
+    if (p == null) return;
+    final recent = _known.entries.where((e) => fresh(e.value)).toList();
+    p.set({
+      'goodCopies': {
+        for (final e in recent.skip(max(0, recent.length - _kept))) e.key: e.value.toJson(),
+      },
+    });
+  }
+}
+
+// --- For the title page's Play button ---
+
+// "1080p, Hindi": the picture, and the first sound language wanted that the copy has (or the
+// one it has). Null when the copy's name says neither.
+String? describe(StreamInfo i, List<String> languages) {
+  final place = placeIn(languages, i.languages);
+  final sound = place != null
+      ? languageLabels[languages[place]]
+      : i.languages.length == 1
+      ? languageLabels[i.languages.first]
+      : null;
+  final words = [?i.resolution, ?sound];
+  return words.isEmpty ? null : words.join(', ');
+}
+
+// What Play will start for a title (and its episode, or null for a film), once it's known:
+// the copy remembered for it, or the best one tested and found good. "1080p, Hindi". Null while
+// nothing is tested yet. StreamsAhead.changes ticks when tests for a title page come in.
+String? playLabel(String slug, String? ep) {
+  final found = StreamsAhead.found(slug, ep);
+  final w = Weighing.here(slug, ep);
+  if (found != null) {
+    final ranked = playOrder(found, null, null, viewing: w.viewing, weigh: w.score);
+    final start = w.startOn(ranked);
+    if (start != null) return describe(StreamInfo.of(start), w.viewing.languages);
+  }
+  final good = w.good;
+  return good != null && good.ep == ep ? good.label : null;
+}

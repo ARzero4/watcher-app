@@ -7,8 +7,11 @@ Since 1.0.1, Watcher updates itself from Watcher's own service; nothing goes thr
 1. Raise `version:` in `pubspec.yaml`, both parts (`1.0.1+2` to `1.0.2+3`), and the same
    x.y.z as `appVersion` in `lib/shell/update_check.dart`; a test checks they match. Android
    needs the number after `+` to rise.
-2. Build the packages into `dist\final` as `Watcher-<version>-android.apk`,
-   `-windows-setup.exe`, `-windows-portable.zip` and `-linux-x86_64.AppImage`. The Windows
+2. Build the packages into `dist\final`: Android with `tool\package-android.ps1`, which makes
+   `Watcher-<version>-android.apk` (every kind of phone) and one per kind, `-android-arm64.apk`,
+   `-android-arm.apk` and `-android-x64.apk` (each phone updates to its own); and
+   `-windows-setup.exe`, `-windows-portable.zip` and `-linux-x86_64.AppImage`. Builds are made
+   with `--obfuscate`; keep `dist\symbols\<version>` for reading crashes. The Windows
    files must be signed with Watcher's certificate, or the apps refuse them.
 3. Run, with a line on what changed:
 

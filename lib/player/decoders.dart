@@ -67,6 +67,16 @@ class Decoders {
     return height <= most;
   }
 
+  // Whether the phone's own chip decodes the copy, rather than its processor working through it
+  // (which drains the battery and warms the phone). A copy whose name doesn't say passes.
+  bool inHardware(StreamInfo i) {
+    final codec = i.codec, height = i.height;
+    if (codec == null || height == null) return true;
+    final chip = hardware[codec];
+    if (chip == null) return false;
+    return height <= (i.tenBit ? chip.tenBitHeight : chip.height);
+  }
+
   static int? _heavyAt(PlayerPrefs prefs, String kind) {
     final saved = prefs.get<Map>('tooHeavy')[kind];
     if (saved is! Map) return null;
@@ -90,5 +100,37 @@ class Decoders {
     });
   }
 
-  static void forget(PlayerPrefs prefs) => prefs.set({'tooHeavy': <String, Object?>{}});
+  static void forget(PlayerPrefs prefs) =>
+      prefs.set({'tooHeavy': <String, Object?>{}, 'softDecode': <String, Object?>{}});
+
+  // --- A computer ---
+  // A computer says nothing ahead of what its graphics decode, so it's learnt from films: the
+  // decoder the player used for a codec ("HEVC 10", "AV1"), kept a month, as drivers change.
+  static const _softFor = Duration(days: 30);
+
+  // What playing showed: [hardware] false when a codec was decoded by the processor.
+  static void decodedOnComputer(String codec, bool tenBit, bool hardware, PlayerPrefs prefs) {
+    final kind = _kind(codec, tenBit);
+    final saved = {...(prefs.values['softDecode'] as Map? ?? const {}).cast<String, Object?>()};
+    final before = saved[kind];
+    if (hardware) {
+      if (before == null) return;
+      saved.remove(kind);
+    } else {
+      saved[kind] = DateTime.now().millisecondsSinceEpoch;
+    }
+    prefs.set({'softDecode': saved});
+  }
+
+  // Whether this computer decodes a copy in its graphics chip: false only for a 4K HEVC or AV1
+  // copy of a kind it was seen decoding by the processor, which plays a sharp film unevenly
+  // and heats the machine. Unknown passes.
+  static bool computerDecodes(StreamInfo i, PlayerPrefs prefs) {
+    final codec = i.codec ?? ((i.height ?? 0) >= 2160 ? 'HEVC' : null);
+    if (codec != 'HEVC' && codec != 'AV1') return true;
+    if ((i.height ?? 0) < 2160) return true;
+    final at = (prefs.values['softDecode'] as Map?)?[_kind(codec!, i.tenBit)];
+    if (at is! num) return true;
+    return DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(at.toInt())) > _softFor;
+  }
 }

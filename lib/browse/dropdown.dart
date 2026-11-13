@@ -100,7 +100,7 @@ class _DropdownState extends State<Dropdown> {
   }
 
   void toggle() {
-    if (MediaQuery.sizeOf(context).width <= phoneWidth) {
+    if (phoneLayout(MediaQuery.sizeOf(context))) {
       unawaited(openSheet());
     } else {
       set(!open);

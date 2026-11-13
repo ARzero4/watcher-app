@@ -60,7 +60,15 @@ class Library extends ChangeNotifier {
 
   Future<void> load(String region) {
     _wanted = region;
-    return _loading ??= _load();
+    final loading = _loading;
+    if (loading != null) return loading;
+    // One that failed is let go, so Try again (or the next page) loads afresh.
+    late final Future<void> started;
+    started = _load().catchError((Object e) {
+      if (identical(_loading, started)) _loading = null;
+      throw e;
+    });
+    return _loading = started;
   }
 
   Future<void> _load() async {

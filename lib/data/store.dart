@@ -16,6 +16,9 @@ import 'safe_write.dart';
 
 const _listMark = '#list/';
 const _regionMark = '#region';
+// Watched, or not: `#seen/<slug>`, time 1 or 0. Its duration is 1, so it's kept for good rather
+// than pruned like the list's marks, and it's never a place to resume from.
+const _seenMark = '#seen/';
 // Markers older than this are dropped: by then both devices have seen them.
 const _keepMarks = Duration(days: 120);
 
@@ -32,7 +35,10 @@ Duration syncDelay({required bool onlyProgress, required Duration sinceLastSend}
 }
 
 class Store extends ChangeNotifier {
-  Store(this.file) {
+  // [away] writes the file away from the screen's thread; tests of other things write it at
+  // once, so their folders can be cleared straight after.
+  Store(this.file, {bool? away})
+    : away = away ?? !Platform.environment.containsKey('FLUTTER_TEST') {
     try {
       final data = jsonDecode(file.readAsStringSync());
       if (data is! Map) return;
@@ -41,7 +47,8 @@ class Store extends ChangeNotifier {
       if (saved is Map) {
         progress = {
           for (final e in saved.entries)
-            if (e.key is String && e.value is Map) e.key as String: (e.value as Map).cast<String, dynamic>(),
+            if (e.key is String && e.value is Map)
+              e.key as String: (e.value as Map).cast<String, dynamic>(),
         };
       }
       final listed = data['list'];
@@ -49,19 +56,40 @@ class Store extends ChangeNotifier {
       if (data['region'] case final String r) region = r;
       if (data['unsent'] case final bool u) unsent = u;
       if (data['owner'] case final String o) owner = o;
+      if (data['parked'] case final Map p) {
+        parked = {
+          for (final e in p.entries)
+            if (e.key is String && e.value is Map)
+              e.key as String: (e.value as Map).cast<String, dynamic>(),
+        };
+      }
     } on Object {
       // Nothing saved yet, or a damaged file: start again rather than refuse to open.
     }
   }
 
   final File file;
+  final bool away;
   Map<String, dynamic> progress = {};
   List<String> list = [];
   String region = 'IN';
   // The account this copy belongs to, so another person signing in here starts afresh.
   String? owner;
-  // Goes up with each change, so anything worked out from these knows to work it out again.
+  // Changes another account made here that never reached it (the device switched accounts
+  // first), by username, kept until that account signs in here again and sends them.
+  Map<String, Map<String, dynamic>> parked = {};
+  static const _mostParked = 4;
+  // Goes up with each change, so the account's copy knows what it was sent.
   int version = 0;
+  // Goes up with each change that can alter what a page lists, filters or shelves: My list, the
+  // country, a title started, finished or marked, or a different title watched last. Pages work
+  // things out again by this, not `version`.
+  int shape = 0;
+  // A playing film saving its place again, every few seconds, changes no page's lists: it's told
+  // here rather than to the store's listeners, so open pages aren't redrawn for it.
+  final progressTicks = ValueNotifier<int>(0);
+  // The place saved last, so saving it again can tell it's the same film still playing.
+  String? _lastSaved;
 
   // Changes the account's copy hasn't got yet.
   bool unsent = false;
@@ -73,36 +101,85 @@ class Store extends ChangeNotifier {
 
   static int get _now => DateTime.now().millisecondsSinceEpoch;
 
+  // Written away from the screen's thread, one write at a time; changes made while one is under
+  // way go in the next, so a burst of them is one or two writes.
+  bool _dirty = false;
+  Future<void>? _writing;
+
   void _write() {
-    final json = jsonEncode({
-      'progress': progress,
-      'list': list,
-      'region': region,
-      'unsent': unsent,
-      'owner': owner,
-    });
-    writeSafely(file, json);
+    if (!away) {
+      writeSafely(file, _json());
+      return;
+    }
+    _dirty = true;
+    _writing ??= _drain();
   }
 
-  void _save({bool sent = false, bool urgent = true}) {
+  String _json() => jsonEncode({
+    'progress': progress,
+    'list': list,
+    'region': region,
+    'unsent': unsent,
+    'owner': owner,
+    if (parked.isNotEmpty) 'parked': parked,
+  });
+
+  Future<void> _drain() async {
+    try {
+      while (_dirty) {
+        _dirty = false;
+        await writeSafelyAsync(file, _json());
+      }
+    } finally {
+      _writing = null;
+    }
+  }
+
+  // Done once everything changed so far is on disk; the app waits for it as it closes.
+  Future<void> flush() => _writing ?? Future.value();
+
+  void _save({bool sent = false, bool urgent = true, bool quiet = false}) {
     unsent = !sent;
     _urgent = !sent && (_urgent || urgent);
     _write();
     version++;
+    if (quiet) {
+      progressTicks.value++;
+      return;
+    }
+    shape++;
     notifyListeners();
   }
 
-  // Starts again for the account that just signed in, if this copy was someone else's.
+  // Starts again for the account that just signed in, if this copy was someone else's. What
+  // that one changed here and never sent is put aside for it, and what this one left here
+  // unsent before comes back, to be sent now.
   void belongTo(String? username) {
     if (username == null || username == owner) return;
     if (owner != null) {
+      if (unsent) {
+        parked.remove(owner);
+        parked[owner!] = {'progress': progress, 'list': list, 'region': region};
+        while (parked.length > _mostParked) {
+          parked.remove(parked.keys.first);
+        }
+      }
+      final back = parked.remove(username);
       progress = {};
       list = [];
-      unsent = false;
+      unsent = back != null;
+      _urgent = unsent;
+      if (back != null) {
+        if (back['progress'] case final Map p) progress = p.cast<String, dynamic>();
+        if (back['list'] case final List l) list = l.whereType<String>().toList();
+        if (back['region'] case final String r) region = r;
+      }
+      _lastSaved = null;
     }
     owner = username;
     _write();
     version++;
+    shape++;
     notifyListeners();
   }
 
@@ -130,17 +207,22 @@ class Store extends ChangeNotifier {
   void merge(Map<String, dynamic> saved) {
     final theirs = (saved['progress'] as Map? ?? const {}).cast<String, dynamic>();
     final next = {...progress};
+    var taken = false;
     for (final e in theirs.entries) {
       if (e.value is! Map) continue;
       final mine = next[e.key] as Map<String, dynamic>?;
       final theirTime = (e.value as Map)['updated'] as num? ?? 0;
       if (mine == null || ((mine['updated'] as num?) ?? 0) < theirTime) {
         next[e.key] = (e.value as Map).cast<String, dynamic>();
+        taken = true;
       }
     }
+    // Another title may now be the one watched last.
+    if (taken) _lastSaved = null;
     final theirList = (saved['list'] as List? ?? const []).whereType<String>().toList();
     final theirRegion = saved['region'] as String? ?? region;
     final fresh = unsent;
+    final before = (list: list, region: region, count: next.length);
     progress = next;
     list = _applyListMarks(fresh ? {...list, ...theirList}.toList() : theirList);
     // The country: the newer dated choice wins, so one kept here while other changes waited to
@@ -156,7 +238,14 @@ class Store extends ChangeNotifier {
     _prune();
     // Anything only this device had still has to reach the account.
     final sameList = listEquals(list, theirList) && region == theirRegion;
-    _save(sent: sameList && _sameProgress(progress, theirs), urgent: !sameList);
+    // Nothing new from the other device (the usual case while a film plays here, sent each
+    // minute) leaves the pages as they are.
+    final quiet =
+        !taken &&
+        progress.length == before.count &&
+        listEquals(list, before.list) &&
+        region == before.region;
+    _save(sent: sameList && _sameProgress(progress, theirs), urgent: !sameList, quiet: quiet);
   }
 
   static bool _sameProgress(Map<String, dynamic> a, Map<String, dynamic> b) {
@@ -174,7 +263,9 @@ class Store extends ChangeNotifier {
   List<String> _applyListMarks(List<String> base) {
     final result = [...base];
     final marks = progress.entries.where((e) => e.key.startsWith(_listMark)).toList()
-      ..sort((a, b) => ((a.value['updated'] as num?) ?? 0).compareTo((b.value['updated'] as num?) ?? 0));
+      ..sort(
+        (a, b) => ((a.value['updated'] as num?) ?? 0).compareTo((b.value['updated'] as num?) ?? 0),
+      );
     for (final e in marks) {
       final slug = e.key.substring(_listMark.length);
       final on = ((e.value['time'] as num?) ?? 0) > 0;
@@ -196,11 +287,58 @@ class Store extends ChangeNotifier {
   }
 
   void _mark(String key, {double time = 0}) {
-    progress = {...progress, key: {'time': time, 'duration': 0, 'updated': _now}};
+    progress = {
+      ...progress,
+      key: {'time': time, 'duration': 0, 'updated': _now},
+    };
   }
 
   void clearProgress(String key) {
     _mark(key);
+    _save();
+  }
+
+  // Out of Continue watching: every place to resume the title or its episodes from.
+  void forgetResume(String slug) {
+    for (final key in progress.keys.toList()) {
+      if ((key == slug || key.startsWith('$slug/')) && resumeOf(key) != null) _mark(key);
+    }
+    _save();
+  }
+
+  // Marked as watched, by hand, or a film played to its end.
+  bool watched(String slug) {
+    final e = progress['$_seenMark$slug'];
+    return e is Map && ((e['time'] as num?) ?? 0) > 0;
+  }
+
+  // Watched takes it out of Continue watching too; not watched only takes the mark off.
+  void setWatched(String slug, bool on) {
+    _seen(slug, on);
+    if (on) {
+      for (final key in progress.keys.toList()) {
+        if ((key == slug || key.startsWith('$slug/')) && resumeOf(key) != null) _mark(key);
+      }
+    }
+    _save();
+  }
+
+  void _seen(String slug, bool on) {
+    progress = {
+      ...progress,
+      '$_seenMark$slug': {'time': on ? 1 : 0, 'duration': 1, 'updated': _now},
+    };
+  }
+
+  // These to the top of My list, in the order given, the rest kept as they were. Their list marks
+  // are dated now, so the account puts them first too.
+  void moveToTop(List<String> slugs) {
+    final moving = slugs.where(list.contains).toList();
+    if (moving.isEmpty) return;
+    list = [...moving, ...list.where((s) => !moving.contains(s))];
+    for (final slug in moving.reversed) {
+      _mark('$_listMark$slug', time: 1);
+    }
     _save();
   }
 
@@ -240,6 +378,8 @@ class Store extends ChangeNotifier {
     // Treat the last few minutes (credits) as finished.
     if (duration - time < 180) {
       _mark(key);
+      // A film played to the end is watched; a series is marked by hand.
+      if (!key.contains('/') && !watched(key)) _seen(key, true);
       if (next != null && resumeOf(next) == null) {
         // A place at the very start of the next episode, a moment newer than the finished one.
         progress = {
@@ -248,13 +388,18 @@ class Store extends ChangeNotifier {
         };
       }
     } else if (time > 10) {
+      // The film saved last, still part way: only its place moves, and no list changes.
+      final again = key == _lastSaved && resumeOf(key) != null;
       progress = {
         ...progress,
         key: {'time': time, 'duration': duration, 'updated': _now},
       };
+      _lastSaved = key;
+      return _save(urgent: false, quiet: again);
     } else {
       return;
     }
+    _lastSaved = null;
     _save(urgent: false);
   }
 

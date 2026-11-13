@@ -149,7 +149,6 @@ test('a renewal needs the same hardware; a lost reply can be retried, and a copy
   now += 60 * 1000
   const retry = await renew(body.renewal)
   assert.equal(retry.status, 200, 'the replaced token works again shortly after')
-  assert.equal((await renew(lost.body.renewal)).status, 401, 'the answer the app never saw is gone')
   assert.equal(logged('renewal_reuse').length, 0)
   assert.equal((await viewer('GET', '/v1/me', null, bearer(retry.body.session))).status, 200)
   const copied = await renew(body.renewal)
@@ -159,15 +158,37 @@ test('a renewal needs the same hardware; a lost reply can be retried, and a copy
   assert.equal((await renew(retry.body.renewal)).status, 401, 'and the device has to sign in again')
 })
 
-test('a replaced renewal token shown after two minutes ends the device’s renewals', async () => {
+test('a lost renewal reply can be retried hours later, with no alarm', async () => {
+  now = 1_000_000_000_000
+  const { body } = await signUp()
+  await renew(body.renewal) // lost while the computer went to sleep
+  now += 8 * 60 * 60 * 1000
+  const woke = await renew(body.renewal)
+  assert.equal(woke.status, 200)
+  assert.equal(logged('renewal_reuse').length, 0)
+  assert.equal((await viewer('GET', '/v1/me', null, bearer(woke.body.session))).status, 200)
+})
+
+test('a replaced renewal token shown after a day ends the device’s renewals, quietly', async () => {
   now = 1_000_000_000_000
   const { body } = await signUp()
   const next = await renew(body.renewal)
-  now += 2 * 60 * 1000 + 1
+  now += DAY + 1
   assert.equal((await renew(body.renewal)).status, 401)
-  assert.equal(logged('renewal_reuse').length, 1)
+  assert.equal(logged('renewal_reuse').length, 0, 'most likely a reply lost long ago')
   assert.equal((await renew(next.body.renewal)).status, 401)
   assert.equal((await signIn('ravi', pc())).status, 200, 'signing in again works')
+})
+
+test('a copy that renews first is caught when the device shows the token it was given', async () => {
+  now = 1_000_000_000_000
+  const { body } = await signUp()
+  const mine = await renew(body.renewal) // the device has it, but hasn't used the session yet
+  const theirs = await renew(body.renewal) // a copy of the old token, taken for a retry
+  assert.equal(theirs.status, 200)
+  assert.equal((await renew(mine.body.renewal)).status, 401)
+  assert.equal(logged('renewal_reuse').length, 1)
+  assert.equal((await renew(theirs.body.renewal)).status, 401, 'the copy is signed out too')
 })
 
 test('a reset code changes the password once and signs other sessions out', async () => {
@@ -253,6 +274,39 @@ test('TMDB pictures are fetched once, kept, and only with a session', async () =
   net.fetch = async () => new Response(png)
   const logo = await viewer('GET', '/v1/picture/w300/4Hu4w5p0mwL2Wvyk3gqu2JRDGHl.png', null, h)
   assert.equal(logo.headers.get('content-type'), 'image/png')
+})
+
+test('a long series takes turns with others, and a later look asks only for new episodes', async () => {
+  await signUp()
+  let h = bearer((await signIn('ravi', pc())).body.session)
+  const asked = []
+  net.introdb = async (url) => {
+    const [, imdb, , episode] = /imdb_id=(tt\d+)&season=(\d+)&episode=(\d+)/.exec(url)
+    asked.push(`${imdb}:${episode}`)
+    if (Number(episode) === 3) return new Response('', { status: 404 })
+    return Response.json({ intro: { start_sec: 10, end_sec: 70 } })
+  }
+  const ask = async (imdb, episodes) =>
+    (await read(await viewer('POST', '/v1/segments', { imdb, episodes }, h))).body
+  const until = async (done) => {
+    for (let i = 0; i < 300 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  const long = Array.from({ length: 40 }, (_, i) => [1, i + 1])
+  await ask('tt1000001', long)
+  await ask('tt1000002', [[1, 1]])
+  await until(() => asked.length >= 41)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.ok(asked.indexOf('tt1000002:1') < 20, 'the short series didn’t wait for the long one')
+  assert.equal(asked.filter((a) => a.startsWith('tt1000001')).length, 40)
+  assert.equal((await ask('tt1000001', long)).state, 'ready')
+
+  now = Date.now() + 15 * DAY
+  h = bearer((await signIn('ravi', pc())).body.session)
+  asked.length = 0
+  await ask('tt1000001', [...long, [1, 41]])
+  await until(() => asked.length >= 1)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.deepEqual(asked, ['tt1000001:41'], 'not the 40 already asked, nor the one with none')
 })
 
 test('skip times are fetched per series, once, the first time someone asks', async () => {
@@ -967,6 +1021,40 @@ test('torrents wait for the admin, who approves one, trusts an add-on, or reject
   assert.deepEqual(trackersOf(['tracker:udp://t.example:80', 'dht:x', 'tracker:javascript:x']), ['udp://t.example:80'])
 })
 
+test('the seek check only orders copies: those that can’t skip ahead, or are gone, come last', async () => {
+  const { gather, rankBySeeking } = await import('../src/addons.js')
+  const { openDb } = await import('../src/db.js')
+  const { store } = openDb(':memory:')
+  const manifest = { id: 'files', name: 'Files', version: '1', resources: ['stream'], types: ['movie'], idPrefixes: ['tt'] }
+  await store.write('watcher:addons', [{ key: 'k1', url: 'https://files.example/manifest.json', manifest, enabled: true }])
+  const streams = ['whole', 'gone', 'parts', 'busy'].map((n) => ({ url: `https://${n}.example/${n}.mp4`, name: n }))
+  const net = {
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetch: async (url) => {
+      const host = new URL(url).hostname
+      if (host === 'files.example') return new Response(JSON.stringify({ streams }))
+      if (host === 'whole.example') return new Response('x', { status: 200 })
+      if (host === 'gone.example') return new Response(null, { status: 404 })
+      if (host === 'busy.example') return new Response(null, { status: 403 })
+      return new Response(null, { status: 206, headers: { 'content-range': 'bytes 0-0/9' } })
+    },
+  }
+  const deps = { store, net, secret: 's'.repeat(40), now: Date.now(), defer: (w) => w.catch(() => {}) }
+  // The first answer doesn't wait for the hosts: nothing is known yet, so the add-on's order.
+  const found = await gather('movie', 'tt1', deps)
+  assert.deepEqual(found.streams.map((s) => s.name), ['whole', 'gone', 'parts', 'busy'])
+  assert.deepEqual(found.streams.map((s) => s.seeks), [null, null, null, null])
+  // Checked after it, so the next answer has them. Nothing is dropped; the order is a hint.
+  await later()
+  net.fetch = async (url) =>
+    new URL(url).hostname === 'files.example' ? new Response(JSON.stringify({ streams })) : new Response(null, { status: 206 })
+  const again = await gather('movie', 'tt1', { ...deps, now: Date.now() })
+  assert.deepEqual(again.streams.map((s) => s.name), ['parts', 'busy', 'whole', 'gone'])
+  assert.deepEqual(again.streams.map((s) => s.seeks), [true, null, false, null])
+  assert.equal(again.streams[3].answers, false)
+  assert.deepEqual(rankBySeeking([{ seeks: false }, { answers: false }, {}]), [{}, { seeks: false }, { answers: false }])
+})
+
 test('an approved or trusted torrent reaches the apps, and others are left out', async () => {
   const { gather } = await import('../src/addons.js')
   const { openDb } = await import('../src/db.js')
@@ -1278,7 +1366,22 @@ test('sign-in limits count failures by the stored name, with backoff, not a lock
   assert.equal((await signIn('ravi', pc(), 'wrong password')).status, 401, 'and a success starts the count again')
   await signIn('x'.repeat(300), pc(), 'wrong password')
   const names = s.db.prepare("SELECT name FROM limits WHERE name LIKE 'signin%'").all().map((r) => r.name)
-  assert.deepEqual(names.sort(), ['signin-ip:local', 'signin-user:ravi'])
+  assert.deepEqual(names.sort(), ['signin-ip:local', 'signin-user:ravi@local'])
+})
+
+test('failing on purpose from elsewhere doesn’t keep a friend from signing in', async () => {
+  now = 1_000_000_000_000
+  const proxySecret = 'p'.repeat(40)
+  s = build({ ...settings(), WATCHER_PROXY_SECRET: proxySecret }, net, clock)
+  await signUp()
+  const from = (ip, password) =>
+    viewer('POST', '/v1/signin', { username: 'ravi', password, device: pc() }, {
+      'x-real-ip': ip,
+      'x-watcher-proxy': proxySecret,
+    }).then(read)
+  for (let i = 0; i < 12; i++) await from('6.6.6.6', 'wrong password')
+  assert.equal((await from('6.6.6.6', 'correct horse')).status, 429, 'the one guessing waits')
+  assert.equal((await from('1.2.3.4', 'correct horse')).status, 200, 'the friend gets in')
 })
 
 test('X-Real-IP counts only with the secret nginx sends', async () => {
@@ -1330,6 +1433,26 @@ test('a sign-up sent again after its reply was lost signs in to the account it m
   assert.equal((await send('sita', 'correct horse', pc('c'))).body.error.code, 'BAD_INVITE')
   now = Date.now() + 2 * DAY
   assert.equal((await send('ravi', 'correct horse')).body.error.code, 'BAD_INVITE', 'not after a day')
+})
+
+test('a save made from an older copy of the synced data is refused, not let undo a newer one', async () => {
+  const { body } = await signUp()
+  const h = bearer(body.session)
+  const tagOf = (r) => r.headers.get('etag')
+  const first = await viewer('GET', '/v1/sync', null, h)
+  const tag = tagOf(first)
+  assert.match(tag, /^"[0-9a-f]+"$/)
+  const phone = { list: ['dune'], progress: {}, region: 'IN' }
+  const saved = await viewer('PUT', '/v1/sync', phone, { ...h, 'if-match': tag })
+  assert.equal(saved.status, 200)
+  assert.notEqual(tagOf(saved), tag)
+  const pc = await read(await viewer('PUT', '/v1/sync', { list: [], progress: {}, region: 'IN' }, { ...h, 'if-match': tag }))
+  assert.equal(pc.status, 412)
+  assert.equal(pc.body.error.code, 'SYNC_CHANGED')
+  assert.deepEqual((await read(await viewer('GET', '/v1/sync', null, h))).body.list, ['dune'])
+  const again = await viewer('PUT', '/v1/sync', { list: ['dune', 'heat'], progress: {}, region: 'IN' }, { ...h, 'if-match': tagOf(saved) })
+  assert.equal(again.status, 200)
+  assert.equal((await viewer('PUT', '/v1/sync', phone, h)).status, 200, 'an older app, with no tag, saves as before')
 })
 
 test('synced data is checked before it’s saved', async () => {
@@ -1565,19 +1688,31 @@ test('sign-in tries sent all at once get no more guesses than one at a time', as
   assert.equal(tries.filter((t) => t.status === 429).length, 30 - guessed)
 })
 
-test('a name that turns private between the check and the connection is refused', async () => {
+test('a name is looked up once, and the connection goes only where the check looked', async () => {
   const { fetchSafely, guardedLookup } = await import('../src/addons.js')
-  // Public when checked, then 127.0.0.1 when the connection asks: refused before connecting.
-  let asked = 0
-  const rebinding = async () => [{ address: asked++ ? '127.0.0.1' : '93.184.216.34', family: 4 }]
-  await assert.rejects(
-    fetchSafely('https://rebind.example/x.json', { limit: 100, ms: 2000, net: { lookup: rebinding } }),
-    /somewhere private/
-  )
-  assert.equal(asked, 2)
-  // Every address a name gives is checked, in both of the forms Node asks for.
   const ask = (lookup, options) =>
     new Promise((resolve) => guardedLookup(lookup)('a.example', options, (error, ...found) => resolve({ error, found })))
+  // Public when checked, then 127.0.0.1 if asked again: the connection never asks again, it's
+  // given the address checked, so a name can't turn private in between.
+  let asked = 0
+  const rebinding = async () => [{ address: asked++ ? '127.0.0.1' : '93.184.216.34', family: 4 }]
+  let given
+  const fetch = async (url, options) => {
+    given = await ask(options.lookup, { all: true })
+    return answer({})
+  }
+  await fetchSafely('https://rebind.example/x.json', { limit: 100, ms: 2000, net: { lookup: rebinding, fetch } })
+  assert.equal(asked, 1)
+  assert.deepEqual(given.found, [[{ address: '93.184.216.34', family: 4 }]])
+  // One that's private when checked is refused before any connection.
+  asked = 1
+  let connected = false
+  await assert.rejects(
+    fetchSafely('https://rebind.example/x.json', { limit: 100, ms: 2000, net: { lookup: rebinding, fetch: async () => { connected = true } } }),
+    /somewhere private/
+  )
+  assert.equal(connected, false)
+  // Every address a name gives is checked, in both of the forms Node asks for.
   const mixed = async () => [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.1', family: 4 }]
   assert.match((await ask(mixed, { all: true })).error.message, /somewhere private/)
   assert.match((await ask(async () => [], {})).error.message, /somewhere private/)
@@ -1715,6 +1850,28 @@ test('signing out and a new password end sessions at once; a renewal keeps the o
   assert.equal(await me(phoneIn.session), 200)
 })
 
+test('a password changed in the app needs the current one, and signs out every other device', async () => {
+  const me = (session) => viewer('GET', '/v1/me', null, bearer(session)).then((r) => r.status)
+  const { body } = await signUp()
+  const phoneIn = (await signIn('ravi', phone())).body
+  const change = (session, current, password) =>
+    viewer('POST', '/v1/password', { current, password }, bearer(session)).then(read)
+  // Signed in only.
+  assert.equal((await viewer('POST', '/v1/password', { current: 'correct horse', password: 'a better one' })).status, 401)
+  const wrong = await change(body.session, 'not my password', 'a better one')
+  assert.equal(wrong.status, 400)
+  assert.equal(wrong.body.error.code, 'BAD_CREDENTIALS')
+  assert.equal(await me(body.session), 200, 'a wrong guess doesn’t sign anyone out')
+  assert.equal((await change(body.session, 'correct horse', 'short')).body.error.code, 'BAD_PASSWORD')
+  assert.equal((await change(body.session, 'correct horse', 'correct horse')).body.error.code, 'BAD_PASSWORD')
+  const done = await change(body.session, 'correct horse', 'a better one')
+  assert.equal(done.status, 200)
+  assert.equal(await me(phoneIn.session), 401, 'the other device signs in again')
+  assert.equal(await me(done.body.session), 200, 'this one carries on with its new session')
+  assert.equal((await signIn('ravi', phone())).status, 401, 'the old password is gone')
+  assert.equal((await signIn('ravi', phone(), 'a better one')).status, 200)
+})
+
 test('nginx keeps only critical errors, and the tools keep tokens and bad backups out', () => {
   assert.match(serverFile('deploy/api.abhiman.dev.conf'), /error_log \/var\/log\/nginx\/watcher-api\.error\.log crit;/)
   const share = readFileSync(new URL('../../tool/share-link.ps1', import.meta.url), 'utf8')
@@ -1727,4 +1884,188 @@ test('nginx keeps only critical errors, and the tools keep tokens and bad backup
   const restore = serverFile('deploy/restore.sh')
   assert.ok(restore.indexOf('PRAGMA integrity_check') > 0)
   assert.ok(restore.indexOf('PRAGMA integrity_check') < restore.indexOf('docker compose stop watcher-api'))
+})
+
+test('streams come a short grace after the first add-on with streams, and the slower ones are kept for next time', async () => {
+  const { gather, gatherSubtitles } = await import('../src/addons.js')
+  const { openDb } = await import('../src/db.js')
+  const { store } = openDb(':memory:')
+  await store.write('watcher:addons', [
+    addonAt('fast', 'fast.example', film('Fast', { resources: ['stream', 'subtitles'] })),
+    addonAt('slow', 'slow.example', film('Slow')),
+    addonAt('empty', 'empty.example', film('Empty')),
+  ])
+  let release
+  let gate = new Promise((resolve) => { release = resolve })
+  const hold = () => { gate = new Promise((resolve) => { release = resolve }) }
+  let subtitleAsks = 0
+  const net = {
+    lookup: PUBLIC,
+    fetch: async (url) => {
+      const host = new URL(url).hostname
+      if (url.includes('/subtitles/')) {
+        subtitleAsks++
+        await gate
+        return answer({ subtitles: [{ url: 'https://subs.example/a.srt', lang: 'en' }] })
+      }
+      if (host === 'slow.example') {
+        await gate
+        return answer({ streams: [{ url: 'https://cdn.example/slow.mp4' }] })
+      }
+      if (host === 'fast.example') return answer({ streams: [{ url: 'https://cdn.example/fast.mp4' }] })
+      if (host === 'empty.example') return answer({ streams: [] })
+      return new Response(null, { status: 206 })
+    },
+  }
+  const deps = { store, net, secret: 's'.repeat(40), grace: 50, apart: true, defer: (w) => w.catch(() => {}) }
+  // Asked apart, the subtitle add-ons aren't asked, and the slow add-on isn't waited for.
+  const first = await within(1000, gather('movie', 'tt1', deps))
+  assert.deepEqual(first.streams.map((s) => s.addon), ['Fast'])
+  assert.deepEqual(first.failed, [], 'still asking isn’t failing')
+  assert.deepEqual(first.subtitles, [])
+  assert.equal(subtitleAsks, 0)
+  // Subtitles on their own wait for their add-ons.
+  const subs = gatherSubtitles('movie', 'tt1', deps)
+  release()
+  assert.deepEqual((await subs).subtitles.map((x) => x.lang), ['eng'])
+  // The slow add-on went on alone, and its answer is kept: the next look has both, at once.
+  await later()
+  hold()
+  const next = await within(1000, gather('movie', 'tt1', deps))
+  assert.deepEqual(next.streams.map((s) => s.addon), ['Fast', 'Slow'])
+
+  // Older apps get the subtitles with the streams, waited for as before.
+  let combined = null
+  const old = gather('movie', 'tt2', { ...deps, apart: false }).then((r) => (combined = r))
+  await new Promise((resolve) => setTimeout(resolve, 150)) // past the grace
+  assert.equal(combined, null)
+  release()
+  await old
+  assert.deepEqual(combined.subtitles.map((x) => x.lang), ['eng'])
+  assert.deepEqual(combined.streams.map((s) => s.addon), ['Fast'])
+
+  // Asked afresh, the cache is passed over but the grace is kept: the slow add-on goes on alone
+  // and its answer is there for the next look.
+  hold()
+  const fresh = await within(1000, gather('movie', 'tt3', { ...deps, fresh: true }))
+  assert.deepEqual(fresh.streams.map((s) => s.addon), ['Fast'])
+  release()
+  await later()
+  const after = await within(1000, gather('movie', 'tt3', deps))
+  assert.deepEqual(after.streams.map((s) => s.addon), ['Fast', 'Slow'])
+})
+
+test('an add-on answering only links doesn’t start the grace: playable copies are waited for', async () => {
+  const { gather } = await import('../src/addons.js')
+  const { openDb } = await import('../src/db.js')
+  const { store } = openDb(':memory:')
+  await store.write('watcher:addons', [
+    addonAt('links', 'links.example', film('Links')),
+    addonAt('real', 'real.example', film('Real')),
+  ])
+  const net = {
+    lookup: PUBLIC,
+    fetch: async (url) => {
+      const host = new URL(url).hostname
+      if (host === 'links.example') return answer({ streams: [{ externalUrl: 'https://watch.example/film' }] })
+      if (host === 'real.example') {
+        await new Promise((resolve) => setTimeout(resolve, 150)) // well past the grace
+        return answer({ streams: [{ url: 'https://cdn.example/real.mp4' }] })
+      }
+      return new Response(null, { status: 206 })
+    },
+  }
+  const deps = { store, net, secret: 's'.repeat(40), grace: 30, apart: true, defer: (w) => w.catch(() => {}) }
+  const found = await within(1000, gather('movie', 'tt9', deps))
+  assert.deepEqual(found.streams.map((s) => s.addon).sort(), ['Links', 'Real'])
+})
+
+test('a failed add-on isn’t asked again for that title for a few minutes, and stream answers are kept at most 10', async () => {
+  const { gather } = await import('../src/addons.js')
+  const { openDb } = await import('../src/db.js')
+  let at = Date.now()
+  const { store } = openDb(':memory:', () => at)
+  await store.write('watcher:addons', [addonAt('down', 'down.example', film('Down'))])
+  let asks = 0
+  const net = { lookup: PUBLIC, fetch: async () => { asks++; throw new Error('down') } }
+  const deps = { store, net, secret: 's'.repeat(40), defer: (w) => w.catch(() => {}) }
+  assert.deepEqual((await gather('movie', 'tt1', deps)).failed, ['Down'])
+  await later()
+  assert.deepEqual((await gather('movie', 'tt1', deps)).failed, ['Down'])
+  assert.equal(asks, 1, 'the failure was kept')
+  await gather('movie', 'tt2', deps)
+  assert.equal(asks, 2, 'another title asks for itself')
+  await gather('movie', 'tt1', { ...deps, fresh: true })
+  assert.equal(asks, 3, 'asking afresh asks again')
+  await later()
+  at += 3 * 60 * 1000 + 1
+  await gather('movie', 'tt1', deps)
+  assert.equal(asks, 4, 'and so does a look once the few minutes are up')
+
+  // An add-on asking for a day gets 10 minutes: signed links expire.
+  net.fetch = async (url) => {
+    if (url.includes('/stream/')) asks++
+    return answer({ streams: [{ url: 'https://cdn.example/a.mp4' }], cacheMaxAge: 86400 })
+  }
+  await gather('movie', 'tt9', deps)
+  await later()
+  at += 9 * 60 * 1000
+  await gather('movie', 'tt9', deps)
+  assert.equal(asks, 5)
+  at += 2 * 60 * 1000
+  await gather('movie', 'tt9', deps)
+  assert.equal(asks, 6)
+
+  // Asked afresh while the add-on is down, its good answer from before still comes, and stays.
+  await later()
+  net.fetch = async () => { throw new Error('down') }
+  const afresh = await gather('movie', 'tt9', { ...deps, fresh: true })
+  assert.equal(afresh.streams.length, 1)
+  await later()
+  assert.equal((await gather('movie', 'tt9', deps)).streams.length, 1)
+})
+
+test('lists asked for afresh are limited per person, then answered from what’s kept', async () => {
+  const { body } = await signUp()
+  net.lookup = PUBLIC
+  let asks = 0
+  net.fetch = async (url) => {
+    if (url.includes('/stream/')) asks++
+    return url.includes('/stream/')
+      ? answer({ streams: [{ url: 'https://cdn.example/a.mp4' }] })
+      : new Response(null, { status: 206 })
+  }
+  await share(addonAt('p', 'p.example', film('P')))
+  await lookUp(body.session, 'type=movie&id=tt1')
+  await later()
+  for (let i = 0; i < 60; i++) await lookUp(body.session, 'type=movie&id=tt1&fresh=1')
+  assert.equal(asks, 61)
+  await lookUp(body.session, 'type=movie&id=tt1&fresh=1')
+  assert.equal(asks, 61, 'the 61st in an hour is answered from what’s kept')
+})
+
+test('the apps can ask for subtitles on their own, and older apps still get them with the streams', async () => {
+  const { body } = await signUp()
+  net.lookup = PUBLIC
+  net.fetch = async (url) => url.includes('/subtitles/')
+    ? answer({ subtitles: [{ url: 'https://subs.example/a.srt', lang: 'en' }] })
+    : url.includes('/stream/')
+      ? answer({ streams: [{ url: 'https://cdn.example/a.mp4' }] })
+      : new Response(null, { status: 206 })
+  await share(addonAt('p', 'p.example', film('P', { resources: ['stream', 'subtitles'] })))
+  const old = (await lookUp(body.session, 'type=movie&id=tt1')).body
+  assert.equal(old.streams.length, 1)
+  assert.equal(old.subtitles.length, 1)
+  const apart = (await lookUp(body.session, 'type=movie&id=tt2&subtitles=apart')).body
+  assert.equal(apart.streams.length, 1)
+  assert.deepEqual(apart.subtitles, [])
+  const subtitles = (query, headers = bearer(body.session)) => viewer('GET', `/v1/subtitles?${query}`, null, headers)
+  const subs = await read(await subtitles('type=movie&id=tt2'))
+  assert.equal(subs.status, 200)
+  assert.deepEqual(Object.keys(subs.body).sort(), ['failed', 'subtitles'])
+  assert.match(subs.body.subtitles[0].url, /^\/api\/subtitle\?/)
+  assert.equal((await subtitles('type=movie&id=nope')).status, 400)
+  assert.equal((await subtitles('type=movie&id=tt1:1:1')).status, 400)
+  assert.equal((await subtitles('type=movie&id=tt2', {})).status, 401)
+  assert.equal((await subtitles('type=movie&name=Nothing&year=2000')).status, 200)
 })

@@ -17,9 +17,11 @@ import '../home/home_page.dart' show Spill;
 import '../home/widgets.dart';
 import '../downloads/save_best.dart';
 import '../player/streams.dart' show watchHref;
+import '../player/best_copies.dart' show playLabel;
 import '../player/streams_ahead.dart';
 import '../shell/header.dart' show phoneBarSpace;
 import '../shell/router.dart';
+import 'ask_ahead.dart';
 import 'episodes.dart';
 
 String formatClock(num seconds) {
@@ -66,15 +68,15 @@ class _TitlePageState extends State<TitlePage> {
       ? app.catalogue.seasons(widget.slug)
       : const [];
 
-  // A page open a moment asks for the streams Play would start, so Play needn't wait for them
-  // (streams_ahead.dart).
+  // A page open a fifth of a second asks for the streams Play would start, so Play needn't wait
+  // for them (streams_ahead.dart); a page passed through on the way elsewhere doesn't.
   Timer? askAhead;
 
   @override
   void initState() {
     super.initState();
     app.store.addListener(refresh);
-    askAhead = Timer(const Duration(seconds: 2), () {
+    askAhead = Timer(pageAsksAfter, () {
       final m = movie;
       if (!mounted || m == null || app.offline.value) return;
       StreamsAhead.ask(app.api, m, Uri.parse(watchAddress).queryParameters['ep']);
@@ -130,7 +132,17 @@ class _TitlePageState extends State<TitlePage> {
       ('Episodes', m.episodes == null || m.episodes == 0 ? '' : '${m.episodes}'),
       ('Running time', m.runtime == null ? '' : '${m.runtime} minutes'),
       ('Fan score', m.fans == null ? '' : '${m.fans}'),
+      // The score is the catalogue row's (the list is read soon after Watcher starts).
+      ('Rating', ratingLine(app.library.bySlug[m.slug])),
     ].where((f) => f.$2.isNotEmpty).toList();
+  }
+
+  // "7.8 out of 10, from 12,345 votes on TMDB"; an anime's own score has no count, and has its
+  // Fan score line already.
+  static String ratingLine(data.Title? row) {
+    if (row == null || !row.rated || row.votes == -1) return '';
+    final votes = '${row.votes}'.replaceAllMapped(RegExp(r'\B(?=(\d{3})+$)'), (_) => ',');
+    return '${row.scoreLabel} out of 10, from $votes votes on TMDB';
   }
 
   // The season of the episode being watched, for the list to open on.
@@ -143,7 +155,7 @@ class _TitlePageState extends State<TitlePage> {
   Widget build(BuildContext context) {
     final m = movie;
     final size = MediaQuery.sizeOf(context);
-    final phone = size.width <= phoneWidth;
+    final phone = phoneLayout(size);
     if (m == null) {
       return Padding(
         padding: EdgeInsets.only(top: phone ? phoneBarSpace(context) : 0),
@@ -198,6 +210,8 @@ class _TitlePageState extends State<TitlePage> {
                 Episodes(
                   key: ValueKey(widget.slug),
                   remember: widget.slug,
+                  saveSlug: m.slug,
+                  onOpenDownloads: () => widget.router.go('/downloads'),
                   watching: watchingSeason,
                   seasons: seasons,
                   onPlay: (season, number) =>
@@ -293,20 +307,35 @@ class _Top extends StatelessWidget {
           runSpacing: Space.s3,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            PlayButton(
-              label: p == null ? 'Play' : resumeLabel(p),
-              // Straight into the film: the player starts the stream best for this device, and
-              // its Quality page lists the others that answered.
-              onTap: () => router.go(watch),
+            // Once the copies found while reading are tested, it says what it will play
+            // ("Play, 1080p, Hindi"); until then just Play.
+            ValueListenableBuilder<int>(
+              valueListenable: StreamsAhead.changes,
+              builder: (_, _, _) {
+                final what = playLabel(m.slug, Uri.parse(watch).queryParameters['ep']);
+                final start = p == null ? 'Play' : resumeLabel(p);
+                return PlayButton(
+                  label: what == null ? start : '$start, $what',
+                  // Straight into the film: the player starts the stream best for this device,
+                  // and its Quality page lists the others that answered.
+                  onTap: () => router.go(watch),
+                );
+              },
             ),
             // A series saves a season from its list below, or every season from here, each in one
             // quality chosen once.
             if (!m.series)
-              SaveButton(onSave: () => saveChosen(context, m, null))
+              SaveButton(
+                onSave: () => saveChosen(context, m, null),
+                saves: [m.slug],
+                onOpen: () => router.go('/downloads'),
+              )
             else if (episodesOf(seasons).isNotEmpty)
               SaveButton(
                 label: 'Download series',
                 onSave: () => saveEpisodes(context, m, episodesOf(seasons), 'the series'),
+                saves: [for (final ep in episodesOf(seasons)) '${m.slug}/$ep'],
+                onOpen: () => router.go('/downloads'),
               ),
             LinkButton(
               label: inList ? 'Remove from my list' : 'Add to my list',

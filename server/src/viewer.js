@@ -18,6 +18,7 @@ import {
   fetchSafely,
   findByName,
   gather,
+  gatherSubtitles,
   ownList,
   readAddons,
   readSubtitleHref,
@@ -38,6 +39,9 @@ const waitAfter = (count, free) =>
 const SIGN_UP_LIMIT = { count: 10, seconds: 60 * 60 }
 const CODE_CHECK_LIMIT = { count: 40, seconds: 60 * 60 }
 const API_LIMIT = { count: 120, seconds: 60 }
+// Lists asked for afresh (fresh=1, past every add-on's kept answer) by one person in an hour.
+// Past it, the kept answers are given, as for any other look.
+const FRESH_LIMIT = { count: 60, seconds: 60 * 60 }
 const MAX_OWN_ADDONS = 10
 const MAX_BODY = 64 * 1024
 const MAX_SYNC_BODY = 2 * 1024 * 1024
@@ -55,7 +59,7 @@ const MAX_EPISODES = 5000
 const SEGMENTS_LIMIT = { count: 300, seconds: 60 * 60 }
 // The packages an app can update itself from, by the names tool/publish-update.ps1 gives them.
 const PACKAGE =
-  /^Watcher-[0-9A-Za-z.+-]{1,40}-(android\.apk|windows-setup\.exe|windows-portable\.zip|linux-x86_64\.AppImage|macos\.dmg)$/
+  /^Watcher-[0-9A-Za-z.+-]{1,40}-(android(?:-arm64|-arm|-x64)?\.apk|windows-setup\.exe|windows-portable\.zip|linux-x86_64\.AppImage|macos\.dmg)$/
 const SHA256 = /^[0-9a-f]{64}$/
 // Share links: at most 60 wrong codes an hour from one address, so codes can't be found by trying.
 const SHARE_LIMIT = { count: 60, seconds: 60 * 60 }
@@ -177,7 +181,22 @@ async function headOf(answer) {
   return new Response(null, { status: answer.status, headers: answer.headers })
 }
 
-async function byName(type, names, params, deps) {
+// A title's streams or subtitles (`find`, gather or gatherSubtitles), by id or by name.
+async function lookFor(request, given, find) {
+  const params = new URL(request.url).searchParams
+  const type = params.get('type')
+  const names = params.getAll('name')
+  const fresh = params.get('fresh') === '1' && (await (given.mayAskAfresh?.() ?? true))
+  const deps = { ...given, fresh }
+  if (names.length) return json(await byName(type, names, params, deps, find))
+  const id = params.get('id') ?? ''
+  const episode = id.includes(':')
+  if (!VIDEO.test(id) || (type !== 'movie' && type !== 'series') || (type === 'movie' && episode))
+    return fail(400, 'BAD_REQUEST', 'Bad request.')
+  return json(await find(type, id, deps))
+}
+
+async function byName(type, names, params, deps, find) {
   const ep = params.get('ep') ?? ''
   const year = Number(params.get('year')) || null
   const fit =
@@ -186,16 +205,16 @@ async function byName(type, names, params, deps) {
     names.every((n) => n.length > 0 && n.length <= NAMES.length) &&
     (!ep || EPISODE.test(ep))
   if (!fit) return NO_STREAMS
-  const found = await findByName(type, names, year, deps)
+  const found = await findByName(type, names, year, { ...deps, fresh: false })
   if (!found) return NO_STREAMS
-  const look = (video) => gather(type, video, { ...deps, fresh: params.get('fresh') === '1' })
+  const look = (video) => find(type, video, deps)
   if (!ep) return look(found)
   const [season, episode] = ep.split(':')
   // IMDb ids carry a season. Other ids, like Kitsu's, only number episodes, and there a later
   // season is a title of its own, with a name of its own.
   if (found.startsWith('tt')) return look(`${found}:${ep}`)
   if (Number(season) <= 1) return look(`${found}:${episode}`)
-  const later = await findByName(type, seasonNames(names, Number(season)), null, deps)
+  const later = await findByName(type, seasonNames(names, Number(season)), null, { ...deps, fresh: false })
   if (!later)
     return {
       ...NO_STREAMS,
@@ -239,15 +258,18 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
   // Before any slow password work, so a flood costs almost nothing. Only failures count, so a
   // friend who mistypes waits seconds, not a quarter of an hour, and someone guessing gets very
   // few tries an hour. The name is counted as it's stored, so spaces or capitals can't get a
-  // fresh count, and a name that can't exist isn't counted at all. Tries still being checked
-  // count as failures that have only just happened, so a burst sent at once can't all read the
-  // old count and get dozens of guesses; each is let off once it turns out not to have failed.
+  // fresh count, and a name that can't exist isn't counted at all. It's counted together with
+  // the address it's tried from, so someone who knows a friend's username can't keep the friend
+  // out by failing on purpose from somewhere else. Tries still being checked count as failures
+  // that have only just happened, so a burst sent at once can't all read the old count and get
+  // dozens of guesses; each is let off once it turns out not to have failed.
   const trying = new Map()
   async function attempt(request, name, username, work) {
     const user = usernameOf(username)
+    const address = addressOf(request)
     const counts = [
-      [`${name}-ip:${addressOf(request)}`, BACKOFF.address],
-      ...(user ? [[`${name}-user:${user}`, BACKOFF.user]] : []),
+      [`${name}-ip:${address}`, BACKOFF.address],
+      ...(user ? [[`${name}-user:${user}@${address}`, BACKOFF.user]] : []),
     ]
     const held = []
     try {
@@ -259,7 +281,7 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
         held.push(key)
       }
       const result = await work()
-      if (user) await store.forgive(`${name}-user:${user}`)
+      if (user) await store.forgive(`${name}-user:${user}@${address}`)
       return result
     } catch (error) {
       if (error instanceof AccountError && FAILURES.includes(error.code))
@@ -319,11 +341,27 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       accounts.signOut(me)
       return json({ ok: true })
     },
+    // Wrong current passwords count as failed sign-ins do, so it can't be guessed from here.
+    'POST /v1/password': async (request, me) => {
+      const body = await readBody(request)
+      return json(
+        await attempt(request, 'signin', me.user.username, () => accounts.changePassword(me, body))
+      )
+    },
     'GET /v1/me': async (_, me) =>
       json({ username: me.user.username, sessionMinutes: SESSION_MS / 60000 }),
-    'GET /v1/sync': async (_, me) => json(accounts.readSync(me.user)),
-    'PUT /v1/sync': async (request, me) =>
-      json(accounts.writeSync(me.user, await readBody(request, MAX_SYNC_BODY))),
+    // The account's copy carries a tag (ETag) that the app sends back (If-Match) when it saves,
+    // so a copy changed by the other device meanwhile is answered 412 rather than overwritten.
+    'GET /v1/sync': async (_, me) => {
+      const { sync, tag } = accounts.readSync(me.user)
+      return json(sync, 200, { ETag: `"${tag}"` })
+    },
+    'PUT /v1/sync': async (request, me) => {
+      const body = await readBody(request, MAX_SYNC_BODY)
+      const wanted = /^"?([0-9a-f]{1,64})"?$/.exec(request.headers.get('if-match') ?? '')?.[1] ?? null
+      const { sync, tag } = accounts.writeSync(me.user, body, wanted)
+      return json(sync, 200, { ETag: `"${tag}"` })
+    },
     'GET /v1/catalogue': async () => {
       const info = await fs.readFile(join(config.catalogue, 'watcher.db.json'), 'utf8').catch(() => null)
       return info ? json(JSON.parse(info)) : fail(503, 'NO_CATALOGUE', 'The catalogue isn’t ready.')
@@ -353,17 +391,14 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       if (await over(`segments:${me.user.id}`, SEGMENTS_LIMIT)) throw busy()
       return json(await segments.lookup(imdb, episodes.filter(([s]) => s > 0), want))
     },
+    // A title's streams, with the subtitle add-ons' answers beside them, as older apps expect.
+    // With subtitles=apart the subtitle add-ons aren't waited for: the app asks /v1/subtitles.
     'GET /v1/streams': async (request, me, deps) => {
-      const params = new URL(request.url).searchParams
-      const type = params.get('type')
-      const names = params.getAll('name')
-      if (names.length) return json(await byName(type, names, params, deps))
-      const id = params.get('id') ?? ''
-      const episode = id.includes(':')
-      if (!VIDEO.test(id) || (type !== 'movie' && type !== 'series') || (type === 'movie' && episode))
-        return fail(400, 'BAD_REQUEST', 'Bad request.')
-      return json(await gather(type, id, { ...deps, fresh: params.get('fresh') === '1' }))
+      const apart = new URL(request.url).searchParams.get('subtitles') === 'apart'
+      return lookFor(request, { ...deps, apart }, gather)
     },
+    // The subtitle add-ons' answers alone, asked the way /v1/streams is.
+    'GET /v1/subtitles': (request, me, deps) => lookFor(request, deps, gatherSubtitles),
     'GET /v1/subtitle': async (request, me, deps) => {
       const address = readSubtitleHref(new URL(request.url).searchParams, deps.secret)
       if (!address) return fail(403, 'FORBIDDEN', 'Forbidden.')
@@ -621,6 +656,7 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
         torrents,
         now: clock(),
         defer: (work) => work.catch(() => {}),
+        mayAskAfresh: async () => !(await over(`fresh:${me.user.id}`, FRESH_LIMIT)),
       })
     } catch (error) {
       if (error instanceof AccountError) return fail(error.status, error.code, error.message)

@@ -22,7 +22,16 @@ const MANIFEST_MS = 8000
 const ANSWER_MS = 10000 // some add-ons search as they're asked
 const CACHE_SECONDS = 5 * 60 // stream addresses expire, so briefly unless an add-on says more
 const MAX_CACHE_SECONDS = 60 * 60
+// Signed stream links expire, whatever an add-on says, so a list of streams is kept less long.
+const MAX_STREAM_CACHE_SECONDS = 10 * 60
 const EMPTY_CACHE_SECONDS = 60 // an add-on with nothing yet may be still searching
+// An add-on that failed or ran out of time for a title isn't asked again for that title for a
+// while, so one that's down doesn't cost ANSWER_MS on every look.
+const FAILED_CACHE_SECONDS = 3 * 60
+// Once one add-on has answered with something to play, the rest have this long to join in: a
+// second, so Play pressed early waits little for the slower ones. Those later still go on
+// asking, and their answers are kept for the next look.
+const GRACE_MS = 1000
 const MAX_STREAMS = 50 // from each add-on
 const MAX_SUBTITLES = 8 // for each language
 const MAX_STREAM_SUBTITLES = 20 // carried by one stream
@@ -90,20 +99,31 @@ const deadline = (signal) =>
     else signal.addEventListener('abort', stop, { once: true })
   })
 
+// The addresses a host has, once all of them are found to be public.
 async function checkHost(url, lookup, signal) {
   if (url.protocol !== 'https:' || url.username || url.password)
     throw new AddonError('Only plain https addresses work.')
   const host = url.hostname.replace(/^\[|\]$/g, '')
   const found = isIP(host)
-    ? [{ address: host }]
+    ? [{ address: host, family: isIP(host) }]
     : await Promise.race([lookup(host, { all: true }), deadline(signal)])
   if (!found.length || found.some((f) => isPrivateAddress(f.address)))
     throw new AddonError('That address points somewhere private.')
+  return found
+}
+
+// A lookup that gives the connection the addresses checkHost found, in place of asking DNS a
+// second time: one lookup a request, and the connection goes only where the check looked, so a
+// name can't turn private in between.
+export const knownLookup = (found) => async (hostname, options) => {
+  const family = typeof options === 'object' && options ? options.family : options
+  return family ? found.filter((f) => f.family === family) : found
 }
 
 // The lookup a connection itself makes, in Node's callback form. A name can answer with a public
-// address when checkHost asks and a private one a moment later (DNS rebinding), so every address
-// is checked again here, the one time that decides where the connection goes.
+// address when checkHost asks and a private one a moment later (DNS rebinding); follow() gives
+// the connection the addresses already checked, and every address is checked again here anyway,
+// the one time that decides where the connection goes.
 export const guardedLookup = (lookup) => (hostname, options, callback) => {
   const asked = typeof options === 'object' && options ? options : { family: options || 0 }
   lookup(hostname, { ...asked, all: true }).then(
@@ -171,16 +191,16 @@ async function readBytes(res, limit) {
   }
 }
 
-// Fetches `address`, checking the host again at every redirect, and again as each connection is
-// made. Tests give their own fetch in `net`, which never connects anywhere.
+// Fetches `address`, checking the host again at every redirect, and the addresses again as each
+// connection is made. Tests give their own fetch in `net`, which never connects anywhere.
 async function follow(address, { ms, net = {}, headers }) {
   const lookup = net.lookup ?? dnsLookup
-  const get = net.fetch ?? ((href, options) => connect(href, { ...options, lookup }))
+  const get = net.fetch ?? connect
   const signal = AbortSignal.timeout(ms)
   let url = new URL(address)
   for (let hop = 0; hop <= REDIRECTS; hop++) {
-    await checkHost(url, lookup, signal)
-    const res = await get(url.href, { redirect: 'manual', signal, headers })
+    const found = await checkHost(url, lookup, signal)
+    const res = await get(url.href, { redirect: 'manual', signal, headers, lookup: knownLookup(found) })
     if (res.status < 300 || res.status >= 400) return res
     await drop(res)
     const next = res.headers.get('location')
@@ -199,15 +219,18 @@ export async function fetchSafely(address, { limit, ms, net }) {
   return readBytes(res, limit)
 }
 
-// Whether a host lets a player jump around a file. Without it, a seek goes back to the
-// start. Null when the check itself tells nothing.
+// Whether a host lets a player jump around a file (without it, a seek goes back to the start),
+// and whether the file is there at all. Each is null when the check itself tells nothing. Both
+// are hints for the order: the apps check every copy again themselves, so nothing is dropped.
 async function canSeek(address, net) {
   try {
     const res = await follow(address, { ms: PROBE_MS, net, headers: { Range: 'bytes=0-0' } })
     await drop(res)
-    return res.status === 206 ? true : res.status === 200 ? false : null
+    const seeks = res.status === 206 ? true : res.status === 200 ? false : null
+    const gone = res.status === 404 || res.status === 410 || res.status >= 500
+    return { seeks, answers: gone ? false : seeks === null ? null : true }
   } catch {
-    return null
+    return { seeks: null, answers: null }
   }
 }
 
@@ -693,46 +716,137 @@ function cleanSubtitles(list, secret, room) {
 const roomFor = (left) => ({ languages: {}, left })
 
 // One add-on's answer: from the cache if there is one, else from the add-on. `null`
-// in the cache can't be told from nothing there, so answers are stored in `{ value }`.
+// in the cache can't be told from nothing there, so answers are stored in `{ value }`. A failure
+// is kept too, as `{ failed: true }`, for FAILED_CACHE_SECONDS; asking afresh skips both. Asked
+// afresh and failing, a good answer kept from before is better than none: it's given, and kept.
 async function ask(addon, resource, type, id, cached, deps) {
-  if (cached && !deps.fresh) return cached.value
-  const address = resourceAddress(addon, resource, type, id)
-  const answer = await fetchJson(address, { limit: ANSWER_BYTES, ms: ANSWER_MS, net: deps.net })
-  const list = answer?.[resource === 'stream' ? 'streams' : 'subtitles']
-  if (!Array.isArray(list)) throw new AddonError('The add-on’s answer made no sense.')
+  if (cached && !deps.fresh) {
+    if (cached.failed) throw new AddonError('The add-on failed a moment ago.')
+    return cached.value
+  }
+  const key = answerKey(addon, resource, type, id)
+  let answer, list
+  try {
+    const address = resourceAddress(addon, resource, type, id)
+    answer = await fetchJson(address, { limit: ANSWER_BYTES, ms: ANSWER_MS, net: deps.net })
+    list = answer?.[resource === 'stream' ? 'streams' : 'subtitles']
+    if (!Array.isArray(list)) throw new AddonError('The add-on’s answer made no sense.')
+  } catch (error) {
+    if (cached && !cached.failed) return cached.value
+    deps.defer(deps.store.write(key, { failed: true }, FAILED_CACHE_SECONDS))
+    throw error
+  }
   const wanted = Number(answer.cacheMaxAge)
+  const most = resource === 'stream' ? MAX_STREAM_CACHE_SECONDS : MAX_CACHE_SECONDS
   const seconds = !list.length
     ? EMPTY_CACHE_SECONDS
     : wanted > 0
-      ? Math.min(wanted, MAX_CACHE_SECONDS)
+      ? Math.min(wanted, most)
       : CACHE_SECONDS
   const value = list.slice(0, MAX_STREAMS * 4)
-  deps.defer(deps.store.write(answerKey(addon, resource, type, id), { value }, seconds))
+  deps.defer(deps.store.write(key, { value }, seconds))
   return value
 }
 
-// Marks the first few plain files with whether they can seek, so those that can come
-// first. HLS and DASH always can. Nothing waits past PROBE_MS: a host still being asked
-// then counts as unknown.
+const seekKey = (address) => `watcher:seek:${keyOf(address)}`
+// Files being checked now, so lookups at the same time don't each ask the same host.
+const seeking = new Set()
+
+// Marks the first few plain files with what's already known: whether they can seek, and whether
+// their host had them. HLS and DASH always can. The answer never waits on a host: a file not
+// checked yet counts as unknown, and is checked after the answer has gone, for the next one.
 async function markSeeking(streams, deps) {
   const files = streams.filter((s) => s.kind === 'file').slice(0, PROBES)
   if (!files.length) return
-  const keys = files.map((s) => `watcher:seek:${keyOf(s.url)}`)
+  const keys = files.map((s) => seekKey(s.url))
   const known = await deps.store.readMany(keys)
-  let timer
-  const late = new Promise((resolve) => {
-    timer = setTimeout(resolve, PROBE_MS, undefined)
+  const unknown = []
+  files.forEach((s, i) => {
+    if (!known[i]) {
+      s.seeks = null
+      if (!seeking.has(keys[i])) unknown.push({ url: s.url, key: keys[i] })
+      return
+    }
+    s.seeks = known[i].value
+    if (known[i].answers === false) s.answers = false
   })
+  if (unknown.length) deps.defer(checkSeeking(unknown, deps))
+}
+
+// The seek check itself, each bounded by PROBE_MS. Only what tells something is kept.
+async function checkSeeking(files, deps) {
+  for (const { key } of files) seeking.add(key)
   await Promise.all(
-    files.map(async (s, i) => {
-      if (known[i]) return void (s.seeks = known[i].value)
-      const seeks = await Promise.race([canSeek(s.url, deps.net), late])
-      s.seeks = seeks ?? null
-      if (seeks !== undefined && seeks !== null)
-        deps.defer(deps.store.write(keys[i], { value: seeks }, PROBE_CACHE_SECONDS))
+    files.map(async ({ url, key }) => {
+      try {
+        const found = await canSeek(url, deps.net)
+        if (found.seeks !== null || found.answers === false)
+          await deps.store.write(key, { value: found.seeks, answers: found.answers }, PROBE_CACHE_SECONDS)
+      } finally {
+        seeking.delete(key)
+      }
     })
   )
-  clearTimeout(timer)
+}
+
+// Waits for the stream add-ons until all have answered, or until `grace` after the first one
+// with something to play (`plays`), whichever is sooner (with no grace, for all of them). Each
+// result is settled as Promise.allSettled would; one still asking is left undefined, and goes on
+// alone: its answer, or its failure, is kept for the next look by ask().
+function settleStreams(asking, grace, plays = () => true) {
+  return new Promise((resolve) => {
+    const results = []
+    let left = asking.length
+    let timer = null
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve(Array.from({ length: asking.length }, (_, i) => results[i]))
+    }
+    if (!left) return finish()
+    asking.forEach((p, i) =>
+      p.then(
+        (value) => {
+          results[i] = { status: 'fulfilled', value }
+          if (grace !== null && timer === null && !done && plays(value, i)) timer = setTimeout(finish, grace)
+          if (!--left) finish()
+        },
+        (reason) => {
+          results[i] = { status: 'rejected', reason }
+          if (!--left) finish()
+        }
+      )
+    )
+  })
+}
+
+// Whether an add-on's answer holds something the apps play: a web copy, or a torrent the admin
+// approved or trusts this add-on for. Links to open elsewhere and torrents still waiting for
+// review don't count, so an add-on answering only those at once doesn't cut the others short.
+function playableIn(value, addon, deps) {
+  if (!Array.isArray(value)) return false
+  return value.some((s) => {
+    if (isHash(s?.infoHash) && !s.url) {
+      if (!deps.torrents) return false
+      const decision = deps.torrents.decisionOf(s.infoHash)?.decision
+      return decision === 'approved' || (!!deps.torrents.trustOf(addon.key) && decision !== 'rejected')
+    }
+    const kind = streamKind(s)
+    return !!kind && kind !== 'link'
+  })
+}
+
+// The seek check is a hint, not a filter: copies that can't skip ahead go after those that can
+// or weren't checked, and copies whose host didn't have them after those, each keeping the
+// add-ons' own order. They're still offered: a host can be back by the time someone plays.
+export function rankBySeeking(streams) {
+  const weight = (s) => (s.answers === false ? 2 : s.seeks === false ? 1 : 0)
+  return streams
+    .map((s, i) => [s, i])
+    .sort(([a, i], [b, j]) => weight(a) - weight(b) || i - j)
+    .map(([s]) => s)
 }
 
 // Add-ons whose catalogues can be searched, by Stremio's `extra` field (or its older
@@ -841,8 +955,19 @@ function torrentStream(s, addon, shared, type, id, deps) {
 
 // Every enabled add-on that supports this id, asked at once. One failing, or answering
 // something odd, costs only its own answers. The add-ons' first failure or recovery is
-// noted for the admin page.
-export async function gather(type, id, deps) {
+// noted for the admin page. The answer comes once the stream add-ons have answered, or GRACE_MS
+// after the first with streams (all of them, asked afresh). Subtitle add-ons are waited for too,
+// unless `deps.apart` says the app asks for them on their own (gatherSubtitles).
+export const gather = (type, id, deps) =>
+  collect(type, id, deps, deps.apart ? ['stream'] : USED)
+
+// Only the subtitle add-ons' answers, which an app asks for beside the streams.
+export async function gatherSubtitles(type, id, deps) {
+  const { subtitles, failed } = await collect(type, id, deps, ['subtitles'])
+  return { subtitles, failed }
+}
+
+async function collect(type, id, deps, resources) {
   // A new service installs its add-ons on the first look, so that one finds streams too.
   let addons = await readAddons(deps.store)
   if (!addons.length && (await deps.store.read(ADDONS_KEY)) === null) {
@@ -857,7 +982,7 @@ export async function gather(type, id, deps) {
   for (const addon of [...addons, ...own.filter((o) => !shared.has(o.key))]) {
     if (!addon.enabled) continue
     try {
-      for (const resource of USED)
+      for (const resource of resources)
         if (supports(addon.manifest, resource, type, id)) jobs.push({ addon, resource })
     } catch {
       failed.add(addon)
@@ -866,9 +991,19 @@ export async function gather(type, id, deps) {
   const cached = jobs.length
     ? await deps.store.readMany(jobs.map((j) => answerKey(j.addon, j.resource, type, id)))
     : []
-  const settled = await Promise.allSettled(
-    jobs.map((j, i) => ask(j.addon, j.resource, type, id, cached[i], deps))
-  )
+  const asking = jobs.map((j, i) => ask(j.addon, j.resource, type, id, cached[i], deps))
+  const of = (resource) => asking.filter((_, i) => jobs[i].resource === resource)
+  // Asked afresh (the cache passed over) keeps the grace too: an add-on still asking after it goes
+  // on alone, and its answer is kept for the next look.
+  const grace = deps.grace ?? GRACE_MS
+  const streamJobs = jobs.filter((j) => j.resource === 'stream')
+  const [streamsIn, subtitlesIn] = await Promise.all([
+    settleStreams(of('stream'), grace, (value, i) => playableIn(value, streamJobs[i].addon, deps)),
+    Promise.allSettled(of('subtitles')),
+  ])
+  // Back in the jobs' order. A stream add-on still asking past the grace is undefined: neither
+  // failed nor working.
+  const settled = jobs.map((j) => (j.resource === 'stream' ? streamsIn : subtitlesIn).shift())
 
   const streams = []
   const subtitles = []
@@ -877,6 +1012,7 @@ export async function gather(type, id, deps) {
   const skippedWhy = {}
   settled.forEach((result, i) => {
     const { addon, resource } = jobs[i]
+    if (!result) return
     if (result.status === 'rejected') return failed.add(addon)
     // Kept apart until the whole answer has been read, so a fault drops all of this add-on's.
     const found = []
@@ -913,7 +1049,7 @@ export async function gather(type, id, deps) {
   })
 
   const worked = new Set(
-    jobs.filter((_, i) => settled[i].status === 'fulfilled' && !failed.has(jobs[i].addon)).map((j) => j.addon)
+    jobs.filter((_, i) => settled[i]?.status === 'fulfilled' && !failed.has(jobs[i].addon)).map((j) => j.addon)
   )
   for (const a of addons) {
     if (failed.has(a) && !a.problem)
@@ -923,7 +1059,7 @@ export async function gather(type, id, deps) {
   await markSeeking(streams, deps)
   deps.defer(refreshAddons(deps))
   return {
-    streams,
+    streams: rankBySeeking(streams),
     subtitles,
     skipped,
     skippedWhy,

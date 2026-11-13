@@ -1,11 +1,29 @@
 // The catalogue download against a local stand-in for the service: a catalogue in a shape this
-// app can't read is left for a newer app, and one it can is fetched and unpacked.
+// app can't read is left for a newer app, and one it can is fetched, checked and unpacked.
+
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sqlite3/sqlite3.dart';
 import 'package:watcher/access/access_client.dart';
 import 'package:watcher/data/catalogue_file.dart';
+
+// A catalogue with just enough in it to pass the check: genres, a title and its version.
+List<int> smallCatalogue(String folder, {String version = 'v2', bool titles = true}) {
+  final path = '$folder/made-${DateTime.now().microsecondsSinceEpoch}.db';
+  final db = sqlite3.open(path)
+    ..execute('CREATE TABLE pages (key TEXT PRIMARY KEY, page TEXT)')
+    ..execute('CREATE TABLE titles (at INTEGER PRIMARY KEY, slug TEXT)')
+    ..execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)')
+    ..execute("INSERT INTO pages VALUES ('genres', '[\"Drama\"]')")
+    ..execute('INSERT INTO meta VALUES (?, ?)', ['version', version]);
+  if (titles) db.execute("INSERT INTO titles VALUES (0, 'a-film')");
+  db.close();
+  final bytes = File(path).readAsBytesSync();
+  File(path).deleteSync();
+  return bytes;
+}
 
 class _Vault implements DeviceVault {
   @override
@@ -23,14 +41,16 @@ void main() {
   late Directory folder;
   late Api api;
   Object? format;
-  final contents = utf8.encode('catalogue contents');
-  final packed = gzip.encode(contents);
+  late List<int> contents;
+  late List<int> packed;
   var fetched = 0;
 
   setUp(() async {
     fetched = 0;
     format = null;
     folder = await Directory.systemTemp.createTemp('watcher-catfile-');
+    contents = smallCatalogue(folder.path);
+    packed = gzip.encode(contents);
     server = await HttpServer.bind('127.0.0.1', 0);
     server.listen((request) async {
       final r = request.response;
@@ -76,5 +96,37 @@ void main() {
       expect(await file.version, 'v2');
     }
     expect(fetched, 2);
+  });
+
+  test('a download that isn’t a whole catalogue is refused, and the one in use stays', () async {
+    final path = '${folder.path}/watcher.db';
+    await File(path).writeAsBytes(smallCatalogue(folder.path, version: 'v1'));
+    await File('$path.version').writeAsString('v1');
+    for (final bad in [
+      utf8.encode('not a catalogue'),
+      smallCatalogue(folder.path, titles: false),
+      smallCatalogue(folder.path, version: 'v3'),
+    ]) {
+      packed = gzip.encode(bad);
+      final file = CatalogueFile(api, path);
+      expect(await file.update(), 'The download was damaged. Try again.');
+      expect(file.ready, isFalse);
+      expect(await file.version, 'v1');
+      expect(await File('$path.gz.part').exists(), isFalse, reason: 'fetched afresh next time');
+    }
+  });
+
+  test('a catalogue in use that won’t open is dropped at start, to be fetched again', () async {
+    final path = '${folder.path}/watcher.db';
+    await File(path).writeAsString('damaged');
+    await File('$path.version').writeAsString('v1');
+    final file = CatalogueFile(api, path);
+    expect(await file.dropIfBroken(), isTrue);
+    expect(file.present, isFalse);
+    expect(await file.version, isNull);
+
+    await File(path).writeAsBytes(smallCatalogue(folder.path, version: 'v1'));
+    expect(await file.dropIfBroken(), isFalse);
+    expect(file.present, isTrue);
   });
 }

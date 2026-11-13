@@ -19,3 +19,14 @@ bool writeSafely(File file, String text) {
     return false;
   }
 }
+
+// The same, away from the screen's thread, for a file written often (the list and progress).
+Future<bool> writeSafelyAsync(File file, String text) async {
+  try {
+    final next = await File('${file.path}.new').writeAsString(text, flush: true);
+    await next.rename(file.path);
+    return true;
+  } on FileSystemException {
+    return false;
+  }
+}

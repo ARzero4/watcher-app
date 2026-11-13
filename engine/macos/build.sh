@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds the same LGPL libmpv as engine/windows.Dockerfile, for macOS: FFmpeg with every sound
-# decoder and mpv on top, leaving out FFmpeg's and mpv's GPL parts. Every library is built
+# decoder, libcurl for mpv's network backend, and mpv on top, leaving out FFmpeg's and mpv's GPL
+# parts. Every library is built
 # static and linked into one libmpv dylib, so the only things it needs at run time are Apple's
 # own system libraries and frameworks.
 #
@@ -24,8 +25,14 @@ HARFBUZZ=15.0.0
 LIBASS=0.17.5
 DAV1D=1.5.4
 LIBPLACEBO=v7.387.0
-FFMPEG=n9.0.2
-MPV=v0.41.0
+# FFmpeg's release/9.0 branch as of 11 Nov 2026 (n9.0.2 and the fixes since), by commit.
+FFMPEG=d838f9f9aeb0e09b4d068e2af20a46a12640696f
+OPENSSL=openssl-3.5.9
+NGHTTP2=v1.71.0
+NGHTTP3=v1.19.0
+NGTCP2=v1.26.0
+CURL=curl-8_23_0
+MPV=v0.42.0
 
 # Flutter 3.47's macOS template targets macOS 12, so the engine does too.
 export MACOSX_DEPLOYMENT_TARGET=12.0
@@ -53,6 +60,7 @@ if [ "${1:-}" = "merge" ]; then
   lipo -create "$OUT_ROOT/arm64/libmpv.2.dylib" "$OUT_ROOT/x86_64/libmpv.2.dylib" \
        -output "$OUT_ROOT/libmpv.2.dylib"
   cp -R "$OUT_ROOT/arm64/include" "$OUT_ROOT/" 2>/dev/null || true
+  cp -R "$OUT_ROOT/arm64/licences" "$OUT_ROOT/" 2>/dev/null || true
   check "$OUT_ROOT/libmpv.2.dylib"
   exit 0
 fi
@@ -96,10 +104,17 @@ export LDFLAGS="-L$PREFIX/lib -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
 
 MESON=(meson setup build --prefix "$PREFIX" --buildtype release --default-library static --libdir lib)
 
-fetch() { # fetch <dir> <tag> <url> [extra git args]
+fetch() { # fetch <dir> <tag or commit> <url> [extra git args]
   local dir="$1" tag="$2" url="$3"; shift 3
   rm -rf "${SRC:?}/${dir:?}"
-  git clone --quiet --depth 1 -b "$tag" "$@" "$url" "$SRC/$dir"
+  if [[ "$tag" =~ ^[0-9a-f]{40}$ ]]; then
+    # A commit on a branch that has no tag for it: just that commit.
+    git init --quiet "$SRC/$dir"
+    git -C "$SRC/$dir" fetch --quiet --depth 1 "$url" "$tag"
+    git -C "$SRC/$dir" checkout --quiet FETCH_HEAD
+  else
+    git clone --quiet --depth 1 -b "$tag" "$@" "$url" "$SRC/$dir"
+  fi
   cd "$SRC/$dir"
 }
 
@@ -151,11 +166,68 @@ fetch FFmpeg "$FFMPEG" https://github.com/FFmpeg/FFmpeg
 make -j"$JOBS"
 make install
 
+# libcurl, for mpv's own network backend, as on Windows and Linux: HTTP/2 through nghttp2,
+# HTTP/3 (QUIC) through ngtcp2 and nghttp3, connections kept and reused, retries. curl dropped
+# Secure Transport, so its TLS is OpenSSL 3.5 (as on Windows), and certificates are checked by
+# Apple's own SecTrust with the system's trust settings, not a CA file. Only what mpv opens
+# (HTTP, HTTPS, FTP) is built in. HTTP/3 is used only when mpv's --curl-http-version is 3.
+CMAKE=(cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET"
+  -DCMAKE_PREFIX_PATH="$PREFIX" -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local")
+
+# Only the libraries; no engines, loadable modules or legacy algorithms, and no openssl.cnf is
+# read at start. Ciphers and protocols HTTPS and QUIC don't use are left out, as on Windows.
+# OpenSSL's Configure would use CFLAGS from the environment in place of its own optimisation
+# flags, so it runs without them (it needs nothing from our prefix).
+fetch openssl "$OPENSSL" https://github.com/openssl/openssl
+env -u CFLAGS -u CXXFLAGS -u OBJCFLAGS -u LDFLAGS ./Configure --prefix="$PREFIX" --libdir=lib \
+  no-shared no-module no-engine no-legacy no-apps no-docs no-tests no-autoload-config \
+  no-dtls no-srp no-srtp no-ct no-cms no-ts no-cmp no-http no-ocb no-ui-console \
+  no-camellia no-aria no-sm2 no-sm3 no-sm4 no-whirlpool no-idea no-seed no-rc2 no-rc4 \
+  no-mdc2 no-cast no-bf no-gost no-siv no-ec2m no-scrypt no-argon2 no-blake2 no-rmd160 \
+  no-slh-dsa no-ml-dsa \
+  -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET"
+make -j"$JOBS" build_libs
+make install_dev
+
+fetch nghttp2 "$NGHTTP2" https://github.com/nghttp2/nghttp2
+"${CMAKE[@]}" -DENABLE_LIB_ONLY=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON \
+  -DENABLE_DOC=OFF -DBUILD_TESTING=OFF -DENABLE_FAILMALLOC=OFF
+ninja -C build install
+
+fetch nghttp3 "$NGHTTP3" https://github.com/ngtcp2/nghttp3 --recurse-submodules --shallow-submodules
+"${CMAKE[@]}" -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON -DBUILD_TESTING=OFF
+ninja -C build install
+
+# ngtcp2's crypto library for OpenSSL 3.5's own QUIC interface ("ossl").
+fetch ngtcp2 "$NGTCP2" https://github.com/ngtcp2/ngtcp2
+"${CMAKE[@]}" -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON -DBUILD_TESTING=OFF \
+  -DENABLE_OPENSSL=ON -DENABLE_GNUTLS=OFF -DOPENSSL_ROOT_DIR="$PREFIX" -DOPENSSL_USE_STATIC_LIBS=ON
+ninja -C build install
+test -f "$PREFIX/lib/pkgconfig/libngtcp2_crypto_ossl.pc"
+
+fetch curl "$CURL" https://github.com/curl/curl
+"${CMAKE[@]}" -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF \
+  -DBUILD_EXAMPLES=OFF -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF \
+  -DCURL_USE_PKGCONFIG=ON -DCURL_USE_OPENSSL=ON -DOPENSSL_ROOT_DIR="$PREFIX" -DOPENSSL_USE_STATIC_LIBS=ON \
+  -DCURL_DISABLE_OPENSSL_AUTO_LOAD_CONFIG=ON -DUSE_APPLE_SECTRUST=ON -DUSE_NGHTTP2=ON -DUSE_NGTCP2=ON \
+  -DCURL_ZLIB=ON -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF \
+  -DCURL_USE_LIBSSH2=OFF -DCURL_USE_GSSAPI=OFF -DCURL_CA_BUNDLE=none -DCURL_CA_PATH=none \
+  -DCURL_DISABLE_CA_SEARCH=ON \
+  -DCURL_DISABLE_LDAP=ON -DCURL_DISABLE_LDAPS=ON -DCURL_DISABLE_DICT=ON -DCURL_DISABLE_GOPHER=ON \
+  -DCURL_DISABLE_IMAP=ON -DCURL_DISABLE_MQTT=ON -DCURL_DISABLE_POP3=ON -DCURL_DISABLE_RTSP=ON \
+  -DCURL_DISABLE_SMTP=ON -DCURL_DISABLE_TELNET=ON -DCURL_DISABLE_TFTP=ON -DCURL_DISABLE_IPFS=ON \
+  -DCURL_DISABLE_WEBSOCKETS=ON -DCURL_DISABLE_FILE=ON
+ninja -C build install
+grep -q '#define USE_NGTCP2 1' build/lib/curl_config.h
+grep -q '#define USE_APPLE_SECTRUST 1' build/lib/curl_config.h
+grep '^Requires\|^Libs' "$PREFIX/lib/pkgconfig/libcurl.pc"
+
 # mpv: libmpv only, no GPL parts, no Swift (the Swift code is for mpv's own window, which
 # media_kit doesn't use). gl-cocoa is what the render API and VideoToolbox interop need.
 fetch mpv "$MPV" https://github.com/mpv-player/mpv
 meson setup build --prefix "$PREFIX" --buildtype release --libdir lib \
-  -Dlibmpv=true -Dcplayer=false -Dgpl=false -Dlua=disabled -Djavascript=disabled \
+  -Dlibmpv=true -Dcplayer=false -Dgpl=false -Dlua=disabled -Djavascript=disabled -Dlibcurl=enabled \
   -Dvulkan=disabled -Dshaderc=disabled -Dspirv-cross=disabled \
   -Dcocoa=enabled -Dgl=enabled -Dgl-cocoa=enabled -Dvideotoolbox-gl=enabled -Dvideotoolbox-pl=disabled \
   -Dswift-build=disabled -Dmacos-cocoa-cb=disabled -Dmacos-media-player=disabled -Dmacos-touchbar=disabled \
@@ -164,6 +236,8 @@ meson setup build --prefix "$PREFIX" --buildtype release --libdir lib \
   -Dzimg=disabled -Dlibbluray=disabled -Ddvdnav=disabled -Dcdda=disabled -Dsdl2-audio=disabled \
   -Dsdl2-video=disabled -Dsdl2-gamepad=disabled -Dmanpage-build=disabled -Dhtml-build=disabled \
   -Dpdf-build=disabled
+grep -q '#define HAVE_GPL 0' build/config.h
+grep -q '#define HAVE_LIBCURL 1' build/config.h
 ninja -C build
 
 # The dylib names itself by @rpath, so whatever app bundles it decides where it lives.
@@ -180,4 +254,21 @@ rm -rf "$OUT/include" && mkdir -p "$OUT/include/mpv"
 cp include/mpv/client.h include/mpv/render.h include/mpv/render_gl.h include/mpv/stream_cb.h "$OUT/include/mpv/"
 # Every library is static, so nothing besides Apple's should be listed; fail loudly otherwise.
 check "$OUT/libmpv.2.dylib"
+
+# The licences of what's inside it, as engine/out/windows and engine/out/linux have.
+rm -rf "$OUT/licences" && mkdir -p "$OUT/licences"
+cp "$SRC/mpv/LICENSE.LGPL" "$OUT/licences/mpv-LGPL.txt"
+cp "$SRC/FFmpeg/COPYING.LGPLv2.1" "$OUT/licences/FFmpeg-LGPL.txt"
+cp "$SRC/libass/COPYING" "$OUT/licences/libass.txt"
+cp "$SRC/libplacebo/LICENSE" "$OUT/licences/libplacebo.txt"
+cp "$SRC/dav1d/COPYING" "$OUT/licences/dav1d.txt"
+cp "$SRC/harfbuzz/COPYING" "$OUT/licences/harfbuzz.txt"
+cp "$SRC/fribidi/COPYING" "$OUT/licences/fribidi.txt"
+cp "$SRC/freetype/LICENSE.TXT" "$OUT/licences/freetype.txt"
+cp "$SRC/zlib/LICENSE" "$OUT/licences/zlib.txt"
+cp "$SRC/curl/COPYING" "$OUT/licences/curl.txt"
+cp "$SRC/nghttp2/COPYING" "$OUT/licences/nghttp2.txt"
+cp "$SRC/ngtcp2/COPYING" "$OUT/licences/ngtcp2.txt"
+cp "$SRC/nghttp3/COPYING" "$OUT/licences/nghttp3.txt"
+cp "$SRC/openssl/LICENSE.txt" "$OUT/licences/openssl.txt"
 echo "Built $OUT/libmpv.2.dylib"

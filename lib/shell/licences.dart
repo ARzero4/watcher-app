@@ -16,6 +16,15 @@ const licenceFiles = <String, String>{
   'fribidi.txt': 'FriBidi',
   'freetype.txt': 'FreeType',
   'zlib.txt': 'zlib',
+  // The desktop engine's network backend (engine/windows.Dockerfile, linux.Dockerfile,
+  // macos/build.sh); OpenSSL is in the Windows, Mac and Android engines.
+  'curl.txt': 'curl',
+  'nghttp2.txt': 'nghttp2',
+  'ngtcp2.txt': 'ngtcp2',
+  'nghttp3.txt': 'nghttp3',
+  'openssl.txt': 'OpenSSL',
+  // Android's engine only (engine/android.Dockerfile), for FFmpeg's DASH demuxer.
+  'libxml2.txt': 'libxml2',
   'winpthreads.txt': 'winpthreads (mingw-w64)',
   'big-shoulders-display.txt': 'Big Shoulders Display',
   'libre-franklin.txt': 'Libre Franklin',

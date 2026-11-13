@@ -1,9 +1,11 @@
 // Anything pressable: mouse, keyboard and the focus ring the site draws with :focus-visible.
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart' show KeyDownEvent, KeyEvent, KeyUpEvent, LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 
 import '../android/host.dart';
@@ -56,6 +58,57 @@ bool typingInBox() {
       focused?.findAncestorWidgetOfExactType<EditableText>() != null;
 }
 
+// Something already pressable by pointer, made reachable with the keyboard, a remote or a
+// controller too, with the same focus ring, and its size left exactly as drawn.
+class KeyTap extends StatefulWidget {
+  const KeyTap({super.key, required this.onTap, required this.child, this.ring = 2});
+
+  final VoidCallback? onTap;
+  final Widget child;
+  final double ring;
+
+  @override
+  State<KeyTap> createState() => _KeyTapState();
+}
+
+class _KeyTapState extends State<KeyTap> {
+  bool focus = false;
+
+  @override
+  Widget build(BuildContext context) => FocusableActionDetector(
+    enabled: widget.onTap != null,
+    onShowFocusHighlight: (v) => setState(() => focus = v),
+    actions: {
+      ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => widget.onTap?.call()),
+    },
+    child: CustomPaint(foregroundPainter: focus ? _Ring(widget.ring) : null, child: widget.child),
+  );
+}
+
+// Up and Down leave a one-line text box for whatever is above or below it, as a TV remote's
+// arrows must: inside the box they'd only move the cursor to its start or end, and the remote
+// would be stuck there.
+class ArrowsLeave extends StatelessWidget {
+  const ArrowsLeave({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Shortcuts(
+    shortcuts: const {
+      SingleActivator(LogicalKeyboardKey.arrowUp): DirectionalFocusIntent(
+        TraversalDirection.up,
+        ignoreTextFields: false,
+      ),
+      SingleActivator(LogicalKeyboardKey.arrowDown): DirectionalFocusIntent(
+        TraversalDirection.down,
+        ignoreTextFields: false,
+      ),
+    },
+    child: child,
+  );
+}
+
 class Tap extends StatefulWidget {
   const Tap({
     super.key,
@@ -63,14 +116,21 @@ class Tap extends StatefulWidget {
     required this.onTap,
     this.ring = 2,
     this.onHover,
+    this.onFocus,
     this.label,
+    this.onHold,
   });
 
   final Widget Function(BuildContext context, bool hover) builder;
   final VoidCallback? onTap;
+  // Holding OK (a remote), Enter or a controller's A, for a second thing to do, such as adding a
+  // poster to My list. A short press still does [onTap], when the key comes up.
+  final VoidCallback? onHold;
   // How far outside the widget the focus ring sits.
   final double ring;
   final ValueChanged<bool>? onHover;
+  // Told when the keyboard's or a remote's focus comes and goes.
+  final ValueChanged<bool>? onFocus;
   final String? label;
 
   @override
@@ -79,6 +139,41 @@ class Tap extends StatefulWidget {
 
 class _TapState extends State<Tap> {
   bool hover = false, focus = false;
+  Timer? holding;
+  bool held = false;
+
+  static final _ok = {
+    LogicalKeyboardKey.select,
+    LogicalKeyboardKey.enter,
+    LogicalKeyboardKey.numpadEnter,
+    LogicalKeyboardKey.gameButtonA,
+  };
+  static const _hold = Duration(milliseconds: 600);
+
+  // OK goes down: held long enough, it's the second thing; up sooner, it's a press.
+  KeyEventResult onKey(FocusNode _, KeyEvent e) {
+    if (!_ok.contains(e.logicalKey)) return KeyEventResult.ignored;
+    if (e is KeyDownEvent) {
+      held = false;
+      holding?.cancel();
+      holding = Timer(_hold, () {
+        held = true;
+        widget.onHold?.call();
+      });
+    } else if (e is KeyUpEvent) {
+      final pressed = holding?.isActive ?? false;
+      holding?.cancel();
+      holding = null;
+      if (pressed && !held) widget.onTap?.call();
+    }
+    return KeyEventResult.handled;
+  }
+
+  @override
+  void dispose() {
+    holding?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -89,28 +184,37 @@ class _TapState extends State<Tap> {
       child: widget.builder(context, hover && !touch),
     );
     // A label stands for what's drawn, so a screen reader doesn't read the text inside as well.
+    final detector = FocusableActionDetector(
+      enabled: onTap != null,
+      mouseCursor: onTap == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
+      onShowHoverHighlight: (v) {
+        // Under touch nothing starts hovering, but a hover that started still ends.
+        if (v && isTouch) return;
+        setState(() => hover = v);
+        widget.onHover?.call(v);
+      },
+      onShowFocusHighlight: (v) {
+        setState(() => focus = v);
+        widget.onFocus?.call(v);
+      },
+      actions: {ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => onTap?.call())},
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        onLongPress: widget.onHold,
+        // A right click on a computer opens the same options.
+        onSecondaryTap: widget.onHold,
+        child: bigTargets && onTap != null ? MinTarget(child: painted) : painted,
+      ),
+    );
     return Semantics(
       button: true,
       enabled: onTap != null,
       label: widget.label,
       excludeSemantics: widget.label != null,
-      child: FocusableActionDetector(
-        enabled: onTap != null,
-        mouseCursor: onTap == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
-        onShowHoverHighlight: (v) {
-          // Under touch nothing starts hovering, but a hover that started still ends.
-          if (v && isTouch) return;
-          setState(() => hover = v);
-          widget.onHover?.call(v);
-        },
-        onShowFocusHighlight: (v) => setState(() => focus = v),
-        actions: {ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) => onTap?.call())},
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: onTap,
-          child: bigTargets && onTap != null ? MinTarget(child: painted) : painted,
-        ),
-      ),
+      child: widget.onHold == null || onTap == null
+          ? detector
+          : Focus(canRequestFocus: false, skipTraversal: true, onKeyEvent: onKey, child: detector),
     );
   }
 }
@@ -216,11 +320,18 @@ class _Ring extends CustomPainter {
 
 // .filter-button: a raised control with a visible edge.
 class FilterButton extends StatelessWidget {
-  const FilterButton({super.key, required this.label, required this.onTap, this.count = 0});
+  const FilterButton({
+    super.key,
+    required this.label,
+    required this.onTap,
+    this.count = 0,
+    this.keepRoom = false,
+  });
 
   final String label;
   final VoidCallback? onTap;
   final int count;
+  final bool keepRoom;
 
   @override
   Widget build(BuildContext context) => Tap(
@@ -242,19 +353,32 @@ class FilterButton extends StatelessWidget {
             opacity: onTap == null ? 0.5 : 1,
             child: Text(label, style: textStyle(size: TypeSize.fs15, weight: 500, height: 1.2)),
           ),
-          if (count > 0) ...[
+          // In the header the count's place is kept while there's none, so the button, and
+          // everything beside it, stays put as filters are chosen.
+          if (count > 0 || keepRoom) ...[
             const SizedBox(width: Space.s2),
-            Container(
-              constraints: const BoxConstraints(minWidth: 20),
-              padding: const EdgeInsets.symmetric(horizontal: Space.s1),
-              decoration: BoxDecoration(color: Tone.print, borderRadius: BorderRadius.circular(2)),
-              alignment: Alignment.center,
-              height: 20,
-              child: Text(
-                '$count',
-                style: textStyle(size: TypeSize.fs13, weight: 600, color: Tone.screen, height: 1.2),
+            if (count == 0)
+              const SizedBox(width: 20, height: 20)
+            else
+              Container(
+                constraints: const BoxConstraints(minWidth: 20),
+                padding: const EdgeInsets.symmetric(horizontal: Space.s1),
+                decoration: BoxDecoration(
+                  color: Tone.print,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+                alignment: Alignment.center,
+                height: 20,
+                child: Text(
+                  '$count',
+                  style: textStyle(
+                    size: TypeSize.fs13,
+                    weight: 600,
+                    color: Tone.screen,
+                    height: 1.2,
+                  ),
+                ),
               ),
-            ),
           ],
         ],
       ),

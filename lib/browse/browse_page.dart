@@ -9,14 +9,18 @@ import '../data/catalogue.dart' as data;
 import '../data/filters.dart';
 import '../data/library.dart';
 import '../data/names.dart';
+import '../data/view_choice.dart';
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/shelves.dart';
+import '../home/poster_options.dart';
 import '../home/widgets.dart';
-import '../shell/header.dart' show phoneBarAction;
+import '../shell/header.dart' show SearchChips, phoneBarAction;
 import '../shell/router.dart';
+import 'chosen_filters.dart';
 import 'dropdown.dart';
+import 'results_view.dart';
 
 const _nouns = {'movies': 'movies', 'series': 'series', 'anime': 'anime titles'};
 const _page = 100;
@@ -41,6 +45,28 @@ String _census(Map<String, int> counts) {
 // .index-page's heading, its intro, and what's under them. On a phone the bar already names the
 // page, so the heading leaves its title out and puts its button in the bar; just the intro is
 // left, as one small line, and only if it says something.
+// The column a page's own content sits in under its heading: the page's margins and one reading
+// width, so Settings, Add-ons and the like line up with each other from page to page.
+const pageColumnWidth = 720.0;
+
+class PageColumn extends StatelessWidget {
+  const PageColumn({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: EdgeInsets.symmetric(horizontal: gutter(MediaQuery.sizeOf(context).width)),
+    child: Align(
+      alignment: Alignment.topLeft,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: pageColumnWidth),
+        child: child,
+      ),
+    ),
+  );
+}
+
 class PageHeading extends StatefulWidget {
   const PageHeading({
     super.key,
@@ -67,7 +93,7 @@ class _PageHeadingState extends State<PageHeading> {
   // The button this heading put in a phone's bar.
   Widget? lent;
 
-  bool get phone => MediaQuery.sizeOf(context).width <= phoneWidth;
+  bool get phone => phoneLayout(MediaQuery.sizeOf(context));
 
   // The bar is outside the page, so it hears about the button once the frame is drawn.
   void lend() {
@@ -160,7 +186,7 @@ class Intro extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // A phone's intro is a small line under the bar.
-    final size = MediaQuery.sizeOf(context).width <= phoneWidth ? TypeSize.fs15 : TypeSize.fs17;
+    final size = phoneLayout(MediaQuery.sizeOf(context)) ? TypeSize.fs15 : TypeSize.fs17;
     return Wrap(
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
@@ -242,12 +268,28 @@ class _BrowsePageState extends State<BrowsePage> {
 
   Widget box(Widget child) => SliverToBoxAdapter(child: child);
 
+  // A phone's search page starts with the type chips, under its bar.
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      phoneLayout(MediaQuery.sizeOf(context)) && widget.kind == 'all'
+      ? SliverMainAxisGroup(
+          slivers: [
+            box(
+              Padding(
+                padding: EdgeInsets.only(left: gutter(MediaQuery.sizeOf(context).width)),
+                child: SearchChips(router: widget.router),
+              ),
+            ),
+            listing(context),
+          ],
+        )
+      : listing(context);
+
+  Widget listing(BuildContext context) {
     final router = widget.router;
     final params = router.here.queryParameters;
     final region = app.store.region;
-    final phone = MediaQuery.sizeOf(context).width <= phoneWidth;
+    final phone = phoneLayout(MediaQuery.sizeOf(context));
     // On All, one type chosen alone makes the page that kind's: a phone's chips open search
     // that way, and it shows what the kind's own page would.
     final kind = kindOf(widget.kind, params);
@@ -261,7 +303,13 @@ class _BrowsePageState extends State<BrowsePage> {
         : Uri(path: '/all', queryParameters: {'type': kindTypes[kind]!, ...more}).toString();
 
     if (opening != null && opening.shelves.isNotEmpty) {
+      // Movies opens with the franchise folders, above the genres.
+      final folders = kind == 'movies'
+          ? app.catalogue.folderCards(region, limit: 30)
+          : const <data.Title>[];
       final shelves = [
+        if (folders.length >= 3)
+          data.Shelf(title: 'Franchises', href: '/franchises', id: 'franchises', rows: folders),
         for (final s in opening.shelves)
           data.Shelf(
             title: genreLabel(s.title),
@@ -299,28 +347,26 @@ class _BrowsePageState extends State<BrowsePage> {
       if (!failed) {
         WidgetsBinding.instance.addPostFrameCallback((_) => mounted ? loadIndex() : null);
       }
-      return box(
-        PageHeading(
-          title: heading,
-          intro: failed
-              ? Intro('The catalogue couldn’t load.', action: 'Try again', onAction: loadIndex)
-              : const Intro('Loading the catalogue…'),
-        ),
+      // While the catalogue is read: rows shaped like the ones coming, so nothing jumps when
+      // they arrive.
+      return SliverMainAxisGroup(
+        slivers: [
+          box(
+            PageHeading(
+              title: heading,
+              intro: failed
+                  ? Intro('The catalogue couldn’t load.', action: 'Try again', onAction: loadIndex)
+                  : null,
+            ),
+          ),
+          if (!failed) const PlaceholderRows(),
+        ],
       );
     }
 
     final view = browse(widget.kind, params, app.store, rows, app.library.version);
     final address = '${widget.kind}?$params';
     final shown = _shownBefore[address] ?? _page;
-    // Clearing the filters on search keeps the chip, which is a filter only in the address.
-    void clear() => router.go(
-      filterHref(widget.kind, params, {
-        ...noFilters(),
-        if (phone && kind != widget.kind) 'type': [kindTypes[kind]!],
-      }, defaultSort),
-      replace: true,
-    );
-
     // A phone's chip is the type filter, lit in the bar, so it isn't counted as one here.
     final chip = phone && widget.kind == 'all' ? view.active['type']!.length : 0;
     final filtered = view.chosen > chip || view.sort != defaultSort;
@@ -330,15 +376,11 @@ class _BrowsePageState extends State<BrowsePage> {
         ? view.found.where((m) => view.active['type']!.contains(m.type)).length
         : view.found.length;
     if (filtered) {
-      // The chip is lit already, so it isn't said again; and nothing left out isn't "N of N".
-      final said = describe(
-        chip > 0 ? {...view.active, 'type': []} : view.active,
-        view.sort,
-        view.found,
-      );
+      // How many; what's chosen shows under it as chips, each with an x, and Clear all. Nothing
+      // left out isn't "N of N".
       intro = view.results.length == outOf
-          ? '${count(outOf)} ${_nouns[kind] ?? 'titles'}. $said'
-          : '${count(view.results.length)} of ${count(outOf)}. $said';
+          ? '${count(outOf)} ${_nouns[kind] ?? 'titles'}.'
+          : '${count(view.results.length)} of ${count(outOf)}.';
     } else if (q.isNotEmpty) {
       intro = view.results.isEmpty
           ? ''
@@ -368,14 +410,9 @@ class _BrowsePageState extends State<BrowsePage> {
     final more = view.results.length > shown;
     return SliverMainAxisGroup(
       slivers: [
-        box(
-          PageHeading(
-            title: heading,
-            intro: intro.isEmpty && !filtered
-                ? null
-                : Intro(intro, action: filtered ? 'Clear filters' : null, onAction: clear),
-          ),
-        ),
+        box(PageHeading(title: heading, intro: intro.isEmpty && !filtered ? null : Intro(intro))),
+        // What the filters have chosen, each with an x, and Clear all.
+        box(ChosenFilters(router: router, kind: widget.kind, view: view)),
         IndexSliver(movies: list, kind: kind, empty: empty, router: router),
         SliverToBoxAdapter(
           // A phone keeps no empty footer above its tabs.
@@ -414,6 +451,66 @@ const _columns = {
 
 // The typographic index used on Movies, Series, Anime, All and My list. Column names follow the
 // kind: films have directors and minutes, series have stars and episodes, and a mix names both.
+// Grey shapes the size of the index's rows, for the moment before they're there. Still, with no
+// shimmer: they're there only briefly, and stillness reads as calm rather than busy.
+class PlaceholderRows extends StatelessWidget {
+  const PlaceholderRows({super.key, this.count = 12});
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final g = gutter(width);
+    final phone = phoneLayout(MediaQuery.sizeOf(context));
+    Widget bar(double w, double h) => Container(
+      width: w,
+      height: h,
+      decoration: BoxDecoration(color: Tone.surface2, borderRadius: BorderRadius.circular(3)),
+    );
+    return SliverPadding(
+      padding: EdgeInsets.symmetric(horizontal: g),
+      sliver: SliverList.builder(
+        itemCount: count,
+        itemBuilder: (_, i) => Semantics(
+          label: i == 0 ? 'Loading' : null,
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: Space.s3),
+            decoration: const BoxDecoration(
+              border: Border(bottom: BorderSide(color: Tone.rule)),
+            ),
+            child: Row(
+              children: [
+                bar(44, 66),
+                const SizedBox(width: Space.s5),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Names of different lengths, as real ones are.
+                      FractionallySizedBox(
+                        widthFactor: [0.6, 0.4, 0.75, 0.5][i % 4],
+                        child: bar(0, 14),
+                      ),
+                      if (phone) ...[const SizedBox(height: Space.s2), bar(90, 12)],
+                    ],
+                  ),
+                ),
+                if (!phone) ...[
+                  const SizedBox(width: Space.s5),
+                  bar(140, 12),
+                  const SizedBox(width: Space.s5),
+                  bar(48, 12),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class IndexSliver extends StatelessWidget {
   const IndexSliver({
     super.key,
@@ -421,18 +518,54 @@ class IndexSliver extends StatelessWidget {
     required this.empty,
     required this.router,
     this.kind = 'all',
+    this.place = 'results',
+    this.switchable = true,
   });
 
   final List<data.Title> movies;
   final String kind;
   final String empty;
   final AppRouter router;
+  // Which remembered choice of rows or posters this list follows (results_view.dart), and
+  // whether it shows the switch itself (a page with two lists shows it once).
+  final String place;
+  final bool switchable;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: app.views,
+    builder: (context, _) {
+      final list = rows(context);
+      if (!switchable || movies.isEmpty) return list;
+      return SliverMainAxisGroup(
+        slivers: [
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                gutter(MediaQuery.sizeOf(context).width),
+                0,
+                gutter(MediaQuery.sizeOf(context).width),
+                Space.s4,
+              ),
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: ViewSwitch(place: place),
+              ),
+            ),
+          ),
+          list,
+        ],
+      );
+    },
+  );
+
+  Widget rows(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
     final g = gutter(width);
     final phone = width <= phoneWidth;
+    if (movies.isNotEmpty && app.views.of(place) == ResultsView.posters) {
+      return PosterGrid(movies: movies, kind: kind, router: router);
+    }
     if (movies.isEmpty) {
       return SliverToBoxAdapter(
         child: Padding(
@@ -457,7 +590,7 @@ class IndexSliver extends StatelessWidget {
             movie: m,
             kind: kind,
             phone: phone,
-            onTap: () => router.go('/title/${m.slug}'),
+            onTap: () => router.go(data.hrefOf(m)),
           );
         },
       ),
@@ -521,9 +654,10 @@ class IndexRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final m = movie;
-    final names = (m.director.isNotEmpty ? m.director : m.cast).join(', ');
+    final names = creditOrPlace(m);
     return Tap(
       onTap: onTap,
+      onHold: () => showPosterOptions(context, m),
       ring: 0,
       builder: (_, hover) {
         final title = Text.rich(

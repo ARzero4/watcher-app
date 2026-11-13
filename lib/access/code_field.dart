@@ -5,6 +5,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../design/tap.dart' show ArrowsLeave;
 import '../design/tokens.dart';
 
 // The characters the service makes codes from (server/src/accounts.js).
@@ -91,21 +92,23 @@ class _CodeFieldState extends State<CodeField> {
             Positioned.fill(
               child: Opacity(
                 opacity: 0,
-                child: TextField(
-                  controller: widget.controller,
-                  focusNode: focus,
-                  autofocus: widget.autofocus,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  keyboardType: TextInputType.visiblePassword,
-                  textCapitalization: TextCapitalization.characters,
-                  inputFormatters: [_CodeOnly()],
-                  onSubmitted: (_) => widget.onSubmit?.call(),
-                  showCursor: false,
-                  decoration: InputDecoration(
-                    border: InputBorder.none,
-                    labelText: widget.label,
-                    counterText: '',
+                child: ArrowsLeave(
+                  child: TextField(
+                    controller: widget.controller,
+                    focusNode: focus,
+                    autofocus: widget.autofocus,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    keyboardType: TextInputType.visiblePassword,
+                    textCapitalization: TextCapitalization.characters,
+                    inputFormatters: [_CodeOnly()],
+                    onSubmitted: (_) => widget.onSubmit?.call(),
+                    showCursor: false,
+                    decoration: InputDecoration(
+                      border: InputBorder.none,
+                      labelText: widget.label,
+                      counterText: '',
+                    ),
                   ),
                 ),
               ),

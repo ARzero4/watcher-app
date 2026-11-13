@@ -1,14 +1,24 @@
 // What the app asks of Android itself, through MainActivity's "watcher/android" channel: picture
 // in picture, screen brightness, the volume buttons, the connection type, links, the downloads
-// notification, and the settings a self-test build is launched with. Every call is safe anywhere: off Android, or if
+// notification, video files other apps open Watcher with, whether the screen shows HDR, a TV's
+// refresh rate matched to the film, the TV's Continue watching row, and the settings a self-test
+// build is launched with. Every call is safe anywhere: off Android, or if
 // Android refuses, it does nothing.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
+import '../data/catalogue.dart' as data;
+import '../data/store.dart';
+import '../design/tokens.dart' show onTv;
 import '../downloads/downloads.dart';
+import '../player/net_speed.dart' show NetworkNow, network;
+import '../player/opened_file.dart';
+import 'watch_next.dart';
 
 const _channel = MethodChannel('watcher/android');
 const _installs = MethodChannel('watcher/install');
@@ -21,6 +31,10 @@ abstract final class AndroidHost {
   // changes. A tap that started the app is counted as soon as start() runs, so whoever listens
   // later should go there at once if it's already above 0.
   static final openDownloads = ValueNotifier<int>(0);
+  // A place in Watcher to go to (a film's player, say), from a tap on the TV's Continue watching
+  // row, checked to be one of Watcher's own (watch_next.dart). Whoever goes there sets it back
+  // to null; one that started the app is set as soon as start() runs.
+  static final openPlace = ValueNotifier<String?>(null);
   // The player open now, given the phone's volume buttons when they'd do nothing more on their
   // own (true for up, false for down).
   static void Function(bool up)? onVolumeKey;
@@ -47,15 +61,26 @@ abstract final class AndroidHost {
           pip.value = call.arguments == true;
         case 'network':
           _onNetwork?.call(call.arguments == true);
+        case 'networkInfo':
+          _heardNetwork(call.arguments);
         case 'volumeKey':
           onVolumeKey?.call(call.arguments == true);
         case 'openDownloads':
           openDownloads.value++;
+        case 'openPlace':
+          if (placeFrom(call.arguments) case final place?) openPlace.value = place;
+        case 'openFile':
+          OpenedFiles.heard(call.arguments);
       }
       return null;
     });
     // A tap on the downloads notification that started the app waited for this.
     if (await _call<bool>('downloadsAsked') ?? false) openDownloads.value++;
+    // So did a title tapped in the TV's Continue watching row.
+    if (placeFrom(await _call<String>('placeAsked')) case final place?) openPlace.value = place;
+    // So did a video file another app opened Watcher with; the shell plays it once it's up.
+    OpenedFiles.closer = (id) => unawaited(_call<void>('closeFile', {'id': id}));
+    OpenedFiles.heard(await _call<Object?>('openedFile'));
     if (selfTest) {
       final found = await _call<Map<Object?, Object?>>('launchSettings') ?? const {};
       launchSettings = {for (final e in found.entries) '${e.key}': '${e.value}'};
@@ -73,21 +98,45 @@ abstract final class AndroidHost {
     // Before the first frame Flutter may not have measured its window yet, and a tablet read as
     // 0 wide would be held upright. Android's own setting is known from the start.
     _smallestWidth = await _call<int>('smallestWidth');
+    await measure();
+    onTv = await _call<bool>('isTv') ?? false;
     await SystemChrome.setPreferredOrientations(restingOrientations);
   }
 
   static int? _smallestWidth;
+  // The whole screen's short side in dp, which split screen and picture in picture don't shrink.
+  static double? _deviceShortest;
 
-  // A phone stays upright outside the fullscreen player; a tablet turns freely. Measured from the
-  // window once Flutter has it, so a foldable opened since counts as a tablet.
-  static List<DeviceOrientation> get restingOrientations {
-    final views = PlatformDispatcher.instance.views;
-    final view = views.isEmpty ? null : views.first;
-    final measured = view == null || view.physicalSize.isEmpty
-        ? null
-        : view.physicalSize.shortestSide / view.devicePixelRatio;
-    final shortest = measured ?? _smallestWidth?.toDouble();
-    if (shortest == null) return const [];
+  // Measures the whole screen again, as a foldable may have been opened or closed since.
+  static Future<void> measure() async {
+    final dp = await _call<int>('deviceSmallestWidth');
+    if (dp != null && dp > 0) _deviceShortest = dp.toDouble();
+  }
+
+  // A phone stays upright outside the fullscreen player; a tablet turns freely. Told by the whole
+  // screen, not the window: a tablet's player left from split screen or the small window would
+  // otherwise measure as a phone and hold the tablet upright.
+  static List<DeviceOrientation> get restingOrientations =>
+      orientationsFor(shortest: _deviceShortest ?? _displayShortest ?? _smallestWidth?.toDouble());
+
+  // The screen Flutter is drawn on, whole, before the device has been asked.
+  static double? get _displayShortest {
+    try {
+      final views = PlatformDispatcher.instance.views;
+      if (views.isEmpty) return null;
+      final display = views.first.display;
+      if (display.size.isEmpty || display.devicePixelRatio <= 0) return null;
+      return display.size.shortestSide / display.devicePixelRatio;
+    } on Object {
+      // Not told of its screen yet.
+      return null;
+    }
+  }
+
+  @visibleForTesting
+  static List<DeviceOrientation> orientationsFor({required double? shortest}) {
+    // A TV is as it's set up; it never turns.
+    if (shortest == null || onTv) return const [];
     return shortest < 600
         ? const [DeviceOrientation.portraitUp, DeviceOrientation.portraitDown]
         : const [];
@@ -111,6 +160,34 @@ abstract final class AndroidHost {
 
   static Future<String?> nativeLibraryDir() => _call<String>('nativeLibraryDir');
 
+  // A folder for downloads from Android's folder picker: its path, '' for one that isn't on
+  // the phone or its SD card (a cloud's), or null when none was chosen. [onCard] when the folder
+  // chosen was on an SD card before Android 11, which lets Watcher write only in its own folder
+  // there: that folder is given instead.
+  static Future<({String path, bool onCard})?> chooseFolder() async {
+    final said = await _call<String>('chooseFolder');
+    if (said == null) return null;
+    const card = 'card:';
+    return said.startsWith(card)
+        ? (path: said.substring(card.length), onCard: true)
+        : (path: said, onCard: false);
+  }
+
+  // Asks for access to write outside Watcher's own storage (the storage permission, or "All
+  // files access" from Android 11): true once it's held.
+  static Future<bool> askStorage() async => await _call<bool>('askStorage') ?? false;
+
+  // Lets gallery and file apps see a finished download.
+  static void scanFile(String path) => unawaited(_call<void>('scanFile', {'path': path}));
+
+  // Shows a finished download in gallery and file apps, when it was saved to a folder of the
+  // phone's own: by where it is, not where downloads go now. Only the film: a sound saved beside
+  // it would show as a video with no picture.
+  static Future<void> showInGallery(Download d) async {
+    if (!Platform.isAndroid || await Downloads.inOwnStorage(d.file)) return;
+    scanFile(d.file);
+  }
+
   static Future<bool> openLink(String url) async =>
       await _call<bool>('openLink', {'url': url}) ?? false;
 
@@ -122,10 +199,31 @@ abstract final class AndroidHost {
 
   static Future<double> brightness() async => await _call<double>('brightness') ?? 0.5;
 
+  // Whether this screen shows HDR (player/screen_hdr.dart).
+  static Future<bool> hdrScreen() async => await _call<bool>('hdrScreen') ?? false;
+
   // -1 hands the screen back to the system's own brightness.
   static Future<void> setBrightness(double value) => _call<void>('setBrightness', {'value': value});
 
-  static Future<void> keepScreenOn(bool on) => _call<void>('keepScreenOn', {'on': on});
+  // On a TV, the screen switched to a refresh rate the film's frames fit (24 Hz for a film at 24
+  // frames a second), as the TV's own setting for matching the content's frame rate allows
+  // (Android 11 on). True when the screen fits the film now, or will once it has switched; the
+  // switch can leave the screen black for a moment. Nothing on a phone. [clearFrameRate] hands
+  // the screen back to the mode the system chooses.
+  static Future<bool> matchFrameRate(double fps) async {
+    if (!onTv || !fps.isFinite || fps <= 0) return false;
+    return await _call<bool>('matchFrameRate', {'fps': fps}) ?? false;
+  }
+
+  static Future<void> clearFrameRate() async {
+    if (!onTv) return;
+    await _call<void>('clearFrameRate');
+  }
+
+  // [network]: the film comes over the network, so Wi-Fi is also kept out of power saving while
+  // it plays. A downloaded film only keeps the screen on.
+  static Future<void> keepScreenOn(bool on, {bool network = true}) =>
+      _call<void>('keepScreenOn', {'on': on, 'network': network});
 
   // While the player is open, the phone's volume-up button raises the player's boost once the
   // phone's own volume is at its top, and volume-down lowers it while it's on. Otherwise the
@@ -133,27 +231,151 @@ abstract final class AndroidHost {
   static Future<void> volumeKeys({required bool open, bool boosted = false}) =>
       _call<void>('volumeKeys', {'open': open, 'boosted': boosted});
 
-  // Tells the downloads whether the phone is on Wi-Fi now, and whenever that changes.
+  // Tells the downloads whether the phone is on Wi-Fi now, and whenever that changes. The player
+  // hears more (net_speed.dart's network): which network it is, whether Android counts it as
+  // metered, whether Data Saver is on for Watcher there, and Android's own estimate of its speed.
   static Future<void> watchNetwork(void Function(bool wifi) onChange) async {
     if (!Platform.isAndroid) return;
     _onNetwork = onChange;
     onChange(await _call<bool>('wifi') ?? false);
+    _heardNetwork(await _call<Object?>('networkInfo'));
   }
 
-  // Keeps the notification in step with the queue, at most once a second. While anything
-  // downloads, or waits to, Android keeps the app running in the background: a download held
-  // back when Wi-Fi went couldn't start the service again from the background once it's back.
+  static void _heardNetwork(Object? info) {
+    if (info is! Map || info['key'] is! String) return;
+    final down = info['down'];
+    network.value = NetworkNow(
+      key: info['key'] as String,
+      metered: info['metered'] == true,
+      // Android says kilobits a second; the player counts bytes.
+      down: down is num && down > 0 ? down * 1000 / 8 : null,
+      known: true,
+      dataSaver: info['dataSaver'] == true,
+    );
+  }
+
+  static bool _watchingContinue = false;
+
+  // On a TV, the TV's own Continue watching row on its home screen keeps in step with Watcher's:
+  // a title is added or moved on as its place is saved, and goes once it's finished or cleared.
+  // A film playing saves its place every few seconds, which reaches the TV at most every half
+  // minute; anything else that changes the list, a moment after. Called once signed in; again
+  // does nothing.
+  static void watchContinue(Store store, data.Title? Function(String slug) titleOf) {
+    if (!Platform.isAndroid || !onTv || _watchingContinue) return;
+    _watchingContinue = true;
+    Timer? soon;
+    String? sent;
+    void push() {
+      soon = null;
+      final watching = store.continueWatching;
+      final entries = watchNextEntries(watching, titleOf);
+      // None known while there's something to continue: the catalogue can't be read just now,
+      // and the TV's row is left as it was rather than emptied.
+      if (entries.isEmpty && watching.isNotEmpty) return;
+      final now = jsonEncode(entries);
+      if (now == sent) return;
+      sent = now;
+      unawaited(_call<void>('watchNext', {'entries': entries}));
+    }
+
+    void after(Duration wait) {
+      if (soon?.isActive ?? false) return;
+      soon = Timer(wait, push);
+    }
+
+    store.addListener(() {
+      // A change to the list itself goes soon, even when a playing film's wait is under way.
+      soon?.cancel();
+      soon = null;
+      after(const Duration(seconds: 2));
+    });
+    store.progressTicks.addListener(() => after(const Duration(seconds: 30)));
+    push();
+  }
+
+  // A change to the downloads notification's speed alone is said at most this often; the same
+  // notification is told again after [_sayAgain].
+  static const _speedEvery = Duration(seconds: 3);
+  static const _sayAgain = Duration(seconds: 60);
+
+  // Why Android stopped the downloads, from the note DownloadService or DownloadJob left.
+  @visibleForTesting
+  static String heldReason(String note) => note.trim() == 'user'
+      ? 'Downloads were stopped from Android’s list of running apps. Resume them to carry on.'
+      : 'Android stopped downloads after six hours in the background today. Resume them to carry on.';
+
+  // Keeps the notification in step with the queue, at most once a second, and only when what it
+  // says changes: the percentage or the count at once, the speed alone at most every few
+  // seconds, as rebuilding the notification each second costs Android more than it shows. While
+  // anything downloads, or waits to (a failed one waiting to be tried again by itself too),
+  // Android keeps the app running in the background: from Android 12 the service can't be started
+  // again from the background once there's something to do. Waiting for Wi-Fi is the exception
+  // from Android 15, which counts the six hours while the service waits as well
+  // (DownloadService). From Android 14 a job the viewer started does the service's part instead
+  // (DownloadJob): no daily limit, and it waits for Wi-Fi itself, starting again once Wi-Fi is
+  // back.
   static void watchDownloads(Downloads downloads) {
     if (!Platform.isAndroid) return;
     Timer? soon;
     var asked = false;
     var shown = false;
+    // What the notification was last told, that without its speed, and when.
+    Map<String, Object?>? sent;
+    String? sentRest;
+    final since = Stopwatch();
+    // [rest] is what it says leaving out the speed. When only the speed changed, that's said
+    // every few seconds; anything else that changed is said at once. The same is told again after
+    // a minute all the same, which also has Android take its locks again should they have lapsed.
+    void send(Map<String, Object?> now, {required String rest}) {
+      final elapsed = since.elapsed;
+      if (sent != null && elapsed < _sayAgain) {
+        if (mapEquals(sent, now) || rest == sentRest && elapsed < _speedEvery) return;
+      }
+      sent = now;
+      sentRest = rest;
+      since
+        ..reset()
+        ..start();
+      unawaited(_call<void>('downloads', now));
+    }
+
+    // Android 15 gives the downloads' service six hours a day in the background. When they're up,
+    // DownloadService stops and leaves this note in the app's files (its onTimeout), and the
+    // queue pauses with the reason, rather than carrying on unseen until Android stops the app.
+    // The downloads' job (Android 14 on) leaves "user" in it when the viewer stopped it from
+    // Android's list of running apps. One left from before this start is old news: opening the
+    // app gives the hours back.
+    File? timedOut;
+    unawaited(
+      getApplicationSupportDirectory().then((dir) {
+        final note = File('${dir.path}/downloads-timed-out');
+        try {
+          note.deleteSync();
+        } on FileSystemException {
+          // None left.
+        }
+        timedOut = note;
+      }, onError: (Object _) {}),
+    );
     void push() {
+      if (timedOut case final note? when note.existsSync()) {
+        var said = '';
+        try {
+          said = note.readAsStringSync();
+          note.deleteSync();
+        } on FileSystemException {
+          // Seen once is enough.
+        }
+        downloads.holdFor(heldReason(said));
+      }
       final active = downloads.active.toList();
-      final waiting = downloads.waiting.length;
+      final queued = downloads.waiting.length;
+      final waiting = queued + downloads.retrying.length;
       if (active.isEmpty && waiting == 0) {
         if (shown) unawaited(_call<void>('downloads', {'active': false}));
         shown = false;
+        sent = null;
         return;
       }
       if (!asked) {
@@ -162,33 +384,40 @@ abstract final class AndroidHost {
       }
       shown = true;
       if (active.isEmpty) {
-        unawaited(
-          _call<void>('downloads', {
-            'active': true,
-            'busy': false,
-            'title': waiting == 1 ? '1 film waiting' : '$waiting films waiting',
-            'text': downloads.mayDownload ? 'Starting soon' : 'Waiting for Wi-Fi',
-            // No bar: nothing is moving.
-            'progress': -2,
-          }),
-        );
+        final now = <String, Object?>{
+          'active': true,
+          'busy': false,
+          'title': waiting == 1 ? '1 film waiting' : '$waiting films waiting',
+          'text': !downloads.mayDownload
+              ? 'Waiting for Wi-Fi'
+              : queued > 0
+              ? 'Starting soon'
+              : 'Trying again soon',
+          // No bar: nothing is moving.
+          'progress': -2,
+          // Nothing can move until Wi-Fi is back.
+          'idle': !downloads.mayDownload,
+          'wifiOnly': downloads.wifiOnly,
+        };
+        send(now, rest: '$now');
         return;
       }
       final share = active.fold(0.0, (n, d) => n + d.progress) / active.length;
       final known = active.any((d) => d.total > 0 || d.pieces > 0);
-      unawaited(
-        _call<void>('downloads', {
-          'active': true,
-          'busy': true,
-          'title': active.length == 1 ? active.first.title : '${active.length} films downloading',
-          'text': [
-            if (known) '${(share * 100).round()}%',
-            '${bytes(downloads.speed)}/s',
-            if (waiting > 0) '$waiting waiting',
-          ].join(', '),
-          'progress': known ? (share * 100).round() : -1,
-        }),
-      );
+      String text({required bool speed}) => [
+        if (known) '${(share * 100).round()}%',
+        if (speed) '${bytes(downloads.speed)}/s',
+        if (waiting > 0) '$waiting waiting',
+      ].join(', ');
+      final now = <String, Object?>{
+        'active': true,
+        'busy': true,
+        'title': active.length == 1 ? active.first.title : '${active.length} films downloading',
+        'text': text(speed: true),
+        'progress': known ? (share * 100).round() : -1,
+        'wifiOnly': downloads.wifiOnly,
+      };
+      send(now, rest: '${{...now, 'text': text(speed: false)}}');
     }
 
     downloads.addListener(() {

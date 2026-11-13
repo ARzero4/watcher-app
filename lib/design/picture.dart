@@ -41,9 +41,10 @@ class NetPicture extends ImageProvider<NetPicture> {
   static var _stamps = 0;
   static var _parts = 0;
   // Pictures are saved as they're shown and kept under [_cacheLimit], the oldest saved going
-  // first: checked once each run and after every [_trimEvery] new ones.
+  // first: checked once each run and after every [_trimEvery] new ones. Phones and TVs keep half
+  // a computer's 300 MB; one that went is fetched again when it's needed.
   static Future<void>? _trimmed;
-  static const _cacheLimit = 300 * 1024 * 1024;
+  static final _cacheLimit = (Platform.isAndroid || Platform.isIOS ? 150 : 300) * 1024 * 1024;
   static const _trimEvery = 200;
   static var _saved = 0;
 
@@ -61,19 +62,33 @@ class NetPicture extends ImageProvider<NetPicture> {
     _trimmed ??= Future<void>.delayed(const Duration(seconds: 20), () => _trim(app.imageCache));
     final name = sha1.convert(utf8.encode(url)).toString();
     final file = File('${app.imageCache.path}/$name');
-    final Uint8List bytes;
     if (await file.exists()) {
-      bytes = await file.readAsBytes();
-      timings.saved++;
-    } else {
-      var job = _jobs[url];
-      if (job == null) {
-        job = _jobs[url] = _Job();
-        job.bytes = _inTurn(job, () => _fetch(file)).whenComplete(() => _jobs.remove(url));
+      try {
+        final codec = await _decode(decode, await file.readAsBytes());
+        timings.saved++;
+        return codec;
+      } on Object {
+        // A saved copy that won't open (damaged on disk) would leave the frame empty for good:
+        // it goes, and the picture is fetched again.
+        await file.delete().catchError((Object _) => file);
       }
-      watch.follow(job);
-      bytes = await job.bytes;
     }
+    var job = _jobs[url];
+    if (job == null) {
+      job = _jobs[url] = _Job();
+      job.bytes = _inTurn(job, () => _fetch(file)).whenComplete(() => _jobs.remove(url));
+    }
+    watch.follow(job);
+    try {
+      return await _decode(decode, await job.bytes);
+    } on Object {
+      // Nor is one that came broken kept, so the next try fetches it again.
+      await file.delete().catchError((Object _) => file);
+      rethrow;
+    }
+  }
+
+  static Future<ui.Codec> _decode(ImageDecoderCallback decode, Uint8List bytes) async {
     final decoding = DateTime.now();
     final codec = await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
     timings.decoded(DateTime.now().difference(decoding));

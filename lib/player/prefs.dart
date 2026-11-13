@@ -1,4 +1,5 @@
 // The player's settings, remembered on this device, as src/lib/playerPrefs.js.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -7,6 +8,7 @@ import 'package:flutter/foundation.dart';
 
 import '../data/safe_write.dart';
 import 'audio.dart';
+import 'sound_order.dart';
 
 const pictureDefaults = <String, Object>{
   'fit': 'auto',
@@ -29,6 +31,13 @@ const _defaults = <String, Object>{
   ...pictureDefaults,
   'boost': 1.0,
   'eq': [0, 0, 0, 0, 0],
+  // The sound earlier (negative) or later than the picture, in seconds: for speakers or
+  // headphones that lag (Bluetooth). Kept for the device, not per film.
+  'audioDelay': 0.0,
+  // Loud parts quieter and quiet parts louder, for watching at night.
+  'nightMode': false,
+  // Speech lifted over music and effects.
+  'voiceBoost': false,
   'subSize': 100,
   'subColor': 'ffffff',
   'subBack': 'soft',
@@ -37,7 +46,13 @@ const _defaults = <String, Object>{
   // turns them off and on, keeping the language.
   'subtitles': true,
   'subLang': 'eng',
+  // A second subtitle language shown under the first, smaller (learning a language, or two
+  // people watching); '' for none.
+  'subLang2': '',
   'audioLang': 'hin',
+  // A subtitle from an add-on (or one of the viewer's own) is moved to when the film's lines are
+  // spoken, once enough of the film has been heard (subtitle_sync.dart).
+  'syncSubtitles': true,
   'surround': 'automatic',
   'delays': <String, double>{},
   // How fast streams arrive here, in bytes a second; 0 until a film has played.
@@ -49,7 +64,20 @@ const _defaults = <String, Object>{
   // On a phone: the chip's decoder draws straight onto the screen, for phones too weak for the
   // usual drawing. Brightness, contrast and copies the chip can't decode don't show then.
   'directToScreen': false,
+  // The fast lane goes on fetching while a film is paused, into its store on this device, so a
+  // pause fills it. On a phone, only on Wi-Fi unless the next is on.
+  'loadPaused': true,
+  // On a phone's mobile data: the lane at full speed, as on Wi-Fi (more connections, reading
+  // further ahead), rather than as a player reads, which uses less data on a film left early.
+  'mobileFull': false,
+  // Per series (by its address): the sound and subtitle language chosen while it played.
+  'seriesLangs': <String, Map<String, String>>{},
 };
+
+// The settings a series remembers for itself.
+const _perSeries = {'audioLang', 'subLang'};
+// The most series remembered; the longest unplayed go first.
+const _seriesKept = 300;
 
 class PlayerPrefs extends ChangeNotifier {
   PlayerPrefs(this.file) {
@@ -79,7 +107,33 @@ class PlayerPrefs extends ChangeNotifier {
   // Only what was chosen is saved, so a better default later reaches everything left alone.
   final Map<String, Object?> _chosen = {};
 
-  T get<T>(String key) => values[key] as T;
+  // The series playing now, while its player is open; null for a film. Its own sound and
+  // subtitle language come before the ones for everything else.
+  String? series;
+  // Whether what's playing is an anime, which is looked for in Japanese first.
+  bool anime = false;
+
+  // The sound languages copies are looked for in, in order (sound_order.dart).
+  List<String> get soundLanguages => soundOrder(anime: anime);
+
+  // The sound track chosen inside a film: the language last picked while this series played,
+  // then the order copies are looked for in.
+  List<String> get trackLanguages {
+    final own = _ownFor('audioLang');
+    return {if (own != null && own.isNotEmpty) soundCode(own), ...soundLanguages}.toList();
+  }
+
+  T get<T>(String key) {
+    final own = _ownFor(key);
+    return (own ?? values[key]) as T;
+  }
+
+  String? _ownFor(String key) {
+    final s = series;
+    if (s == null || !_perSeries.contains(key)) return null;
+    return ((values['seriesLangs'] as Map)[s] as Map?)?[key] as String?;
+  }
+
   double number(String key) => (values[key] as num).toDouble();
   List<double> get eq => (values['eq'] as List).map((n) => (n as num).toDouble()).toList();
   double delayOf(String saveAs) => ((values['delays'] as Map)[saveAs] as num? ?? 0).toDouble();
@@ -88,7 +142,28 @@ class PlayerPrefs extends ChangeNotifier {
     orElse: () => Surround.automatic,
   );
 
-  void set(Map<String, Object?> patch) {
+  // [soon]: a setting changed many times a second (a volume swipe, a pinch) is written a moment
+  // after it settles, not at each step, which would stutter on a phone. [save] writes it now.
+  void set(Map<String, Object?> patch, {bool soon = false}) {
+    // A language chosen while a series plays is that series' own; the rest stay as they were.
+    final s = series;
+    if (s != null && patch.keys.any(_perSeries.contains)) {
+      final all = {...(values['seriesLangs'] as Map).cast<String, Object?>()};
+      final own = {...((all.remove(s) as Map?)?.cast<String, String>() ?? {})};
+      for (final key in _perSeries) {
+        if (patch[key] case final String v) own[key] = v;
+      }
+      // Kept last, as the most recently played.
+      all[s] = own;
+      while (all.length > _seriesKept) {
+        all.remove(all.keys.first);
+      }
+      patch = {
+        for (final e in patch.entries)
+          if (!_perSeries.contains(e.key)) e.key: e.value,
+        'seriesLangs': all,
+      };
+    }
     values.addAll(patch);
     for (final e in patch.entries) {
       // Set back to the default, a setting follows the default again.
@@ -98,8 +173,26 @@ class PlayerPrefs extends ChangeNotifier {
         _chosen[e.key] = e.value;
       }
     }
-    writeSafely(file, jsonEncode(_chosen));
+    _later?.cancel();
+    if (soon) {
+      _later = Timer(const Duration(milliseconds: 400), save);
+    } else {
+      save();
+    }
     notifyListeners();
+  }
+
+  Timer? _later;
+
+  void save() {
+    _later?.cancel();
+    _later = null;
+    writeSafely(file, jsonEncode(_chosen));
+  }
+
+  // A write still waiting, done now (the player closing, the app going to the background).
+  void flush() {
+    if (_later != null) save();
   }
 
   void setDelay(String saveAs, double value) => set({

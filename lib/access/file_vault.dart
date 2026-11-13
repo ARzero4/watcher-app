@@ -43,7 +43,10 @@ class FileVault implements DeviceVault {
 
   // A fresh key for each save, from the machine's ID and that save's own salt.
   static Uint8List _keyFor(String machineId, List<int> salt) => Uint8List.fromList(
-    Hmac(sha256, utf8.encode(machineId)).convert([...utf8.encode('watcher-vault-v1'), ...salt]).bytes,
+    Hmac(
+      sha256,
+      utf8.encode(machineId),
+    ).convert([...utf8.encode('watcher-vault-v1'), ...salt]).bytes,
   );
 
   static GCMBlockCipher _cipher(bool encrypt, Uint8List key, Uint8List nonce) =>

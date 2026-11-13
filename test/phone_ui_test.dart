@@ -10,23 +10,22 @@ import 'package:watcher/data/names.dart' show programmes;
 import 'package:watcher/data/store.dart';
 import 'package:watcher/shell/router.dart';
 
-Title film(String name, {int rank = 0, String who = 'Jean Renoir', String type = 'movie'}) =>
-    Title(
-      slug: slugOf(name),
-      title: name,
-      year: null,
-      type: type,
-      genres: const ['Drama'],
-      runtime: null,
-      episodes: null,
-      director: [who],
-      cast: const [],
-      poster: null,
-      rank: rank,
-      key: sortKey(name),
-      fold: fold(name),
-      credits: fold(who),
-    );
+Title film(String name, {int rank = 0, String who = 'Jean Renoir', String type = 'movie'}) => Title(
+  slug: slugOf(name),
+  title: name,
+  year: null,
+  type: type,
+  genres: const ['Drama'],
+  runtime: null,
+  episodes: null,
+  director: [who],
+  cast: const [],
+  poster: null,
+  rank: rank,
+  key: sortKey(name),
+  fold: fold(name),
+  credits: fold(who),
+);
 
 void main() {
   Store memoryStore() {

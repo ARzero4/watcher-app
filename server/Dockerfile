@@ -1,4 +1,4 @@
-FROM node:24.22.2-alpine
+FROM node:24.22.3-alpine
 # A user of its own, which owns the data folder on the VPS. deploy.sh checks no account there
 # has this uid.
 RUN addgroup -S -g 10001 watcher && adduser -S -D -H -u 10001 -G watcher watcher

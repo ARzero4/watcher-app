@@ -1,12 +1,20 @@
 // The filter panel, as src/components/FilterMenu.jsx: a side sheet on a PC, a bottom sheet on a
-// phone. Choices apply as they're made; the footer button just closes the panel.
+// phone. Choices apply as they're made; the footer button says how many titles they give, and
+// closes the panel.
+import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/material.dart'
+    show InputBorder, InputDecoration, Material, MaterialType, TextField;
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../app.dart';
+import '../data/catalogue.dart' as data show Title;
+import '../data/filter_memory.dart';
 import '../data/filters.dart';
 import '../data/library.dart';
+import '../data/store.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../shell/router.dart';
@@ -24,52 +32,87 @@ class ListPlace {
   final Map<String, String> params;
 }
 
-Future<void> showFilters(BuildContext context, AppRouter router) => showGeneralDialog(
-  context: context,
-  barrierDismissible: true,
-  barrierLabel: 'Close',
-  barrierColor: const Color(0x00000000),
-  transitionDuration: const Duration(milliseconds: 220),
-  // A phone keeps the sheet clear of the status bar and the gesture bar, and of the keyboard
-  // while a box in the panel has it.
-  pageBuilder: (context, _, _) {
-    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
-    return Padding(
-      padding: EdgeInsets.only(bottom: keyboard),
-      child: SafeArea(
-        left: bigTargets,
-        top: bigTargets,
-        right: bigTargets,
-        bottom: bigTargets && keyboard == 0,
-        child: _Sheet(router: router),
-      ),
-    );
-  },
-  transitionBuilder: (context, animation, _, child) {
-    final phone = MediaQuery.sizeOf(context).width <= phoneWidth;
-    final curved = CurvedAnimation(parent: animation, curve: ease);
-    return AnimatedBuilder(
-      animation: curved,
-      builder: (_, sheet) => Stack(
-        children: [
-          Positioned.fill(
-            child: IgnorePointer(
-              child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 4 * curved.value, sigmaY: 4 * curved.value),
-                child: ColoredBox(color: Tone.veil.withValues(alpha: 0.6 * curved.value)),
+// The last filters on Movies, Series and Anime, kept beside the store's file.
+FilterMemory? _memory;
+FilterMemory get filterMemory =>
+    _memory ??= FilterMemory(File('${app.store.file.parent.path}/filters.json'));
+@visibleForTesting
+set filterMemory(FilterMemory memory) => _memory = memory;
+
+final _watched = Expando<bool>();
+
+// Each change made to a list's filters in place (in the panel, with the chips above the results,
+// or Clear filters) is kept as that kind's last filters. Opening a list from elsewhere, such as a
+// genre's shelf, isn't a choice made here, so it isn't kept.
+void keepFilters(AppRouter router) {
+  if (_watched[router] ?? false) return;
+  _watched[router] = true;
+  router.addListener(() {
+    if (!router.refined || !browsePaths.contains(router.path)) return;
+    final params = router.here.queryParameters;
+    filterMemory.keep(kindOf(router.path.substring(1), params), params);
+  });
+}
+
+// A kind's page with no filters of its own opens the panel with the ones chosen there last.
+void _bringBack(AppRouter router) {
+  final place = ListPlace(router);
+  if (!place.listing) return;
+  final kept = filterMemory.of(kindOf(place.kind, place.params));
+  final href = rememberedHref(place.kind, place.params, kept);
+  if (href != null) router.go(href, replace: true);
+}
+
+Future<void> showFilters(BuildContext context, AppRouter router) {
+  keepFilters(router);
+  _bringBack(router);
+  return showGeneralDialog(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: 'Close',
+    barrierColor: const Color(0x00000000),
+    transitionDuration: const Duration(milliseconds: 220),
+    // A phone keeps the sheet clear of the status bar and the gesture bar, and of the keyboard
+    // while a box in the panel has it.
+    pageBuilder: (context, _, _) {
+      final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+      return Padding(
+        padding: EdgeInsets.only(bottom: keyboard),
+        child: SafeArea(
+          left: bigTargets,
+          top: bigTargets,
+          right: bigTargets,
+          bottom: bigTargets && keyboard == 0,
+          child: _Sheet(router: router),
+        ),
+      );
+    },
+    transitionBuilder: (context, animation, _, child) {
+      final phone = phoneLayout(MediaQuery.sizeOf(context));
+      final curved = CurvedAnimation(parent: animation, curve: ease);
+      return AnimatedBuilder(
+        animation: curved,
+        builder: (_, sheet) => Stack(
+          children: [
+            Positioned.fill(
+              child: IgnorePointer(
+                child: BackdropFilter(
+                  filter: ui.ImageFilter.blur(sigmaX: 4 * curved.value, sigmaY: 4 * curved.value),
+                  child: ColoredBox(color: Tone.veil.withValues(alpha: 0.6 * curved.value)),
+                ),
               ),
             ),
-          ),
-          FractionalTranslation(
-            translation: phone ? Offset(0, 1 - curved.value) : Offset(1 - curved.value, 0),
-            child: sheet,
-          ),
-        ],
-      ),
-      child: child,
-    );
-  },
-);
+            FractionalTranslation(
+              translation: phone ? Offset(0, 1 - curved.value) : Offset(1 - curved.value, 0),
+              child: sheet,
+            ),
+          ],
+        ),
+        child: child,
+      );
+    },
+  );
+}
 
 class _Sheet extends StatelessWidget {
   const _Sheet({required this.router});
@@ -79,7 +122,7 @@ class _Sheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    final phone = size.width <= phoneWidth;
+    final phone = phoneLayout(size);
     // The height left above the keyboard, when it's up.
     final room = size.height - MediaQuery.viewInsetsOf(context).bottom;
     // Large text makes the panel longer, so it takes the whole height rather than leaving a
@@ -102,42 +145,48 @@ class _Sheet extends StatelessWidget {
         ),
         child: ListenableBuilder(
           listenable: Listenable.merge([router, app.library, app.store]),
-          builder: (context, _) => _Panel(router: router, phone: phone),
+          builder: (context, _) => FilterPanel(router: router, phone: phone),
         ),
       ),
     );
   }
 }
 
-class _Panel extends StatelessWidget {
-  const _Panel({required this.router, required this.phone});
+// What's inside the panel. A test hands it the titles and the store; the app's are used
+// otherwise.
+class FilterPanel extends StatelessWidget {
+  const FilterPanel({
+    super.key,
+    required this.router,
+    required this.phone,
+    this.rows,
+    this.store,
+    this.version = 0,
+  });
 
   final AppRouter router;
   final bool phone;
+  final List<data.Title>? rows;
+  final Store? store;
+  final int version;
 
   @override
   Widget build(BuildContext context) {
+    final store = this.store ?? app.store;
+    final rows = this.rows ?? app.library.rows;
     final place = ListPlace(router);
     final kind = place.kind, params = place.params;
-    final rows = app.library.rows;
-    final view = rows == null ? null : browse(kind, params, app.store, rows, app.library.version);
+    final view = rows == null
+        ? null
+        : browse(kind, params, store, rows, this.rows == null ? app.library.version : version);
     final state = view?.state ?? readFilters(params);
     final sort = view?.sort ?? defaultSort;
     final found = view?.found;
-    final facetList = found == null ? const <Facet>[] : facets(kind, state, found, app.store);
+    final facetList = found == null ? const <Facet>[] : facets(kind, state, found, store);
     final sorts = found == null ? const <Sort>[] : sortsFor(kind, state);
     void close() => Navigator.of(context).pop();
     void change(FilterState next, String nextSort) =>
         router.go(filterHref(kind, params, next, nextSort), replace: place.listing);
-    void toggle(Facet f, String value) {
-      final current = state[f.group.key]!;
-      final next = f.group.single
-          ? (value.isEmpty ? const <String>[] : [value])
-          : current.contains(value)
-          ? current.where((v) => v != value).toList()
-          : [...current, value];
-      change({...state, f.group.key: next}, sort);
-    }
 
     final sections = <Widget>[
       if (found == null)
@@ -155,7 +204,7 @@ class _Panel extends StatelessWidget {
               for (final s in sorts)
                 Option(
                   s.value,
-                  s.value == 'popular' ? 'Popular in ${regionName(app.store.region)}' : s.label,
+                  s.value == 'popular' ? 'Popular in ${regionName(store.region)}' : s.label,
                   -1,
                 ),
             ],
@@ -164,120 +213,168 @@ class _Panel extends StatelessWidget {
           ),
         ),
       for (final f in facetList)
-        if (f.group.key == 'decade' || f.group.key == 'country')
-          _Setting(
+        if (f.group.key == 'decade')
+          _Group(
             label: f.group.label,
-            child: Dropdown(
-              label: f.group.label,
-              any: f.group.key == 'decade' ? 'Any decade' : 'Any country',
-              noun: f.group.key == 'decade' ? 'decades' : 'countries',
-              searchable: f.group.key == 'country',
-              options: _ordered(f),
-              chosen: f.chosen,
-              onToggle: (v) => toggle(f, v),
+            child: _Years(
+              facet: f,
+              state: state,
+              onYears: (from, to) => change(withYears(state, from, to), sort),
             ),
           )
         else
           _Group(
             label: f.group.label,
-            child: _Chips(facet: f, onToggle: (v) => toggle(f, v)),
+            child: _Chips(
+              key: ValueKey(f.group.key),
+              facet: f,
+              onPick: (value, hold) => change(pick(state, f.group, value, hold: hold), sort),
+            ),
           ),
     ];
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: phone ? MainAxisSize.min : MainAxisSize.max,
-      children: [
-        Container(
-          color: Tone.surface3,
-          padding: const EdgeInsets.symmetric(horizontal: Space.s6, vertical: Space.s4),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'Filter and sort',
-                style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
-              ),
-              _Plain(label: 'Close', onTap: close),
-            ],
-          ),
-        ),
-        Flexible(
-          fit: phone ? FlexFit.loose : FlexFit.tight,
-          child: ShaderMask(
-            shaderCallback: (r) => LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: const [
-                Color(0x00000000),
-                Color(0xFF000000),
-                Color(0xFF000000),
-                Color(0x00000000),
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): close,
+        const SingleActivator(LogicalKeyboardKey.goBack): close,
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: phone ? MainAxisSize.min : MainAxisSize.max,
+        children: [
+          Container(
+            color: Tone.surface3,
+            padding: const EdgeInsets.symmetric(horizontal: Space.s6, vertical: Space.s4),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Filter and sort',
+                  style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
+                ),
+                _Plain(label: 'Close', onTap: close),
               ],
-              stops: [0, 20 / r.height, 1 - 20 / r.height, 1],
-            ).createShader(r),
-            blendMode: BlendMode.dstIn,
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(Space.s6, 0, Space.s6, Space.s6),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final (i, s) in sections.indexed)
-                    if (i == 0) s else ...[Container(height: 1, color: Tone.rule), s],
-                ],
-              ),
             ),
           ),
-        ),
-        Container(
-          color: Tone.surface3,
-          padding: const EdgeInsets.symmetric(horizontal: Space.s6, vertical: Space.s4),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              _Plain(
-                label: 'Clear all',
-                onTap: (view?.chosen ?? 0) == 0 && sort == defaultSort
-                    ? null
-                    : () => router.go(
-                        filterHref(kind, params, noFilters(), defaultSort),
-                        replace: place.listing,
-                      ),
-              ),
-              Tap(
-                onTap: close,
-                builder: (_, _) => Container(
-                  height: 44,
-                  padding: const EdgeInsets.symmetric(horizontal: Space.s6),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: Tone.print,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                  child: Text(
-                    view == null
-                        ? 'Loading…'
-                        : view.results.isEmpty
-                        ? 'Nothing matches'
-                        : 'Show ${count(view.results.length)} title${view.results.length == 1 ? '' : 's'}',
-                    style: textStyle(weight: 600, color: Tone.screen, height: 1.2),
+          Flexible(
+            fit: phone ? FlexFit.loose : FlexFit.tight,
+            child: ShaderMask(
+              shaderCallback: (r) => LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: const [
+                  Color(0x00000000),
+                  Color(0xFF000000),
+                  Color(0xFF000000),
+                  Color(0x00000000),
+                ],
+                stops: [0, 20 / r.height, 1 - 20 / r.height, 1],
+              ).createShader(r),
+              blendMode: BlendMode.dstIn,
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(Space.s6, 0, Space.s6, Space.s6),
+                child: _OpensFocused(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (found != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: Space.s4),
+                          child: Text(
+                            'Pick an option twice, or hold it, to leave it out.',
+                            style: textStyle(size: TypeSize.fs13, color: Tone.silver),
+                          ),
+                        ),
+                      for (final (i, s) in sections.indexed)
+                        if (i == 0) s else ...[Container(height: 1, color: Tone.rule), s],
+                    ],
                   ),
                 ),
               ),
-            ],
+            ),
           ),
-        ),
-      ],
+          Container(
+            color: Tone.surface3,
+            padding: const EdgeInsets.symmetric(horizontal: Space.s6, vertical: Space.s4),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                _Plain(
+                  label: 'Clear all',
+                  onTap: (view?.chosen ?? 0) == 0 && sort == defaultSort
+                      ? null
+                      : () => router.go(
+                          filterHref(kind, params, noFilters(), defaultSort),
+                          replace: place.listing,
+                        ),
+                ),
+                Tap(
+                  onTap: close,
+                  builder: (_, _) => Container(
+                    height: 44,
+                    padding: const EdgeInsets.symmetric(horizontal: Space.s6),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: Tone.print,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                    child: Text(
+                      view == null
+                          ? 'Loading…'
+                          : view.results.isEmpty
+                          ? 'Nothing matches'
+                          : 'Show ${count(view.results.length)} title${view.results.length == 1 ? '' : 's'}',
+                      style: textStyle(weight: 600, color: Tone.screen, height: 1.2),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
+}
 
-  // Decades newest first; countries chosen first, then most common.
-  List<Option> _ordered(Facet f) {
-    if (f.group.key == 'decade') return f.options.reversed.toList();
-    return [...f.options]..sort((a, b) {
-      final chosen = (f.chosen.contains(b.value) ? 1 : 0) - (f.chosen.contains(a.value) ? 1 : 0);
-      return chosen != 0 ? chosen : b.count - a.count;
-    });
+// Opened with a keyboard or a remote, the panel starts on its first group, so the arrows move
+// through its options straight away. Opened by touch or the mouse, nothing takes the focus.
+class _OpensFocused extends StatefulWidget {
+  const _OpensFocused({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_OpensFocused> createState() => _OpensFocusedState();
+}
+
+class _OpensFocusedState extends State<_OpensFocused> {
+  final node = FocusNode(skipTraversal: true, canRequestFocus: false);
+  late bool done = FocusManager.instance.highlightMode != FocusHighlightMode.traditional;
+
+  @override
+  void dispose() {
+    node.dispose();
+    super.dispose();
+  }
+
+  // The first thing that can be pressed. Until the catalogue is in there may be none, so each
+  // redraw tries again until one is found.
+  void settle() {
+    if (!mounted || done) return;
+    for (final n in node.traversalDescendants) {
+      if (n.context?.findAncestorWidgetOfExactType<FocusableActionDetector>() != null) {
+        done = true;
+        n.requestFocus();
+        return;
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!done) WidgetsBinding.instance.addPostFrameCallback((_) => settle());
+    return Focus(focusNode: node, child: widget.child);
   }
 }
 
@@ -347,51 +444,275 @@ class _Group extends StatelessWidget {
   );
 }
 
-// Raised buttons, biggest first; chosen ones always show, the rest after "more".
-class _Chips extends StatefulWidget {
-  const _Chips({required this.facet, required this.onToggle});
+// A one-line box in the panel: the years, or a name to find among a long list's options. The
+// arrows leave it for the options around it, as a remote needs.
+class _Box extends StatelessWidget {
+  const _Box({
+    required this.controller,
+    required this.hint,
+    required this.onChanged,
+    this.focus,
+    this.width,
+    this.year = false,
+  });
+
+  final TextEditingController controller;
+  final String hint;
+  final ValueChanged<String> onChanged;
+  final FocusNode? focus;
+  final double? width;
+  // Takes four figures and no more.
+  final bool year;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = textStyle(size: TypeSize.fs15, height: 1.2);
+    return Container(
+      width: width,
+      height: bigTargets ? touchTarget : 40,
+      padding: const EdgeInsets.symmetric(horizontal: Space.s3),
+      alignment: Alignment.centerLeft,
+      decoration: BoxDecoration(
+        color: Tone.control,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: Tone.controlEdge),
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: ArrowsLeave(
+          child: TextField(
+            controller: controller,
+            focusNode: focus,
+            onChanged: onChanged,
+            keyboardType: year ? TextInputType.number : null,
+            inputFormatters: year
+                ? [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(4)]
+                : null,
+            cursorColor: Tone.print,
+            cursorWidth: 1,
+            style: style,
+            decoration: InputDecoration(
+              isCollapsed: true,
+              border: InputBorder.none,
+              hintText: hint,
+              hintStyle: style.copyWith(color: Tone.silver),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// The years as a range, from and to, either end open, with the decades as quick picks.
+class _Years extends StatefulWidget {
+  const _Years({required this.facet, required this.state, required this.onYears});
 
   final Facet facet;
-  final ValueChanged<String> onToggle;
+  final FilterState state;
+  final void Function(int? from, int? to) onYears;
+
+  @override
+  State<_Years> createState() => _YearsState();
+}
+
+class _YearsState extends State<_Years> {
+  final from = TextEditingController(), to = TextEditingController();
+  final fromFocus = FocusNode(), toFocus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    show();
+    fromFocus.addListener(settle);
+    toFocus.addListener(settle);
+  }
+
+  @override
+  void didUpdateWidget(_Years old) {
+    super.didUpdateWidget(old);
+    show();
+  }
+
+  @override
+  void dispose() {
+    from.dispose();
+    to.dispose();
+    fromFocus.dispose();
+    toFocus.dispose();
+    super.dispose();
+  }
+
+  // The boxes say what the address does, except one being typed in.
+  void show() {
+    final years = yearsOf(widget.state);
+    final (a, b) = ('${years?.from ?? ''}', '${years?.to ?? ''}');
+    if (!fromFocus.hasFocus && from.text != a) from.text = a;
+    if (!toFocus.hasFocus && to.text != b) to.text = b;
+  }
+
+  static bool _whole(String text) => text.isEmpty || text.length == 4;
+
+  // A year applies once its box holds all four figures, or is emptied.
+  void typed(String _) {
+    if (!_whole(from.text) || !_whole(to.text)) return;
+    final f = int.tryParse(from.text), t = int.tryParse(to.text);
+    final years = yearsOf(widget.state);
+    if (f != years?.from || t != years?.to) widget.onYears(f, t);
+  }
+
+  // Leaving a box with part of a year in it puts back the year chosen.
+  void settle() {
+    if (!fromFocus.hasFocus && !toFocus.hasFocus) setState(show);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final lit = decadeOf(widget.state);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            _Box(
+              controller: from,
+              focus: fromFocus,
+              hint: 'From',
+              width: 96,
+              year: true,
+              onChanged: typed,
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: Space.s3),
+              child: Text(
+                'to',
+                style: textStyle(size: TypeSize.fs15, color: Tone.silver),
+              ),
+            ),
+            _Box(
+              controller: to,
+              focus: toFocus,
+              hint: 'To',
+              width: 96,
+              year: true,
+              onChanged: typed,
+            ),
+          ],
+        ),
+        const SizedBox(height: Space.s3),
+        Wrap(
+          spacing: Space.s2,
+          runSpacing: Space.s2,
+          children: [
+            for (final o in widget.facet.options)
+              _Chip(
+                label: o.label,
+                number: o.count,
+                on: o.value == lit,
+                dim: o.count == 0,
+                onTap: () {
+                  final decade = int.parse(o.value);
+                  o.value == lit ? widget.onYears(null, null) : widget.onYears(decade, decade + 9);
+                },
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+const _nouns = {
+  'genre': 'genres',
+  'country': 'countries',
+  'language': 'languages',
+  'network': 'networks',
+};
+
+// Options as raised buttons, in the group's order: the most used first, for the long ones. A
+// long list shows its first few and those chosen, with "more" for the rest, and a box to find
+// one by name.
+class _Chips extends StatefulWidget {
+  const _Chips({super.key, required this.facet, required this.onPick});
+
+  final Facet facet;
+  final void Function(String value, bool hold) onPick;
 
   @override
   State<_Chips> createState() => _ChipsState();
 }
 
 class _ChipsState extends State<_Chips> {
-  bool all = false;
+  static const _few = 8, _step = 40, _long = 12, _found = 60;
+  int limit = _few;
+  final query = TextEditingController();
+
+  @override
+  void dispose() {
+    query.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final f = widget.facet;
-    final genre = f.group.key == 'genre';
-    final options = genre ? ([...f.options]..sort((a, b) => b.count - a.count)) : f.options;
-    final shown = all || !genre
-        ? options
+    final long = f.options.length > _long;
+    final chosen = {for (final v in f.chosen) plainValue(v)};
+    final q = query.text.trim().toLowerCase();
+    final shown = q.isNotEmpty
+        ? f.options.where((o) => o.label.toLowerCase().contains(q)).take(_found).toList()
+        : !long
+        ? f.options
         : [
-            for (final (i, o) in options.indexed)
-              if (i < 8 || f.chosen.contains(o.value)) o,
+            for (final (i, o) in f.options.indexed)
+              if (i < limit || chosen.contains(o.value)) o,
           ];
-    final hidden = options.length - shown.length;
-    return Wrap(
-      spacing: Space.s2,
-      runSpacing: Space.s2,
+    final hidden = q.isEmpty ? f.options.length - shown.length : 0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (f.group.single)
-          _Chip(label: 'Anything', on: f.chosen.isEmpty, onTap: () => widget.onToggle('')),
-        for (final o in shown)
-          _Chip(
-            label: o.label,
-            number: o.count,
-            on: f.chosen.contains(o.value),
-            onTap: () => widget.onToggle(o.value),
+        if (long) ...[
+          _Box(
+            controller: query,
+            hint: 'Search ${_nouns[f.group.key] ?? f.group.label.toLowerCase()}',
+            onChanged: (_) => setState(() {}),
           ),
-        if (hidden > 0)
-          _Chip(
-            label: '+$hidden more',
-            on: false,
-            quiet: true,
-            onTap: () => setState(() => all = true),
+          const SizedBox(height: Space.s3),
+        ],
+        if (shown.isEmpty && q.isNotEmpty)
+          Text(
+            'Nothing matches "${query.text.trim()}"',
+            style: textStyle(size: TypeSize.fs15, color: Tone.silver),
+          )
+        else
+          Wrap(
+            spacing: Space.s2,
+            runSpacing: Space.s2,
+            children: [
+              if (f.group.single)
+                _Chip(
+                  label: 'Anything',
+                  on: f.chosen.isEmpty,
+                  onTap: () => widget.onPick('', false),
+                ),
+              for (final o in shown)
+                _Chip(
+                  label: o.label,
+                  number: o.count,
+                  on: f.chosen.contains(o.value),
+                  left: f.chosen.contains(leftOut(o.value)),
+                  dim: o.count == 0,
+                  onTap: () => widget.onPick(o.value, false),
+                  onHold: () => widget.onPick(o.value, true),
+                ),
+              if (hidden > 0)
+                _Chip(
+                  label: '+${count(hidden)} more',
+                  on: false,
+                  quiet: true,
+                  onTap: () => setState(() => limit += _step),
+                ),
+            ],
           ),
       ],
     );
@@ -405,69 +726,88 @@ class _Chip extends StatelessWidget {
     required this.onTap,
     this.number,
     this.quiet = false,
+    this.left = false,
+    this.dim = false,
+    this.onHold,
   });
 
   final String label;
   final int? number;
-  final bool on, quiet;
+  // Chosen; or left out ("not" this), shown struck through.
+  final bool on, left;
+  // `dim`: it would give nothing with the other choices as they are.
+  final bool quiet, dim;
   final VoidCallback onTap;
+  final VoidCallback? onHold;
 
   // A phone's are a finger's height.
-  static bool _tall(BuildContext context) => MediaQuery.sizeOf(context).width <= phoneWidth;
+  static bool _tall(BuildContext context) => phoneLayout(MediaQuery.sizeOf(context));
 
   @override
   Widget build(BuildContext context) => Tap(
     onTap: onTap,
-    builder: (context, hover) => AnimatedContainer(
-      duration: const Duration(milliseconds: 120),
-      curve: ease,
-      constraints: BoxConstraints(minHeight: _tall(context) ? touchTarget : 36),
-      transform: Matrix4.translationValues(0, hover && !on ? -1 : 0, 0),
-      padding: EdgeInsets.symmetric(horizontal: Space.s3, vertical: _tall(context) ? 13 : 7),
-      decoration: BoxDecoration(
-        color: on
-            ? Tone.print
-            : quiet
-            ? const Color(0x00000000)
-            : hover
-            ? Tone.controlHover
-            : Tone.control,
-        borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: on ? Tone.print : Tone.controlEdge),
-        boxShadow: on || quiet
-            ? const []
-            : const [
-                BoxShadow(
-                  color: Color.fromRGBO(0, 0, 0, 0.45),
-                  offset: Offset(0, 3),
-                  blurRadius: 8,
-                ),
-              ],
-      ),
-      child: Text.rich(
-        TextSpan(
-          text: label,
-          style: textStyle(
-            size: TypeSize.fs15,
-            weight: 500,
-            height: 1.3,
+    onHold: onHold,
+    label: left ? 'Not $label' : null,
+    builder: (context, hover) => Semantics(
+      selected: on || left,
+      child: Opacity(
+        opacity: dim && !on && !left ? 0.4 : 1,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          curve: ease,
+          constraints: BoxConstraints(minHeight: _tall(context) ? touchTarget : 36),
+          transform: Matrix4.translationValues(0, hover && !on && !left ? -1 : 0, 0),
+          padding: EdgeInsets.symmetric(horizontal: Space.s3, vertical: _tall(context) ? 13 : 7),
+          decoration: BoxDecoration(
             color: on
-                ? Tone.onSelected
-                : quiet
-                ? Tone.silver
-                : Tone.print,
+                ? Tone.print
+                : quiet || left
+                ? const Color(0x00000000)
+                : hover
+                ? Tone.controlHover
+                : Tone.control,
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(color: on || left ? Tone.print : Tone.controlEdge),
+            boxShadow: on || quiet || left
+                ? const []
+                : const [
+                    BoxShadow(
+                      color: Color.fromRGBO(0, 0, 0, 0.45),
+                      offset: Offset(0, 3),
+                      blurRadius: 8,
+                    ),
+                  ],
           ),
-          children: [
-            if (number != null)
-              TextSpan(
-                text: '  ${count(number!)}',
-                style: textStyle(
-                  size: TypeSize.fs13,
-                  height: 1.3,
-                  color: on ? Tone.onSelectedQuiet : Tone.silver,
-                ),
-              ),
-          ],
+          child: Text.rich(
+            TextSpan(
+              text: label,
+              style:
+                  textStyle(
+                    size: TypeSize.fs15,
+                    weight: 500,
+                    height: 1.3,
+                    color: on
+                        ? Tone.onSelected
+                        : quiet
+                        ? Tone.silver
+                        : Tone.print,
+                  ).copyWith(
+                    decoration: left ? TextDecoration.lineThrough : TextDecoration.none,
+                    decorationColor: Tone.print,
+                  ),
+              children: [
+                if (number != null)
+                  TextSpan(
+                    text: '  ${count(number!)}',
+                    style: textStyle(
+                      size: TypeSize.fs13,
+                      height: 1.3,
+                      color: on ? Tone.onSelectedQuiet : Tone.silver,
+                    ),
+                  ),
+              ],
+            ),
+          ),
         ),
       ),
     ),
