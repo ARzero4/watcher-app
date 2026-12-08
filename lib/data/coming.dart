@@ -12,6 +12,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import 'catalogue.dart';
+import 'hidden.dart';
 import 'safe_write.dart';
 import 'series_alerts.dart';
 import 'store.dart';
@@ -33,6 +34,9 @@ class FollowedEpisode {
 
   // As the player's address names it: "2:5".
   String get ep => '$season:$number';
+
+  // The day it can be watched here, the day after its air date (catalogue.dart's outDayOf).
+  DateTime get out => outDayOf(aired);
 }
 
 // The titles followed: those in My list (not franchises), those with an episode played in the
@@ -56,16 +60,27 @@ Set<String> followedTitles(Store store, {DateTime? now}) {
 }
 
 // The day of [when], at its start, so an episode out "today" counts all day.
-DateTime _dayOf(DateTime when) => DateTime(when.year, when.month, when.day);
+DateTime _dayOf(DateTime when) => dayOf(when);
 
-Iterable<FollowedEpisode> _dated(Store store, Catalogue catalogue) sync* {
-  for (final slug in followedTitles(store)) {
-    final List<Season> seasons;
-    try {
-      seasons = catalogue.seasons(slug);
-    } on Object {
-      continue;
-    }
+// The seasons of every title followed, read once (each is unpacked and decoded): Coming soon and
+// the badge's check hand them to newEpisodesFor, upcomingFor and episodeCounts rather than have
+// each read them all again. A title whose episodes can't be read now has none.
+typedef FollowedSeasons = Map<String, List<Season>>;
+
+FollowedSeasons followedSeasons(Store store, Catalogue catalogue) => {
+  for (final slug in followedTitles(store))
+    slug: () {
+      try {
+        return catalogue.seasons(slug);
+      } on Object {
+        return const <Season>[];
+      }
+    }(),
+};
+
+Iterable<FollowedEpisode> _dated(Store store, Catalogue catalogue, FollowedSeasons? read) sync* {
+  final all = read ?? followedSeasons(store, catalogue);
+  for (final MapEntry(key: slug, value: seasons) in all.entries) {
     for (final s in seasons) {
       if (s.number == 0) continue;
       for (final e in s.episodes) {
@@ -84,48 +99,53 @@ Iterable<FollowedEpisode> _dated(Store store, Catalogue catalogue) sync* {
 }
 
 // Episodes of followed series that came out after [since] and by [now] (today, by default), not
-// yet played to their end, oldest first. A series with no source (Catalogue.noSource) has none to
-// tell of. Pure apart from reading the catalogue: Android's notifications call it with the time
-// they last looked.
+// yet played to their end, oldest first. Out means watchable here: from the day after the air
+// date (outDayOf). A series with no source (Catalogue.noSource) has none to tell of. Pure apart
+// from reading the catalogue: Android's notifications call it with the time they last looked.
+// [seasons]: the followed titles' seasons, read already (followedSeasons).
 List<FollowedEpisode> newEpisodesFor(
   Store store,
   Catalogue catalogue,
   DateTime since, {
   DateTime? now,
+  FollowedSeasons? seasons,
 }) {
   final today = _dayOf(now ?? DateTime.now());
   final after = _dayOf(since);
   return [
-    for (final e in _dated(store, catalogue))
-      if (e.aired.isAfter(after) &&
-          !e.aired.isAfter(today) &&
+    for (final e in _dated(store, catalogue, seasons))
+      if (e.out.isAfter(after) &&
+          !e.out.isAfter(today) &&
           !store.finished('${e.slug}/${e.ep}') &&
           !catalogue.noSource(e.slug))
         e,
   ]..sort((a, b) => a.aired.compareTo(b.aired));
 }
 
-// Episodes of followed series still to come, within [days] from [now], soonest first.
+// Episodes of followed series still to come (not out here yet), out within [days] from [now],
+// soonest first.
 List<FollowedEpisode> upcomingFor(
   Store store,
   Catalogue catalogue, {
   DateTime? now,
   int days = 120,
+  FollowedSeasons? seasons,
 }) {
   final today = _dayOf(now ?? DateTime.now());
-  final until = today.add(Duration(days: days));
+  final until = DateTime(today.year, today.month, today.day + days);
   return [
-    for (final e in _dated(store, catalogue))
-      if (e.aired.isAfter(today) && !e.aired.isAfter(until)) e,
+    for (final e in _dated(store, catalogue, seasons))
+      if (e.out.isAfter(today) && !e.out.isAfter(until)) e,
   ]..sort((a, b) => a.aired.compareTo(b.aired));
 }
 
 // Whether a title is out yet, and the day it comes out (or came out) when the catalogue says.
 // A film is out once its release date has passed (the first anywhere: details' `released`), or
-// with no date unless its year is still to come. A series is out once any numbered episode is (by
-// its air date, or with none its year), and with no episodes known as a film is. Only a title
-// plainly still to come counts as not out: that's when Play gives way to the day, the bell and
-// My list (title page, poster options, Coming soon).
+// with no date unless its year is still to come. A series is out once any numbered episode is
+// (catalogue.dart's episodeOut: from the day after its air date, or with none by its year), and
+// with no episodes known as a film is. Only a title plainly still to come counts as not out:
+// that's when Play gives way to the day, the bell and My list (title page, poster options, Coming
+// soon, a person's Play).
 typedef Release = ({bool out, DateTime? day});
 
 Release releaseOf(Title m, List<Season> seasons, {DateTime? now}) {
@@ -147,8 +167,9 @@ Release releaseOf(Title m, List<Season> seasons, {DateTime? now}) {
       final aired = e.aired, year = e.year;
       if (aired != null) {
         told = true;
-        if (!aired.isAfter(today)) return (out: true, day: released ?? aired);
-        if (soonest == null || aired.isBefore(soonest)) soonest = aired;
+        final out = outDayOf(aired);
+        if (!out.isAfter(today)) return (out: true, day: released ?? aired);
+        if (soonest == null || out.isBefore(soonest)) soonest = out;
       } else if (year != null) {
         told = true;
         if (year <= today.year) return (out: true, day: released);
@@ -163,19 +184,16 @@ Release releaseOf(Title m, List<Season> seasons, {DateTime? now}) {
 }
 
 // How many numbered episodes each followed series has in the catalogue.
-Map<String, int> episodeCounts(Store store, Catalogue catalogue) {
+Map<String, int> episodeCounts(Store store, Catalogue catalogue, {FollowedSeasons? seasons}) {
   final counts = <String, int>{};
-  for (final slug in followedTitles(store)) {
-    try {
-      var n = 0;
-      for (final s in catalogue.seasons(slug)) {
-        if (s.number == 0) continue;
-        n += s.episodes.where((e) => e.number != null && e.number != 0).length;
-      }
-      if (n > 0) counts[slug] = n;
-    } on Object {
-      // Not readable now: looked at next time.
+  for (final MapEntry(key: slug, value: list)
+      in (seasons ?? followedSeasons(store, catalogue)).entries) {
+    var n = 0;
+    for (final s in list) {
+      if (s.number == 0) continue;
+      n += s.episodes.where((e) => e.number != null && e.number != 0).length;
     }
+    if (n > 0) counts[slug] = n;
   }
   return counts;
 }
@@ -214,6 +232,10 @@ class Following extends ChangeNotifier {
   // Something new to show a dot for, unless new episodes aren't to be told (Settings).
   bool get any => SeriesAlerts.shared.on && fresh.isNotEmpty;
 
+  // How many series have something new, as Coming soon's button counts them: none while new
+  // episodes aren't to be told.
+  int get count => SeriesAlerts.shared.on ? fresh.length : 0;
+
   // Looked at again a moment after the store changes (a series added to My list or started).
   void watch(Store store, Catalogue Function() catalogue) {
     if (_watching) return check(store, catalogue());
@@ -223,22 +245,32 @@ class Following extends ChangeNotifier {
       check(store, catalogue());
       notifyListeners();
     });
-    store.addListener(() {
+    void soon() {
       _soon?.cancel();
       _soon = Timer(const Duration(seconds: 2), () => check(store, catalogue()));
-    });
+    }
+
+    store.addListener(soon);
+    // A series hidden (no source) or shown again changes what's new.
+    HiddenTitles.shared.addListener(soon);
     check(store, catalogue());
   }
 
-  // Worked out again when what's followed, the catalogue or the day changes.
+  // Worked out again when what's followed, the catalogue, the titles with no source or the day
+  // changes.
   void check(Store store, Catalogue catalogue) {
-    final key = ('${_dayOf(DateTime.now())}|${followedTitles(store).join('|')}', catalogue);
+    final key = (
+      '${_dayOf(DateTime.now())}|${HiddenTitles.shared.generation}|'
+          '${followedTitles(store).join('|')}',
+      catalogue,
+    );
     if (_checkedFor case (final String was, final Object c)
         when was == key.$1 && identical(c, catalogue)) {
       return;
     }
     _checkedFor = key;
-    final counts = episodeCounts(store, catalogue);
+    final seasons = followedSeasons(store, catalogue);
+    final counts = episodeCounts(store, catalogue, seasons: seasons);
     final before = known;
     if (before == null) {
       // The first look: what's there now is what's known.
@@ -250,7 +282,7 @@ class Following extends ChangeNotifier {
         if (before.containsKey(e.key) && e.value > before[e.key]! && !catalogue.noSource(e.key))
           e.key,
       if (seen != null)
-        for (final e in newEpisodesFor(store, catalogue, seen!)) e.slug,
+        for (final e in newEpisodesFor(store, catalogue, seen!, seasons: seasons)) e.slug,
     };
     // A series followed since the last look counts what it has as known.
     final added = {
@@ -264,9 +296,10 @@ class Following extends ChangeNotifier {
     }
   }
 
-  // Coming soon was opened: everything there now has been seen.
-  void looked(Store store, Catalogue catalogue) {
-    _keep(episodeCounts(store, catalogue), DateTime.now());
+  // Coming soon was opened: everything there now has been seen. [seasons]: the followed titles'
+  // seasons, read already.
+  void looked(Store store, Catalogue catalogue, {FollowedSeasons? seasons}) {
+    _keep(episodeCounts(store, catalogue, seasons: seasons), DateTime.now());
     if (fresh.isNotEmpty) {
       fresh = const {};
       notifyListeners();

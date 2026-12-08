@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/data/catalogue.dart' as data;
+import 'package:watcher/player/audio.dart' show Surround;
 import 'package:watcher/player/net_speed.dart';
 import 'package:watcher/player/prefs.dart';
 import 'package:watcher/player/stream_info.dart';
@@ -155,14 +157,99 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('watcher-prefs');
     addTearDown(() => dir.deleteSync(recursive: true));
     final file = File('${dir.path}/player.json')
-      ..writeAsStringSync('{"volume": 1.0, "speed": 1.5, "skip": 10}');
+      ..writeAsStringSync('{"volume": 1.0, "speed": 1.5, "subSize": 100}');
     final prefs = PlayerPrefs(file);
     expect(prefs.number('speed'), 1.5);
-    prefs.set({'skip': 30});
+    prefs.set({'subSize': 130});
     prefs.set({'speed': 1.0});
     // Old copies saved every default; those, and a setting put back, follow the default again.
-    expect(file.readAsStringSync(), '{"skip":30}');
-    expect(PlayerPrefs(file).get<int>('skip'), 30);
+    expect(file.readAsStringSync(), '{"subSize":130}');
+    expect(PlayerPrefs(file).get<int>('subSize'), 130);
+  });
+
+  test('settings no longer offered are dropped, and the sound and intro ones mapped', () {
+    final dir = Directory.systemTemp.createTempSync('watcher-prefs');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    PlayerPrefs open(Map<String, Object?> saved) {
+      final file = File('${dir.path}/player.json')..writeAsStringSync(jsonEncode(saved));
+      return PlayerPrefs(file);
+    }
+
+    final old = open({
+      'rotate': 90,
+      'flipX': true,
+      'flipY': true,
+      'contrast': 1.4,
+      'saturate': 0.5,
+      'gamma': 1.2,
+      'skip': 30,
+      'syncSubtitles': false,
+      'subColor': 'ffe066',
+      'loadPaused': false,
+      'volume': 0.4,
+      'boost': 2.0,
+      'brightness': 1.3,
+      'eq': [4, 1, -1, 2, 4],
+      'autoSkip': true,
+      'skipButtons': true,
+    });
+    // Rewritten at once without them; brightness kept.
+    final saved = jsonDecode(old.file.readAsStringSync()) as Map;
+    expect(saved.keys.toSet(), {'brightness', 'soundStyle', 'intros'});
+    expect(old.number('brightness'), 1.3);
+    expect(old.soundStyle, 'music');
+    expect(old.intros, 'auto');
+    expect(old.get<bool>('loadPaused'), isTrue, reason: 'read only as its default now');
+    // Night mode wins, then Clearer voices, then a preset's bands; custom bands are Normal.
+    expect(open({'nightMode': true, 'voiceBoost': true}).soundStyle, 'night');
+    expect(
+      open({
+        'voiceBoost': true,
+        'eq': [4, 1, -1, 2, 4],
+      }).soundStyle,
+      'voices',
+    );
+    expect(
+      open({
+        'eq': [-6, -2, 2, 2, -2],
+      }).soundStyle,
+      'night',
+    );
+    expect(
+      open({
+        'eq': [1, 2, 3, 4, 5],
+      }).soundStyle,
+      'normal',
+    );
+    expect(
+      open({
+        'eq': [-3, -1, 4, 3, 0],
+      }).soundStyle,
+      'voices',
+    );
+    // The buttons turned off, intros off; only buttons on, a button.
+    expect(open({'skipButtons': false}).intros, 'off');
+    expect(open({'skipButtons': true, 'autoSkip': false}).intros, 'button');
+    // Chosen the new way already: kept.
+    expect(open({'soundStyle': 'normal', 'nightMode': true}).soundStyle, 'normal');
+    expect(open({'intros': 'off', 'autoSkip': true}).intros, 'off');
+    // Rubbish saved: the defaults.
+    final rubbish = open({'soundStyle': 'loud', 'intros': 7});
+    expect((rubbish.soundStyle, rubbish.intros), ('normal', 'button'));
+  });
+
+  test('the speakers are automatic on a phone, whatever was chosen', () {
+    final dir = Directory.systemTemp.createTempSync('watcher-prefs');
+    addTearDown(() {
+      PlayerPrefs.phoneSpeakersFor = null;
+      dir.deleteSync(recursive: true);
+    });
+    final file = File('${dir.path}/player.json')..writeAsStringSync('{"surround": "surround51"}');
+    final prefs = PlayerPrefs(file);
+    PlayerPrefs.phoneSpeakersFor = false;
+    expect(prefs.surround, Surround.surround51);
+    PlayerPrefs.phoneSpeakersFor = true;
+    expect(prefs.surround, Surround.automatic);
   });
 
   test('every stream is checked at once, and only a clear no rules one out', () async {
@@ -174,6 +261,9 @@ void main() {
         case '/gone':
           response.statusCode = 404;
         case '/broken':
+          response.statusCode = 500;
+        case '/busy':
+          // Busy for a moment (a debrid account at its limit): can't tell, not dead.
           response.statusCode = 503;
         case '/refuses':
           response.statusCode = 403;
@@ -190,11 +280,11 @@ void main() {
     const limit = Duration(milliseconds: 500);
     final clock = Stopwatch()..start();
     final results = await Future.wait([
-      for (final path in ['/film.mkv', '/gone', '/broken', '/refuses', '/page', '/hangs'])
+      for (final path in ['/film.mkv', '/gone', '/broken', '/busy', '/refuses', '/page', '/hangs'])
         checkStream(stream(at(path)), limit: limit),
     ]);
-    expect(results, [true, false, false, null, false, null]);
-    // Six hosts, one of them silent, in about the time of one.
+    expect(results, [true, false, false, null, null, false, null]);
+    // Seven hosts, one of them silent, in about the time of one.
     expect(clock.elapsedMilliseconds, lessThan(1500));
     expect(await checkStream(stream('http://127.0.0.1:1/x')), isFalse);
     expect(await checkStream(stream('C:/no/such/file.mkv')), isFalse);
@@ -209,6 +299,9 @@ void main() {
     expect(parseTime('1:02:03'), 3723);
     expect(parseTime('90'), 90);
     expect(parseTime('1:x'), isNull);
+    // Far too long to be a time: no overflow, just no time.
+    expect(parseTime('9' * 25), isNull);
+    expect(parseTime('1:${'9' * 20}'), isNull);
   });
 
   test('the next episode runs on into the next season, past specials', () {
@@ -222,6 +315,20 @@ void main() {
     expect(nextEpisode(seasons, '1:1'), '1:2');
     expect(nextEpisode(seasons, '1:2'), '2:1');
     expect(nextEpisode(seasons, '2:1'), isNull);
+  });
+
+  test('an episode not aired yet is never the next one', () {
+    final now = DateTime(2026, 12, 9);
+    final aired = data.Episode(1, 'A', null, null, null, DateTime(2026, 12, 1));
+    final today = data.Episode(2, 'B', null, null, null, DateTime(2026, 12, 9));
+    final coming = data.Episode(3, 'C', null, null, null, DateTime(2027, 1, 5));
+    final seasons = [
+      data.Season(1, [aired, today, coming]),
+    ];
+    // Aired today: out tomorrow, so not yet.
+    expect(nextEpisode(seasons, '1:1', now: now), isNull);
+    expect(nextEpisode(seasons, '1:1', now: DateTime(2026, 12, 10)), '1:2');
+    expect(nextEpisode(seasons, '1:2', now: DateTime(2027, 2, 1)), '1:3');
   });
 
   test('subtitles group by language, closest release first', () {
@@ -238,20 +345,14 @@ void main() {
     expect(level(1), 0);
     expect(level(2), 100);
     expect(level(0.5), -50);
-    final (x, y) = pictureScale(
-      zoom: 1,
-      flipX: true,
-      flipY: false,
-      aspect: '4:3',
-      width: 1920,
-      height: 1080,
-    );
-    expect(x, closeTo(-0.75, 0.001));
+    final (x, y) = pictureScale(zoom: 1, aspect: '4:3', width: 1920, height: 1080);
+    expect(x, closeTo(0.75, 0.001));
     expect(y, 1);
-    expect(equaliser(const [0, 0, 0, 0, 0]), '');
-    expect(equaliser(const [3, 0, 0, 0, 0]), 'lavfi=[equalizer=f=60:t=o:w=1.5:g=3]');
-    expect(presetName(const [-3, -1, 4, 3, 0]), 'Voices');
-    expect(presetName(const [1, 1, 1, 1, 1]), 'Custom');
+    expect(soundFilters('normal'), isEmpty);
+    expect(soundFilters('night').single, contains('acompressor'));
+    expect(soundFilters('voices').single, contains('f=2500'));
+    expect(soundFilters('music').single, startsWith('lavfi=[equalizer=f=60'));
+    expect(soundStyles.values, ['Normal', 'Clearer voices', 'Night', 'Music']);
   });
 
   test('the best fit fills a screen of nearly the same shape and shows the rest whole', () {

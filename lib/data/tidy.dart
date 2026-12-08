@@ -37,6 +37,7 @@ class TidyPlaces {
     required this.version,
     required this.started,
     this.catalogue,
+    this.catalogueUpdating = false,
     this.downloads,
     this.downloadsKept = const {},
     this.oldPictures,
@@ -51,6 +52,10 @@ class TidyPlaces {
   final DateTime started;
   // The catalogue in use (watcher.db).
   final String? catalogue;
+  // Whether a newer catalogue is being fetched or patched as tidying starts: its leftovers are
+  // then its working files (a patch copies watcher.db.next, which keeps the old file's time on
+  // some systems), and stay.
+  final bool catalogueUpdating;
   // Watcher's own downloads folder (Downloads/Watcher), and every path a download in the list
   // owns there, as [tidyKey] gives them. Null when the list couldn't be read: nothing is taken.
   final String? downloads;
@@ -130,6 +135,7 @@ Tidied tidyFiles(TidyPlaces at, {DateTime? now}) {
 void _catalogueLeftovers(TidyPlaces at, DateTime now, Tidied t) {
   final db = at.catalogue;
   if (db == null || !File(db).existsSync()) return;
+  if (at.catalogueUpdating) return;
   checkCatalogue(db, whole: false);
   const what = 'catalogue leftovers';
   final inUse = _read('$db.version');

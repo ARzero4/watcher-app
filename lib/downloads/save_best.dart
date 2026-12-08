@@ -1,11 +1,12 @@
 // Download a film or an episode in the quality the viewer picks: the copies that can be saved,
 // best for this viewer first and marked, the poorer ones folded away. Used by the film page and
-// each episode row.
+// each episode row. The first one on an Android phone may ask for notifications (notify_ask.dart).
 import 'dart:async';
 import 'dart:io' show HttpException;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../android/notify_ask.dart';
 import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../design/tap.dart';
@@ -18,6 +19,7 @@ import '../player/stream_info.dart';
 import '../player/streams.dart';
 import '../player/tester.dart';
 import '../shell/note.dart' show showNote, showNoteWith;
+import '../shell/settings_page.dart' show dialogWidth;
 import 'downloads.dart';
 
 // A copy offered, and why it's folded away (null for one shown at once).
@@ -93,8 +95,16 @@ void Function(HostAnswer) _heard(Stream s) => (a) {
   app.tester.answered(s.url, a, kind: s.kind);
 };
 
-// What happened, for a note; empty when the viewer closed the list without choosing.
-Future<String> saveChosen(BuildContext context, data.Title movie, String? ep) async {
+// One press downloads the copy "Best for you"; its note offers "Choose quality", which puts the
+// list up instead (the copy just added goes if it's still to come). [choose] puts the list up
+// at once. What happened, for a note; empty when the viewer closed the list without choosing,
+// or when the note was shown here, with its action.
+Future<String> saveChosen(
+  BuildContext context,
+  data.Title movie,
+  String? ep, {
+  bool choose = false,
+}) async {
   final key = ep == null ? movie.slug : '${movie.slug}/$ep';
   if (app.downloads.copyOf(key) != null) return 'Already downloaded.';
   if (app.downloads.entryFor(key) != null) return 'Already in Downloads.';
@@ -104,7 +114,9 @@ Future<String> saveChosen(BuildContext context, data.Title movie, String? ep) as
     final found = await _offersFor(context, movie, ep, watcher);
     if (found.error != null) return found.error!;
     if (!context.mounted) return '';
-    s = await _choose(context, found.offers, found.suggested!, movie.runtime);
+    s = choose || found.offers.isEmpty
+        ? await _choose(context, found.offers, found.suggested!, movie.runtime)
+        : found.suggested!;
   } finally {
     app.netSpeed.stopTesting(watcher);
   }
@@ -118,8 +130,31 @@ Future<String> saveChosen(BuildContext context, data.Title movie, String? ep) as
     seasons: movie.seasons,
   );
   if (!added) return 'Already in Downloads.';
+  if (context.mounted) await NotifyAsk.shared.after(context, NotifyWhy.download);
   final quality = StreamInfo.of(s).quality;
-  return quality.startsWith('Unknown') ? 'Added to Downloads.' : 'Added to Downloads: $quality.';
+  final said = quality.startsWith('Unknown')
+      ? 'Added to Downloads.'
+      : 'Added to Downloads: $quality.';
+  if (choose || !context.mounted) return said;
+  // The page may be gone by the time "Choose quality" is pressed: the list goes up over the
+  // app's own navigator instead.
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  final over = Navigator.of(context, rootNavigator: true).context;
+  showNoteWith(
+    messenger,
+    said,
+    duration: const Duration(seconds: 8),
+    action: 'Choose quality',
+    onAction: () => unawaited(() async {
+      if (app.downloads.entryFor(key) case final d? when d.state != DownloadState.done) {
+        await app.downloads.remove(d);
+      }
+      if (!over.mounted) return;
+      final again = await saveChosen(over, movie, ep, choose: true);
+      if (again.isNotEmpty) _note(messenger, again);
+    }()),
+  );
+  return '';
 }
 
 // A season, or the whole series, in one go and in one quality. The quality is chosen once, from
@@ -165,6 +200,7 @@ Future<String> saveEpisodes(
     year: movie.year,
     seasons: movie.seasons,
   );
+  if (added > 0 && context.mounted) await NotifyAsk.shared.after(context, NotifyWhy.download);
   final named = quality.startsWith('Unknown') ? '' : ' in $quality';
   return 'Added ${count(added, 'episode')} of $what$named to Downloads.';
 }
@@ -277,6 +313,7 @@ Future<String> saveFilms(BuildContext context, List<data.Title> films) async {
                 'No $quality copy of ${missed.join(', ')}.',
     );
   }());
+  if (context.mounted) await NotifyAsk.shared.after(context, NotifyWhy.download);
   final quality = StreamInfo.of(chosen).quality;
   final named = quality.startsWith('Unknown') ? '' : ' in $quality';
   return 'Adding ${count(todo.length, 'film')}$named to Downloads.';
@@ -429,7 +466,7 @@ Future<Stream?> _choose(
     barrierColor: Tone.veil,
     builder: (dialog) => Center(
       child: Container(
-        width: 480,
+        width: dialogWidth(dialog, 480),
         constraints: BoxConstraints(maxHeight: size.height * 0.8),
         padding: const EdgeInsets.symmetric(vertical: Space.s6),
         decoration: BoxDecoration(

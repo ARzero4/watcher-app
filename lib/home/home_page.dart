@@ -13,6 +13,8 @@ import '../data/catalogue.dart' show imageUrl, posterUrl;
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../data/filters.dart' show genreLabel;
+import '../data/source_checks.dart';
+import '../data/hidden.dart' show HiddenTitles;
 import '../data/store.dart';
 import '../data/ui_memory.dart';
 import '../design/tokens.dart';
@@ -21,6 +23,7 @@ import '../player/streams.dart' show watchHref;
 import '../title/title_page.dart' show episodeName, formatClock, upNext;
 import '../shell/header.dart' show phoneBarSpace;
 import '../shell/router.dart';
+import '../shell/year_page.dart' show yearReviewDue, yearReviewed;
 import 'continue_shelf.dart';
 import 'for_you.dart';
 import 'shelves.dart';
@@ -29,9 +32,13 @@ import 'widgets.dart';
 // The title at the top of Home for anyone who hasn't chosen their own: the owner's favourite.
 const featuredSlug = 'interstellar-2014';
 
+// Today's title at the top of Home, kept while Watcher runs, so coming back to Home finds it.
+({HeroChoice? choice, int day, String slug})? _todays;
+
 // The title's own colours spilling into the page: its poster, blurred past recognition,
 // glowing behind the top of the page and fading into black. The poster covers the band grown
-// by 1.3 about its middle, at 0.42 opacity, saturated and blurred (80). That's worked out once,
+// by 1.3 about its middle, at 0.42 opacity, toned down and darkened ([spillSaturation],
+// [spillBrightness]) so text over it always reads, and blurred (80). That's worked out once,
 // an eighth of the size, when the poster arrives or the band changes size, and shown stretched:
 // the same glow, without blurring the top of the page again at every frame.
 class Spill extends StatefulWidget {
@@ -46,6 +53,16 @@ class Spill extends StatefulWidget {
 
 const _spillScale = 8;
 const _spillGrow = 1.3;
+const spillOpacity = 0.42;
+// However bright and garish the poster, the glow is never more than this bright: white at most
+// [spillBrightness] of itself, at [spillOpacity], over the black page.
+const spillSaturation = 0.7, spillBrightness = 0.5;
+
+// The brightest the glow can be behind any text: a white poster's.
+Color get spillBrightest {
+  final v = (255 * spillBrightness * spillOpacity).round();
+  return Color.fromARGB(255, v, v, v);
+}
 
 class _SpillState extends State<Spill> {
   ImageStream? stream;
@@ -121,7 +138,7 @@ class _SpillState extends State<Spill> {
       Paint()
         ..imageFilter = ui.ImageFilter.compose(
           outer: ui.ImageFilter.blur(sigmaX: 80 / _spillScale, sigmaY: 80 / _spillScale),
-          inner: saturate(1.5),
+          inner: dimmed(spillSaturation, spillBrightness),
         ),
     );
     paintImage(
@@ -130,7 +147,7 @@ class _SpillState extends State<Spill> {
       image: poster,
       fit: BoxFit.cover,
       filterQuality: FilterQuality.low,
-      opacity: 0.42,
+      opacity: spillOpacity,
     );
     canvas.restore();
     final picture = recorder.endRecording();
@@ -236,10 +253,16 @@ String heroFacts(data.Title m, data.Title? row) {
 
 // The title's own lettering, where the catalogue has it, instead of the name in type.
 class TitleArt extends StatelessWidget {
-  const TitleArt({super.key, required this.movie, required this.height, this.most});
+  const TitleArt({
+    super.key,
+    required this.movie,
+    required this.height,
+    this.most,
+    this.maxWidth = 480,
+  });
 
   final data.Title movie;
-  final double height;
+  final double height, maxWidth;
   // The largest the name in type may be (FilmTitle.most).
   final double? most;
 
@@ -249,7 +272,7 @@ class TitleArt extends StatelessWidget {
     final named = FilmTitle(movie.title, most: most);
     if (logo is! String || logo.isEmpty) return named;
     return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: height, maxWidth: 480),
+      constraints: BoxConstraints(maxHeight: height, maxWidth: maxWidth),
       child: Image(
         image: NetPicture(imageUrl(logo, 500)),
         fit: BoxFit.contain,
@@ -343,11 +366,119 @@ class _DriftState extends State<_Drift> with SingleTickerProviderStateMixin {
   );
 }
 
+// The hero on a computer or a TV, with a picture across the window: the picture from the
+// window's top, behind the header, fading into the shelves, and the title, its facts and buttons
+// over its lower left, on the shelves' left edge. Behind the words a shade, strong enough that
+// they read over any picture: white, pale, or garish ([heroShadeUnderText]). The words' colours
+// are always Watcher's own, never the picture's.
+const heroShadeStrong = 0.86, heroShadeUnderText = 0.72;
+// The facts under the title: a light grey that reads on the shade, where the page's silver
+// wouldn't.
+const heroFactsColor = Color(0xFFD9D7D1);
+
+// The shade across the window: darkest at the left edge, still [heroShadeUnderText] where the
+// words end ([share] of the width along), then gone a third of the window further on.
+LinearGradient heroShade(double share) => LinearGradient(
+  colors: const [
+    Color.fromRGBO(0, 0, 0, heroShadeStrong),
+    Color.fromRGBO(0, 0, 0, heroShadeUnderText),
+    Color(0x00000000),
+  ],
+  stops: [0, share.clamp(0.0, 1.0), min(1.0, share + 0.33)],
+);
+
+// What shows behind the words over a poster of this colour: it under the shade at its lightest.
+Color heroBehindText(Color picture) =>
+    Color.lerp(picture.withValues(alpha: 1), Tone.screen, heroShadeUnderText)!;
+
+// How tall the hero's picture is, from the window's top: the window's width at 16 by 9, no more
+// than most of its height.
+double heroHeight(Size size) =>
+    min(size.width * 9 / 16, size.height * 0.85).clamp(360.0, 980.0).toDouble();
+
+// How wide the hero's words may run.
+double heroTextWidth(double width) => min(620.0, width * 0.44);
+
+// The wide hero's frame: [picture] across the window from its very top ([top] above the page,
+// behind the header), shaded, fading into the page at its foot, and [words] over its lower left
+// on the shelves' left edge, no wider than [heroTextWidth].
+class HeroBand extends StatelessWidget {
+  const HeroBand({
+    super.key,
+    required this.picture,
+    required this.words,
+    required this.top,
+    required this.label,
+    required this.onOpen,
+  });
+
+  final Widget picture, words;
+  final double top;
+  final String label;
+  final VoidCallback onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final g = gutter(size.width);
+    final width = heroTextWidth(size.width);
+    final share = (g + width) / size.width;
+    final shaded = Tap(
+      label: label,
+      onTap: onOpen,
+      ring: 0,
+      builder: (_, _) => Stack(
+        fit: StackFit.expand,
+        children: [
+          picture,
+          // The header's words over its top, and the fade into the shelves at its foot.
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Color.fromRGBO(0, 0, 0, 0.6),
+                  Color(0x00000000),
+                  Color(0x00000000),
+                  Tone.screen,
+                ],
+                stops: [0, 0.24, 0.55, 1],
+              ),
+            ),
+          ),
+          DecoratedBox(decoration: BoxDecoration(gradient: heroShade(share))),
+        ],
+      ),
+    );
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        minHeight: max(0.0, heroHeight(size) - top),
+        minWidth: size.width,
+      ),
+      child: Stack(
+        clipBehavior: Clip.none,
+        alignment: AlignmentDirectional.bottomStart,
+        children: [
+          Positioned(top: -top, left: 0, right: 0, bottom: 0, child: shaded),
+          // Taller words than the picture's own height make it taller, so they stay on it.
+          Padding(
+            padding: EdgeInsets.fromLTRB(g, Space.s8, g, Space.s16),
+            child: SizedBox(width: width, child: words),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class FeaturedTitle extends StatefulWidget {
-  const FeaturedTitle({super.key, required this.movie, required this.router});
+  const FeaturedTitle({super.key, required this.movie, required this.router, this.top = 0});
 
   final data.Title movie;
   final AppRouter router;
+  // How far above the page the window starts: the header, which the picture runs behind.
+  final double top;
 
   @override
   State<FeaturedTitle> createState() => _FeaturedTitleState();
@@ -398,13 +529,15 @@ class _FeaturedTitleState extends State<FeaturedTitle> {
 
   String get facts => heroFacts(movie, app.library.bySlug[movie.slug]);
 
-  // A phone opens on the picture, from the very top under the wordmark and the chips, then the
-  // title with Play and My list right under it, and its facts: short, so the first shelf shows
-  // without scrolling.
+  void openDetails() => router.go('/title/${movie.slug}');
+
+  // A phone opens on the picture, under the wordmark and the chips rather than beneath them,
+  // then the title with Play and My list right under it, and its facts: short, so the first
+  // shelf shows without scrolling.
   Widget phonePage(BuildContext context, Widget open) {
     final width = MediaQuery.sizeOf(context).width;
     return Padding(
-      padding: EdgeInsets.fromLTRB(gutter(width), 0, gutter(width), Space.s6),
+      padding: EdgeInsets.fromLTRB(gutter(width), phoneBarSpace(context), gutter(width), Space.s6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -414,12 +547,9 @@ class _FeaturedTitleState extends State<FeaturedTitle> {
               child: OverflowBox(minWidth: width, maxWidth: width, child: open),
             )
           else
-            Padding(
-              padding: EdgeInsets.only(top: phoneBarSpace(context)),
-              child: open,
-            ),
+            open,
           const SizedBox(height: Space.s4),
-          TitleArt(movie: movie, height: 72),
+          TitleArt(movie: movie, height: 56, maxWidth: width * 0.7),
           if (facts.isNotEmpty) ...[
             const SizedBox(height: Space.s2),
             Text(
@@ -428,11 +558,12 @@ class _FeaturedTitleState extends State<FeaturedTitle> {
             ),
           ],
           const SizedBox(height: Space.s4),
+          // Play and My list on one row: My list a bookmark beside it.
           Wrap(
-            spacing: Space.s6,
+            spacing: Space.s4,
             runSpacing: Space.s3,
             crossAxisAlignment: WrapCrossAlignment.center,
-            children: actions(trailer: false),
+            children: phoneActions(),
           ),
           progressLine,
         ],
@@ -440,72 +571,59 @@ class _FeaturedTitleState extends State<FeaturedTitle> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
-    final phone = phoneLayout(size);
-    final g = gutter(size.width);
-    // A phone's picture runs the screen's width; a computer's takes about half of it (_picture).
-    final pixels = (size.width * (phone ? 1 : _picture) * MediaQuery.devicePixelRatioOf(context))
-        .round();
-    final Widget frame = movie.backdrop != null
-        ? _Drift(
-            still: phone || focused,
-            child: Picture(
-              url: imageUrl(movie.backdrop!, pixels > 780 ? 1280 : 780),
-              aspect: 16 / 9,
-              decodeWidth: pixels,
-              eager: true,
-            ),
-          )
-        : movie.poster != null
-        ? ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            // Decoded at the size it shows, at most 420 wide, not the file's 780.
-            child: Picture(
-              url: posterUrl(movie.poster!, 780),
-              aspect: 2 / 3,
-              decodeWidth: min(
-                780,
-                min(420 * MediaQuery.devicePixelRatioOf(context), pixels.toDouble()).round(),
-              ),
-              eager: true,
-            ),
-          )
-        : Intertitle(movie: movie);
-    final text = Padding(
-      padding: const EdgeInsets.only(bottom: Space.s2),
-      child: Column(
+  List<Widget> phoneActions() {
+    final inList = app.store.list.contains(movie.slug);
+    final play = heroPlay(movie, app.store);
+    return [
+      // "Resume 0:24", "Resume S2 E4 22:00": short enough for My list beside it.
+      PlayButton(label: play.label.replaceFirst(' at ', ' '), onTap: () => router.go(play.href)),
+      Tap(
+        label: 'My list',
+        toggled: inList,
+        onTap: () => app.store.toggleList(movie.slug),
+        builder: (_, hover) => Container(
+          width: 48,
+          height: 48,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(color: hover ? Tone.print : Tone.controlEdge),
+          ),
+          child: Icon(
+            inList ? Icons.bookmark : Icons.bookmark_add_outlined,
+            size: 24,
+            color: Tone.print,
+          ),
+        ),
+      ),
+    ];
+  }
+
+  // The hero across the window (a computer or a TV, a title with a backdrop).
+  Widget widePage(BuildContext context, Size size) {
+    final pixels = (size.width * MediaQuery.devicePixelRatioOf(context)).round();
+    return HeroBand(
+      top: widget.top,
+      label: '${movie.title}, details',
+      onOpen: openDetails,
+      picture: _Drift(
+        still: focused,
+        child: Picture(
+          url: imageUrl(movie.backdrop!, pixels > 780 ? 1280 : 780),
+          aspect: 16 / 9,
+          decodeWidth: pixels,
+          eager: true,
+          fill: true,
+          alignment: const Alignment(0, -0.3),
+        ),
+      ),
+      words: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
           TitleArt(movie: movie, height: 120, most: heroTitleMost(movie.title.length)),
           if (facts.isNotEmpty) ...[
             const SizedBox(height: Space.s4),
-            Text(facts, style: textStyle(color: Tone.silver, height: 1.35)),
-          ],
-          const SizedBox(height: Space.s4),
-          if (movie.directedBy.isNotEmpty)
-            Text(
-              movie.directedBy,
-              style: textStyle(size: TypeSize.fs21, weight: 500, height: 1.35),
-            ),
-          if (movie.cast.isNotEmpty)
-            Text(
-              'With ${movie.cast.take(2).join(' and ')}',
-              style: textStyle(color: Tone.silver, height: 1.35),
-            ),
-          if (movie.hasArt && movie.overview != null) ...[
-            const SizedBox(height: Space.s5),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 44 * 9.1),
-              child: Text(
-                movie.overview!,
-                maxLines: 4,
-                overflow: TextOverflow.ellipsis,
-                style: textStyle(color: Tone.silver),
-              ),
-            ),
+            Text(facts, style: textStyle(color: heroFactsColor, height: 1.35)),
           ],
           const SizedBox(height: Space.s5),
           Wrap(
@@ -518,22 +636,66 @@ class _FeaturedTitleState extends State<FeaturedTitle> {
         ],
       ),
     );
-    final open = Tap(onTap: () => router.go('/title/${movie.slug}'), builder: (_, _) => frame);
-    final Widget page = phone
-        ? phonePage(context, open)
-        // From the page's left edge to its right, as the header and the shelves: the picture a
-        // little wider than the words beside it, a clear gap between.
-        : Padding(
-            padding: EdgeInsets.fromLTRB(g, Space.s6, g, Space.s24),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(flex: _pictureFlex, child: open),
-                const SizedBox(width: heroGap),
-                Expanded(flex: _textFlex, child: text),
-              ],
-            ),
-          );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final phone = phoneLayout(size);
+    final g = gutter(size.width);
+    final Widget page;
+    if (!phone && movie.backdrop != null) {
+      page = widePage(context, size);
+    } else {
+      // A phone's picture runs the screen's width; a computer's takes about half of it.
+      final pixels = (size.width * (phone ? 1 : _picture) * MediaQuery.devicePixelRatioOf(context))
+          .round();
+      final Widget frame = movie.backdrop != null
+          ? _Drift(
+              still: phone || focused,
+              child: Picture(
+                url: imageUrl(movie.backdrop!, pixels > 780 ? 1280 : 780),
+                aspect: 16 / 9,
+                decodeWidth: pixels,
+                eager: true,
+              ),
+            )
+          : movie.poster != null
+          ? ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              // Decoded at the size it shows, at most 420 wide, not the file's 780.
+              child: Picture(
+                url: posterUrl(movie.poster!, 780),
+                aspect: 2 / 3,
+                decodeWidth: min(
+                  780,
+                  min(420 * MediaQuery.devicePixelRatioOf(context), pixels.toDouble()).round(),
+                ),
+                eager: true,
+              ),
+            )
+          : Intertitle(movie: movie);
+      final open = Tap(
+        label: '${movie.title}, details',
+        onTap: openDetails,
+        builder: (_, _) => frame,
+      );
+      page = phone
+          ? phonePage(context, open)
+          // A title with only a poster: the poster beside its words, from the page's left edge
+          // to its right, a clear gap between.
+          : Padding(
+              padding: EdgeInsets.fromLTRB(g, Space.s6, g, Space.s24),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(flex: _pictureFlex, child: open),
+                  const SizedBox(width: heroGap),
+                  Expanded(flex: _textFlex, child: sideText()),
+                ],
+              ),
+            );
+    }
     return Focus(
       canRequestFocus: false,
       skipTraversal: true,
@@ -541,6 +703,30 @@ class _FeaturedTitleState extends State<FeaturedTitle> {
       child: page,
     );
   }
+
+  // The words beside a poster: over the page's own black and the toned-down glow.
+  Widget sideText() => Padding(
+    padding: const EdgeInsets.only(bottom: Space.s2),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        TitleArt(movie: movie, height: 120, most: heroTitleMost(movie.title.length)),
+        if (facts.isNotEmpty) ...[
+          const SizedBox(height: Space.s4),
+          Text(facts, style: textStyle(color: Tone.silver, height: 1.35)),
+        ],
+        const SizedBox(height: Space.s5),
+        Wrap(
+          spacing: Space.s6,
+          runSpacing: Space.s3,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: actions(),
+        ),
+        progressLine,
+      ],
+    ),
+  );
 }
 
 class HomePage extends StatefulWidget {
@@ -594,38 +780,73 @@ class _HomePageState extends State<HomePage> {
 
   // The title at the top: one of the person's favourites, a day each (Interstellar for anyone
   // who hasn't chosen one), or as chosen in Settings, a pick from For you or something new,
-  // a day each too.
+  // a day each too. Once chosen it stays all day, through My list, Play and new favourites, so
+  // it never changes under the pointer; only one that can't be shown now (no source, a thumbs
+  // down, gone from the catalogue, no longer a favourite) gives way.
   data.Title? get hero {
     final choice = HeroChoice.values.asNameMap()[app.memory.get<String>('hero')];
     final day = DateTime.now().difference(DateTime(2000)).inDays;
-    final key = (choice, app.store.shape, app.library.version, day);
+    final key = (choice, app.store.shape, app.library.version, day, HiddenTitles.shared.generation);
     if (key == _heroFor) return _hero;
     _heroFor = key;
+    final store = app.store;
+    final favourites = [
+      for (final f in store.favourites)
+        if (store.rating(f) >= 0) f,
+    ];
+    bool shows(data.Title? m) => m != null && !m.noSource && store.rating(m.slug) >= 0;
+    final kept = _todays;
+    if (kept != null && kept.choice == choice && kept.day == day) {
+      final m = app.catalogue.title(kept.slug);
+      final still = switch (choice) {
+        HeroChoice.pick || HeroChoice.fresh => true,
+        _ => favourites.isEmpty || favourites.contains(kept.slug),
+      };
+      if (shows(m) && still) {
+        SourceChecks.shared.seen(m!.slug);
+        return _hero = m;
+      }
+    }
     final (:seed, :like, :fresh) = yours;
     final from = switch (choice) {
       HeroChoice.pick => [
         for (final m in like)
-          if (!app.store.watched(m.slug)) m.slug,
+          if (!store.watched(m.slug)) m.slug,
       ],
       HeroChoice.fresh => [for (final m in fresh) m.slug],
       _ => const <String>[],
     };
-    final favourites = app.store.favourites;
     final slugs = from.isNotEmpty
         ? from
         : favourites.isNotEmpty
         ? favourites
         : const [featuredSlug];
-    // A title with no source (Title.noSource) is passed over, as a missing one is.
-    data.Title? offered(String slug) => switch (app.catalogue.title(slug)) {
-      final data.Title m when !m.noSource => m,
-      _ => null,
-    };
+    // A title with no source (Title.noSource) is passed over, as a missing one is, and asked
+    // about again if it's due, so it can come back (data/source_checks.dart).
+    final passed = <String>[];
+    data.Title? offered(String slug) {
+      final m = app.catalogue.title(slug);
+      if (m != null && m.noSource) passed.add(m.slug);
+      return shows(m) ? m : null;
+    }
+
     data.Title? title;
     for (var i = 0; i < slugs.length && title == null; i++) {
       title = offered(slugs[(day + i) % slugs.length]);
     }
-    return _hero = title ?? offered(featuredSlug);
+    title ??= offered(featuredSlug);
+    SourceChecks.shared.hiddenNear(passed);
+    if (title != null) {
+      SourceChecks.shared.seen(title.slug);
+      // Kept for the day once it's what was asked for: a pick or something new only once the
+      // catalogue's been read and there's one to give.
+      final settled = switch (choice) {
+        HeroChoice.pick || HeroChoice.fresh => from.isNotEmpty,
+        _ => true,
+      };
+      if (settled) _todays = (choice: choice, day: day, slug: title.slug);
+    }
+    return _hero = title;
   }
 
   data.Title? _hero;
@@ -660,10 +881,12 @@ class _HomePageState extends State<HomePage> {
     final size = MediaQuery.sizeOf(context);
     final movie = hero;
     final phone = phoneLayout(size);
-    final gap = phone ? Space.s8 : Space.s24;
+    final gap = phone ? Space.s6 : Space.s24;
     final (:seed, :like, :fresh) = yours;
-    // Made from your own viewing, they move as the catalogue's shelves do, before them.
-    final moving = [
+    // Made from your own viewing. On a computer they move as the catalogue's shelves do, before
+    // them; on a phone they're still rows under Continue watching, its cards' size, which a
+    // finger scrolls.
+    final yourShelves = [
       if (seed != null && like.length >= 4)
         data.Shelf(
           title: 'Because you watched ${seed.title}',
@@ -675,13 +898,19 @@ class _HomePageState extends State<HomePage> {
         data.Shelf(title: 'New on Watcher', href: null, rows: fresh, id: 'new-on-watcher'),
       if (directorsYouLike() case final mine when mine.length >= 4)
         data.Shelf(title: 'From directors you like', href: null, rows: mine, id: 'directors'),
+    ];
+    final moving = [
+      if (!phone) ...yourShelves,
       if (home != null) ...[...home!.moving, ...home!.rows],
     ];
     final watching = app.store.continueWatching;
+    // The picture across a computer's window brings its own colour; the glow is for a phone's
+    // page, and a computer's hero with only a poster.
+    final glow = movie != null && (phone || movie.backdrop == null);
     return Stack(
       clipBehavior: Clip.none,
       children: [
-        if (movie != null)
+        if (glow)
           Positioned(
             top: -widget.top,
             left: 0,
@@ -691,23 +920,100 @@ class _HomePageState extends State<HomePage> {
               child: Spill(movie: movie, height: (size.height * 0.8).clamp(0.0, 760.0)),
             ),
           ),
-        MovingShelves(
-          key: ValueKey(region),
-          router: widget.router,
-          shelves: moving,
-          // A thumbs down keeps a title off Home's shelves.
-          hide: (slug) => app.store.rating(slug) < 0,
-          head: movie == null
-              ? SizedBox(height: phone ? phoneBarSpace(context) + Space.s6 : Space.s24)
-              : FeaturedTitle(key: ValueKey(movie.slug), movie: movie, router: widget.router),
-          between: [
-            if (watching.isNotEmpty) ...[
-              ContinueShelf(places: watching, router: widget.router),
-              SizedBox(height: gap),
+        // Its cards' options have Not for me, which takes a card off these shelves.
+        OnHome(
+          child: MovingShelves(
+            key: ValueKey(region),
+            router: widget.router,
+            shelves: moving,
+            // A thumbs down keeps a title off Home's shelves.
+            hide: (slug) => app.store.rating(slug) < 0,
+            head: movie == null
+                ? SizedBox(height: phone ? phoneBarSpace(context) + Space.s6 : Space.s24)
+                : FeaturedTitle(
+                    key: ValueKey(movie.slug),
+                    movie: movie,
+                    router: widget.router,
+                    top: widget.top,
+                  ),
+            between: [
+              // Titles gone from the catalogue aren't shown, so with nothing else there's no
+              // shelf, and no gap for one.
+              if (watching.any((p) {
+                final m = titleOfPlace(p);
+                return m != null && waitingOut(p, m);
+              })) ...[
+                ContinueShelf(places: watching, router: widget.router),
+                SizedBox(height: gap),
+              ],
+              // December and January: the year in review, once a year, here rather than in
+              // Settings.
+              if (yearReviewDue(DateTime.now())) ...[
+                YearCard(router: widget.router),
+                SizedBox(height: gap),
+              ],
+              if (phone)
+                for (final s in yourShelves)
+                  if ([
+                        for (final m in s.rows)
+                          if (app.store.rating(m.slug) >= 0) m,
+                      ]
+                      case final rows when rows.length >= 4) ...[
+                    CardShelf(
+                      title: s.title,
+                      movies: rows.take(20).toList(),
+                      onOpen: (m) => widget.router.go(data.hrefOf(m)),
+                    ),
+                    SizedBox(height: gap),
+                  ],
             ],
-          ],
+          ),
         ),
       ],
+    );
+  }
+}
+
+// A card on Home, in December and January, for the year in review.
+class YearCard extends StatelessWidget {
+  const YearCard({super.key, required this.router});
+
+  final AppRouter router;
+
+  @override
+  Widget build(BuildContext context) {
+    final g = gutter(MediaQuery.sizeOf(context).width);
+    final year = yearReviewed(DateTime.now());
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: g),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Tap(
+          label: 'Your $year in review',
+          onTap: () => router.go('/year'),
+          builder: (_, hover) => Container(
+            constraints: const BoxConstraints(minHeight: 56, maxWidth: 520),
+            padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s3),
+            decoration: BoxDecoration(
+              color: hover ? Tone.surface3 : Tone.surface2,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Tone.rule),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.auto_awesome_outlined, size: 22, color: Tone.print),
+                const SizedBox(width: Space.s3),
+                Flexible(
+                  child: Text('Your $year in review', style: textStyle(weight: 600, height: 1.3)),
+                ),
+                const SizedBox(width: Space.s3),
+                const Icon(Icons.arrow_forward, size: 20, color: Tone.silver),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

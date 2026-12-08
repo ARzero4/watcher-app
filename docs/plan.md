@@ -2520,7 +2520,169 @@ with the original). Today search knows only the original title plus a short hand
   watched downloads"; moving downloads when the folder changes; update size shown on mobile
   data; "Did you mean…" on an empty search; a thumbs down hides the title from Home shelves.
 
+## Planned: the deep dive of 9 Dec, after 1.0.19 (asked 9 Dec; nothing below is built unless marked)
+
+Seven read-only reviews (Home, pages, player and streaming, data/Android/Windows, service, input
+devices, unnecessary options), plus friends' reports. Full findings with file:line are in the
+session's scratchpad (deepdive2/*.md). Marked "done" = already built since 1.0.19, waiting for
+the next release.
+
+### 1. Hotfix first (1.0.20, small and urgent)
+- Done: touch lock can be undone (tap then the labelled Unlock, hold 1 s, or Back); "Start over"
+  note centred at the bottom; invite codes paste from a message or a link; the phone player's
+  "Turn the picture" button removed; notifications asked only after a bell, a follow or a first
+  download, with one line saying why; on-demand source checks (app side).
+- Done, needs a service deploy: the source check no longer stalls on a busy add-on host (a host
+  busy 6 times in a row is benched for the run; 30 s per request, 8 min per title; a watchdog
+  stops a run that makes no progress for 10 min).
+- Fast lane: division by zero when a mirror's first bytes take over ~2.5 s (the copy stops
+  playing); 429/503 retried tens of times a second (rest a host after a refusal); a film that
+  freezes after a host's Retry-After rest (wake the pump when the rest ends).
+- A torrent opened for a stale load keeps downloading after the player closes.
+- Watch together: a pause or seek during opening or a copy switch is lost; a room's older state
+  can replace a newer one; two live loops after signing out and in.
+- Windows: a `watcher://join/--uninstall` link starts a second Watcher beside the first (both
+  write the same files). Check `--uninstall` as a whole argument only.
+- Smart downloads delete episodes marked "not watched" a week later.
+- Unaired episodes get Play, Download and "Up next"; a person page's Play can start an
+  unreleased film.
+- Service: titles stay hidden after the admin adds Watcher's own copy (filter the pushed list
+  against the served catalogue: own copy, not out yet, no longer in it); the on-demand queue's
+  guard judged per batch with a time window, a second look before "no source", and "unknown"
+  when no add-on was asked.
+
+### 2. Poster options: at most 4
+| Card | Menu |
+| --- | --- |
+| Out, with a source | Play/Resume · My list · Details · Not for me (Home shelves only) |
+| Series not started | Details · My list · Not for me |
+| Not out yet | Release date · Notify me (series) · My list |
+| No source | My list · Details |
+| Continue watching | Resume/Play next · Details · Remove from Continue watching · Mark as watched (films) |
+| Folder | Open · My list |
+Moved to a "⋯" menu on the title page: Download (with its quality picker), Trailer, Mark as
+watched (series: the episode list does it), Show on my Home, I like this / Not for me, the
+new-episodes bell, Play on another device. The arc spans about ±50°, labels are measured (no
+fixed 118 px), it shrinks to fit short screens, and holding OK no longer picks the first option.
+A test checks label boxes never overlap at the most options and at large text.
+
+### 3. Fewer options everywhere (the options sweep; each needs a yes)
+- Player › More: 11 rows to 3. Remove Go to, Loop, frame steps, Save a screenshot, Forget copies
+  that stuttered, Skip by; move Open in fullscreen, the intro switches and Direct to screen to
+  Settings; Keyboard shortcuts joins the Controls page.
+- Sound: one "Sound style" (Normal / Clearer voices / Night / Music) replaces the 5-band EQ, its
+  presets and two switches; the Sound tab's volume −/+ goes.
+- Picture: remove Rotate and both Flips (half-working); Fit and Aspect ratio become one list;
+  only Brightness of the four colour sliders.
+- Quality: "Resolution" and "Quality" become one page.
+- Subtitles: auto-sync always on; drop "I heard the line / I saw the subtitle"; Second language
+  moves into Subtitle style; "Add your own file" hidden on TV.
+- Player bar: one "Audio & subtitles" button; remove Aspect and Previous episode; no Mini player
+  button on Android phones (picture-in-picture is automatic). The loading line shows only when
+  something is wrong.
+- Downloads: remove Boost and Downloads at once; Speed limit in an Advanced section; one tap
+  downloads "Best for you" (a link to choose); no Earlier/Later arrows or per-series Pause all.
+- One "Mobile data" choice replaces Only on Wi-Fi, Full speed on mobile data and Load ahead
+  while paused (hidden on TV).
+- Desktop header: remove the Add-ons tab, All tab and Country dropdown (they move to Settings);
+  Filter only on list pages.
+- Filters: 7 groups shown, Length, Seasons, Format, Country and Network behind "More filters";
+  drop the Shortest/Longest sorts.
+- Settings: remove the Catalogue row and the Version-tap diagnostic; Year in review becomes a Home
+  card in December and January; the Controls page shows only this device's inputs.
+- Skip times by hand only for marker accounts; "Small window on top" merges into Mini player.
+- Saved settings mapped, not lost (eq/voiceBoost/nightMode → soundStyle, wifiOnly/mobileFull →
+  mobileData, the four List/Posters memories → one, shortest/longest → Most popular).
+
+### 4. Home and hero
+- PC: the hero runs the full width at the top, the backdrop behind the header, fading into the
+  shelves; title, facts and buttons over its lower left, lined up with the shelves' edge.
+- Hero text always readable: the poster glow darkened and toned down, a shade behind the text
+  with a contrast minimum, text colours never taken from the poster.
+- Phone: the hero no longer overlapped (exact cause from the screenshot comparison).
+- Back arrow: a clear ~24 px gap from the logo when there's room; inline with the same gap when
+  the margin is narrow.
+- Notes: compact (at most ~480 px, bottom centre) on desktop and TV; content width with margins
+  on phones; the action inside.
+- Shelves: no flipping direction or jumping when personal shelves load; a moving shelf takes in
+  hidden/not-for-me changes; no ticker on an empty shelf; the blurred trail drawn once, not 15
+  times a second (and paused behind the mini player); the hero doesn't swap under you; TV focus
+  kept when a card is removed; up-next cards can be removed; screen readers hear on/off states.
+
+### 5. Title page
+- Every name is a link to the person's page (title page, hero line, credits), only for people
+  with at least one title in Watcher. Needs the format 3 catalogue on devices (comes with the
+  next catalogue build, once the source check runs again).
+- More info: short facts (language, runtime, certificate) shown on the page itself; More info
+  only when it has real content (cast and crew, studios, budget, releases), hidden otherwise.
+- Keyword chips search by keyword, not text; no debug layout error on phone-width pages.
+
+### 6. Phones (1.0.19 regressions)
+From the side-by-side screenshots of 1.0.18 and 1.0.19 at two phone sizes (in progress): headings
+sized for phones, header height, control heights, hero overlap, sheets and the player's menus.
+Every fix checked against the screenshots again.
+
+### 7. Game controllers, remotes and keyboards
+- Controllers on Windows and Linux (Flutter gives the app nothing from them today) through the
+  `gamepads` package: buttons and sticks act as the keys the app already handles, with a
+  deadzone and key repeat; nothing while the window is in the background.
+- One map: D-pad/left stick move; A OK (hold = options); B Back everywhere; X play/pause; Y
+  options / subtitles; LB/RB sections / skip; LT/RT page / episode; Start filters / player menu;
+  View search; right stick scroll or volume.
+- Vibration: a light tick on each move, a firmer bump at an edge, a pulse on OK, ticks on seek
+  steps; during a film only deliberate actions; "Controller vibration" in Settings (on).
+- Remote traps: player menu sliders (Up/Down leave them), the person page's filter box, the mini
+  player reachable, finished phone downloads removable without a swipe, mouse side buttons in the
+  player.
+- The Controls page shows only what works on this device, with controller buttons drawn by
+  maker (Xbox, PlayStation, Nintendo).
+
+### 8. Sign-in page (kept as minimal as now: wordmark, one line, two boxes, one button)
+- Password managers fill and save (autofill hints); the last username remembered after signing
+  out; Caps Lock warning on desktop; Enter moves from username to password, then signs in.
+- On phones the boxes stay above the keyboard; a "Paste code" button when a code is copied;
+  `watcher://invite/CODE` opens with the code filled in.
+- Clear messages: "Try again in 2 minutes" after too many tries, offline said as such, a full
+  device limit says which device to unlink.
+- TV and controller: a visible focus ring, B goes back, the TV keyboard works.
+- The background quieter, checked for contrast, still with reduced motion.
+
+### 9. Other bugs found (medium, in the same release)
+- Pages: person search mixes people ("tom hanks" finding Tom Cruise); heavy work on the screen's
+  thread (Coming soon, My list sorts, filter counts, director sorts, searching twice); air dates
+  counted a day early in India; search captions leaking onto My list rows; Escape closing a
+  dropdown also leaves fullscreen; Ctrl+F while typing.
+- Player: interleaved opens on a quick skip; room links join silently (ask "Join room CODE?");
+  5xx counted as dead copies; title-page tests going on after Play; debrid connections not
+  counted (HLS, speed tests, the opening request); signed-URL renewal for live HLS; Try again
+  hit by old checks; auto-skip jumping to the end; volume up/down not retracing each other and
+  hardware keys in the reverse order.
+- Device: catalogue updates on mobile data and in the background (whole file after any patch
+  failure); a 4-hour wake lock while paused in the background; "New from <person>" notification
+  opening nothing; the catalogue deleted on a non-damage error; tidy racing a patch on macOS.
+- Service: sign-in failures limited per account across addresses; add-ons can't reach the VPS
+  itself or other ports; the source check in its own container with its own memory; format 3
+  files kept in step on a PC deploy; tidy for the new temp files.
+
+### Order
+1. Hotfix (section 1), then a service deploy, the full source pass, and the catalogue build
+   (brings people links and More info). About 1 day.
+2. Poster options, Home/hero, title page, phones, notes, back arrow (2, 4, 5, 6). About 2–3 days.
+3. Fewer options (3) after your yes on each line. About 2 days.
+4. Controllers, remotes, sign-in page (7, 8). About 2 days.
+5. The rest of section 9. About 2 days.
+Each part tested at phone, laptop, 4K and TV sizes with the new layout sweep (overlaps, cut-off
+text, small targets), which becomes a permanent test.
+
 ## Waiting for the next release
+- 8 Dec, titles are checked for a source as the app is about to show them (POST /v1/sources/check,
+  server/src/sources.js; lib/data/source_checks.dart), not by a daily check of every title once its
+  first full pass is done (daily.sh then checks nothing; --check-sources by hand). Deploy the
+  service and the VPS tools before this app goes out.
+- 8 Dec, Android: notifications are no longer asked for at the start. A short sheet says why
+  right after the first series bell, person followed or download (Allow, then Android's own
+  question; Not now), once per device; Settings shows "Notifications are off" with a way to
+  Android's page for them. Not on a TV (lib/android/notify_ask.dart).
 - 8 Dec, titles with no source reach the apps in seconds, not with the next catalogue: the service
   serves GET /v1/hidden (the source check's latest no-source titles, read from availability.json
   within 30 s of a run, plus the admin's "Hide (no source)", less "Show anyway"; VPS Dashboard,

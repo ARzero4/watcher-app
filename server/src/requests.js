@@ -143,8 +143,20 @@ export function titleRequests({ db, store, config, clock = Date.now, log = conso
           if (++n % BATCH === 0) await pause()
         }
       }
-      // A series is a title with episodes, whatever its kind (an anime series too).
-      const byName = cat.prepare('SELECT slug, title, episodes FROM titles WHERE year IS ? OR ? IS NULL')
+      // A series is a title with episodes, whatever its kind (an anime series too). The titles by
+      // their plain name, read once for all the requests by name (and with pauses), rather than
+      // every title read again for each.
+      const byName = new Map()
+      if (open.some((r) => !r.imdb)) {
+        let n = 0
+        for (const t of cat.prepare('SELECT slug, title, year, episodes FROM titles').iterate()) {
+          const plain = plainName(t.title)
+          let list = byName.get(plain)
+          if (!list) byName.set(plain, (list = []))
+          list.push({ slug: t.slug, year: t.year ?? null, series: t.episodes !== null })
+          if (++n % BATCH === 0) await pause()
+        }
+      }
       const episodes = cat.prepare(`SELECT ${packed ? 'packed' : 'seasons'} AS s FROM episodes WHERE slug = ?`)
       const hasSeason = (slug, season) => {
         const row = episodes.get(slug)
@@ -160,10 +172,8 @@ export function titleRequests({ db, store, config, clock = Date.now, log = conso
       for (const r of open) {
         let slugs = r.imdb ? (slugsOf.get(r.imdb) ?? []) : []
         if (!r.imdb) {
-          const plain = plainName(r.name)
-          slugs = byName
-            .all(r.year, r.year)
-            .filter((t) => (t.episodes !== null) === (r.kind === 'series') && plainName(t.title) === plain)
+          slugs = (byName.get(plainName(r.name)) ?? [])
+            .filter((t) => (r.year === null || r.year === undefined || t.year === r.year) && t.series === (r.kind === 'series'))
             .map((t) => t.slug)
         }
         if (slugs.length && (!r.season || slugs.some((slug) => hasSeason(slug, r.season)))) found.add(r.id)

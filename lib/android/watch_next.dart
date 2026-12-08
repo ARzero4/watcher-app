@@ -1,5 +1,6 @@
 // Android TV's Continue watching row on the TV's home screen: what Watcher's own Continue
 // watching holds, as the TV's list takes it (WatchNext.kt), and the places a tap on one may open.
+import '../access/invite_link.dart' show inviteCodeFrom;
 import '../data/catalogue.dart' as data;
 import '../player/room_link.dart' show roomCodeFrom;
 import '../player/streams.dart' show watchHref;
@@ -81,15 +82,19 @@ List<Map<String, Object?>> watchNextEntries(
 
 // A place in Watcher a tap on the TV's row asked to open: a film's or an episode's player, or a
 // title's page; or a search, from the system's search ("/all?q=..."); or Coming soon, from a
-// notification about new episodes of several series; or a room to join, from a room's link
-// (watcher://join/<CODE>, room_link.dart), as "/join/<CODE>". Anything else is refused, as any
-// app on the TV could ask.
+// notification about new episodes of several series; or a person's page, from "New from <person>";
+// or a room to join, from a room's link (watcher://join/<CODE>, room_link.dart), as
+// "/join/<CODE>"; or an invite (watcher://invite/<CODE>, invite_link.dart), as "/invite/<CODE>".
+// Anything else is refused, as any app on the TV could ask. (MainActivity turns a player asked
+// for by another app into the title's page: a film never starts streaming by itself.)
 String? placeFrom(Object? said) {
   if (said is! String || said.length > 300) return null;
   if (roomCodeFrom(said) case final code?) return '/join/$code';
+  if (inviteCodeFrom(said) case final code?) return '/invite/$code';
   final uri = Uri.tryParse(said);
   if (uri == null || uri.hasScheme || uri.hasAuthority || uri.hasFragment) return null;
   if (uri.path == '/coming') return uri.hasQuery ? null : '/coming';
+  if (uri.path.startsWith('/person/')) return uri.hasQuery ? null : _personPlace(uri.path);
   if (uri.path == '/all') {
     final q = uri.queryParameters['q']?.trim() ?? '';
     if (uri.queryParameters.length != 1 || q.isEmpty || q.length > 100) return null;
@@ -104,4 +109,18 @@ String? placeFrom(Object? said) {
   }
   if (match[1] == 'title') return ep == null ? '/title/${match[2]}' : null;
   return watchHref(match[2]!, ep);
+}
+
+// A person's page by their folded name (people.dart), checked once decoded: a name, not a path.
+String? _personPlace(String path) {
+  final String name;
+  try {
+    name = Uri.decodeComponent(path.substring('/person/'.length));
+  } on Object {
+    return null;
+  }
+  if (name.trim().isEmpty || name.length > 200 || RegExp(r'[/?#\\\x00-\x1f]').hasMatch(name)) {
+    return null;
+  }
+  return '/person/${Uri.encodeComponent(name)}';
 }

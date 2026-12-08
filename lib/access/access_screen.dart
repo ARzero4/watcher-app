@@ -1,9 +1,13 @@
 // The screen before anything else. Sign in is the main one, for a friend coming back: two boxes
 // and a button. Join (with an invite) and Reset (with a reset code) are reached from it and lead
 // back to it, each in two steps: the code first, checked as soon as it's typed, then the account.
+// Password managers fill and save the boxes; Enter goes from one box to the next, then sends;
+// Back (Escape, a remote's Back, a controller's B) goes back a step.
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../design/tap.dart';
@@ -12,12 +16,50 @@ import '../shell/portrait.dart';
 import '../shell/wordmark.dart';
 import 'access_client.dart';
 import 'code_field.dart';
+import 'invite_link.dart';
+import 'last_username.dart';
 
 enum Mode { signIn, join, reset }
 
 // The service's own rules (server/src/accounts.js), shown as they're met.
 final _username = RegExp(r'^[a-z0-9_-]{3,24}$');
 const _passwordMin = 10;
+
+// What a refused or failed sign-in says, plainly: offline as such, too many tries with how long
+// to wait, and a full device slot with the device holding it when the service names it.
+String accessMessage(Answer answer, {bool offline = false}) {
+  if (answer.http == 0) {
+    return offline
+        ? 'This device is offline. Connect to the internet and try again.'
+        : 'Can’t reach Watcher. Check your connection and try again.';
+  }
+  if (answer.http == 429 || answer.code == 'TOO_MANY') {
+    final wait = answer.retryAfter;
+    if (wait == null) return 'Too many tries. Try again in a few minutes.';
+    final minutes = (wait.inSeconds / 60).ceil().clamp(1, 24 * 60);
+    return 'Too many tries. Try again in $minutes minute${minutes == 1 ? '' : 's'}.';
+  }
+  // A proxy's own refusal (nginx's limit), or the service starting up.
+  if (answer.http == 503 && answer.code == null) {
+    return 'Watcher is busy just now. Try again in a minute.';
+  }
+  final device = answer.device;
+  if (answer.code == 'DEVICE_LIMIT' && device != null) {
+    return 'This account is linked to $device. Ask the admin to unlink it, then sign in here.';
+  }
+  return answer.message;
+}
+
+// Whether this device has no network at all (rather than Watcher being out of reach): no
+// address but its own on any of its connections.
+Future<bool> deviceOffline() async {
+  try {
+    final all = await NetworkInterface.list(includeLoopback: false, includeLinkLocal: false);
+    return all.every((i) => i.addresses.isEmpty);
+  } on Object {
+    return false;
+  }
+}
 
 class AccessScreen extends StatefulWidget {
   const AccessScreen({
@@ -26,6 +68,9 @@ class AccessScreen extends StatefulWidget {
     required this.pointer,
     required this.onSignedIn,
     this.notice,
+    this.remembered,
+    this.offline = deviceOffline,
+    this.clipboardHasText,
   });
 
   final Api api;
@@ -33,6 +78,11 @@ class AccessScreen extends StatefulWidget {
   final VoidCallback onSignedIn;
   // Why this screen came back, such as a device being unlinked.
   final String? notice;
+  // The username last signed in with here, filled in again.
+  final LastUsername? remembered;
+  final Future<bool> Function() offline;
+  // Stands in for the system's clipboard in tests.
+  final Future<bool> Function()? clipboardHasText;
 
   @override
   State<AccessScreen> createState() => _AccessScreenState();
@@ -42,7 +92,10 @@ class _AccessScreenState extends State<AccessScreen> {
   final code = TextEditingController();
   final name = TextEditingController();
   final password = TextEditingController();
+  final nameFocus = FocusNode(), passwordFocus = FocusNode();
   Mode mode = Mode.signIn;
+  // On a touch screen with text copied: a button pastes the code from it.
+  bool canPaste = false;
   // Join and Reset: 1 is the code, 2 the account.
   int step = 1;
   bool sending = false;
@@ -63,6 +116,12 @@ class _AccessScreenState extends State<AccessScreen> {
       field.addListener(() => setState(() {}));
     }
     code.addListener(_codeChanged);
+    // Signed out, or the sign-in ran out: the name is there, and only the password is asked.
+    if (widget.remembered?.read() case final last?) name.text = last;
+    // An invite link: straight to Join, its code in the boxes.
+    InviteLinks.waiting.addListener(_takeInvite);
+    if (InviteLinks.waiting.value != null) _takeInvite();
+    unawaited(_lookForPaste());
     // Development only: pictures of the other screens.
     if (shots.isNotEmpty) {
       final wanted = portraitAccessMode;
@@ -80,10 +139,66 @@ class _AccessScreenState extends State<AccessScreen> {
 
   @override
   void dispose() {
+    InviteLinks.waiting.removeListener(_takeInvite);
     code.dispose();
     name.dispose();
     password.dispose();
+    nameFocus.dispose();
+    passwordFocus.dispose();
     super.dispose();
+  }
+
+  void _takeInvite() {
+    final invite = InviteLinks.waiting.value;
+    if (invite == null || sending) return;
+    InviteLinks.waiting.value = null;
+    if (!mounted) return;
+    go(Mode.join);
+    code.text = invite;
+  }
+
+  bool get _touch => handheld || touchDevice.value;
+
+  // Asked of the clipboard without reading it (reading shows a notice on newer Androids); the
+  // text is read only when the button is pressed.
+  Future<void> _lookForPaste() async {
+    if (!_touch && widget.clipboardHasText == null) return;
+    bool has;
+    try {
+      has = await (widget.clipboardHasText ?? Clipboard.hasStrings)();
+    } on Object {
+      has = false;
+    }
+    if (mounted && has != canPaste) setState(() => canPaste = has);
+  }
+
+  Future<void> pasteCode() async {
+    String? text;
+    try {
+      text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    } on Object {
+      text = null;
+    }
+    if (!mounted) return;
+    final found = text == null
+        ? null
+        : findCode(text) ?? (cleanCode(text).length == codeLength ? cleanCode(text) : null);
+    if (found == null) {
+      setState(() => codeProblem = 'There’s no code on the clipboard. Copy it, then try again.');
+      return;
+    }
+    code.text = found;
+  }
+
+  // Back a step: from an account's boxes to the code, from the code to signing in.
+  bool back() {
+    if (mode == Mode.signIn || sending) return false;
+    if (step == 2) {
+      setState(() => step = 1);
+    } else {
+      go(Mode.signIn);
+    }
+    return true;
   }
 
   bool get nameOk => _username.hasMatch(name.text.trim().toLowerCase());
@@ -108,6 +223,7 @@ class _AccessScreenState extends State<AccessScreen> {
     _checked = '';
     code.clear();
     codeState = '';
+    if (next == Mode.signIn) unawaited(_lookForPaste());
   });
 
   // Checked with the service as soon as all 16 characters are in.
@@ -136,7 +252,7 @@ class _AccessScreenState extends State<AccessScreen> {
           codeState = 'unchecked';
         } else if (!answer.ok) {
           codeState = 'failed';
-          codeProblem = answer.message;
+          codeProblem = accessMessage(answer);
         } else {
           codeState = answer.data['state'] as String? ?? 'unknown';
           codeDays = (answer.data['days'] as num?)?.toInt() ?? 0;
@@ -182,12 +298,22 @@ class _AccessScreenState extends State<AccessScreen> {
         Mode.reset => api.reset(who, code.text, password.text),
       };
       if (!mounted) return;
-      if (answer.ok) return widget.onSignedIn();
+      if (answer.ok) {
+        // The password manager is offered the name and password to keep, and the name is kept
+        // here for the next sign-in.
+        TextInput.finishAutofillContext();
+        widget.remembered?.write(who);
+        return widget.onSignedIn();
+      }
     } on Object {
       // Never a button that stays dead: whatever went wrong, the form can be sent again.
     }
     if (!mounted) return;
-    final message = answer?.message ?? 'Something went wrong. Try again.';
+    final offline = answer?.http == 0 && await widget.offline();
+    if (!mounted) return;
+    final message = answer == null
+        ? 'Something went wrong. Try again.'
+        : accessMessage(answer, offline: offline);
     setState(() {
       sending = false;
       switch (answer?.code) {
@@ -228,9 +354,11 @@ class _AccessScreenState extends State<AccessScreen> {
       (Mode.join, _) => 'Create account',
       (Mode.reset, _) => 'Reset password',
     };
-    // Centred in the window, and scrolls when the window is too short for the form.
-    return LayoutBuilder(
+    // Centred in the window, and scrolls when the window is too short for the form (or a
+    // phone's keyboard takes the bottom of it: the box being typed in is kept in sight above it).
+    final form = LayoutBuilder(
       builder: (_, box) => SingleChildScrollView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
         child: ConstrainedBox(
           constraints: BoxConstraints(minHeight: box.maxHeight),
           child: Center(
@@ -307,17 +435,61 @@ class _AccessScreenState extends State<AccessScreen> {
         ),
       ),
     );
+    // Back: Escape, a remote's Back or a controller's B a step back; Android's Back too, through
+    // the route. On signing in, nothing to go back to, and Android's Back leaves as before.
+    return PopScope(
+      canPop: mode == Mode.signIn,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) back();
+      },
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: (_, event) {
+          if (event is! KeyDownEvent) return KeyEventResult.ignored;
+          final key = event.logicalKey;
+          final isBack =
+              key == LogicalKeyboardKey.escape ||
+              key == LogicalKeyboardKey.goBack ||
+              key == LogicalKeyboardKey.gameButtonB;
+          return isBack && back() ? KeyEventResult.handled : KeyEventResult.ignored;
+        },
+        child: AutofillGroup(child: form),
+      ),
+    );
+  }
+
+  // Enter in the name goes on to the password (or sends, with both filled in).
+  void _nameDone() {
+    if (password.text.isEmpty) {
+      passwordFocus.requestFocus();
+    } else {
+      unawaited(submit());
+    }
   }
 
   List<Widget> signInFields() => [
-    AccessField(label: 'Username', controller: name, limit: 24, onSubmit: submit),
+    AccessField(
+      label: 'Username',
+      controller: name,
+      focusNode: nameFocus,
+      limit: 24,
+      onSubmit: _nameDone,
+      autofillHints: const [AutofillHints.username],
+      action: TextInputAction.next,
+      // A name filled in from last time: the password is what's asked.
+      autofocus: !_touch && name.text.isEmpty,
+    ),
     const SizedBox(height: Space.s4),
     AccessField(
       label: 'Password',
       controller: password,
+      focusNode: passwordFocus,
       limit: 200,
       secret: true,
       onSubmit: submit,
+      autofillHints: const [AutofillHints.password],
+      autofocus: !_touch && name.text.isNotEmpty,
     ),
     const SizedBox(height: Space.s2),
     _Quiet(label: 'Forgot your password?', onTap: () => go(Mode.reset)),
@@ -334,6 +506,11 @@ class _AccessScreenState extends State<AccessScreen> {
         autofocus: true,
         onSubmit: submit,
       ),
+      // On a touch screen, a code copied from a message goes in with one press.
+      if (canPaste && code.text.length < codeLength) ...[
+        const SizedBox(height: Space.s3),
+        _Outline(label: 'Paste code', onTap: () => unawaited(pasteCode())),
+      ],
       const SizedBox(height: Space.s3),
       ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 24),
@@ -389,9 +566,14 @@ class _AccessScreenState extends State<AccessScreen> {
       AccessField(
         label: 'Username',
         controller: name,
+        focusNode: nameFocus,
         limit: 24,
-        onSubmit: submit,
+        onSubmit: () => passwordFocus.requestFocus(),
         autofocus: true,
+        autofillHints: [
+          if (mode == Mode.join) AutofillHints.newUsername else AutofillHints.username,
+        ],
+        action: TextInputAction.next,
       ),
       const SizedBox(height: Space.s2),
       _Rule(
@@ -407,9 +589,11 @@ class _AccessScreenState extends State<AccessScreen> {
       AccessField(
         label: mode == Mode.join ? 'Password' : 'New password',
         controller: password,
+        focusNode: passwordFocus,
         limit: 200,
         secret: true,
         onSubmit: submit,
+        autofillHints: const [AutofillHints.newPassword],
       ),
       const SizedBox(height: Space.s2),
       // A line that fills towards the shortest a password may be.
@@ -569,6 +753,9 @@ class AccessField extends StatefulWidget {
     this.quiet = '',
     this.secret = false,
     this.autofocus = false,
+    this.focusNode,
+    this.autofillHints,
+    this.action = TextInputAction.done,
   });
 
   final String label, quiet;
@@ -576,24 +763,52 @@ class AccessField extends StatefulWidget {
   final int limit;
   final bool secret, autofocus;
   final VoidCallback onSubmit;
+  final FocusNode? focusNode;
+  // What a password manager may fill in here, and save from here.
+  final Iterable<String>? autofillHints;
+  // The keyboard's Enter key: Next in a box with one after it, Done in the last.
+  final TextInputAction action;
 
   @override
   State<AccessField> createState() => _AccessFieldState();
 }
 
+// A computer's Caps Lock, said under a password box while it's on: phones and TVs show the
+// keyboard's own state.
+bool get capsLockShown => !Platform.isAndroid && !Platform.isIOS;
+
 class _AccessFieldState extends State<AccessField> {
-  final focus = FocusNode();
+  FocusNode? _own;
+  FocusNode get focus => widget.focusNode ?? (_own ??= FocusNode());
   bool shown = false;
+  bool caps = false;
 
   @override
   void initState() {
     super.initState();
-    focus.addListener(() => setState(() {}));
+    focus.addListener(_focused);
+    if (widget.secret && capsLockShown) {
+      HardwareKeyboard.instance.addHandler(_keys);
+      caps = _capsOn;
+    }
+  }
+
+  void _focused() => setState(() => caps = _capsOn);
+
+  bool get _capsOn =>
+      HardwareKeyboard.instance.lockModesEnabled.contains(KeyboardLockMode.capsLock);
+
+  bool _keys(KeyEvent _) {
+    final now = _capsOn;
+    if (now != caps && mounted) setState(() => caps = now);
+    return false;
   }
 
   @override
   void dispose() {
-    focus.dispose();
+    focus.removeListener(_focused);
+    if (widget.secret && capsLockShown) HardwareKeyboard.instance.removeHandler(_keys);
+    _own?.dispose();
     super.dispose();
   }
 
@@ -615,11 +830,15 @@ class _AccessFieldState extends State<AccessField> {
       ),
       const SizedBox(height: Space.s2),
       Container(
-        padding: const EdgeInsets.all(Space.s3),
+        padding: EdgeInsets.all(onTv && focus.hasFocus ? Space.s3 - 1 : Space.s3),
         decoration: BoxDecoration(
           color: Tone.control,
           borderRadius: BorderRadius.circular(4),
-          border: Border.all(color: focus.hasFocus ? Tone.print : Tone.controlEdge),
+          // A TV's focus is seen from across the room: a thicker edge.
+          border: Border.all(
+            color: focus.hasFocus ? Tone.print : Tone.controlEdge,
+            width: onTv && focus.hasFocus ? 2 : 1,
+          ),
         ),
         child: Row(
           children: [
@@ -635,6 +854,13 @@ class _AccessFieldState extends State<AccessField> {
                     obscureText: widget.secret && !shown,
                     autocorrect: false,
                     enableSuggestions: false,
+                    autofillHints: widget.autofillHints,
+                    textInputAction: widget.action,
+                    keyboardType: widget.secret
+                        ? TextInputType.visiblePassword
+                        : TextInputType.text,
+                    // Room below the box for the button under it, above a phone's keyboard.
+                    scrollPadding: const EdgeInsets.fromLTRB(20, 20, 20, 120),
                     onSubmitted: (_) => widget.onSubmit(),
                     style: textStyle(),
                     cursorColor: Tone.print,
@@ -666,6 +892,13 @@ class _AccessFieldState extends State<AccessField> {
           ],
         ),
       ),
+      if (widget.secret && capsLockShown && caps && focus.hasFocus) ...[
+        const SizedBox(height: Space.s2),
+        Semantics(
+          liveRegion: true,
+          child: Text('Caps Lock is on', style: textStyle(size: TypeSize.fs13)),
+        ),
+      ],
     ],
   );
 }

@@ -178,7 +178,8 @@ class MediaControls(private val activity: Activity, messenger: BinaryMessenger) 
                 Intent(activity, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     .setAction(WatchNext.OPEN_PLACE)
-                    .putExtra(WatchNext.PLACE, place),
+                    .putExtra(WatchNext.PLACE, place)
+                    .putExtra(WatchNext.SEAL, WatchNext.seal(activity)),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             @Suppress("DEPRECATION")
@@ -362,6 +363,8 @@ class MediaControls(private val activity: Activity, messenger: BinaryMessenger) 
         hasNext: Boolean,
         hasPrevious: Boolean,
     ) {
+        // The phone is kept awake for the sound only while it plays (PlaybackService).
+        PlaybackService.playing(playing)
         val now = listOf(title, subtitle, playing, hasNext, hasPrevious).joinToString("\u0000")
         if (now == notified) return
         val manager = activity.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -432,6 +435,7 @@ class MediaControls(private val activity: Activity, messenger: BinaryMessenger) 
 
     fun clear() {
         keep = false
+        PlaybackService.playing(false)
         PlaybackService.stop(activity)
         lastNote = null
         playing = false

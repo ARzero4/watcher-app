@@ -61,13 +61,13 @@ void main() {
     expect(opensKind(const {'q': 'star'}), isFalse);
   });
 
-  test('programmes work on search with the Movies chip on', () {
+  test('an address from the curated programmes lists as it would without one', () {
     final store = memoryStore();
     final rows = [film('Alpha'), film('Beta', type: 'series')];
     final name = programmes.keys.first;
     final view = browse('all', {'type': 'movie', 'programme': name}, store, rows, 1);
-    expect(view.programme, name);
-    expect(browse('all', {'programme': name}, store, rows, 2).programme, '');
+    expect(view.results.map((m) => m.title), ['Alpha']);
+    expect(browse('all', {'programme': name}, store, rows, 2).results, hasLength(2));
   });
 
   test('search puts names that answer it before names in the cast and letters in a word', () {

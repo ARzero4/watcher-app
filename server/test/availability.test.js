@@ -2,14 +2,15 @@
 // (tool/build-db.mjs). Add-ons are faked by the `net` the add-on code takes, which never connects.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { beforeEach, test } from 'node:test'
 import { deflateSync, gzipSync, gunzipSync } from 'node:zlib'
 
-import { askingOrder, guard, hostLimiter, inOrder, merge, readState, runCheck, saveState, settingsFrom } from '../src/availability.js'
+import { askingOrder, checkTitles, guard, hostLimiter, inOrder, merge, offersSource, readState, runCheck, runGoing, saveState, settingsFrom, spreader, writeResults } from '../src/availability.js'
+import { askStreams } from '../src/addons.js'
 import { openDb } from '../src/db.js'
 
 const PUBLIC = async () => [{ address: '93.184.216.34', family: 4 }]
@@ -58,6 +59,8 @@ const env = (more = {}) => ({
   WATCHER_DB: join(dir, 'watcher-server.db'),
   WATCHER_CATALOGUE: join(dir, 'catalogue'),
   AVAILABILITY_MINUTES: '5',
+  // Most tests keep to a frozen clock; the gap between requests has tests of its own.
+  AVAILABILITY_GAP_MS: '0',
   ...more,
 })
 const json = (body, init = {}) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' }, ...init })
@@ -83,7 +86,7 @@ function addonHost(answers) {
 const quiet = () => {}
 const state = () => JSON.parse(readFileSync(join(dir, 'availability.json'), 'utf8'))
 
-test('a film or series is playable when an add-on has a copy the apps play; errors never mean "no source"', async () => {
+test('a film or series has a source when an add-on offers any stream; a link out is not one, and errors never mean "no source"', async () => {
   service([addon('one', 'one.example'), addon('two', 'two.example')])
   catalogue([
     { slug: 'web', imdb: 'tt01', released: '2001-01-01' },
@@ -118,7 +121,7 @@ test('a film or series is playable when an add-on has a copy the apps play; erro
   const ok = (slug) => titles[slug]?.ok
   assert.equal(ok('web'), true)
   assert.equal(ok('empty'), false)
-  assert.equal(ok('torrent-only'), false, 'a torrent nobody approved plays nowhere')
+  assert.equal(ok('torrent-only'), true, 'any stream offered counts, a torrent nobody approved too (the owner’s rule)')
   assert.equal(ok('link-only'), false, 'a link to open elsewhere is not a copy to play')
   assert.equal(ok('broken'), undefined, 'an add-on error leaves it unknown, so it stays shown')
   assert.equal(ok('second-addon'), true)
@@ -126,20 +129,25 @@ test('a film or series is playable when an add-on has a copy the apps play; erro
   assert.equal(ok('show'), true)
   assert.equal(ok('show-none'), false)
   for (const slug of ['coming', 'undated-this-year', 'own', 'show-coming']) assert.equal(titles[slug], undefined, slug)
-  // Not released: never asked. A series: each aired season's first episode, until one has a copy.
+  // Not released: never asked. A series: each aired season's first episode, until one has a copy;
+  // each id asked of the title's own add-on first, and of the other only when it had nothing.
   assert.ok(!asked.some((a) => /tt08|tt09|tt10|tt21/.test(a)))
-  assert.deepEqual(asked.filter((a) => a.includes('tt20')), ['one.example tt20:1:1', 'two.example tt20:1:1', 'one.example tt20:2:1'])
-  assert.deepEqual(asked.filter((a) => a.includes('tt22')), ['one.example tt22:1:1', 'two.example tt22:1:1', 'one.example tt22:2:1', 'two.example tt22:2:1'])
-  // The first add-on answering with a copy ends the asking: the second isn't asked about tt01.
-  assert.deepEqual(asked.filter((a) => a.endsWith(' tt01')), ['one.example tt01'])
+  const of = (id) => asked.filter((a) => a.endsWith(` ${id}`)).sort()
+  assert.deepEqual(of('tt20:1:1'), ['one.example tt20:1:1', 'two.example tt20:1:1'])
+  assert.equal(of('tt20:2:1').length, 1, 'found by the first asked')
+  assert.deepEqual([...of('tt22:1:1'), ...of('tt22:2:1')], ['one.example tt22:1:1', 'two.example tt22:1:1', 'one.example tt22:2:1', 'two.example tt22:2:1'])
+  // The first add-on answering with a copy ends the asking: the other isn't asked about tt01.
+  assert.equal(of('tt01').length, 1)
   const run = runs.at(-1)
   assert.equal(run.held, false)
   assert.equal(run.titles, 9)
   assert.deepEqual(run.skipped, { unreleased: 3, own: 1, noId: 0, unreadable: 0 })
-  assert.deepEqual([run.playable, run.none, run.unknown, run.left], [4, 4, 1, 0])
+  assert.deepEqual([run.playable, run.none, run.unknown, run.left], [5, 3, 1, 0])
   const one = run.addons.find((a) => a.key === 'one')
-  assert.equal(one.busy, 1)
+  assert.equal(run.addons.reduce((n, a) => n + a.busy, 0), 1)
   assert.equal(one.errors, 1)
+  // The titles were spread: each add-on was given some to ask first.
+  assert.ok(run.addons.every((a) => a.given > 0), JSON.stringify(run.addons.map((a) => [a.key, a.given])))
   assert.ok(lines.some((l) => /Checked 9 titles/.test(l)))
 })
 
@@ -357,36 +365,24 @@ test('build-db puts released titles with no source in the unplayable page, by in
 
 const p2p = (key, host) => ({ ...addon(key, host), manifest: { ...manifest(key), behaviorHints: { p2p: true } } })
 
-test('an add-on that serves torrents nobody approved or trusts isn\'t asked, and still lets a title be "no source"', async () => {
+test('an add-on that serves torrents is asked like any other, and its torrents count, approved or not', async () => {
   service([p2p('tor', 'tor.example'), addon('web', 'web.example')])
-  catalogue([{ slug: 'film', imdb: 'tt01', released: '2001-01-01' }, { slug: 'empty', imdb: 'tt02', released: '2001-01-01' }])
-  const { net, asked } = addonHost((host, id) => (id === 'tt01' ? [FILE] : []))
-  const lines = []
-  assert.equal(await runCheck(env(), { net, now: () => NOW, log: (l) => lines.push(l) }), 0)
-  assert.deepEqual(asked.sort(), ['web.example tt01', 'web.example tt02'])
+  catalogue([{ slug: 'film', imdb: 'tt01', released: '2001-01-01' }, { slug: 'magnet', imdb: 'tt02', released: '2001-01-01' }, { slug: 'empty', imdb: 'tt03', released: '2001-01-01' }])
+  const { net, asked } = addonHost((host, id) => (id === 'tt01' && host === 'web.example' ? [FILE] : id === 'tt02' && host === 'tor.example' ? [TORRENT] : id === 'tt03' ? [LINK, { title: 'nothing to play' }] : []))
+  assert.equal(await runCheck(env(), { net, now: () => NOW, log: quiet }), 0)
+  assert.ok(asked.some((a) => a.startsWith('tor.example')))
   assert.equal(state().titles.film.ok, true)
-  assert.equal(state().titles.empty.ok, false, 'the skipped add-on could give no source, so the title has none')
-  const tor = state().runs.at(-1).addons.find((a) => a.key === 'tor')
-  assert.equal(tor.rank, null)
-  assert.match(tor.skipped, /trusts it with none and has approved none/)
-  assert.equal(tor.skips, 1, 'only where its turn came: after web had nothing')
-  assert.ok(lines.some((l) => /Not asked: tor \(serves torrents/.test(l)))
-  assert.ok(lines.some((l) => /^ {2}tor \(not asked\): 0 asks, .* skipped: serves torrents.*\(1 asks saved\)/.test(l)))
+  assert.equal(state().titles.magnet.ok, true, 'nobody approved it, and it counts')
+  assert.equal(state().titles.empty.ok, false, 'a link out, or an entry with nothing to play, is no source')
+  assert.equal(state().runs.at(-1).addons.find((a) => a.key === 'tor').skipped, null)
+})
 
-  // Trusted with torrents, or with a torrent approved anywhere: it can give a source, so it's asked.
-  const { db } = openDb(join(dir, 'watcher-server.db'), () => NOW)
-  db.prepare("INSERT INTO trusted_addons (addon_key, licence, trusted_at) VALUES ('tor', 'CC', 0)").run()
-  db.close()
-  const second = addonHost(() => [])
-  await runCheck(env(), { net: second.net, now: () => NOW, log: quiet })
-  assert.ok(second.asked.includes('tor.example tt02'))
-  const again = openDb(join(dir, 'watcher-server.db'), () => NOW).db
-  again.exec('DELETE FROM trusted_addons')
-  again.prepare("INSERT INTO torrents (hash, name, addon, seen, first_at, last_at, decision, licence) VALUES (?, 'x', 'other', 1, 0, 0, 'approved', 'CC')").run('b'.repeat(40))
-  again.close()
-  const third = addonHost(() => [])
-  await runCheck(env(), { net: third.net, now: () => NOW, log: quiet })
-  assert.ok(third.asked.includes('tor.example tt02'))
+test('any stream offered counts, whatever Watcher would make of it; only links out don\'t', () => {
+  for (const s of [{ url: 'http://insecure.example/a.mkv' }, { url: 'https://h.example/a.m3u8', behaviorHints: { proxyHeaders: { request: { Referer: 'x' } } } }, { infoHash: 'C'.repeat(40) }, { url: 'https://10.0.0.1/private.mp4' }, { nzbUrl: 'https://n.example/a.nzb' }, { rarUrls: [{ url: 'x' }] }])
+    assert.equal(offersSource([LINK, s]), true, JSON.stringify(s))
+  for (const s of [LINK, { ytId: 'dQw4w9WgXcQ' }, { title: 'only a name' }, { infoHash: 'short' }, { url: '' }, null])
+    assert.equal(offersSource([s]), false, JSON.stringify(s))
+  assert.equal(offersSource(null), false)
 })
 
 test('an add-on with no source in N answers, and none last run, isn\'t asked again this run; one that had some is', async () => {
@@ -395,13 +391,13 @@ test('an add-on with no source in N answers, and none last run, isn\'t asked aga
   const { net, asked } = addonHost((host, id) => (host === 'links.example' ? [LINK] : Number(id.slice(2)) % 2 ? [] : [FILE]))
   const lines = []
   assert.equal(await runCheck(env({ AVAILABILITY_DEAD_AFTER: '5', AVAILABILITY_PER_HOST: '1' }), { net, now: () => NOW, log: (l) => lines.push(l) }), 0)
+  // A few asked at once may already be waiting for it when it's found dead.
   const links = asked.filter((a) => a.startsWith('links.example')).length
-  assert.ok(links >= 5 && links <= 6, `asked ${links} times`)
+  assert.ok(links >= 5 && links <= 12, `asked ${links} times`)
   const run = state().runs.at(-1)
   const counted = run.addons.find((a) => a.key === 'links')
-  assert.match(counted.skipped, /no source in \d answers, nor last run/)
-  assert.equal(counted.asked + counted.skips, 30)
-  assert.ok(lines.some((l) => /links: no source in \d answers, nor last run; not asked again this run/.test(l)))
+  assert.match(counted.skipped, /no source in \d+ answers, nor last run/)
+  assert.ok(lines.some((l) => /links: no source in \d+ answers, nor last run; not asked again this run/.test(l)))
   // Titles the other add-on had nothing for are "no source", not unknown.
   assert.deepEqual([run.playable, run.none, run.unknown], [15, 15, 0])
   assert.equal(state().titles.t1.ok, false)
@@ -414,6 +410,8 @@ test('an add-on with no source in N answers, and none last run, isn\'t asked aga
   assert.deepEqual(second.map((a) => [a.key, a.rank]), [['web', 0], ['links', 1]])
   assert.equal(second.find((a) => a.key === 'web').skipped, null)
   assert.equal(next.asked.filter((a) => a.startsWith('web.example')).length, 30)
+  // It found nothing last run, so it's given no titles of its own to ask first.
+  assert.equal(second.find((a) => a.key === 'links').given, 0)
 })
 
 test('add-ons are asked the likeliest first, by their share with a source last run; new ones before those with none', () => {
@@ -429,12 +427,12 @@ test('add-ons are asked the likeliest first, by their share with a source last r
       ],
     },
   ]
-  const order = askingOrder([a('none'), a('new'), a('low'), a('few'), a('high'), p2p('tor', 'tor.example')], runs, { trustOf: () => null, anyApproved: () => false })
-  assert.deepEqual(order.map((o) => [o.addon.key, o.rank]), [['high', 0], ['low', 1], ['new', 2], ['few', 3], ['none', 4], ['tor', null]])
+  const order = askingOrder([a('none'), a('new'), a('low'), a('few'), a('high'), p2p('tor', 'tor.example')], runs)
+  assert.deepEqual(order.map((o) => [o.addon.key, o.rank]), [['high', 0], ['low', 1], ['new', 2], ['few', 3], ['tor', 4], ['none', 5]])
   assert.equal(order.find((o) => o.addon.key === 'low').rate, 0.1, 'the latest run with enough answers counts')
   assert.equal(order.find((o) => o.addon.key === 'few').found, true)
   // No history: the admin's order.
-  assert.deepEqual(askingOrder([a('x'), a('y'), a('z')], [], null).map((o) => o.addon.key), ['x', 'y', 'z'])
+  assert.deepEqual(askingOrder([a('x'), a('y'), a('z')], []).map((o) => o.addon.key), ['x', 'y', 'z'])
 })
 
 test('a run asks in the order the last run’s shares give, and an error still leaves a title unknown', async () => {
@@ -472,4 +470,463 @@ test('the guard holds an add-on’s share against last run only when it was aske
   const old = { addons: [{ key: 'zero', answered: 100, cached: 0, playable: 0 }, { key: 'one', name: 'One', answered: 100, cached: 0, playable: 80 }] }
   assert.match(guard(now(1), old, {}, types, settings)[0], /against 80%/)
   assert.deepEqual(guard(now(2), old, {}, types, settings), [])
+})
+
+// ---- nothing waits for ever (the run of 2026-12-09 stalled behind a host that kept answering
+// busy) ----
+
+// A clock of its own: sleep(ms, signal) waits on it, and run() moves it on to the next timer each
+// time everything else has settled, so hours pass in moments. `every` is the minute's timer.
+function virtualTime(start = NOW) {
+  let t = start
+  let timers = []
+  const now = () => t
+  const sleep = (ms, signal) =>
+    new Promise((resolve) => {
+      if (signal?.aborted) return resolve()
+      const timer = { at: t + Math.max(0, ms), resolve }
+      timers.push(timer)
+      signal?.addEventListener('abort', () => {
+        timers = timers.filter((x) => x !== timer)
+        resolve()
+      }, { once: true })
+    })
+  const every = (fn, ms) => {
+    let on = true
+    ;(async () => {
+      while (on) {
+        await sleep(ms)
+        if (on) fn()
+      }
+    })()
+    return () => (on = false)
+  }
+  // The promise's value, and how long it took on this clock; or { settled: false } once `most`
+  // has passed with it still waiting, or nothing is left that could move it on.
+  async function run(promise, most = 24 * 60 * 60 * 1000) {
+    let settled = false
+    let value
+    let error
+    promise.then((v) => ((settled = true), (value = v)), (e) => ((settled = true), (error = e)))
+    for (;;) {
+      await new Promise(setImmediate)
+      if (settled) break
+      timers.sort((a, b) => a.at - b.at)
+      const next = timers.shift()
+      if (!next || next.at - start > most) return { settled: false, took: t - start, stuck: !next }
+      t = next.at
+      next.resolve()
+    }
+    if (error) throw error
+    return { settled: true, value, took: t - start }
+  }
+  return { now, sleep, every, run }
+}
+
+const SETTINGS = settingsFrom({ AVAILABILITY_DEAD_AFTER: '0', AVAILABILITY_GAP_MS: '0' })
+const films = (n) => Array.from({ length: n }, (_, i) => ({ slug: `t${i}`, at: i, type: 'movie', ids: [`tt${1000 + i}`] }))
+const MIN = 60 * 1000
+
+test('a host that keeps answering busy, Retry-After an hour, is benched: titles that need it end unknown, not stuck', async () => {
+  const clock = virtualTime()
+  const lines = []
+  // The likeliest first (a), then the one that refuses (b), then one with nothing (c).
+  const history = [{ addons: [{ key: 'a', answered: 100, playable: 50 }, { key: 'b', answered: 100, playable: 10 }, { key: 'c', answered: 100, playable: 0 }] }]
+  const asked = { a: 0, b: 0, c: 0 }
+  const ask = async (a, type, id) => {
+    asked[a.key]++
+    await clock.sleep(a.key === 'a' ? 5000 : 1000)
+    if (a.key === 'a') return { streams: Number(id.slice(2)) % 2 ? [FILE] : [] }
+    if (a.key === 'b') return { busy: true, retryAfter: 3600 }
+    return { streams: [] }
+  }
+  const found = clock.run(
+    checkTitles(films(1000), {
+      addons: [addon('a', 'a.example'), addon('b', 'b.example'), addon('c', 'c.example')],
+      history, settings: { ...SETTINGS, perHost: 6 }, now: clock.now, sleep: clock.sleep, every: clock.every, log: (l) => lines.push(l),
+      deadline: NOW + 6 * 60 * MIN, ask,
+    }),
+    6 * 60 * MIN
+  )
+  const { settled, value, took } = await found
+  assert.ok(settled, 'it finishes')
+  // Each pause at most 120 s (not the hour asked), and no title waits past its id's 90 s for it.
+  assert.ok(took < 20 * MIN, `took ${took / MIN} min`)
+  assert.equal(value.ok, 500)
+  assert.equal(value.unknown, 500, 'every title the refusing host was needed for is unknown, never "none"')
+  assert.equal(value.none, 0)
+  assert.equal(value.left, 0)
+  const b = value.addons.find((x) => x.key === 'b')
+  assert.match(b.benched, /answered busy 6 times in a row/)
+  assert.ok(asked.b < 60, `${asked.b} requests to the benched host`)
+  assert.ok(b.benchSkips + b.asked >= 500)
+  assert.ok(b.benchSkips > 0)
+  assert.ok(lines.some((l) => /b\.example: answered busy 6 times in a row; not asked again/.test(l)))
+})
+
+test('a request that never settles is given up at the hard limit and its slot comes back', async () => {
+  const clock = virtualTime()
+  const limiter = hostLimiter(1, { now: clock.now, sleep: clock.sleep })
+  let calls = 0
+  const cut = []
+  // The first two requests hang for ever, whatever they're told.
+  const ask = async (a, type, id, net, now, signal) => {
+    if (++calls <= 2) {
+      signal.addEventListener('abort', () => cut.push(id))
+      return new Promise(() => {})
+    }
+    await clock.sleep(500)
+    return { streams: [FILE] }
+  }
+  const { settled, value, took } = await clock.run(
+    checkTitles(films(10), { addons: [addon('h', 'h.example')], settings: { ...SETTINGS, perHost: 1 }, now: clock.now, sleep: clock.sleep, every: clock.every, deadline: NOW + 60 * MIN, ask, limiter })
+  )
+  assert.ok(settled)
+  // The two given up on are tried again at the end, and answer then.
+  assert.equal(value.unknown, 0)
+  assert.equal(value.ok, 10)
+  assert.ok(took <= 2 * 30 * 1000 + 10 * 500, `took ${took / 1000} s`)
+  assert.equal(limiter.state('h.example').busy, 0, 'no slot held')
+  assert.equal(cut.length, 2, 'the hung requests were told to stop')
+})
+
+test('a hanging or broken add-on host, at the network level, never holds a title past the hard limit', async () => {
+  const hang = () => new Promise(() => {})
+  const json = (body, init = {}) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' }, ...init })
+  // Each: a fake network (it ignores the abort, as a socket that's wedged would), the result, and
+  // the longest it may take on the clock: one that runs out of time is tried once more at the end.
+  const cases = {
+    'connects, never answers': { fetch: hang, result: 'unknown', most: 60 * 1000 },
+    'answers, then the body stops': {
+      fetch: async () => new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode('{"streams":[')), pull: hang })),
+      result: 'unknown',
+      most: 60 * 1000,
+    },
+    'a body that drips for ever': (clock) => ({
+      fetch: async () => new Response(new ReadableStream({ async pull(c) { await clock.sleep(1000); c.enqueue(new TextEncoder().encode(' ')) } })),
+      result: 'unknown',
+      most: 62 * 1000,
+    }),
+    'DNS never answers': { lookup: hang, fetch: async () => json({ streams: [FILE] }), result: 'unknown', most: 60 * 1000 },
+    'DNS fails': { lookup: async () => { throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }) }, fetch: async () => json({ streams: [FILE] }), result: 'unknown', most: 0 },
+    'connection reset': { fetch: async () => { throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) }, result: 'unknown', most: 0 },
+    'redirects to itself': { fetch: async (href) => new Response(null, { status: 302, headers: { location: href } }), result: 'unknown', most: 0 },
+    'redirects somewhere that hangs': { fetch: async (href) => (href.includes('/stream/') ? new Response(null, { status: 302, headers: { location: 'https://h.example/elsewhere' } }) : hang()), result: 'unknown', most: 60 * 1000 },
+    '429 with Retry-After an hour, then fine': (clock) => {
+      let n = 0
+      return { fetch: async () => (n++ ? json({ streams: [FILE] }) : new Response('slow down', { status: 429, headers: { 'retry-after': '3600' } })), result: 'unknown', most: 0 }
+    },
+    '429 with Retry-After a minute, then fine': (clock) => {
+      let n = 0
+      return { fetch: async () => (n++ ? json({ streams: [FILE] }) : new Response('slow down', { status: 429, headers: { 'retry-after': '60' } })), result: 'ok', least: 60 * 1000, most: 60 * 1000 }
+    },
+  }
+  for (const [name, make] of Object.entries(cases)) {
+    const clock = virtualTime()
+    const c = typeof make === 'function' ? make(clock) : make
+    const net = { lookup: c.lookup ?? PUBLIC, fetch: c.fetch }
+    const { settled, value, took } = await clock.run(
+      checkTitles(films(1), { addons: [addon('h', 'h.example')], net, settings: SETTINGS, now: clock.now, sleep: clock.sleep, every: clock.every, deadline: NOW + 60 * MIN, ask: askStreams })
+    )
+    assert.ok(settled, name)
+    assert.equal(value.results.get('t0'), c.result, name)
+    assert.ok(took <= c.most && took >= (c.least ?? 0), `${name}: took ${took / 1000} s`)
+  }
+})
+
+test('a host\'s share halves on busy answers but never below one, and comes back', async () => {
+  const clock = virtualTime()
+  const limiter = hostLimiter(6, { now: clock.now, sleep: clock.sleep })
+  for (let i = 0; i < 5; i++) limiter.release(await limiter.acquire('h'), true)
+  assert.equal(limiter.state('h').limit, 1)
+  // Released twice: given back once.
+  const slot = await limiter.acquire('h')
+  limiter.release(slot, false)
+  limiter.release(slot, false)
+  assert.equal(limiter.state('h').busy, 0)
+  // A wait for a slot ends by its time, or its signal, and leaves nothing behind.
+  const held = await limiter.acquire('h')
+  const late = limiter.acquire('h', { by: clock.now() + 5000 })
+  const stop = new AbortController()
+  const stopped = limiter.acquire('h', { signal: stop.signal })
+  stop.abort()
+  assert.equal((await clock.run(late)).value, null)
+  assert.equal(await stopped, null)
+  assert.equal(limiter.state('h').waiting, 0)
+  limiter.release(held, false)
+  // Good answers a minute apart bring it back to six.
+  for (let i = 0; i < 6; i++) {
+    await clock.run(clock.sleep(61 * 1000))
+    limiter.release(await limiter.acquire('h'), false)
+  }
+  assert.equal(limiter.state('h').limit, 6)
+})
+
+test('one slow title can\'t hold the check up: an id has 90 s, a title 8 minutes, then it\'s unknown', async () => {
+  const clock = virtualTime()
+  const show = { slug: 'long-show', at: 0, type: 'series', ids: Array.from({ length: 20 }, (_, i) => `tt500:${i + 1}:1`) }
+  // Five add-ons on five hosts, each 25 s an answer for the show, with nothing in it.
+  const addons = ['p', 'q', 'r', 's', 'u'].map((k) => addon(k, `${k}.example`))
+  const ask = async (a, type, id) => {
+    if (type === 'series') {
+      await clock.sleep(25 * 1000)
+      return { streams: [] }
+    }
+    await clock.sleep(1000)
+    return { streams: [FILE] }
+  }
+  const asked = []
+  const { settled, value, took } = await clock.run(
+    checkTitles([show, ...films(30)], { addons, settings: SETTINGS, now: clock.now, sleep: clock.sleep, every: clock.every, deadline: NOW + 60 * MIN, ask: (...a) => (asked.push(a[2]), ask(...a)) })
+  )
+  assert.ok(settled)
+  assert.equal(value.results.get('long-show'), 'unknown')
+  assert.equal(value.ok, 30, 'the films went on meanwhile')
+  assert.ok(took <= 8 * MIN + 30 * 1000, `took ${took / MIN} min`)
+  // Each season: four answers fit in its 90 s, not the fifth.
+  assert.equal(asked.filter((id) => id === 'tt500:1:1').length, 4)
+  assert.ok(new Set(asked.filter((id) => id.startsWith('tt500:'))).size < 20, 'not every season was reached')
+})
+
+test('every minute a line says what each host has in flight; with nothing finished in 10 minutes the check stops', async () => {
+  const clock = virtualTime()
+  const lines = []
+  const { settled, value, took } = await clock.run(
+    checkTitles(films(20), {
+      addons: [addon('h', 'h.example')],
+      settings: { ...SETTINGS, perHost: 2 },
+      now: clock.now, sleep: clock.sleep, every: clock.every, log: (l) => lines.push(l),
+      deadline: NOW + 60 * MIN,
+      // As if something below ignored every limit it was given.
+      limits: { requestMs: Infinity, idMs: Infinity, titleMs: Infinity },
+      ask: () => new Promise(() => {}),
+    })
+  )
+  assert.ok(settled, 'it stops')
+  assert.equal(took, 10 * MIN)
+  assert.equal(value.stalled, true)
+  assert.equal(value.unknown, 4, 'those in hand (two a slot, so a host is never left idle)')
+  assert.equal(value.left, 16)
+  assert.ok(lines.includes('  in flight: h.example 2/2 every 0.00 s (2 waiting); last title finished 60 s ago'), lines.join('\n'))
+  assert.ok(lines.some((l) => /WARNING: no title finished in 10 minutes; the check stops here/.test(l)))
+})
+
+test('a run says which host it benched, and marks nothing "no source" that needed it', async () => {
+  service([addon('one', 'one.example'), addon('two', 'two.example')])
+  catalogue(Array.from({ length: 4 }, (_, i) => ({ slug: `t${i}`, imdb: `tt${100 + i}`, released: '2001-01-01' })))
+  const { net } = addonHost((host) => (host === 'two.example' ? new Response('busy', { status: 503, headers: { 'retry-after': '0' } }) : []))
+  const lines = []
+  assert.equal(await runCheck(env(), { net, now: () => NOW, log: (l) => lines.push(l) }), 0)
+  const run = state().runs.at(-1)
+  assert.equal(run.unknown, 4)
+  assert.equal(run.none, 0)
+  assert.deepEqual(state().titles, {})
+  assert.ok(lines.some((l) => /two\.example: answered busy 6 times in a row; not asked again this run/.test(l)), lines.join('\n'))
+  assert.ok(lines.some((l) => /benched: answered busy 6 times in a row \(\d+ asks not made, unknown\)/.test(l)))
+})
+
+test('a check in another container holds its lock while it keeps it fresh; one left behind is taken over', async () => {
+  service([addon('one', 'one.example')])
+  catalogue([{ slug: 'web', imdb: 'tt01', released: '2001-01-01' }])
+  const { net } = addonHost(() => [FILE])
+  const path = join(dir, 'availability.json')
+  const lock = `${path}.lock`
+  // Its process can't be looked for from here (another container's, by its host name): the
+  // lock's time says whether it's still going.
+  writeFileSync(lock, `1 2026-12-08T03:00:00.000Z another-container abc\n`)
+  assert.equal(runGoing(path), true)
+  const lines = []
+  assert.equal(await runCheck(env(), { net, now: () => NOW, log: (l) => lines.push(l) }), 75)
+  assert.match(lines[0], /Another source check is running/)
+  // Untouched for six minutes (a run keeps it fresh each minute): left by one that died.
+  const old = new Date(Date.now() - 6 * 60 * 1000)
+  utimesSync(lock, old, old)
+  assert.equal(runGoing(path), false)
+  assert.equal(await runCheck(env(), { net, now: () => NOW, log: quiet }), 0)
+  assert.equal(state().titles.web.ok, true)
+  assert.ok(!existsSync(lock), 'its own lock goes with the run')
+  assert.deepEqual(readdirSync(dir).filter((n) => n.includes('.stale-')), [], 'nothing left from the takeover')
+})
+
+test('a write lock whose process is gone is taken over at once; a writer lets go of its own lock only', async () => {
+  const path = join(dir, 'availability.json')
+  saveState(path, { version: 1, titles: {}, runs: [] })
+  // This container (the lock says no other), a process that isn't there.
+  writeFileSync(`${path}.write-lock`, '999999999 2026-12-08T03:00:00.000Z\n')
+  let waited = 0
+  await writeResults(path, (cur) => ({ ...cur, titles: { a: { ok: true, at: 'x' } } }), { sleep: async () => void waited++ })
+  assert.equal(waited, 0)
+  assert.ok(!existsSync(`${path}.write-lock`))
+  // While writing, someone else's lock replaces this writer's (taken over as stale): the writer
+  // leaves it in place when done.
+  await writeResults(path, (cur) => {
+    writeFileSync(`${path}.write-lock`, 'someone else\n')
+    return cur
+  })
+  assert.equal(readFileSync(`${path}.write-lock`, 'utf8'), 'someone else\n')
+})
+
+test('a title no add-on was asked about is unknown: every one skipped, or none serving its kind', async () => {
+  const series = { ...addon('s', 's.example'), manifest: { ...manifest('s'), types: ['series'] } }
+  const { net } = addonHost(() => [])
+  const film = { slug: 'f', at: 0, type: 'movie', ids: ['tt01'] }
+  const show = { slug: 's', at: 1, type: 'series', ids: ['tt02:1:1'] }
+  const found = await checkTitles([film, show], { addons: [series], net, settings: SETTINGS, now: () => NOW, deadline: NOW + 60 * 60 * 1000 })
+  assert.equal(found.results.get('f'), 'unknown')
+  assert.equal(found.results.get('s'), 'none')
+  // Each skipped (found dead earlier, say): nothing known either.
+  const skipped = await checkTitles([show], { addons: [series], net, settings: SETTINGS, now: () => NOW, deadline: NOW + 60 * 60 * 1000, skip: new Map([['s', 'dead']]) })
+  assert.equal(skipped.results.get('s'), 'unknown')
+})
+
+test('requests to a host start at least the gap apart; a 429 doubles it for good, up to 10 s; viewers come first', async () => {
+  const clock = virtualTime()
+  const limiter = hostLimiter(2, { now: clock.now, sleep: clock.sleep, gap: 750 })
+  const starts = []
+  const take = async () => {
+    const slot = await limiter.acquire('h')
+    starts.push(clock.now() - NOW)
+    return slot
+  }
+  // Two in flight at most, and never two started within 750 ms.
+  await clock.run((async () => {
+    for (let i = 0; i < 4; i++) limiter.release(await take(), false)
+  })())
+  assert.deepEqual(starts, [0, 750, 1500, 2250])
+  assert.equal(limiter.state('h').gap, 750)
+  // A busy answer: the gap doubles; requests sent together and answered busy together double it once.
+  const a = (await clock.run(take())).value
+  const b = (await clock.run(take())).value
+  limiter.release(a, true)
+  limiter.release(b, true)
+  assert.equal(limiter.state('h').gap, 1500)
+  // Good answers don't bring it down; each later round of busy answers doubles it, up to 10 s.
+  for (let i = 0; i < 5; i++) {
+    limiter.release((await clock.run(take())).value, false)
+    limiter.release((await clock.run(take())).value, true)
+  }
+  assert.equal(limiter.state('h').gap, 10000)
+  // A viewer's ask of the host just now: the check waits until three seconds after it.
+  const viewer = virtualTime()
+  let asked = viewer.now() - 1000
+  const polite = hostLimiter(2, { now: viewer.now, sleep: viewer.sleep, gap: 0, users: (host) => (host === 'h' ? asked : null) })
+  const waited = async (host) => {
+    const from = viewer.now()
+    await viewer.run(polite.acquire(host))
+    return viewer.now() - from
+  }
+  assert.equal(await waited('h'), 2000)
+  assert.equal(await waited('other'), 0, 'other hosts aren’t held')
+  // One from the future (another clock), or long ago, doesn't count.
+  asked = viewer.now() + 60 * 60 * 1000
+  assert.equal(await waited('h'), 0)
+})
+
+test('titles are spread over the add-ons by last run’s share, each asking its own first and the others only when it has nothing', async () => {
+  const clock = virtualTime()
+  const keys = ['a', 'b', 'c', 'd', 'e', 'f']
+  const addons = [...keys.map((k) => addon(k, `${k}.example`)), addon('dud', 'dud.example')]
+  // Last run: a found a source in 80% of its first answers, the rest in 40%; dud in none.
+  const history = [{ addons: [...keys.map((k) => ({ key: k, answered: 100, playable: k === 'a' ? 80 : 40, firstAnswers: 100, firstPlayable: k === 'a' ? 80 : 40 })), { key: 'dud', answered: 100, playable: 0 }] }]
+  const firsts = []
+  const seen = new Set()
+  const ask = async (a, type, id) => {
+    if (!seen.has(id)) firsts.push(a.key)
+    seen.add(id)
+    await clock.sleep(500)
+    // Every third title has nothing on its own add-on, but has on another.
+    const n = Number(id.slice(2))
+    return { streams: n % 3 === 0 && firsts[n - 1000] === a.key ? [] : [FILE] }
+  }
+  const settings = settingsFrom({ AVAILABILITY_GAP_MS: '750', AVAILABILITY_PER_HOST: '2', AVAILABILITY_DEAD_AFTER: '0' })
+  const { settled, value, took } = await clock.run(
+    checkTitles(films(600), { addons, history, settings, now: clock.now, sleep: clock.sleep, every: clock.every, deadline: NOW + 6 * 60 * MIN, ask }),
+    6 * 60 * MIN
+  )
+  assert.ok(settled)
+  assert.equal(value.ok, 600)
+  const given = Object.fromEntries(value.addons.map((x) => [x.key, x.given]))
+  assert.equal(given.dud, 0, 'one that found nothing last run gets no titles of its own')
+  assert.ok(Math.abs(given.a - 600 * 0.8 / 2.8) <= 1, 'shares by last run’s first answers')
+  for (const k of keys.slice(1)) assert.ok(Math.abs(given[k] - 600 * 0.4 / 2.8) <= 1, k)
+  assert.deepEqual(firsts.filter((k) => k === 'dud'), [])
+  // Each host one request each 750 ms at most: the busiest (a, 171 titles plus its share of the
+  // others' misses) sets the pace, far under the 600 x 0.75 s = 7.5 minutes of one host alone.
+  assert.ok(took < 3.5 * MIN, `took ${took / MIN} min`)
+  assert.ok(value.addons.every((x) => x.gap === 750))
+})
+
+test('spreading: no useful add-on, no titles of its own; one skipped meanwhile is passed over', () => {
+  const order = askingOrder([addon('x', 'x.example'), addon('y', 'y.example')], [])
+  let skipX = false
+  const pick = spreader(order, (key) => key === 'x' && skipX)
+  assert.deepEqual([pick(), pick(), pick(), pick()], ['x', 'y', 'x', 'y'])
+  skipX = true
+  assert.deepEqual([pick(), pick()], ['y', 'y'])
+  assert.equal(spreader(askingOrder([addon('z', 'z.example')], [{ addons: [{ key: 'z', answered: 50, playable: 0 }] }]))(), null)
+})
+
+test('a raised gap eases back after good answers, never under the first', async () => {
+  const clock = virtualTime()
+  const limiter = hostLimiter(2, { now: clock.now, sleep: clock.sleep, gap: 750 })
+  const take = async () => (await clock.run(limiter.acquire('h'))).value
+  limiter.release(await take(), true)
+  limiter.release(await take(), true)
+  assert.equal(limiter.state('h').gap, 3000)
+  for (let i = 0; i < 20; i++) limiter.release(await take(), false)
+  assert.equal(limiter.state('h').gap, 1500)
+  for (let i = 0; i < 40; i++) limiter.release(await take(), false)
+  assert.equal(limiter.state('h').gap, 750)
+})
+
+test('a strict host at a 10 s gap doesn\u2019t hold the check up: its titles go to idle hosts, and those only it has are tried again at the end', async () => {
+  const clock = virtualTime()
+  const keys = ['hd', 'b', 'c', 'd', 'e', 'f']
+  const addons = keys.map((k) => addon(k, `${k}.example`))
+  // hd found the most last run, so it's given the most titles.
+  const history = [{ addons: keys.map((k) => ({ key: k, answered: 100, playable: k === 'hd' ? 80 : 40, firstAnswers: 100, firstPlayable: k === 'hd' ? 80 : 40 })) }]
+  const starts = Object.fromEntries(keys.map((k) => [k, []]))
+  const flying = Object.fromEntries(keys.map((k) => [k, 0]))
+  const most = Object.fromEntries(keys.map((k) => [k, 0]))
+  let refusals = 0
+  const ask = async (a, type, id) => {
+    starts[a.key].push(clock.now())
+    most[a.key] = Math.max(most[a.key], ++flying[a.key])
+    try {
+      if (a.key === 'hd') {
+        // It refuses its first few, so its gap goes to 10 s; then it answers, slowly.
+        if (refusals++ < 4) return { busy: true, retryAfter: 0 }
+        await clock.sleep(2000)
+        return { streams: [FILE] }
+      }
+      await clock.sleep(500)
+      // Every tenth title only hd has.
+      return { streams: Number(id.slice(2)) % 10 === 0 ? [] : [FILE] }
+    } finally {
+      flying[a.key]--
+    }
+  }
+  const settings = settingsFrom({ AVAILABILITY_GAP_MS: '750', AVAILABILITY_PER_HOST: '2', AVAILABILITY_DEAD_AFTER: '0' })
+  const done = []
+  const { settled, value, took } = await clock.run(
+    checkTitles(films(600), { addons, history, settings, now: clock.now, sleep: clock.sleep, every: clock.every, deadline: NOW + 60 * MIN, ask, onDone: () => done.push(clock.now()) }),
+    60 * MIN
+  )
+  assert.ok(settled)
+  assert.equal(value.ok, 600, 'those only hd has too, on their second go')
+  assert.equal(value.unknown, 0)
+  // Never more than 2 in flight to a host, nor two started less than 750 ms apart.
+  for (const k of keys) {
+    assert.ok(most[k] <= 2, `${k}: ${most[k]} at once`)
+    const gaps = starts[k].slice(1).map((t, i) => t - starts[k][i])
+    assert.ok(gaps.every((g) => g >= 750), `${k}: ${Math.min(...gaps)} ms apart`)
+  }
+  // The 540 the other hosts have go at well over 3 a second, while hd is held to 10 s apart.
+  const stolen = value.addons.find((x) => x.key === 'hd')
+  assert.ok(stolen.deferred > 0)
+  assert.ok(value.addons.reduce((n, x) => n + x.stolen, 0) > 100)
+  const firstGo = done[539] - NOW
+  assert.ok(540 / (firstGo / 1000) >= 3, `${(540 / (firstGo / 1000)).toFixed(2)} titles a second`)
+  assert.ok(took < 30 * MIN, `took ${took / MIN} min`)
+  if (process.env.SHOW_RATE) console.log(`RATE ${(540 / (firstGo / 1000)).toFixed(2)}/s first go, all 600 in ${(took / 1000).toFixed(0)} s`)
 })

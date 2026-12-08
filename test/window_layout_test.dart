@@ -71,7 +71,7 @@ void main() {
         hasNext: true,
         android: false,
       );
-      expect([wide.skip, wide.pip, wide.audio, wide.aspect, wide.next], everyElement(isTrue));
+      expect([wide.skip, wide.pip, wide.next], everyElement(isTrue));
       expect(wide.slider, sliderWidth);
       final small = bottomTools(
         width: 344 - padding,
@@ -82,11 +82,25 @@ void main() {
         hasNext: true,
         android: false,
       );
-      // Play, next, volume, subtitles, settings and fullscreen stay; aspect ratio, which the
-      // menu has too, goes.
+      // Play, next, volume, Audio & subtitles, Options and fullscreen stay.
       expect([small.subtitles, small.next, small.sound], everyElement(isTrue));
-      expect(small.aspect, isFalse);
       expect(small.width, lessThanOrEqualTo(344 - padding));
+    });
+
+    test('an Android phone has no Mini player button: it goes small by itself', () {
+      BottomTools row({required bool held}) => bottomTools(
+        width: 800,
+        phone: true,
+        touch: true,
+        narrow: false,
+        seek: true,
+        hasNext: true,
+        android: true,
+        phoneHeld: held,
+      );
+      expect(row(held: true).pip, isFalse);
+      // An Android tablet keeps it.
+      expect(row(held: false).pip, isTrue);
     });
   });
 
@@ -101,10 +115,11 @@ void main() {
       expect(Header.heightFor(const Size(640, 360)), tvHeaderHeight);
     });
 
-    test('the country is left to Settings until there is room for it', () {
-      // Between 721 and 850 the two-row header's tools would run into the window's buttons.
-      expect(countryInHeaderFrom, greaterThan(850));
-      expect(countryInHeaderFrom, lessThan(headerWraps));
+    test('the header has no Country, All or Add-ons: they are in Settings and the search box', () {
+      expect(
+        [for (final (_, label) in links) label],
+        ['Home', 'Movies', 'Series', 'Anime', 'My list'],
+      );
     });
   });
 

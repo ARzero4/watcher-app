@@ -271,6 +271,8 @@ function sqliteStore(db, clock) {
       return row ? { count: row.count, last: row.resets_at - seconds * 1000 } : { count: 0, last: 0 }
     },
     forgive: async (name) => void db.prepare('DELETE FROM limits WHERE name = ?').run(name),
+    // When a named limit's count starts again (ms), or null when there's none.
+    resetsAt: async (name) => db.prepare('SELECT resets_at FROM limits WHERE name = ?').get(name)?.resets_at ?? null,
     clearLimits: async () => Number(db.prepare('DELETE FROM limits').run().changes),
     // Old answers and spent counters, so the file doesn't grow for ever.
     tidy: () => {

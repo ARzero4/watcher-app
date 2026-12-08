@@ -1,30 +1,114 @@
-// Settings, laid out as streaming apps do: grouped cards of rows, each with an icon, its name,
-// what it's set to and an arrow to open it. Country, add-ons and downloads first, then updates,
-// then about Watcher: its version, and the licence page, which opens with the LGPL notice for
-// the engine and the credits for the film data and art.
+// Settings, laid out as streaming apps do: a short page with the account on top and a row for
+// each kind of setting, its icon, its name and what it's set to, each opening a page of its own
+// (/settings/watching and the like) with the settings themselves in cards of rows: how films
+// play, downloads and data, notifications, the account, and about Watcher (its updates, its
+// version, its controls, and the licence page, which opens with the LGPL notice for the engine
+// and the credits for the film data and art). Add-ons opens its own page. The catalogue updates
+// by itself, so it has no row.
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import '../android/notify_ask.dart';
 import '../app.dart';
-import '../browse/browse_page.dart' show PageColumn, PageHeading;
+import '../browse/browse_page.dart' show CentredPage, PageColumn, PageHeading;
 import '../data/library.dart' show regionName;
+import '../data/store.dart';
 import '../data/ui_memory.dart';
 import '../data/series_alerts.dart';
-import '../design/picture.dart' show NetPicture;
 import '../design/display_size.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
-import '../downloads/downloads.dart' show Downloads;
+import '../downloads/downloads.dart' show Downloads, MobileData, mobileDataLines, mobileDataNames;
 import '../downloads/downloads_page.dart' show showDownloadSettings;
+import '../input/controller.dart' show Controllers;
 import '../main.dart' show tvOverscan;
 import '../player/net_speed.dart' show dataSaverOn, network;
+import '../player/player_menu.dart' show LastInput;
+import '../player/prefs.dart' show PlayerPrefs, introChoices;
 import 'account_card.dart';
+import 'controls_page.dart' show controlsHere, controlsSummary;
 import 'router.dart';
 import 'update_check.dart';
+import 'year_page.dart' show yearReviewDue, yearReviewed;
 
+// Settings' column on a wide window: narrower than other pages', as a phone's settings are, in
+// the middle. A phone's is its whole width, less the margins.
+const settingsColumnWidth = 580.0;
+
+// What Settings reads and changes: the app's own, or a test's.
+class SettingsData {
+  SettingsData({
+    required this.store,
+    required this.memory,
+    required this.prefs,
+    required this.downloads,
+    required this.updates,
+    this.username,
+    this.version,
+    DateTime Function()? now,
+  }) : now = now ?? DateTime.now;
+
+  final Store store;
+  final UiMemory memory;
+  final PlayerPrefs prefs;
+  final Downloads downloads;
+  final Updater updates;
+  final String? username;
+  // The installed version, for About; null asks the platform.
+  final String? version;
+  final DateTime Function() now;
+}
+
+SettingsData Function() settingsData = () => SettingsData(
+  store: app.store,
+  memory: app.memory,
+  prefs: app.playerPrefs,
+  downloads: app.downloads,
+  updates: app.updates,
+  username: app.api.username,
+);
+
+// Settings' own pages, each opened from a row on the main page. Add-ons has a page elsewhere
+// (/addons), opened from a row between them.
+enum SettingsSection {
+  watching('Watching', Icons.play_circle_outline),
+  data('Downloads & data', Icons.download_outlined),
+  notifications('Notifications', Icons.notifications_none),
+  account('Account', Icons.manage_accounts_outlined),
+  about('About', Icons.info_outline);
+
+  const SettingsSection(this.title, this.icon);
+
+  final String title;
+  final IconData icon;
+
+  String get path => '/settings/$name';
+
+  // The section at an address such as /settings/watching, or null.
+  static SettingsSection? at(String path) => path.startsWith('/settings/')
+      ? values.asNameMap()[path.substring('/settings/'.length)]
+      : null;
+}
+
+// What Settings' pages redraw for.
+Listenable _changes(SettingsData d) => Listenable.merge([
+  d.store,
+  d.downloads,
+  d.memory,
+  d.prefs,
+  d.updates.state,
+  displaySize,
+  dataSaverOn,
+  SeriesAlerts.shared,
+  NotifyAsk.shared.on,
+  Controllers.shared,
+]);
+
+// Settings' main page: who's signed in, then a row for each kind of setting.
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key, required this.router});
 
@@ -32,147 +116,477 @@ class SettingsPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: Space.s24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const PageHeading(title: 'Settings'),
-          PageColumn(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                ListenableBuilder(
-                  listenable: Listenable.merge([
-                    app.store,
-                    app.downloads,
-                    displaySize,
-                    app.playerPrefs,
-                    dataSaverOn,
-                    SeriesAlerts.shared,
-                    app.memory,
-                  ]),
-                  builder: (context, _) => SettingsCard(
-                    rows: [
-                      SettingsRow(
-                        icon: Icons.public,
-                        title: 'Country',
-                        value: regionName(app.store.region),
-                        onTap: () => showCountryPicker(context),
-                      ),
-                      SettingsRow(
-                        icon: Icons.keyboard_outlined,
-                        title: 'Controls',
-                        value: onTv
-                            ? 'The remote and game controllers'
-                            : 'Keys, remotes, headphones and controllers',
-                        onTap: () => router.go('/controls'),
-                      ),
-                      SettingsRow(
-                        icon: Icons.format_size,
-                        title: 'Display size',
-                        value: displaySizeName(displaySize.step),
-                        onTap: () => showDisplaySizes(context),
-                      ),
-                      SettingsRow(
-                        icon: Icons.star_outline,
-                        title: 'Top of Home',
-                        value: heroChoiceNames[heroChoice]!,
-                        onTap: () => showHeroChoices(context),
-                      ),
-                      SettingsRow(
-                        icon: Icons.extension_outlined,
-                        title: 'Add-ons',
-                        value: 'Where streams come from',
-                        onTap: () => router.go('/addons'),
-                      ),
-                      SettingsRow(
-                        icon: Icons.download_outlined,
-                        title: 'Download settings',
-                        value: downloadSummary(app.downloads),
-                        onTap: () => showDownloadSettings(context),
-                      ),
-                      // The bell on a series' page follows or stops one series (series_alerts.dart).
-                      SettingsRow(
-                        icon: Icons.notifications_none,
-                        title: 'New episodes',
-                        value: SeriesAlerts.shared.on
-                            ? 'Told for series in My list or watched lately'
-                            : 'Off: only in Coming soon',
-                        onTap: () => SeriesAlerts.shared.setOn(!SeriesAlerts.shared.on),
-                      ),
-                      ...streamingRows(),
-                    ],
+    final d = settingsData();
+    return SettingsColumn(
+      title: 'Settings',
+      child: ListenableBuilder(
+        listenable: _changes(d),
+        builder: (context, _) {
+          final rows = <(String, SettingsRow)>[
+            for (final s in SettingsSection.values) ...[
+              // Add-ons sits after Notifications, before the account.
+              if (s == SettingsSection.account)
+                (
+                  '/addons',
+                  SettingsRow(
+                    icon: Icons.extension_outlined,
+                    title: 'Add-ons',
+                    value: 'Where streams come from',
+                    valueLines: 1,
+                    onTap: () => router.go('/addons'),
                   ),
                 ),
-                const SizedBox(height: Space.s4),
-                const UpdatesCard(),
-                const SizedBox(height: Space.s4),
-                const AccountCard(),
-                const SizedBox(height: Space.s8),
-                const AboutCard(),
-              ],
-            ),
-          ),
-        ],
+              (
+                s.path,
+                SettingsRow(
+                  icon: s.icon,
+                  title: s.title,
+                  value: sectionSummary(s, d),
+                  valueLines: 1,
+                  onTap: () => router.go(s.path),
+                ),
+              ),
+            ],
+          ];
+          // Back from one of them, the focus is on the row that opened it.
+          final back = rows.indexWhere((r) => r.$1 == router.ahead?.path);
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AccountLine(username: d.username),
+              const SizedBox(height: Space.s4),
+              FocusStart(
+                at: max(back, 0),
+                child: SettingsCard(rows: [for (final r in rows) r.$2]),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
 }
 
-// How films load: on through a pause, and (on a phone) at full speed on mobile data too. Each
-// row turns its setting on or off. While Android's Data Saver is on for Watcher, a line says so
-// and what Watcher does about it; the two switches below it count again once it's off.
-List<Widget> streamingRows() {
-  final prefs = app.playerPrefs;
-  final ahead = prefs.get<bool>('loadPaused'), mobile = prefs.get<bool>('mobileFull');
-  final saver = network.value.dataSaver;
-  return [
-    if (saver)
-      const SettingsRow(
-        icon: Icons.data_saver_on,
-        title: 'Data Saver is on',
-        value:
-            'Watcher uses as little data as it can: films load only a little ahead, smaller '
-            'copies come first, and nothing downloads or loads by itself',
+// One of Settings' own pages: its settings, in cards.
+class SettingsSectionPage extends StatelessWidget {
+  const SettingsSectionPage({super.key, required this.section, required this.router});
+
+  final SettingsSection section;
+  final AppRouter router;
+
+  @override
+  Widget build(BuildContext context) {
+    final d = settingsData();
+    return SettingsColumn(
+      title: section.title,
+      child: FocusStart(
+        child: ListenableBuilder(
+          listenable: _changes(d),
+          builder: (context, _) => switch (section) {
+            SettingsSection.watching => SettingsCard(rows: watchingRows(context, d)),
+            SettingsSection.data => SettingsCard(rows: dataRows(context, d)),
+            SettingsSection.notifications => SettingsCard(
+              rows: [
+                // The bell on a series' page follows or stops one series (series_alerts.dart).
+                SettingsRow(
+                  icon: Icons.notifications_none,
+                  title: 'New episodes',
+                  value: SeriesAlerts.shared.on
+                      ? 'Told for series in My list or watched lately'
+                      : 'Off: only in Coming soon',
+                  onTap: () => SeriesAlerts.shared.setOn(!SeriesAlerts.shared.on),
+                ),
+                if (NotifyAsk.shared.offLine) NotificationsOffRow(ask: NotifyAsk.shared),
+              ],
+            ),
+            SettingsSection.account => AccountCard(router: router, now: d.now()),
+            SettingsSection.about => Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                UpdatesCard(updates: d.updates),
+                const SizedBox(height: Space.s4),
+                AboutCard(router: router, version: d.version),
+              ],
+            ),
+          },
+        ),
       ),
-    SettingsRow(
-      icon: Icons.pause_circle_outline,
-      title: 'Load ahead while paused',
-      value: !ahead
-          ? 'Off'
-          : saver
-          ? 'On, but not under Data Saver'
-          : Platform.isAndroid && !mobile
-          ? 'On, on Wi-Fi'
-          : 'On',
-      onTap: () => prefs.set({'loadPaused': !ahead}),
+    );
+  }
+}
+
+// A Settings page's heading and its column, the column narrower than other pages' and in the
+// middle of a wide window; the text in it starts at its left, as on any page.
+class SettingsColumn extends StatelessWidget {
+  const SettingsColumn({super.key, required this.title, required this.child});
+
+  final String title;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => CentredPage(
+    width: settingsColumnWidth,
+    child: Padding(
+      padding: const EdgeInsets.only(bottom: Space.s24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          PageHeading(title: title),
+          PageColumn(width: settingsColumnWidth, child: child),
+        ],
+      ),
     ),
-    if (Platform.isAndroid)
+  );
+}
+
+// Whether a page should put the focus on a row as it shows: on a TV, and after a key, a remote
+// or a controller opened it, but not after a click or a tap, where a ring would just be in the
+// way.
+bool get focusOnShow =>
+    onTv ||
+    (FocusManager.instance.highlightMode == FocusHighlightMode.traditional && !LastInput.pointer);
+
+// The focus on the [at]th row that can be pressed in [child] (the first by default) as the page
+// shows, when [focusOnShow].
+class FocusStart extends StatefulWidget {
+  const FocusStart({super.key, this.at = 0, required this.child});
+
+  final int at;
+  final Widget child;
+
+  @override
+  State<FocusStart> createState() => _FocusStartState();
+}
+
+class _FocusStartState extends State<FocusStart> {
+  final _outer = FocusNode(skipTraversal: true, canRequestFocus: false);
+
+  @override
+  void initState() {
+    super.initState();
+    if (!focusOnShow) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final rows = [
+        for (final n in _outer.descendants)
+          if (n.canRequestFocus && !n.skipTraversal) n,
+      ];
+      if (rows.isNotEmpty) rows[min(widget.at, rows.length - 1)].requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _outer.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Focus(focusNode: _outer, child: widget.child);
+}
+
+// What a section's row says it's set to, in a line.
+String sectionSummary(SettingsSection s, SettingsData d) {
+  final phone = Platform.isAndroid && !onTv;
+  return switch (s) {
+    SettingsSection.watching => [
+      regionName(d.store.region),
+      '${displaySteps[displaySize.step]} size',
+      _introSummary[d.prefs.intros] ?? '',
+    ].where((p) => p.isNotEmpty).join(', '),
+    SettingsSection.data => [
+      _capital(downloadSummary(d.downloads)),
+      if (phone) 'mobile data: ${mobileDataNames[d.downloads.mobileData]}',
+      if (phone && network.value.dataSaver) 'Data Saver is on',
+    ].join(', '),
+    SettingsSection.notifications =>
+      NotifyAsk.shared.offLine
+          ? 'Off in Android’s settings'
+          : SeriesAlerts.shared.on
+          ? 'New episodes: on'
+          : 'New episodes: off',
+    SettingsSection.account => [
+      'Password',
+      'requests',
+      if (yearReviewDue(d.now())) 'your ${yearReviewed(d.now())} in review',
+      'sign out',
+    ].join(', '),
+    SettingsSection.about => switch (d.updates.state.value) {
+      UpdateState(
+        stage: UpdateStage.found || UpdateStage.downloading || UpdateStage.ready,
+        update: Update(:final version),
+      ) =>
+        'Watcher $version is out',
+      _ => 'Watcher $appVersion, updates, controls, licences',
+    },
+  };
+}
+
+const _introSummary = {
+  'button': 'Skip button for intros',
+  'auto': 'Intros skipped',
+  'off': 'Intros play through',
+};
+
+String _capital(String s) => s.isEmpty ? s : '${s[0].toUpperCase()}${s.substring(1)}';
+
+// Who's signed in, at the top of Settings.
+class AccountLine extends StatelessWidget {
+  const AccountLine({super.key, this.username});
+
+  final String? username;
+
+  @override
+  Widget build(BuildContext context) => SettingsCard(
+    rows: [
       SettingsRow(
-        icon: Icons.signal_cellular_alt,
-        title: 'Use full speed on mobile data',
-        value: !mobile
-            ? 'Off, full speed only on Wi-Fi'
-            : saver
-            ? 'On, but not under Data Saver'
-            : 'On, using more data',
-        onTap: () => prefs.set({'mobileFull': !mobile}),
+        icon: Icons.account_circle_outlined,
+        title: username == null ? 'Signed in' : 'Signed in as $username',
+      ),
+    ],
+  );
+}
+
+// While Android keeps Watcher's notifications off (on a phone or tablet): a tap opens Android's
+// page for them. Gone once they're on, which is looked at again as Watcher comes back.
+class NotificationsOffRow extends StatelessWidget {
+  const NotificationsOffRow({super.key, required this.ask});
+
+  final NotifyAsk ask;
+
+  @override
+  Widget build(BuildContext context) => SettingsRow(
+    icon: Icons.notifications_off_outlined,
+    title: 'Notifications are off',
+    value:
+        'Watcher can’t tell you of new episodes or finished downloads. $pressWord to turn them '
+        'on in Android’s settings',
+    onTap: () => unawaited(ask.openSettings()),
+  );
+}
+
+// A box's width: 420 at most, and 16 clear of each side of a narrow screen.
+double dialogWidth(BuildContext context, [double most = 420]) =>
+    min(most, MediaQuery.sizeOf(context).width - 32);
+
+// Where a computer runs Watcher (not a phone, tablet or TV).
+bool get onComputer => !Platform.isAndroid && !Platform.isIOS;
+
+// Watching: the country lists are ranked for, the top of Home, how big Watcher draws, and how
+// films play: intros, opening in fullscreen (computers), drawing straight to the screen (Android
+// phones), and a controller's vibration once one that can has been used here.
+List<Widget> watchingRows(BuildContext context, SettingsData d) {
+  final prefs = d.prefs;
+  final phone = Platform.isAndroid && !onTv;
+  final full = prefs.get<bool>('openFullscreen');
+  final direct = prefs.get<bool>('directToScreen');
+  final hero = heroChoiceIn(d.memory);
+  return [
+    SettingsRow(
+      icon: Icons.public,
+      title: 'Country',
+      value: regionName(d.store.region),
+      onTap: () => showCountryPicker(context),
+    ),
+    SettingsRow(
+      icon: Icons.star_outline,
+      title: 'Top of Home',
+      value: heroChoiceNames[hero]!,
+      onTap: () => showHeroChoices(context),
+    ),
+    SettingsRow(
+      icon: Icons.format_size,
+      title: 'Display size',
+      value: displaySizeName(displaySize.step),
+      onTap: () => showDisplaySizes(context),
+    ),
+    SettingsRow(
+      icon: Icons.fast_forward_outlined,
+      title: 'Intros',
+      value: introChoices[prefs.intros],
+      onTap: () => showChoices<String>(
+        context,
+        title: 'Intros',
+        lede: 'Where an intro’s or a recap’s times are known.',
+        choices: introChoices,
+        chosen: prefs.intros,
+        onChoose: (v) => prefs.set({'intros': v}),
+      ),
+    ),
+    if (onComputer)
+      SettingsRow(
+        icon: Icons.fullscreen,
+        title: 'Open films in fullscreen',
+        value: full ? 'On' : 'Off',
+        onTap: () => prefs.set({'openFullscreen': !full}),
+      ),
+    if (phone)
+      SettingsRow(
+        icon: Icons.memory_outlined,
+        title: 'Direct to screen',
+        value: direct
+            ? 'On: for phones that can’t play smoothly. Brightness doesn’t apply'
+            : 'Off. Turn on if films stutter or show no picture',
+        onTap: () => prefs.set({'directToScreen': !direct}),
+      ),
+    // Once a controller that can vibrate has been used or connected here (input/rumble.dart).
+    if (Controllers.shared.canVibrate)
+      SettingsRow(
+        icon: Icons.vibration,
+        title: 'Controller vibration',
+        value: Controllers.shared.vibration
+            ? 'On: a light tick as you move, a pulse as you choose'
+            : 'Off',
+        onTap: () => Controllers.shared.vibration = !Controllers.shared.vibration,
       ),
   ];
 }
 
-// Said as a person would: how many films come down together, how many pieces each is fetched in
-// (boost), and how fast.
+// Downloads and data: the download settings, and what may use mobile data (phones). While
+// Android's Data Saver is on for Watcher, a line says so and what Watcher does about it.
+List<Widget> dataRows(BuildContext context, SettingsData d) {
+  final saver = network.value.dataSaver;
+  final phone = Platform.isAndroid && !onTv;
+  return [
+    SettingsRow(
+      icon: Icons.download_outlined,
+      title: 'Download settings',
+      value: downloadSummary(d.downloads),
+      onTap: () => showDownloadSettings(context),
+    ),
+    if (phone) ...[
+      SettingsRow(
+        icon: Icons.signal_cellular_alt,
+        title: 'Mobile data',
+        value: saver
+            ? '${mobileDataNames[d.downloads.mobileData]}, but Data Saver is on'
+            : mobileDataNames[d.downloads.mobileData],
+        onTap: () => showChoices<MobileData>(
+          context,
+          title: 'Mobile data',
+          lede: 'What Watcher may do when there’s no Wi-Fi.',
+          choices: mobileDataNames,
+          lines: mobileDataLines,
+          chosen: d.downloads.mobileData,
+          onChoose: (m) => d.downloads.setSettings(mobileData: m),
+        ),
+      ),
+      if (saver)
+        const SettingsRow(
+          icon: Icons.data_saver_on,
+          title: 'Data Saver is on',
+          value:
+              'Watcher uses as little data as it can: films load only a little ahead, smaller '
+              'copies come first, and nothing downloads or loads by itself',
+        ),
+    ],
+  ];
+}
+
+// Said as a person would: whether downloads wait for Wi-Fi, and how fast they may go.
 String downloadSummary(Downloads d) => [
-  d.atOnce == 1 ? '1 download at a time' : '${d.atOnce} downloads at a time',
-  if (d.boost > 1) 'each in ${d.boost} parts',
+  if (Platform.isAndroid && !onTv) d.wifiOnly ? 'On Wi-Fi only' : 'On Wi-Fi and mobile data',
   if (d.limit > 0) 'up to ${d.limit ~/ (1024 * 1024)} MB/s' else 'no speed limit',
+  if (d.smart) 'next episodes by themselves',
 ].join(', ');
+
+// A short list to choose one from, the chosen one ticked; a sheet on a phone, a box elsewhere.
+Future<void> showChoices<T>(
+  BuildContext context, {
+  required String title,
+  required String lede,
+  required Map<T, String> choices,
+  Map<T, String> lines = const {},
+  required T chosen,
+  required void Function(T) onChoose,
+}) {
+  final phone = phoneLayout(MediaQuery.sizeOf(context));
+  Widget body(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(Space.s5, Space.s4, Space.s5, Space.s1),
+        child: Text(title, style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2)),
+      ),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(Space.s5, 0, Space.s5, Space.s3),
+        child: Text(
+          lede,
+          style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
+        ),
+      ),
+      for (final e in choices.entries)
+        Tap(
+          onTap: () {
+            onChoose(e.key);
+            Navigator.of(context).pop();
+          },
+          label: e.value,
+          ring: 0,
+          autofocus: e.key == chosen && !phone,
+          builder: (_, hover) => Container(
+            constraints: const BoxConstraints(minHeight: 48),
+            color: hover ? Tone.surface3 : null,
+            padding: const EdgeInsets.symmetric(horizontal: Space.s5, vertical: Space.s2),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(e.value, style: textStyle(size: TypeSize.fs15, height: 1.2)),
+                      if (lines[e.key] case final line?)
+                        Text(
+                          line,
+                          style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
+                        ),
+                    ],
+                  ),
+                ),
+                if (e.key == chosen) const Icon(Icons.check, size: 20, color: Tone.print),
+              ],
+            ),
+          ),
+        ),
+      const SizedBox(height: Space.s4),
+    ],
+  );
+  if (phone) {
+    return showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Tone.surface2,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(child: body(sheet)),
+    );
+  }
+  return showDialog<void>(
+    context: context,
+    barrierColor: Tone.veil,
+    builder: (dialog) => Padding(
+      padding: onTv ? tvOverscan : EdgeInsets.zero,
+      child: Center(
+        child: Container(
+          width: dialogWidth(dialog),
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(
+            color: Tone.surface2,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: Tone.edgeSide),
+          ),
+          child: Material(type: MaterialType.transparency, child: body(dialog)),
+        ),
+      ),
+    ),
+  );
+}
 
 // Watcher's own updates: where it's at, and a tap for the next step (look now, fetch, install).
 class UpdatesCard extends StatefulWidget {
-  const UpdatesCard({super.key});
+  const UpdatesCard({super.key, required this.updates});
+
+  final Updater updates;
 
   @override
   State<UpdatesCard> createState() => _UpdatesCardState();
@@ -183,18 +597,19 @@ class _UpdatesCardState extends State<UpdatesCard> {
 
   Future<void> look() async {
     setState(() => checking = true);
-    await app.updates.check();
+    await widget.updates.check();
     if (mounted) setState(() => checking = false);
   }
 
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<UpdateState>(
-    valueListenable: app.updates.state,
+    valueListenable: widget.updates.state,
     builder: (context, now, _) {
       final v = now.update?.version;
       final phone = Platform.isAndroid;
-      void install() => unawaited(app.updates.install());
-      final (String said, VoidCallback? tap) = app.updates.kind == null
+      final updates = widget.updates;
+      void install() => unawaited(updates.install());
+      final (String said, VoidCallback? tap) = updates.kind == null
           ? ('This copy can’t update itself', null)
           : switch (now.stage) {
               UpdateStage.none when checking => ('Looking for a newer version…', null),
@@ -203,7 +618,7 @@ class _UpdatesCardState extends State<UpdatesCard> {
                 look,
               ),
               UpdateStage.found => (
-                'Watcher $v is out${app.updates.sizeToFetch}. $pressWord to update',
+                'Watcher $v is out${updates.sizeToFetch}. $pressWord to update',
                 install,
               ),
               UpdateStage.downloading => (
@@ -227,95 +642,7 @@ class _UpdatesCardState extends State<UpdatesCard> {
             value: said,
             onTap: tap,
           ),
-          const CatalogueRow(),
         ],
-      );
-    },
-  );
-}
-
-// The film catalogue on this device: which version, and a tap to fetch a newer one and use it at
-// once. Newer ones also arrive on their own and take over at the next start.
-class CatalogueRow extends StatefulWidget {
-  const CatalogueRow({super.key});
-
-  @override
-  State<CatalogueRow> createState() => _CatalogueRowState();
-}
-
-class _CatalogueRowState extends State<CatalogueRow> {
-  String? version;
-  bool busy = false;
-  double? progress;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_read());
-  }
-
-  Future<void> _read() async {
-    final v = await app.file.version;
-    if (mounted) setState(() => version = v);
-  }
-
-  Future<void> update() async {
-    app.catalogueNote.value = null;
-    setState(() {
-      busy = true;
-      progress = null;
-    });
-    String? problem;
-    if (!app.file.ready) {
-      problem = await app.file.update(
-        onProgress: (p) {
-          if (mounted) setState(() => progress = p);
-        },
-      );
-    }
-    var took = false;
-    if (problem == null && app.file.ready) {
-      // Never under a film that's open (the mini player too): it reads the catalogue for its
-      // episodes and skip times. It takes over once the film closes.
-      if (app.playersOpen.value > 0) {
-        problem = 'The new catalogue will be used once the film closes.';
-      } else {
-        took = await app.useNewCatalogue();
-        if (!took) problem = 'The new catalogue will be used from the next start.';
-      }
-    }
-    // Said on the app rather than this row: taking a new catalogue over rebuilds the page, and
-    // the row that shows it is a new one.
-    app.catalogueNote.value =
-        problem ?? (took ? 'Updated to the newest catalogue.' : 'This is the newest catalogue.');
-    await _read();
-    if (!mounted) return;
-    setState(() {
-      busy = false;
-      progress = null;
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) => ValueListenableBuilder<String?>(
-    valueListenable: app.catalogueNote,
-    builder: (context, said, _) {
-      final p = progress;
-      final value = p != null
-          ? 'Downloading the new catalogue… ${(p * 100).round()}%'
-          : busy
-          ? 'Looking for a newer catalogue…'
-          : said ??
-                (app.file.ready
-                    ? 'A newer catalogue is ready. $pressWord to use it now'
-                    : version == null
-                    ? '$pressWord to look for a newer one'
-                    : 'Version $version. $pressWord to look for a newer one');
-      return SettingsRow(
-        icon: Icons.movie_filter_outlined,
-        title: 'Catalogue',
-        value: value,
-        onTap: busy ? null : () => unawaited(update()),
       );
     },
   );
@@ -334,12 +661,14 @@ const credits =
     'Anime from the anime offline database (github.com/manami-project/anime-offline-database), '
     'under the ODbL.';
 
-// About Watcher: its version, and the licences with the credits on top.
+// About Watcher, under its updates: its version, the controls it answers here, and the licences
+// with the credits on top.
 class AboutCard extends StatefulWidget {
-  const AboutCard({super.key, this.version});
+  const AboutCard({super.key, this.version, this.router});
 
   // Stands in for the installed version in tests.
   final String? version;
+  final AppRouter? router;
 
   @override
   State<AboutCard> createState() => _AboutCardState();
@@ -347,7 +676,6 @@ class AboutCard extends StatefulWidget {
 
 class _AboutCardState extends State<AboutCard> {
   String version = '';
-  bool showTimings = false;
 
   @override
   void initState() {
@@ -362,34 +690,29 @@ class _AboutCardState extends State<AboutCard> {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(bottom: Space.s3),
-          child: Text('About Watcher', style: textStyle(size: TypeSize.fs15, weight: 600)),
+    return SettingsCard(
+      rows: [
+        SettingsRow(
+          icon: Icons.info_outline,
+          title: version.isEmpty ? 'Version' : 'Version $version',
         ),
-        SettingsCard(
-          rows: [
-            // A tap shows how pictures have been arriving this run, for checking speed on a phone.
-            SettingsRow(
-              icon: Icons.info_outline,
-              title: version.isEmpty ? 'Version' : 'Version $version',
-              value: showTimings ? NetPicture.timings.summary : null,
-              onTap: () => setState(() => showTimings = !showTimings),
-            ),
-            SettingsRow(
-              icon: Icons.description_outlined,
-              title: 'Licences',
-              value: 'Credits, and everything Watcher is built with',
-              onTap: () => showLicensePage(
-                context: context,
-                applicationName: 'Watcher',
-                applicationVersion: version,
-                applicationLegalese: credits,
-              ),
-            ),
-          ],
+        if (widget.router case final router?)
+          SettingsRow(
+            icon: Icons.keyboard_outlined,
+            title: 'Controls',
+            value: controlsSummary(controlsHere, pad: Controllers.shared.seen),
+            onTap: () => router.go('/controls'),
+          ),
+        SettingsRow(
+          icon: Icons.description_outlined,
+          title: 'Licences',
+          value: 'Credits, and everything Watcher is built with',
+          onTap: () => showLicensePage(
+            context: context,
+            applicationName: 'Watcher',
+            applicationVersion: version,
+            applicationLegalese: credits,
+          ),
         ),
       ],
     );
@@ -424,19 +747,30 @@ class SettingsCard extends StatelessWidget {
 
 // One setting: its icon, its name, what it's set to, and an arrow when it opens something.
 class SettingsRow extends StatelessWidget {
-  const SettingsRow({super.key, required this.icon, required this.title, this.value, this.onTap});
+  const SettingsRow({
+    super.key,
+    required this.icon,
+    required this.title,
+    this.value,
+    this.valueLines = 3,
+    this.onTap,
+  });
 
   final IconData icon;
   final String title;
   final String? value;
+  // Room for a whole error message, which says what to do; a summary on Settings' main page
+  // keeps to one.
+  final int valueLines;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     Widget row(bool hover) => Container(
-      constraints: const BoxConstraints(minHeight: 60),
+      // Rows with room to breathe, a little more on a TV, seen from across the room.
+      constraints: BoxConstraints(minHeight: onTv ? 64 : 60),
       color: hover ? Tone.surface3 : null,
-      padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s3),
+      padding: EdgeInsets.symmetric(horizontal: Space.s4, vertical: onTv ? Space.s4 : Space.s3),
       child: Row(
         children: [
           SizedBox(width: 24, child: Icon(icon, size: 22, color: Tone.print)),
@@ -449,8 +783,7 @@ class SettingsRow extends StatelessWidget {
                 if (value != null)
                   Text(
                     value!,
-                    // Room for a whole error message, which says what to do.
-                    maxLines: 3,
+                    maxLines: valueLines,
                     overflow: TextOverflow.ellipsis,
                     style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
                   ),
@@ -474,8 +807,8 @@ String displaySizeName(int step) =>
 // use ticked. A choice applies at once.
 // What the top of Home shows: the person's favourites (chosen with "Show on my Home" in a
 // poster's options), a pick for them each day, or something new.
-HeroChoice get heroChoice =>
-    HeroChoice.values.asNameMap()[app.memory.get<String>('hero')] ?? HeroChoice.favourites;
+HeroChoice heroChoiceIn(UiMemory memory) =>
+    HeroChoice.values.asNameMap()[memory.get<String>('hero')] ?? HeroChoice.favourites;
 
 Future<void> showHeroChoices(BuildContext context) => showDialog<void>(
   context: context,
@@ -484,7 +817,7 @@ Future<void> showHeroChoices(BuildContext context) => showDialog<void>(
     padding: onTv ? tvOverscan : EdgeInsets.zero,
     child: Center(
       child: Container(
-        width: 420,
+        width: dialogWidth(dialog),
         clipBehavior: Clip.antiAlias,
         decoration: BoxDecoration(
           color: Tone.surface2,
@@ -507,7 +840,7 @@ Future<void> showHeroChoices(BuildContext context) => showDialog<void>(
               Padding(
                 padding: const EdgeInsets.fromLTRB(Space.s5, 0, Space.s5, Space.s3),
                 child: Text(
-                  'Choose "Show on my Home" in a title’s options to make it one of your '
+                  'On a title’s page, choose ⋯ then "Show on my Home" to make it one of your '
                   'favourites. With several, they take turns, a day each.',
                   style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
                 ),
@@ -515,7 +848,7 @@ Future<void> showHeroChoices(BuildContext context) => showDialog<void>(
               for (final choice in HeroChoice.values)
                 Tap(
                   onTap: () {
-                    app.memory.set('hero', choice.name);
+                    settingsData().memory.set('hero', choice.name);
                     Navigator.of(dialog).pop();
                   },
                   label: heroChoiceNames[choice],
@@ -532,7 +865,7 @@ Future<void> showHeroChoices(BuildContext context) => showDialog<void>(
                             style: textStyle(size: TypeSize.fs15, height: 1.2),
                           ),
                         ),
-                        if (choice == heroChoice)
+                        if (choice == heroChoiceIn(settingsData().memory))
                           const Icon(Icons.check, size: 20, color: Tone.print),
                       ],
                     ),
@@ -613,7 +946,7 @@ Future<void> showDisplaySizes(BuildContext context) {
     barrierColor: Tone.veil,
     builder: (dialog) => Center(
       child: Container(
-        width: 420,
+        width: dialogWidth(dialog),
         clipBehavior: Clip.antiAlias,
         decoration: BoxDecoration(
           color: Tone.surface2,
@@ -654,7 +987,7 @@ Future<void> showCountryPicker(BuildContext context) {
       padding: onTv ? tvOverscan : EdgeInsets.zero,
       child: Center(
         child: Container(
-          width: 420,
+          width: dialogWidth(dialog),
           height: 560,
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(

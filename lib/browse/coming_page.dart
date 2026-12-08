@@ -79,8 +79,14 @@ class _ComingPageState extends State<ComingPage> {
     super.initState();
     final store = app.store, catalogue = app.catalogue;
     final now = DateTime.now();
-    lately = newEpisodesFor(store, catalogue, now.subtract(const Duration(days: 14)), now: now);
-    coming = upcomingFor(store, catalogue, now: now);
+    // Every followed series' episodes, read once for everything below.
+    final seasons = followedSeasons(store, catalogue);
+    // New since the last look, however long ago that was, and at least the last 14 days.
+    final fortnight = now.subtract(const Duration(days: 14));
+    final seen = app.following.seen;
+    final since = seen != null && seen.isBefore(fortnight) ? seen : fortnight;
+    lately = newEpisodesFor(store, catalogue, since, now: now, seasons: seasons);
+    coming = upcomingFor(store, catalogue, now: now, seasons: seasons);
     final dated = {
       for (final e in [...lately, ...coming]) e.slug,
     };
@@ -89,28 +95,35 @@ class _ComingPageState extends State<ComingPage> {
         if (!dated.contains(slug)) slug,
     ];
     running = [
-      for (final slug in episodeCounts(store, catalogue).keys)
+      for (final slug in episodeCounts(store, catalogue, seasons: seasons).keys)
         if (!dated.contains(slug) &&
             !grown.contains(slug) &&
             const {'Returning Series', 'In Production'}.contains(titleOf(slug)?.record?['status']))
           slug,
     ];
     final thisYear = now.year;
+    final mine = {
+      for (final s in store.list)
+        if (!s.startsWith(data.folderPrefix)) s,
+      ...seasons.keys,
+    };
+    // Anything from before this year is out: only newer ones are read in full. Their years come
+    // from the whole catalogue's rows, or with those not read yet, in one look at the index.
+    final rows = app.library.bySlug;
+    final years = rows.isNotEmpty
+        ? {for (final slug in mine) slug: rows[slug]?.year}
+        : catalogue.yearsOf(mine);
     notOut = [
-      for (final slug in {
-        for (final s in store.list)
-          if (!s.startsWith(data.folderPrefix)) s,
-        ...followedTitles(store),
-      })
-        // Anything from before this year is out: only newer ones are read in full.
-        if (app.library.bySlug[slug]?.year case final y when y == null || y >= thisYear)
-          if (titleOf(slug) case final m?)
-            if (releaseOf(m, m.series ? seasonsOf(slug) : const [], now: now) case final r
-                when !r.out)
-              (slug, r),
+      for (final slug in mine)
+        if (years.containsKey(slug))
+          if (years[slug] case final y when y == null || y >= thisYear)
+            if (titleOf(slug) case final m?)
+              if (releaseOf(m, m.series ? seasons[slug] ?? seasonsOf(slug) : const [], now: now)
+                  case final r when !r.out)
+                (slug, r),
     ]..sort((a, b) => (a.$2.day ?? DateTime(9999)).compareTo(b.$2.day ?? DateTime(9999)));
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) app.following.looked(store, catalogue);
+      if (mounted) app.following.looked(store, catalogue, seasons: seasons);
     });
   }
 
@@ -210,17 +223,22 @@ class _ComingPageState extends State<ComingPage> {
                 if (lately.isNotEmpty || grown.isNotEmpty)
                   section('New episodes', [
                     for (final e in lately.reversed)
-                      row(e.slug, episodeLine(e), 'Out ${dayLabel(e.aired)}', play: e.ep),
+                      row(e.slug, episodeLine(e), 'Out ${dayLabel(e.out)}', play: e.ep),
                     for (final slug in grown) row(slug, 'New episodes in Watcher', ''),
                   ]),
                 if (coming.isNotEmpty)
                   section('Coming up', [
-                    for (final e in coming)
+                    // The bell and My list once for each series not out yet, on its first row.
+                    for (final (i, e) in coming.indexed)
                       row(
                         e.slug,
                         episodeLine(e),
-                        dayLabel(e.aired),
-                        trailing: waiting.contains(e.slug) ? notOutControls(e.slug) : null,
+                        dayLabel(e.out),
+                        trailing:
+                            waiting.contains(e.slug) &&
+                                !coming.take(i).any((before) => before.slug == e.slug)
+                            ? notOutControls(e.slug)
+                            : null,
                       ),
                   ]),
                 if (notOut.any((t) => !coming.any((e) => e.slug == t.$1)))

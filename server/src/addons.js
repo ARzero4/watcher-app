@@ -5,12 +5,13 @@
 
 import { isHash, trackersOf } from './torrents.js'
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { renameSync, writeFileSync } from 'node:fs'
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { request as httpsRequest } from 'node:https'
 import { isIP } from 'node:net'
 import { pipeline, Readable } from 'node:stream'
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
-import { isLocalHost, isPrivateAddress } from './hosts.js'
+import { FETCH_PORTS, isLocalHost, isPrivateAddress } from './hosts.js'
 import { textToVtt } from './vtt.js'
 
 export { isPrivateAddress }
@@ -103,6 +104,7 @@ const deadline = (signal) =>
 async function checkHost(url, lookup, signal) {
   if (url.protocol !== 'https:' || url.username || url.password)
     throw new AddonError('Only plain https addresses work.')
+  if (!FETCH_PORTS.has(url.port)) throw new AddonError('Only addresses on the usual https port work.')
   const host = url.hostname.replace(/^\[|\]$/g, '')
   const found = isIP(host)
     ? [{ address: host, family: isIP(host) }]
@@ -192,11 +194,12 @@ async function readBytes(res, limit) {
 }
 
 // Fetches `address`, checking the host again at every redirect, and the addresses again as each
-// connection is made. Tests give their own fetch in `net`, which never connects anywhere.
-async function follow(address, { ms, net = {}, headers }) {
+// connection is made. Tests give their own fetch in `net`, which never connects anywhere. `stop`
+// (optional) ends it early, as running out of `ms` does: the connection, and the body being read.
+async function follow(address, { ms, net = {}, headers, stop = null }) {
   const lookup = net.lookup ?? dnsLookup
   const get = net.fetch ?? connect
-  const signal = AbortSignal.timeout(ms)
+  const signal = stop ? AbortSignal.any([AbortSignal.timeout(ms), stop]) : AbortSignal.timeout(ms)
   let url = new URL(address)
   for (let hop = 0; hop <= REDIRECTS; hop++) {
     const found = await checkHost(url, lookup, signal)
@@ -249,6 +252,7 @@ export function manifestAddress(input) {
     throw new AddonError('That isn’t an address.')
   }
   if (url.protocol !== 'https:') throw new AddonError('Only https addresses work.')
+  if (!FETCH_PORTS.has(url.port)) throw new AddonError('Only addresses on the usual https port work.')
   if (!url.pathname.endsWith('/manifest.json'))
     throw new AddonError('The address should end in /manifest.json.')
   url.hash = ''
@@ -406,6 +410,34 @@ export const hostOf = (address) => {
     return new URL(address).hostname
   } catch {
     return null
+  }
+}
+
+// When the service last asked each add-on host for a viewer's streams: host -> ms. The source
+// checks let a host be while a viewer has just asked it (availability.js hostLimiter), so viewers
+// come first and the checks never add to a burst: in this process (sources.js) from here, and in
+// the full check's own container from the file noteViewerAsksIn names (written at most once a
+// second, hosts asked in the last minute).
+const viewerAsks = new Map()
+let viewerAsksFile = null
+let viewerAsksWritten = -Infinity
+export function noteViewerAsksIn(path) {
+  viewerAsksFile = path
+}
+export const lastViewerAsk = (host) => viewerAsks.get(host) ?? null
+function noteViewerAsk(address) {
+  const host = hostOf(address)
+  if (!host) return
+  const t = Date.now()
+  viewerAsks.set(host, t)
+  if (!viewerAsksFile || t - viewerAsksWritten < 1000) return
+  viewerAsksWritten = t
+  for (const [h, at] of viewerAsks) if (t - at > 60 * 1000) viewerAsks.delete(h)
+  try {
+    writeFileSync(`${viewerAsksFile}.tmp`, JSON.stringify(Object.fromEntries(viewerAsks)))
+    renameSync(`${viewerAsksFile}.tmp`, viewerAsksFile)
+  } catch {
+    // Only a courtesy to the full check: never in a viewer's way.
   }
 }
 
@@ -728,6 +760,7 @@ async function ask(addon, resource, type, id, cached, deps) {
   let answer, list
   try {
     const address = resourceAddress(addon, resource, type, id)
+    if (resource === 'stream') noteViewerAsk(address)
     answer = await fetchJson(address, { limit: ANSWER_BYTES, ms: ANSWER_MS, net: deps.net })
     list = answer?.[resource === 'stream' ? 'streams' : 'subtitles']
     if (!Array.isArray(list)) throw new AddonError('The add-on’s answer made no sense.')
@@ -770,10 +803,11 @@ export function retryAfterSeconds(value, now = Date.now()) {
 //   { streams: [...] }                          an answer, possibly empty
 //   { busy: true, retryAfter: seconds | null }  429 or 503: ask again later
 //   { error: 'why' }                             anything else: never "nothing to play"
-export async function askStreams(addon, type, id, net, now = Date.now) {
+// `stop` (an AbortSignal, optional): the check gave up on this request; it ends at once.
+export async function askStreams(addon, type, id, net, now = Date.now, stop = null) {
   let res
   try {
-    res = await follow(resourceAddress(addon, 'stream', type, id), { ms: ANSWER_MS, net })
+    res = await follow(resourceAddress(addon, 'stream', type, id), { ms: ANSWER_MS, net, stop })
   } catch (error) {
     return { error: error instanceof AddonError ? error.message : 'no answer' }
   }

@@ -94,10 +94,18 @@ List<({String title, double start})> chaptersOf(String json) {
   return out.length < 2 ? const [] : out;
 }
 
-// The intro or recap playing at [at], while more than a second of it is left.
-Offer? skipAt(SkipTimes t, double at) {
+// The longest an intro or recap is taken to be: anything longer is a wrong time (another cut's,
+// or in the wrong units), and skipping it would jump far into the film.
+const longestSkip = 300.0;
+
+// The intro or recap playing at [at], while more than a second of it is left. With the copy's
+// [duration] known, one that would end within 5 s of the film's end (or past it) isn't offered:
+// skipped by itself, it would land on the end, save the episode as finished and start the next.
+Offer? skipAt(SkipTimes t, double at, {double duration = 0}) {
   for (final (kind, span) in [('recap', t.recap), ('intro', t.intro)]) {
-    if (span != null && at >= span.start && at < span.end - 1) {
+    if (span == null || span.end - span.start > longestSkip) continue;
+    if (duration > 0 && span.end > duration - 5) continue;
+    if (at >= span.start && at < span.end - 1) {
       return (kind: kind, start: span.start, end: span.end);
     }
   }
@@ -126,7 +134,7 @@ class SkipButtons {
   bool follow(SkipTimes t, double at, double duration, {required bool hasNext}) {
     final before = (skip, next, _spent.length);
     _spent.removeWhere((o) => at < o.start);
-    skip = skipAt(t, at);
+    skip = skipAt(t, at, duration: duration);
     next = hasNext ? nextAt(t, at, duration) : null;
     return before != (skip, next, _spent.length);
   }

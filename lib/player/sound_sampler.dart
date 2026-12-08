@@ -100,7 +100,8 @@ Future<bool> _decode(
     ]) {
       await native.setProperty(name, value);
     }
-    final done = player.stream.completed.firstWhere((c) => c);
+    // Handled even if the open below fails, as the stream then closes with no end heard.
+    final done = player.stream.completed.firstWhere((c) => c).catchError((Object _) => false);
     await player.open(
       Media(
         url,

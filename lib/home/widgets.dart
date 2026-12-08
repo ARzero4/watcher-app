@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../data/catalogue.dart' hide Title;
 import 'poster_options.dart';
 import '../data/catalogue.dart' as data show Title;
+import '../data/source_checks.dart';
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
@@ -158,8 +159,10 @@ class PlayButton extends StatelessWidget {
     builder: (_, hover) => AnimatedContainer(
       duration: const Duration(milliseconds: 150),
       curve: ease,
-      height: 48,
-      padding: const EdgeInsets.only(left: Space.s5, right: Space.s6),
+      // 48 high, taller for large text, and the label cut short rather than running out of a
+      // narrow space.
+      constraints: const BoxConstraints(minHeight: 48),
+      padding: const EdgeInsets.only(left: Space.s5, right: Space.s6, top: 6, bottom: 6),
       decoration: BoxDecoration(
         color: hover ? const Color(0xFFFFFFFF) : Tone.print,
         borderRadius: BorderRadius.circular(999),
@@ -169,7 +172,14 @@ class PlayButton extends StatelessWidget {
         children: [
           CustomPaint(size: const Size.square(18), painter: _PlayIcon()),
           const SizedBox(width: Space.s2),
-          Text(label, style: textStyle(weight: 600, color: Tone.screen, height: 1.2)),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: textStyle(weight: 600, color: Tone.screen, height: 1.2),
+            ),
+          ),
         ],
       ),
     ),
@@ -410,6 +420,16 @@ bool takesFocusBack(String slug) {
   return true;
 }
 
+// Marks Home's shelves, whose cards' options have Not for me, which takes a card off them.
+class OnHome extends InheritedWidget {
+  const OnHome({super.key, required super.child});
+
+  static bool of(BuildContext context) => context.getInheritedWidgetOfExactType<OnHome>() != null;
+
+  @override
+  bool updateShouldNotify(OnHome old) => false;
+}
+
 class PosterCard extends StatefulWidget {
   const PosterCard({
     super.key,
@@ -420,9 +440,12 @@ class PosterCard extends StatefulWidget {
     this.onHover,
     this.options = true,
     this.caption,
+    this.inContinue = false,
   });
 
   final data.Title movie;
+  // A card in Continue watching, whose options keep Remove and Mark as watched.
+  final bool inContinue;
   // In place of the names under the title: Continue watching's "S2 E4 · 18 min left".
   final String? caption;
   final double width;
@@ -452,6 +475,8 @@ class _PosterCardState extends State<PosterCard> {
   @override
   Widget build(BuildContext context) {
     final m = widget.movie;
+    // About to be shown: checked for a source if it's due (data/source_checks.dart).
+    SourceChecks.shared.seen(m.slug);
     final pixels = (widget.width * MediaQuery.devicePixelRatioOf(context)).round();
     return Tap(
       onTap: () {
@@ -460,7 +485,12 @@ class _PosterCardState extends State<PosterCard> {
       },
       autofocus: takesFocusBack(m.slug),
       onHold: widget.options
-          ? () => showPosterOptions(context, m, inContinue: widget.progress != null)
+          ? () => showPosterOptions(
+              context,
+              m,
+              inContinue: widget.inContinue,
+              onHome: OnHome.of(context),
+            )
           : null,
       ring: 0,
       onHover: (on) {

@@ -179,9 +179,26 @@ void main() {
       'memento-2000',
       'dunkirk-2017',
     });
-    expect(p.directors['tenet-2020'], 'Christopher Nolan');
-    expect(p.leads['inception-2010'], 'Leonardo DiCaprio');
+    // Read away from the screen in the app; here at once.
+    p.readFirstsNow();
+    expect(p.directors!['tenet-2020'], 'Christopher Nolan');
+    expect(p.leads!['inception-2010'], 'Leonardo DiCaprio');
   });
+
+  test(
+    'the firsts for the sorts are read away from the screen, then the lists sorted again',
+    () async {
+      final p = People.of(use(build()));
+      expect(p.directors, isNull);
+      final ticked = creditSearches.value;
+      await Future.doWhile(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        return creditSearches.value == ticked;
+      });
+      expect(p.directors!['tenet-2020'], 'Christopher Nolan');
+      expect(p.leads!['inception-2010'], 'Leonardo DiCaprio');
+    },
+  );
 
   test('search finds people by any word of the name, most titles first', () async {
     final path = build();
@@ -237,7 +254,8 @@ void main() {
 
   test('sorts by director and by lead actor go by surname, nobody known last', () {
     final path = build();
-    use(path);
+    // The firsts are read away from the screen in the app; here at once.
+    People.of(use(path)).readFirstsNow();
     final rows = Catalogue.readAll(path);
     final store = Store(File('${dir.path}/s.json'));
     final sorts = sortsFor('movies', readFilters(const {})).map((s) => s.value);
@@ -341,6 +359,15 @@ void main() {
 
     expect(await results('caine'), unorderedEquals(['inception-2010', 'tenet-2020']));
     expect(creditedWhy['tenet-2020'], 'with Michael Caine');
+    // The search's own list carries why each came up; nothing else's rows say it.
+    expect(browse('all', {'q': 'caine'}, store, rows, version++).why, {
+      'inception-2010': 'with Michael Caine',
+      'tenet-2020': 'with Michael Caine',
+    });
+    // A name's words must all be one person's: Michael Caine and Christopher Nolan are both in
+    // Inception and Tenet, but nobody is "michael nolan".
+    expect(await results('michael nolan'), isEmpty);
+    expect(await results('christopher nolan'), hasLength(4));
     // Typed without accents, and part of a name.
     expect(
       await results('penel'),
@@ -391,14 +418,23 @@ void main() {
     );
     expect(facts, [
       ('Original title', 'लगान'),
-      ('Original language', 'Hindi'),
       ('Spoken languages', 'Hindi, English'),
       ('Made by', 'Aamir Khan Productions'),
       ('Released', '15 June 2001 in India'),
-      ('Certificate', 'U in India'),
       ('Budget', r'$6 million'),
       ('Box office', r'$1.3 billion'),
     ]);
+    // The language and certificate are among the page's own facts.
+    expect(
+      certificateOf(
+        data({
+          'certificates': {'IN': 'U', 'US': 'PG'},
+        }),
+      ),
+      'U in India',
+    );
+    expect(certificateOf(data({'certification': 'R'})), 'R');
+    expect(certificateOf(data(null)), isNull);
     expect(
       keywordsOf(
         data({

@@ -46,6 +46,10 @@ set filterMemory(FilterMemory memory) => _memory = memory;
 
 final _watched = Expando<bool>();
 
+// Whether the panel shows its less used groups (Length, Seasons, Format, Country, Network,
+// Group.more), opened with "More filters". Kept while Watcher runs.
+final moreFilters = ValueNotifier<bool>(false);
+
 // Each change made to a list's filters in place (in the panel, with the chips above the results,
 // or Clear filters) is kept as that kind's last filters. Opening a list from elsewhere, such as a
 // genre's shelf, isn't a choice made here, so it isn't kept.
@@ -161,7 +165,7 @@ class _Sheet extends StatelessWidget {
           ],
         ),
         child: ListenableBuilder(
-          listenable: Listenable.merge([router, app.library, app.store]),
+          listenable: Listenable.merge([router, app.library, app.store, moreFilters]),
           builder: (context, _) => FilterPanel(router: router, phone: phone),
         ),
       ),
@@ -204,6 +208,29 @@ class FilterPanel extends StatelessWidget {
     void close() => Navigator.of(context).pop();
     void change(FilterState next, String nextSort) =>
         router.go(filterHref(kind, params, next, nextSort), replace: place.listing);
+    // The less used groups show once asked for, or while one of them has a choice.
+    final more = facetList.where((f) => f.group.more).toList();
+    final opened = moreFilters.value || more.any((f) => f.chosen.isNotEmpty);
+    Widget group(Facet f) => f.group.key == 'decade'
+        ? _Group(
+            label: f.group.label,
+            child: _Years(
+              facet: f,
+              state: state,
+              onYears: (from, to) => change(withYears(state, from, to), sort),
+            ),
+          )
+        : _Group(
+            label: f.group.label,
+            child: _Chips(
+              key: ValueKey(f.group.key),
+              facet: f,
+              onPick: (value, hold) => change(pick(state, f.group, value, hold: hold), sort),
+            ),
+          );
+    // A phone's type is its chip at the top of search, which Clear all leaves on, as the chips
+    // above the results do (chosen_filters.dart).
+    final chip = phone && kind == 'all';
 
     final sections = <Widget>[
       if (found == null)
@@ -244,30 +271,24 @@ class FilterPanel extends StatelessWidget {
           ),
         ),
       for (final f in facetList)
-        if (f.group.key == 'decade')
-          _Group(
-            label: f.group.label,
-            child: _Years(
-              facet: f,
-              state: state,
-              onYears: (from, to) => change(withYears(state, from, to), sort),
-            ),
-          )
-        else
-          _Group(
-            label: f.group.label,
-            child: _Chips(
-              key: ValueKey(f.group.key),
-              facet: f,
-              onPick: (value, hold) => change(pick(state, f.group, value, hold: hold), sort),
-            ),
+        if (!f.group.more) group(f),
+      if (more.isNotEmpty && opened)
+        for (final f in more) group(f)
+      else if (more.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: Space.s5),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: _Plain(label: 'More filters', onTap: () => moreFilters.value = true),
           ),
+        ),
     ];
 
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.escape): close,
         const SingleActivator(LogicalKeyboardKey.goBack): close,
+        const SingleActivator(LogicalKeyboardKey.gameButtonB): close,
       },
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -336,15 +357,24 @@ class FilterPanel extends StatelessWidget {
           Container(
             color: Tone.surface3,
             padding: const EdgeInsets.symmetric(horizontal: Space.s6, vertical: Space.s4),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            // Side by side, or one above the other when large text on a narrow phone needs it.
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: Space.s4,
+              runSpacing: Space.s3,
               children: [
                 _Plain(
                   label: 'Clear all',
-                  onTap: (view?.chosen ?? 0) == 0 && sort == defaultSort
+                  onTap:
+                      (view?.chosen ?? 0) - (chip ? state['type']!.length : 0) == 0 &&
+                          sort == defaultSort
                       ? null
                       : () => router.go(
-                          filterHref(kind, params, noFilters(), defaultSort),
+                          filterHref(kind, params, {
+                            ...noFilters(),
+                            if (chip) 'type': state['type'] ?? const [],
+                          }, defaultSort),
                           replace: place.listing,
                         ),
                 ),

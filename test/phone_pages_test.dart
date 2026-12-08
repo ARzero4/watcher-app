@@ -12,6 +12,7 @@ import 'package:watcher/downloads/downloads.dart';
 import 'package:watcher/downloads/downloads_page.dart';
 import 'package:watcher/shell/router.dart';
 import 'package:watcher/shell/settings_page.dart';
+import 'package:watcher/shell/year_page.dart';
 
 // Answers the add-ons page with an empty list, and nothing else.
 class _Api implements Api {
@@ -222,9 +223,10 @@ void main() {
     test('download settings are said plainly', () {
       final d = downloads([]);
       made.add(d);
-      expect(downloadSummary(d), '3 downloads at a time, each in 4 parts, no speed limit');
-      d.setSettings(atOnce: 1, boost: 1, limit: 5 * 1024 * 1024);
-      expect(downloadSummary(d), '1 download at a time, up to 5 MB/s');
+      // How many at once, and in how many parts, are no longer choices, so not said.
+      expect(downloadSummary(d), 'no speed limit');
+      d.setSettings(limit: 5 * 1024 * 1024, smart: true);
+      expect(downloadSummary(d), 'up to 5 MB/s, next episodes by themselves');
     });
 
     testWidgets('the version is said once', (tester) async {
@@ -232,6 +234,51 @@ void main() {
       expect(find.text('Version 1.0.6'), findsOneWidget);
       expect(find.textContaining('Version Version'), findsNothing);
       expect(find.textContaining('Version:'), findsNothing);
+    });
+
+    testWidgets('the version is plain text: no hidden diagnostic behind a tap', (tester) async {
+      await show(tester, const AboutCard(version: '1.0.6'));
+      await tester.tap(find.text('Version 1.0.6'));
+      await tester.pump();
+      expect(find.textContaining('pictures'), findsNothing);
+      expect(find.byIcon(Icons.chevron_right), findsOneWidget, reason: 'Licences alone opens');
+    });
+
+    test('the year in review is offered in December and January, of the year just gone', () {
+      expect(yearReviewDue(DateTime(2026, 12, 9)), isTrue);
+      expect(yearReviewDue(DateTime(2027, 1, 20)), isTrue);
+      expect(yearReviewDue(DateTime(2027, 2, 1)), isFalse);
+      expect(yearReviewDue(DateTime(2026, 11, 30)), isFalse);
+      expect(yearReviewed(DateTime(2026, 12, 9)), 2026);
+      expect(yearReviewed(DateTime(2027, 1, 20)), 2026);
+    });
+
+    testWidgets('a box is 16 clear of each side of a narrow phone', (tester) async {
+      late double narrow, wide;
+      await show(
+        tester,
+        Builder(
+          builder: (context) {
+            narrow = dialogWidth(context);
+            wide = dialogWidth(context, 480);
+            return const SizedBox();
+          },
+        ),
+        width: 360,
+      );
+      expect(narrow, 328);
+      expect(wide, 328);
+      await show(
+        tester,
+        Builder(
+          builder: (context) {
+            narrow = dialogWidth(context);
+            return const SizedBox();
+          },
+        ),
+        width: 1200,
+      );
+      expect(narrow, 420);
     });
   });
 

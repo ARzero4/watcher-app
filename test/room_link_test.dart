@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:watcher/android/watch_next.dart' show placeFrom;
 import 'package:watcher/player/room_link.dart';
 import 'package:watcher/player/together.dart' show Room;
@@ -152,6 +153,69 @@ void main() {
       expect(joins, 0);
       expect(opened, ['/watch/heat-1995']);
       expect(said, 'You’re in this room');
+    });
+
+    test('a link asks first, and joins nothing when the answer is no', () async {
+      final asked = <String>[];
+      var joins = 0;
+      final opened = <String>[];
+      Future<String> follow(bool yes) => RoomLinks.join(
+        'ABC234',
+        join: (code) async {
+          joins++;
+          return (room: room(code), error: null);
+        },
+        current: () => null,
+        playerOpen: () => false,
+        open: opened.add,
+        confirm: (code) async {
+          asked.add(code);
+          return yes;
+        },
+      );
+      expect(await follow(false), 'You didn’t join the room');
+      expect(asked, ['ABC234']);
+      expect((joins, opened.length), (0, 0));
+      expect(await follow(true), 'You joined Asha’s room');
+      expect((joins, opened.length), (1, 1));
+    });
+
+    test('already in that room: nothing to ask', () async {
+      var asked = 0;
+      await RoomLinks.join(
+        'ABC234',
+        join: (code) async => (room: room(code), error: null),
+        current: () => room('ABC234'),
+        playerOpen: () => true,
+        open: (_) {},
+        confirm: (_) async {
+          asked++;
+          return true;
+        },
+      );
+      expect(asked, 0);
+    });
+
+    testWidgets('the question names the code; Join says yes, Not now no', (tester) async {
+      late BuildContext context;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (c) {
+              context = c;
+              return const SizedBox();
+            },
+          ),
+        ),
+      );
+      for (final (button, want) in const [('Join', true), ('Not now', false)]) {
+        final answer = askJoinRoom(context, 'ABC234');
+        await tester.pumpAndSettle();
+        expect(find.text('Join room ABC234?'), findsOneWidget);
+        await tester.tap(find.text(button));
+        await tester.pumpAndSettle();
+        expect(await answer, want);
+      }
     });
 
     test('in another room: joins this one', () async {

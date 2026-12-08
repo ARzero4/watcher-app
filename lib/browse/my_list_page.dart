@@ -7,7 +7,7 @@ import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../data/filters.dart' show Option;
 import '../data/library.dart' show sortKey;
-import '../data/people.dart' show byDirector, byLead;
+import '../data/people.dart' show byDirector, byLead, creditSearches;
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
@@ -73,6 +73,8 @@ class _MyListPageState extends State<MyListPage> {
     // The whole catalogue's rows carry the scores, read soon after Watcher starts.
     app.library.addListener(refresh);
     app.following.addListener(refresh);
+    // The people's directors and leads, read a moment after (people.dart): sorted again by them.
+    creditSearches.addListener(refresh);
   }
 
   @override
@@ -80,6 +82,7 @@ class _MyListPageState extends State<MyListPage> {
     app.store.removeListener(refresh);
     app.library.removeListener(refresh);
     app.following.removeListener(refresh);
+    creditSearches.removeListener(refresh);
     super.dispose();
   }
 
@@ -87,25 +90,38 @@ class _MyListPageState extends State<MyListPage> {
     if (mounted) setState(() {});
   }
 
-  // When it was last played, for Recently watched: the newest place saved for it or an episode.
-  num lastPlayed(String slug) {
-    num newest = 0;
-    for (final e in app.store.progress.entries) {
-      if (e.key != slug && !e.key.startsWith('$slug/')) continue;
-      final value = e.value;
+  // From one pass over everything saved, for each change to the store rather than for each title
+  // or each comparison of a sort: the titles with a place to resume from, and when each title (or
+  // any of its episodes) was last played, for Recently watched.
+  ({Set<String> started, Map<String, num> played}) get progressNow {
+    final store = app.store;
+    if (identical(_progressOf, store) && _progressAt == store.shape) return _progress;
+    final started = <String>{};
+    final played = <String, num>{};
+    for (final MapEntry(:key, :value) in store.progress.entries) {
+      if (key.startsWith('#')) continue;
+      final slug = key.split('/').first;
+      if (store.resumeOf(key) != null) started.add(slug);
       final at = value is Map ? (value['updated'] as num?) ?? 0 : 0;
-      if (at > newest) newest = at;
+      if (at > (played[slug] ?? 0)) played[slug] = at;
     }
-    return newest;
+    _progressOf = store;
+    _progressAt = store.shape;
+    return _progress = (started: started, played: played);
   }
+
+  ({Set<String> started, Map<String, num> played}) _progress = (started: {}, played: {});
+  Object? _progressOf;
+  int _progressAt = -1;
 
   bool fits(data.Title m) {
     final store = app.store;
+    final started = progressNow.started.contains(m.slug);
     return switch (show) {
       'movie' || 'series' || 'anime' => m.type == show,
       'folders' => false,
-      'new' => !store.started(m.slug) && !store.watched(m.slug),
-      'going' => store.started(m.slug) && !store.watched(m.slug),
+      'new' => !started && !store.watched(m.slug),
+      'going' => started && !store.watched(m.slug),
       'done' => store.watched(m.slug),
       _ => true,
     };
@@ -114,6 +130,7 @@ class _MyListPageState extends State<MyListPage> {
   List<data.Title> ordered(List<data.Title> list) {
     final store = app.store;
     final at = {for (final (i, m) in list.indexed) m.slug: i};
+    final (:started, :played) = progressNow;
     final out = [...list];
     switch (sort) {
       case _Sort.added:
@@ -123,13 +140,13 @@ class _MyListPageState extends State<MyListPage> {
       case _Sort.year:
         out.sort((a, b) => (b.year ?? 0).compareTo(a.year ?? 0));
       case _Sort.notStarted:
-        int rank(data.Title m) => store.watched(m.slug) ? 2 : (store.started(m.slug) ? 1 : 0);
+        int rank(data.Title m) => store.watched(m.slug) ? 2 : (started.contains(m.slug) ? 1 : 0);
         out.sort((a, b) {
           final r = rank(a).compareTo(rank(b));
           return r != 0 ? r : at[a.slug]!.compareTo(at[b.slug]!);
         });
       case _Sort.recent:
-        out.sort((a, b) => lastPlayed(b.slug).compareTo(lastPlayed(a.slug)));
+        out.sort((a, b) => (played[b.slug] ?? 0).compareTo(played[a.slug] ?? 0));
       // By surname (data/people.dart).
       case _Sort.director:
         out.sort(byDirector);
@@ -222,9 +239,39 @@ class _MyListPageState extends State<MyListPage> {
     final rows = app.library.bySlug;
     return _titles = [
       for (final slug in app.store.list)
-        if (!slug.startsWith(data.folderPrefix)) ?(rows[slug] ?? app.catalogue.title(slug)),
+        if (!slug.startsWith(data.folderPrefix)) rows[slug] ?? _titleOf(slug) ?? gone(slug),
     ];
   }
+
+  static data.Title? _titleOf(String slug) {
+    try {
+      return app.catalogue.title(slug);
+    } on Object {
+      return null;
+    }
+  }
+
+  // A title saved that the catalogue no longer has: still listed, by the name its address gives,
+  // so it can be seen and taken off.
+  static data.Title gone(String slug) => data.Title(
+    slug: slug,
+    title: () {
+      final words = slug.split('-').where((w) => w.isNotEmpty).toList();
+      if (words.length > 1 && RegExp(r'^\d{4}$').hasMatch(words.last)) words.removeLast();
+      final name = words.join(' ');
+      return name.isEmpty ? slug : '${name[0].toUpperCase()}${name.substring(1)}';
+    }(),
+    year: null,
+    type: 'movie',
+    genres: const [],
+    runtime: null,
+    episodes: null,
+    director: const [goneNote],
+    cast: const [],
+    poster: null,
+  );
+
+  static const goneNote = 'No longer in Watcher';
 
   List<data.Title> _titles = const [];
   (int, data.Catalogue, int)? _titlesFor;
@@ -294,12 +341,12 @@ class _MyListPageState extends State<MyListPage> {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               SizedBox(
-                width: 210,
+                width: dropdownWidth(context, 210),
                 child: Dropdown(
                   label: 'Sort by',
                   single: true,
                   floating: true,
-                  panelWidth: 230,
+                  panelWidth: dropdownWidth(context, 230),
                   options: [for (final e in _sorts.entries) Option(e.key.name, e.value, -1)],
                   chosen: [sort.name],
                   onToggle: (v) => setState(() {
@@ -315,7 +362,7 @@ class _MyListPageState extends State<MyListPage> {
                   chosen.clear();
                 }),
               ),
-              if (!selecting) const ViewSwitch(place: 'mylist'),
+              if (!selecting) const ViewToggle(),
             ],
           ),
           if (selecting) ...[
@@ -386,7 +433,8 @@ class _MyListPageState extends State<MyListPage> {
             // New and coming episodes of the series here, with how many have something new.
             action: FilterButton(
               label: 'Coming soon',
-              count: app.following.fresh.length,
+              // None while new episodes aren't to be told (Settings).
+              count: app.following.count,
               onTap: () => router.go('/coming'),
             ),
             intro: Intro(

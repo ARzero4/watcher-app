@@ -3,10 +3,28 @@ import 'package:watcher/player/stream_info.dart';
 import 'package:watcher/player/volume_boost.dart';
 
 void main() {
-  ({double app, double? device}) up(double app, double? device) =>
-      stepLoudness(app: app, device: device, by: volumeStep);
-  ({double app, double? device}) down(double app, double? device) =>
-      stepLoudness(app: app, device: device, by: -volumeStep);
+  ({double app, double? device}) up(double app, double? device) {
+    final s = stepLoudness(app: app, device: device, by: volumeStep);
+    return (app: s.app, device: s.device);
+  }
+
+  ({double app, double? device}) down(double app, double? device) {
+    final s = stepLoudness(app: app, device: device, by: -volumeStep);
+    return (app: s.app, device: s.device);
+  }
+
+  // Steps in a row, each from where the one before left the volume and its mark, as the player
+  // takes them; what each left.
+  List<(double, double?)> steps(double app, double? device, List<int> presses) {
+    DeviceMark? mark;
+    final out = <(double, double?)>[];
+    for (final p in presses) {
+      final s = stepLoudness(app: app, device: device, by: p * volumeStep, mark: mark);
+      (app, device, mark) = (s.app, s.device, s.mark);
+      out.add((app, device));
+    }
+    return out;
+  }
 
   test('up, the player’s own volume climbs in the same small steps past 100% to 200%', () {
     // Several presses from 100%: 105, 110, 115…, never straight to 200%.
@@ -53,6 +71,43 @@ void main() {
     // Set to nothing by hand: a step down is the device's, a step up the player's.
     expect(down(0.0, 0.5), (app: 0.0, device: 0.45));
     expect(up(0.0, 0.5), (app: 0.05, device: 0.5));
+  });
+
+  test('up past 200% then down retraces: the device back first, then the player', () {
+    final seen = steps(1.9, 0.5, [1, 1, 1, 1, -1, -1, -1, -1]);
+    expect(seen, [
+      (1.95, 0.5),
+      (2.0, 0.5),
+      (2.0, 0.55),
+      (2.0, 0.6),
+      // Down: the device back to where it was, then the player's own.
+      (2.0, 0.55),
+      (2.0, 0.5),
+      (1.95, 0.5),
+      (1.9, 0.5),
+    ]);
+  });
+
+  test('down past 5% then up retraces: the device back up first, then the player', () {
+    final seen = steps(0.1, 0.5, [-1, -1, -1, 1, 1, 1]);
+    expect(seen, [(0.05, 0.5), (0.05, 0.45), (0.05, 0.4), (0.05, 0.45), (0.05, 0.5), (0.1, 0.5)]);
+  });
+
+  test('a swipe up and back to where it began leaves the volume as it was', () {
+    final seen = steps(1.8, 0.3, [for (var i = 0; i < 9; i++) 1, for (var i = 0; i < 9; i++) -1]);
+    expect(seen.last, (1.8, 0.3));
+  });
+
+  test('the device moved by something else lets go of the mark', () {
+    // Raised from 50% to 60%, then the device's own keys took it down to 40%: a step down is
+    // the player's again, and doesn't take the device up to "where it was".
+    var s = stepLoudness(app: 2.0, device: 0.55, by: volumeStep, mark: (from: 0.5, raised: true));
+    expect((s.device, s.mark), (0.6, (from: 0.5, raised: true)));
+    s = stepLoudness(app: 2.0, device: 0.4, by: -volumeStep, mark: s.mark);
+    expect((s.app, s.device, s.mark), (1.95, 0.4, null));
+    // The player's volume set by hand off its end: the mark goes too.
+    s = stepLoudness(app: 1.5, device: 0.6, by: -volumeStep, mark: (from: 0.5, raised: true));
+    expect((s.app, s.device, s.mark), (1.45, 0.6, null));
   });
 
   test('a step from between two steps lands on a whole percent', () {

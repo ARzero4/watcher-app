@@ -913,6 +913,10 @@ class Tester extends ChangeNotifier {
   // least this fast". The copy playing ([playing]) isn't tested at all: what the player measures
   // of it ([playingSpeed], bytes a second) stands for it. Nor is any other copy on its debrid
   // account, whose few connections the film is using.
+  //
+  // [still]: whether to go on, asked before each test starts. Tests made before Play (a title
+  // page's) stop when a player opens, as they'd share its line and its debrid account; one
+  // under way runs to its end, a few seconds at most.
   Future<int> ahead(
     List<Stream> copies, {
     int budget = 16 * 1024 * 1024,
@@ -924,6 +928,7 @@ class Tester extends ChangeNotifier {
     bool alongside = false,
     String? playing,
     double playingSpeed = 0,
+    bool Function()? still,
   }) async {
     if (playing != null && playingSpeed > 0) {
       heard(playing, Verdict(at: now(), alive: true, speed: playingSpeed, atLeast: true));
@@ -952,7 +957,7 @@ class Tester extends ChangeNotifier {
     Future<void> one(Stream s) async {
       try {
         // Each test takes its share up front and gives back what it didn't use.
-        if (left < 256 * 1024) return;
+        if (left < 256 * 1024 || !(still?.call() ?? true)) return;
         final share = min(sizeFor(need?.call(s), cap), left);
         left -= share;
         final known = of(s.url);

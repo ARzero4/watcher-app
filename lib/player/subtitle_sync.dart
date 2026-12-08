@@ -13,7 +13,9 @@ import 'dart:typed_data';
 // One line of a subtitle: from when to when, in seconds.
 typedef Cue = ({double from, double to});
 
-final _time = RegExp(r'(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})');
+// Hours of up to 6 digits: a longer run (a damaged file) is no time at all, rather than a number
+// too big to read.
+final _time = RegExp(r'(?:(\d{1,6}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})');
 final _arrow = RegExp(r'^\s*(\S+)\s*-->\s*(\S+)');
 
 double? _seconds(String text) {

@@ -350,9 +350,6 @@ class Engine {
 
   Future<void> applyPicture() async {
     await set('brightness', '${level(prefs.number('brightness'))}');
-    await set('contrast', '${level(prefs.number('contrast'))}');
-    await set('saturation', '${level(prefs.number('saturate'))}');
-    await set('gamma', '${level(prefs.number('gamma'))}');
   }
 
   // Whether a copy needing [need] bytes a second would keep pausing at [speed]: it needs more than
@@ -427,6 +424,12 @@ class Engine {
   // are found by reading its first second rather than FFmpeg's usual five (and up to 1 MB rather
   // than 5): a few tenths of a second sooner, up to most of a second over a slow line. MP4 and MKV
   // list their tracks and never read ahead for them.
+  //
+  // Opens go one at a time: each is about fifteen settings before the film itself, and two at
+  // once (a quick skip to another copy) mixed one copy's headers and sound file into the other's.
+  // [still]: whether this open is still wanted, asked before each part; one no longer wanted
+  // stops there, before the film is opened. [handing]: called as the film itself is opened, the
+  // copy before closing then.
   Future<void> open(
     String url,
     Duration at, {
@@ -438,8 +441,46 @@ class Engine {
     bool tenBit = false,
     bool quickLook = false,
     bool exact = false,
+    bool Function()? still,
+    void Function()? handing,
+  }) {
+    final next = _opening.then(
+      (_) => _open(
+        url,
+        at,
+        headers: headers,
+        audio: audio,
+        lane: lane,
+        live: live,
+        bytes: bytes,
+        tenBit: tenBit,
+        quickLook: quickLook,
+        exact: exact,
+        still: still ?? () => true,
+        handing: handing,
+      ),
+    );
+    _opening = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<void> _opening = Future.value();
+
+  Future<void> _open(
+    String url,
+    Duration at, {
+    required Map<String, String> headers,
+    required String? audio,
+    required bool lane,
+    required bool live,
+    required int? bytes,
+    required bool tenBit,
+    required bool quickLook,
+    required bool exact,
+    required bool Function() still,
+    required void Function()? handing,
   }) async {
-    if (disposed) return;
+    if (disposed || !still()) return;
     await set('demuxer-lavf-analyzeduration', quickLook ? '1' : '0');
     await set('demuxer-lavf-probesize', quickLook ? '${1024 * 1024}' : '0');
     lookedQuickly = quickLook;
@@ -490,11 +531,14 @@ class Engine {
         break;
       }
     }
-    if (disposed) return;
+    if (disposed || !still()) return;
     // A resume lands on the nearest picture that stands on its own (a keyframe), a few seconds
     // before the saved place, rather than reading and decoding from there up to the exact second:
     // up to several seconds sooner over the web. Exact seeks again once it plays ([resumed]).
     await set('hr-seek', at == Duration.zero || exact ? 'default' : 'no');
+    if (disposed || !still()) return;
+    // From here what the player says (its length, an error) is this copy's.
+    handing?.call();
     // The start goes with the film, not as a setting beforehand: opening a second stream closes
     // the first, and closing clears that setting, so a new copy started from the beginning.
     await player.open(Media(url, start: at == Duration.zero ? null : at));
@@ -502,26 +546,13 @@ class Engine {
     await player.setRate(prefs.number('speed'));
   }
 
-  // The sound's filters: the equaliser, and the loudness meter subtitles are synced by
-  // (subtitle_sync.dart), which passes the sound through untouched. Not when the sound goes to
-  // a receiver untouched, as no filter sees it then. An engine whose FFmpeg lacks the meter
-  // keeps the equaliser alone.
-  //
-  // Clearer voices and night mode come after the meter, so it hears the film as made.
+  // The sound's filters: the loudness meter subtitles are synced by (subtitle_sync.dart), which
+  // passes the sound through untouched, then the sound style (prefs.dart's soundFilters), so the
+  // meter hears the film as made. No meter when the sound goes to a receiver untouched, as no
+  // filter sees it then, nor in an engine whose FFmpeg lacks it.
   Future<void> _setFilters() async {
-    final rest = [
-      equaliser(prefs.eq),
-      // Clearer voices: the band speech carries lifted, rumble lowered.
-      if (prefs.get<bool>('voiceBoost'))
-        'lavfi=[equalizer=f=2500:t=o:w=1.2:g=5,equalizer=f=1000:t=o:w=1:g=2,'
-            'equalizer=f=120:t=o:w=1:g=-4]',
-      // Night mode: loud parts pressed down, the whole lifted back, and nothing let past full.
-      if (prefs.get<bool>('nightMode'))
-        'lavfi=[acompressor=threshold=0.05:ratio=6:attack=10:release=300:makeup=4,'
-            'alimiter=limit=0.95]',
-    ].where((f) => f.isNotEmpty);
-    final listen = prefs.get<bool>('syncSubtitles') && prefs.surround != Surround.receiver;
-    if (listen) {
+    final rest = soundFilters(prefs.soundStyle);
+    if (prefs.surround != Surround.receiver) {
       await set('af', ['@listen:lavfi=[ebur128=metadata=1]', ...rest].join(','));
       listening = (await read('af')).contains('listen');
       if (listening) return;

@@ -135,7 +135,7 @@ class SecureVault implements DeviceVault {
 }
 
 class Answer {
-  const Answer({required this.http, this.data = const {}, this.date, this.tag});
+  const Answer({required this.http, this.data = const {}, this.date, this.tag, this.retryAfter});
 
   // 0 means no connection.
   final int http;
@@ -144,6 +144,8 @@ class Answer {
   final DateTime? date;
   // The answer's ETag: the synced data's, to send back when saving it (If-Match).
   final String? tag;
+  // How long the service (or its proxy) asked to wait before trying again (Retry-After).
+  final Duration? retryAfter;
 
   bool get ok => http >= 200 && http < 300;
   bool get passing => http == 0 || http == 429 || http >= 500;
@@ -151,10 +153,27 @@ class Answer {
   // answer, not a proxy's page or a 404 while it's being deployed.
   bool get refused => (http == 401 && code == 'SIGNED_OUT') || (http == 403 && code == 'DISABLED');
   Map<String, dynamic> get _error => (data['error'] as Map<String, dynamic>?) ?? const {};
+  // The device holding the account's place, when the service names it (DEVICE_LIMIT).
+  String? get device => _error['device'] is String ? _error['device'] as String : null;
   String? get code => _error['code'] as String?;
   String get message => http == 0
       ? 'Can’t reach Watcher. Check your connection and try again.'
       : (_error['message'] as String?) ?? 'Something went wrong. Try again.';
+}
+
+// A Retry-After header's wait: seconds, or a date (measured from the answer's own Date). Null
+// when there's none or it can't be read; at most a day.
+Duration? retryAfterOf(String? said, DateTime? now) {
+  if (said == null) return null;
+  final seconds = int.tryParse(said.trim());
+  if (seconds != null) return seconds < 0 ? null : Duration(seconds: seconds.clamp(0, 86400));
+  try {
+    final at = HttpDate.parse(said.trim());
+    final wait = at.difference(now ?? DateTime.now());
+    return wait.isNegative ? Duration.zero : (wait > const Duration(days: 1) ? null : wait);
+  } on Object {
+    return null;
+  }
 }
 
 class Api {
@@ -234,6 +253,7 @@ class Api {
         data: data,
         date: response.headers.date,
         tag: response.headers.value(HttpHeaders.etagHeader),
+        retryAfter: retryAfterOf(response.headers.value('retry-after'), response.headers.date),
       );
     } on IOException {
       return const Answer(http: 0);

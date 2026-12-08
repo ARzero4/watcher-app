@@ -49,10 +49,16 @@ class DeviceVolume {
     return now;
   }
 
+  // Writes asked for so far: a read that began before the last of them says what the device was
+  // before it, and isn't taken as the device's own change.
+  int _writes = 0;
+
   // Sets the device's volume. Calls made while one is still on its way are folded into one, so
-  // dragging the slider doesn't queue up dozens.
-  void write({double? level, bool? muted}) {
+  // dragging the slider doesn't queue up dozens. ([panel] is kept for callers; Watcher's own bar
+  // shows the device's level, and no key presses are faked to bring up the system's panel.)
+  void write({double? level, bool? muted, bool panel = false}) {
     if (!linked) return;
+    _writes++;
     if (level != null) {
       _wantLevel = level.clamp(0.0, 1.0);
       // Shown at once ([level]); what the device settles on is read once it's written.
@@ -78,8 +84,11 @@ class DeviceVolume {
         _wantMuted = null;
         await _set(level, muted);
       }
-      // A phone has a few steps of volume, so what it settled on is what counts as seen.
-      _seen = await _read() ?? _seen;
+      // A phone has a few steps of volume, so what it settled on is what counts as seen; unless
+      // another write came while it was read.
+      final writes = _writes;
+      final settled = await _read();
+      if (writes == _writes) _seen = settled ?? _seen;
     } finally {
       _writing = false;
     }
@@ -89,9 +98,11 @@ class DeviceVolume {
   // The device's volume if something other than the player changed it since it was last seen.
   Future<Level?> changed() async {
     if (!linked || _writing || !_due()) return null;
+    final writes = _writes;
     final now = await _read();
     final seen = _seen;
-    if (now == null || _writing) return null;
+    // Written to meanwhile: what was read is from before that.
+    if (now == null || _writing || writes != _writes) return null;
     _seen = now;
     if (seen != null && (now.level - seen.level).abs() < 0.01 && now.muted == seen.muted) {
       return null;
@@ -283,11 +294,18 @@ class DeviceVolume {
     if (muted != null) await _run('osascript', ['-e', 'set volume output muted $muted']);
   }
 
+  // A program's output, or null when it fails or takes over 2 s: one that hangs (osascript, wpctl
+  // on a stuck sound server) is ended, rather than one more left running at each look.
   static Future<String?> _run(String tool, List<String> args) async {
+    final process = await Process.start(tool, args);
+    final out = process.stdout.transform(utf8.decoder).join();
+    unawaited(process.stderr.drain<void>().catchError((Object _) {}));
     try {
-      final result = await Process.run(tool, args).timeout(const Duration(seconds: 2));
-      return result.exitCode == 0 ? '${result.stdout}' : null;
+      final code = await process.exitCode.timeout(const Duration(seconds: 2));
+      return code == 0 ? await out : null;
     } on TimeoutException {
+      process.kill();
+      unawaited(out.then((_) {}, onError: (Object _) {}));
       return null;
     }
   }

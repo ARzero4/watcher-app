@@ -1,15 +1,18 @@
 // A poster's own options, floating over it: a long press on a phone, a held OK on a remote or a
-// right click on a computer. Play or Resume, My list, Download, Details, Trailer, Mark as watched;
-// a folder has Open and My list; a card in Continue watching can leave it. A title not out yet
-// has the day it comes out (to its page) and, a series, the bell, in place of Play and Download;
-// one with no source (Title.noSource) says so on Play. Nothing changes until one is picked, so a
-// press held by mistake does nothing.
+// right click on a computer. Never more than four, by what the card is:
+//   out, with a source: Play or Resume, My list, Details, and Not for me on Home's shelves;
+//   a series not started: Details, My list, and Not for me on Home's shelves;
+//   not out yet: the day it comes out (to its page), Notify me (a series), My list;
+//   no source: My list, Details;
+//   in Continue watching: Resume or Play next, Details, Remove, and Mark as watched (a film);
+//   a folder: Open, My list.
+// Download, the trailer, thumbs, Show on my Home and the rest are on the title page. Nothing
+// changes until one is picked, so a press held by mistake does nothing.
 import 'dart:math';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
-import '../android/host.dart' show AndroidHost;
 import '../app.dart';
 import '../browse/coming_page.dart' show comesOut;
 import '../data/catalogue.dart' as data;
@@ -18,19 +21,34 @@ import '../data/series_alerts.dart';
 import '../data/store.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
-import '../downloads/save_best.dart' show saveChosen;
 import '../player/streams.dart' show watchHref;
+import '../shell/header.dart' show phoneBarHeight, phoneNavHeight;
 import '../shell/note.dart';
 import '../shell/router.dart';
+import '../shell/window_bar.dart' show buttonsHeight, buttonsWidth, fullscreen;
+import '../title/title_page.dart' show upNext;
 
 class PosterOption {
-  const PosterOption(this.label, this.icon, this.onPick, {this.on = false});
+  const PosterOption(
+    this.label,
+    this.icon,
+    this.onPick, {
+    this.on = false,
+    this.toggle,
+    this.removes = false,
+  });
 
   final String label;
   final IconData icon;
   final VoidCallback onPick;
-  // Ticked, as My list is when the title is in it.
+  // Lit, as My list is when the title is in it.
   final bool on;
+  // A switch: what it is, read out with its state ("My list", on) rather than the words drawn
+  // ("Remove from my list"). Null for a plain action.
+  final String? toggle;
+  // Picking it takes the card away (Continue watching, Not for me on Home): the keyboard's
+  // focus goes to the card beside it first.
+  final bool removes;
 }
 
 // Where a title plays from: the episode or place it was left at, else its start. Null for a
@@ -57,24 +75,21 @@ Release? releaseFor(data.Title m) {
   }
 }
 
-// The options for one card. [inContinue]: the card is in Continue watching.
+// The options for one card. [inContinue]: the card is in Continue watching. [onHome]: it's on
+// one of Home's shelves, where Not for me takes it off.
 List<PosterOption> posterOptions(
   BuildContext context,
   data.Title m,
   AppRouter router, {
   bool inContinue = false,
+  bool onHome = false,
   Store? given,
 }) {
   final store = given ?? app.store;
   final messenger = ScaffoldMessenger.maybeOf(context);
   // Each change says what it did, with Undo.
-  void said(String text, VoidCallback undo) => showNoteWith(
-    messenger,
-    text,
-    duration: const Duration(seconds: 6),
-    action: 'Undo',
-    onAction: undo,
-  );
+  void said(String text, VoidCallback undo) =>
+      showNoteWith(messenger, text, action: 'Undo', onAction: undo);
   final listed = store.list.contains(m.slug);
   final myList = PosterOption(
     listed ? 'Remove from my list' : 'Add to my list',
@@ -89,7 +104,9 @@ List<PosterOption> posterOptions(
             });
     },
     on: listed,
+    toggle: 'My list',
   );
+  final details = PosterOption('Details', Icons.info_outline, () => router.go('/title/${m.slug}'));
   if (m.folder) {
     return [
       PosterOption('Open', Icons.folder_open_outlined, () => router.go(data.hrefOf(m))),
@@ -98,86 +115,72 @@ List<PosterOption> posterOptions(
   }
   final release = releaseFor(m);
   final out = release?.out ?? true;
-  final play = out ? playHrefOf(m, store) : null;
-  final resuming = store.started(m.slug);
-  final watched = store.watched(m.slug);
-  final rating = store.rating(m.slug);
-  final favourite = store.favourite(m.slug);
-  return [
-    if (play != null)
-      PosterOption(
-        m.noSource ? 'No source right now' : (resuming ? 'Resume' : 'Play'),
-        Icons.play_arrow,
-        () => router.go(play),
-      ),
-    if (release != null && !release.out) ...[
+  // Where it was left: a place to resume, or the next episode waiting at its start.
+  final left = store.continueWatching.where((e) => e['slug'] == m.slug).firstOrNull;
+  final next = left != null && upNext(left);
+  final play = out && !m.noSource ? playHrefOf(m, store) : null;
+  PosterOption playing(String href) => PosterOption(
+    next ? 'Play next' : (left != null || store.started(m.slug) ? 'Resume' : 'Play'),
+    Icons.play_arrow,
+    () => router.go(href),
+  );
+  if (inContinue) {
+    return [
+      if (play != null) playing(play),
+      details,
+      PosterOption('Remove from Continue watching', Icons.close, () {
+        final before = store.placesOf(m.slug);
+        store.forgetResume(m.slug);
+        said('Removed from Continue watching.', () => store.putBack(before));
+      }, removes: true),
+      // A series is marked episode by episode, on its page.
+      if (!m.series)
+        PosterOption('Mark as watched', Icons.check_circle_outline, () {
+          final before = store.watchedBefore([m.slug]);
+          store.setWatched(m.slug, true);
+          said('Marked as watched.', () => store.putBack(before));
+        }, removes: true),
+    ];
+  }
+  if (release != null && !release.out) {
+    return [
+      // The day, to the title's page: nothing to play yet.
       PosterOption(comesOut(release), Icons.event_outlined, () => router.go('/title/${m.slug}')),
       if (m.series)
         () {
           final on = followedTitles(store).contains(m.slug);
           return PosterOption(
-            on ? 'Stop telling me of new episodes' : 'Tell me of new episodes',
+            on ? 'Stop notifying me' : 'Notify me',
             on ? Icons.notifications_active : Icons.notifications_none,
             () {
               if (!on && store.rating(m.slug) < 0) store.setRating(m.slug, 0);
               SeriesAlerts.shared.follow(m.slug, !on);
             },
             on: on,
+            toggle: 'Notify me',
           );
         }(),
-    ],
-    myList,
-    if (!m.series && out)
-      PosterOption('Download', Icons.download_outlined, () async {
-        final said = await saveChosen(context, m, null);
-        if (said.isNotEmpty) messenger?.showSnackBar(note(said));
-      }),
-    PosterOption('Details', Icons.info_outline, () => router.go('/title/${m.slug}')),
-    if (m.trailer != null && AndroidHost.linksOpen)
-      PosterOption(
-        'Trailer',
-        Icons.movie_outlined,
-        () => openLink('https://www.youtube.com/watch?v=${Uri.encodeComponent(m.trailer!)}'),
-      ),
-    // Taking the mark off brings back the place it took away (Store.setWatched).
-    PosterOption(
-      watched ? 'Mark as not watched' : 'Mark as watched',
-      watched ? Icons.check_circle : Icons.check_circle_outline,
-      () {
-        if (watched) return store.setWatched(m.slug, false);
-        final before = store.watchedBefore([m.slug]);
-        store.setWatched(m.slug, true);
-        said('Marked as watched.', () => store.putBack(before));
-      },
-      on: watched,
-    ),
-    // The top of Home: the person's favourites take turns there, a day each.
-    PosterOption(
-      favourite ? 'Shown on my Home' : 'Show on my Home',
-      favourite ? Icons.star : Icons.star_outline,
-      () => store.setFavourite(m.slug, !favourite),
-      on: favourite,
-    ),
-    // Thumbs, for what For you suggests; the same one again takes it off.
-    PosterOption(
-      'I like this',
-      rating > 0 ? Icons.thumb_up : Icons.thumb_up_outlined,
-      () => store.setRating(m.slug, rating > 0 ? 0 : 1),
-      on: rating > 0,
-    ),
-    PosterOption(
-      'Not for me',
-      rating < 0 ? Icons.thumb_down : Icons.thumb_down_outlined,
-      () => store.setRating(m.slug, rating < 0 ? 0 : -1),
-      on: rating < 0,
-    ),
-    if (inContinue)
-      PosterOption('Remove from Continue watching', Icons.close, () {
-        final before = store.placesOf(m.slug);
-        store.forgetResume(m.slug);
-        said('Removed from Continue watching.', () => store.putBack(before));
-      }),
-  ];
+      myList,
+    ];
+  }
+  if (m.noSource) return [myList, details];
+  final rating = store.rating(m.slug);
+  final notForMe = PosterOption(
+    'Not for me',
+    rating < 0 ? Icons.thumb_down : Icons.thumb_down_outlined,
+    () {
+      store.setRating(m.slug, rating < 0 ? 0 : -1);
+      if (rating >= 0) {
+        said('You won’t see it on Home.', () => store.setRating(m.slug, rating));
+      }
+    },
+    on: rating < 0,
+    toggle: 'Not for me',
+    removes: rating >= 0,
+  );
+  // A series not started is chosen on its page.
+  if (play == null) return [details, myList, if (onHome) notForMe];
+  return [playing(play), myList, details, if (onHome) notForMe];
 }
 
 // True while a poster's options are open: the moving shelf on Home stands still under them.
@@ -187,23 +190,37 @@ Future<void> showPosterOptions(
   BuildContext context,
   data.Title m, {
   bool inContinue = false,
+  bool onHome = false,
+  // In place of the card's own (tests).
+  @visibleForTesting List<PosterOption>? given,
 }) async {
   final router = RouterScope.of(context);
   final box = context.findRenderObject();
   if (router == null || box is! RenderBox || !box.hasSize) return;
   if (isTouch) HapticFeedback.mediumImpact();
+  // The options outlive the card: a moving shelf can carry it away while they're open, so they
+  // work from the app's own navigator, not the card.
+  final navigator = Navigator.of(context, rootNavigator: true);
   // Measured where the dialog is laid out: the app's own space, which a smaller or larger display
   // size scales on screen (a phone's default draws everything smaller), not the screen's.
-  final space = Navigator.of(context, rootNavigator: true).overlay?.context.findRenderObject();
+  final space = navigator.overlay?.context.findRenderObject();
   final card =
       box.localToGlobal(Offset.zero, ancestor: space is RenderBox ? space : null) & box.size;
   // The poster itself, without the name under it: 2 by 3, from the card's top.
   final poster = Rect.fromLTWH(card.left, card.top, card.width, min(card.height, card.width * 1.5));
-  final options = posterOptions(context, m, router, inContinue: inContinue);
+  // Opened by holding OK or Enter: the arrows start on the first option. A right click or a long
+  // press doesn't light one.
+  final byKey = okHeld;
+  // The card the keyboard was on, to find its neighbour if an option takes it away.
+  final focused = FocusManager.instance.primaryFocus;
+  final cardFocus = focused != null && focused.context != null && byKey ? focused : null;
+  final where = MatrixUtils.transformRect(box.getTransformTo(null), Offset.zero & box.size);
+  final options =
+      given ?? posterOptions(navigator.context, m, router, inContinue: inContinue, onHome: onHome);
   posterOptionsOpen.value = true;
   try {
     await showGeneralDialog<void>(
-      context: context,
+      context: navigator.context,
       barrierDismissible: true,
       barrierLabel: 'Close',
       barrierColor: const Color(0x73000000),
@@ -213,8 +230,10 @@ Future<void> showPosterOptions(
         options: options,
         title: m.title,
         animation: animation,
+        byKey: byKey,
         onPick: (o) {
           Navigator.of(dialog).pop();
+          if (o.removes && cardFocus != null) _focusNear(cardFocus, where);
           o.onPick();
         },
       ),
@@ -224,63 +243,207 @@ Future<void> showPosterOptions(
   }
 }
 
-// Where the buttons go: a half circle bulging out from the poster's right edge, or its left
-// where the right has no room, its middle at the middle of the poster. On a screen with room on
-// neither side (a phone), the half circle sits over the poster itself.
+// The card the keyboard was on is going: once it has, the focus goes to whatever is nearest
+// where it was, its own row first, rather than to the top of the page.
+void _focusNear(FocusNode card, Rect was) {
+  final scope = card.enclosingScope;
+  var frames = 0;
+  void look(Duration _) {
+    if (card.context?.mounted ?? false) {
+      if (++frames < 6) WidgetsBinding.instance.addPostFrameCallback(look);
+      WidgetsBinding.instance.scheduleFrame();
+      return;
+    }
+    if (scope == null || scope.context == null) return;
+    FocusNode? best;
+    var score = double.infinity;
+    for (final n in scope.traversalDescendants) {
+      if (n is FocusScopeNode || !n.canRequestFocus || n.context == null) continue;
+      final r = n.rect;
+      final s = (r.center.dy - was.center.dy).abs() * 3 + (r.center.dx - was.center.dx).abs();
+      if (s < score) {
+        score = s;
+        best = n;
+      }
+    }
+    best?.requestFocus();
+  }
+
+  WidgetsBinding.instance.addPostFrameCallback(look);
+}
+
+// Where the buttons go: a curve bulging out from the poster's right edge, or its left where the
+// right has no room, its middle at the middle of the poster, each name beside its button on the
+// outside. On a screen with room on neither side (a phone) the curve sits over the poster itself.
+// Each button sits a whole row below the one above it, so no two buttons or names ever share a
+// line; where the screen is too short for the curve they stand in a straight column, smaller if
+// they must.
 class ArcLayout {
-  ArcLayout._(this.centre, this.radius, this.angles, this.right);
+  ArcLayout._({
+    required this.origin,
+    required this.centres,
+    required this.labels,
+    required this.right,
+    required this.button,
+  });
 
-  final Offset centre;
-  final double radius;
-  // Each button's angle, top to bottom; 0 points right.
-  final List<double> angles;
+  // Where the buttons fly out from.
+  final Offset origin;
+  // Each button's middle, top to bottom.
+  final List<Offset> centres;
+  // Each name's box, beside its button.
+  final List<Rect> labels;
   final bool right;
+  // The buttons' size: [full], less on a very short screen.
+  final double button;
 
-  Offset at(int i, [double out = 1]) =>
-      centre + Offset(cos(angles[i]), sin(angles[i])) * (radius * out);
+  static const full = 56.0;
+  // Between a button and its name.
+  static const between = 8.0;
+  static const margin = 12.0;
+  // Half the curve, either side of level: about 50°.
+  static const half = 50 * pi / 180;
 
-  static const button = 56.0;
-  // The name beside each button, outside the circle.
-  static const label = 118.0;
+  Offset at(int i, [double out = 1]) => origin + (centres[i] - origin) * out;
 
-  factory ArcLayout.around(Rect poster, Size screen, EdgeInsets padding, int count) {
-    const margin = 12.0;
-    // Enough of a curve for the buttons not to touch: about 72 points of arc each.
-    final span = min(pi * 0.9, max(pi * 0.45, count * 0.42));
-    var radius = max(poster.height * 0.42, (count * 72) / span);
-    final room = radius + button / 2 + label + margin;
+  Rect buttonAt(int i) => Rect.fromCenter(center: centres[i], width: button, height: button);
+
+  // The button and its name together: the part that answers a tap.
+  Rect rowAt(int i) => buttonAt(i).expandToInclude(labels[i]);
+
+  // [names]: each name's measured size, padding included.
+  factory ArcLayout.around(Rect poster, Size screen, EdgeInsets padding, List<Size> names) {
+    final count = names.length;
+    final tallest = names.fold(0.0, (a, s) => max(a, s.height));
+    final top = padding.top + margin, bottom = screen.height - padding.bottom - margin;
+    final room = max(0.0, bottom - top);
+    // A row's height, with a clear gap to the next.
+    var button = full;
+    var row = max(button, tallest) + 8;
+    // The angles, evenly over the curve, and the radius that keeps rows a whole row apart where
+    // they're closest (the ends).
+    final span = count <= 1 ? 0.0 : min(2 * half, (count - 1) * 36 * pi / 180);
+    final angles = [
+      for (var i = 0; i < count; i++) count == 1 ? 0.0 : -span / 2 + span * i / (count - 1),
+    ];
+    var closest = double.infinity;
+    for (var i = 1; i < count; i++) {
+      closest = min(closest, sin(angles[i]) - sin(angles[i - 1]));
+    }
+    var radius = max(poster.height * 0.42, count < 2 ? 0.0 : row / closest);
+    var straight = false;
+    if (count > 1 && 2 * radius * sin(span / 2) + button > room) {
+      // Too short for the curve: a column, the rows as close as they may be, the buttons
+      // smaller if even that doesn't fit.
+      straight = true;
+      row = min(row, (room - button) / (count - 1));
+      if (row < button + 2) {
+        button = max(36.0, room / count - 2);
+        row = max(button + 2, (room - button) / (count - 1));
+      }
+      radius = poster.width * 0.42;
+    }
+    final ys = [
+      for (var i = 0; i < count; i++)
+        straight ? (i - (count - 1) / 2) * row : radius * sin(angles[i]),
+    ];
+    final xs = [for (var i = 0; i < count; i++) straight ? radius : radius * cos(angles[i])];
+    // How far the farthest name reaches from the curve's middle, and the nearest button.
+    final reach = [for (var i = 0; i < count; i++) xs[i] + button / 2 + between + names[i].width];
+    final most = reach.fold(0.0, max);
+    final least = xs.fold(double.infinity, min) - button / 2;
+    final inset = poster.width * 0.15;
     final bool right;
     final double x;
-    if (screen.width - poster.right >= room - poster.width * 0.15) {
+    if (screen.width - margin - (poster.right - inset) >= most) {
       right = true;
-      x = poster.right - poster.width * 0.15;
-    } else if (poster.left >= room - poster.width * 0.15) {
+      x = poster.right - inset;
+    } else if (poster.left + inset - margin >= most) {
       right = false;
-      x = poster.left + poster.width * 0.15;
+      x = poster.left + inset;
     } else {
       // Neither side has room (a phone): over the poster, bulging to the side with more space,
       // the whole curve kept on screen with its names, as far toward the poster as that allows.
       right = screen.width - poster.center.dx >= poster.center.dx;
-      final widest = screen.width - 2 * margin - button / 2 - label;
-      radius = min(radius, max(widest, 80));
-      final out = margin + label + button / 2 + radius;
-      x = right ? screen.width - out : out;
+      if (right) {
+        final lo = margin - least, hi = screen.width - margin - most;
+        x = lo > hi ? lo : poster.center.dx.clamp(lo, hi);
+      } else {
+        final lo = margin + most, hi = screen.width - margin + least;
+        x = lo > hi ? hi : poster.center.dx.clamp(lo, hi);
+      }
     }
     // Kept on screen top and bottom: a lower poster near the edge pushes the curve up.
-    final reach = radius * sin(span / 2) + button / 2 + 16;
-    final top = padding.top + margin + reach;
-    final bottom = screen.height - padding.bottom - margin - reach;
-    final y = bottom >= top ? poster.center.dy.clamp(top, bottom) : screen.height / 2;
-    final angles = [
+    final up = ys.first - button / 2, down = ys.last + button / 2;
+    final y = top - up <= bottom - down
+        ? poster.center.dy.clamp(top - up, bottom - down)
+        : (top + bottom) / 2 - (up + down) / 2;
+    final sign = right ? 1.0 : -1.0;
+    final centres = [for (var i = 0; i < count; i++) Offset(x + sign * xs[i], y + ys[i])];
+    final labels = [
       for (var i = 0; i < count; i++)
         () {
-          final a = count == 1 ? 0.0 : -span / 2 + span * i / (count - 1);
-          return right ? a : pi - a;
+          final c = centres[i];
+          // Never past the screen's edge: a name too long for what's left is cut short.
+          final start = right ? c.dx + button / 2 + between : c.dx - button / 2 - between;
+          var width = min(
+            names[i].width,
+            max(0.0, right ? screen.width - margin - start : start - margin),
+          );
+          // Too little room to read any of it: the button alone, its name read out.
+          if (width < 48) width = 0;
+          return Rect.fromLTWH(
+            right ? start : start - width,
+            c.dy - names[i].height / 2,
+            width,
+            names[i].height,
+          );
         }(),
     ];
-    return ArcLayout._(Offset(x, y), radius, angles, right);
+    return ArcLayout._(
+      origin: Offset(x, y),
+      centres: centres,
+      labels: labels,
+      right: right,
+      button: button,
+    );
   }
 }
+
+// What the options keep clear of: the system's bars, a phone's own bar at the top and its tabs
+// along the bottom, and the window's own buttons along the top of a computer's window.
+EdgeInsets optionsInsets(EdgeInsets padding, Size screen) {
+  var top = padding.top, bottom = padding.bottom;
+  if (phoneLayout(screen)) {
+    top += phoneBarHeight;
+    if (phoneNavShown) bottom += phoneNavHeight;
+  }
+  if (buttonsWidth > 0 && !fullscreen.value) top = max(top, buttonsHeight);
+  return padding.copyWith(top: top, bottom: bottom);
+}
+
+// How an option's name is set, and the room around it. Its spacing is said outright: the
+// Material around the options would otherwise lend it the theme's, wider than it was measured
+// at, and cut the name short.
+TextStyle _nameStyle(bool on) =>
+    textStyle(size: TypeSize.fs13, weight: on ? 600 : 500, height: 1.2).copyWith(letterSpacing: 0);
+const _namePadding = EdgeInsets.symmetric(horizontal: Space.s3, vertical: 5);
+
+// The size each option's name takes at this text size.
+List<Size> measureNames(List<PosterOption> options, TextScaler scale) => [
+  for (final o in options)
+    () {
+      final p = TextPainter(
+        text: TextSpan(text: o.label, style: _nameStyle(o.on)),
+        maxLines: 1,
+        textDirection: TextDirection.ltr,
+        textScaler: scale,
+      )..layout();
+      final size = Size(p.width + _namePadding.horizontal + 1, p.height + _namePadding.vertical);
+      p.dispose();
+      return size;
+    }(),
+];
 
 class _Floating extends StatefulWidget {
   const _Floating({
@@ -288,6 +451,7 @@ class _Floating extends StatefulWidget {
     required this.options,
     required this.title,
     required this.animation,
+    required this.byKey,
     required this.onPick,
   });
 
@@ -295,6 +459,7 @@ class _Floating extends StatefulWidget {
   final List<PosterOption> options;
   final String title;
   final Animation<double> animation;
+  final bool byKey;
   final ValueChanged<PosterOption> onPick;
 
   @override
@@ -303,18 +468,30 @@ class _Floating extends StatefulWidget {
 
 class _FloatingState extends State<_Floating> {
   final scope = FocusScopeNode(debugLabel: 'poster options');
+  // OK went down since the options opened: until it has, the OK that opened them (still held,
+  // repeating, then let go) picks nothing.
+  bool fresh = false;
 
   @override
   void initState() {
     super.initState();
     // Opened with keys: the arrows are on the first option straight away.
+    if (!widget.byKey) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || FocusManager.instance.highlightMode != FocusHighlightMode.traditional) {
-        return;
-      }
+      if (!mounted) return;
       scope.requestFocus();
       scope.nextFocus();
     });
+  }
+
+  KeyEventResult guard(FocusNode _, KeyEvent e) {
+    if (!okKeys.contains(e.logicalKey)) return KeyEventResult.ignored;
+    if (e is KeyRepeatEvent) return KeyEventResult.handled;
+    if (e is KeyDownEvent) {
+      fresh = true;
+      return KeyEventResult.ignored;
+    }
+    return fresh ? KeyEventResult.ignored : KeyEventResult.handled;
   }
 
   @override
@@ -329,46 +506,55 @@ class _FloatingState extends State<_Floating> {
     final arc = ArcLayout.around(
       widget.poster,
       MediaQuery.sizeOf(context),
-      MediaQuery.paddingOf(context),
-      options.length,
+      optionsInsets(MediaQuery.paddingOf(context), MediaQuery.sizeOf(context)),
+      measureNames(options, MediaQuery.textScalerOf(context)),
     );
-    const b = ArcLayout.button;
     final reduced = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     return Semantics(
       scopesRoute: true,
       namesRoute: true,
       explicitChildNodes: true,
       label: '${widget.title}, options',
-      child: FocusScope(
-        node: scope,
-        child: Material(
-          type: MaterialType.transparency,
-          child: AnimatedBuilder(
-            animation: widget.animation,
-            builder: (context, _) => Stack(
-              children: [
-                for (final (i, o) in options.indexed)
-                  () {
-                    // Each button flies out from the poster along its spoke, a moment after the
-                    // one above it.
-                    final start = options.length < 2 ? 0.0 : 0.35 * i / (options.length - 1);
-                    final t = reduced
-                        ? 1.0
-                        : Curves.easeOutBack.transform(
-                            ((widget.animation.value - start) / (1 - start)).clamp(0.0, 1.0),
-                          );
-                    final p = arc.at(i, 0.55 + 0.45 * t);
-                    return Positioned(
-                      left: arc.right ? p.dx - b / 2 : null,
-                      right: arc.right ? null : MediaQuery.sizeOf(context).width - p.dx - b / 2,
-                      top: p.dy - b / 2,
-                      child: Opacity(
-                        opacity: t.clamp(0.0, 1.0),
-                        child: _Option(option: o, right: arc.right, onTap: () => widget.onPick(o)),
-                      ),
-                    );
-                  }(),
-              ],
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: guard,
+        child: FocusScope(
+          node: scope,
+          child: Material(
+            type: MaterialType.transparency,
+            child: AnimatedBuilder(
+              animation: widget.animation,
+              builder: (context, _) => Stack(
+                children: [
+                  for (final (i, o) in options.indexed)
+                    () {
+                      // Each button flies out from the poster along its spoke, a moment after the
+                      // one above it.
+                      final start = options.length < 2 ? 0.0 : 0.35 * i / (options.length - 1);
+                      final t = reduced
+                          ? 1.0
+                          : Curves.easeOutBack.transform(
+                              ((widget.animation.value - start) / (1 - start)).clamp(0.0, 1.0),
+                            );
+                      final shift = arc.at(i, 0.55 + 0.45 * t) - arc.centres[i];
+                      final box = arc.rowAt(i).shift(shift);
+                      return Positioned.fromRect(
+                        rect: box,
+                        child: Opacity(
+                          opacity: t.clamp(0.0, 1.0),
+                          child: _Option(
+                            option: o,
+                            right: arc.right,
+                            button: arc.button,
+                            name: arc.labels[i].width,
+                            onTap: () => widget.onPick(o),
+                          ),
+                        ),
+                      );
+                    }(),
+                ],
+              ),
             ),
           ),
         ),
@@ -380,18 +566,26 @@ class _FloatingState extends State<_Floating> {
 // A round button, glowing softly so it stands off whatever is behind it, with its name beside it
 // on the outside of the curve.
 class _Option extends StatelessWidget {
-  const _Option({required this.option, required this.right, required this.onTap});
+  const _Option({
+    required this.option,
+    required this.right,
+    required this.button,
+    required this.name,
+    required this.onTap,
+  });
 
   final PosterOption option;
   final bool right;
+  final double button, name;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    const b = ArcLayout.button;
+    final b = button;
     return Tap(
       onTap: onTap,
-      label: option.label,
+      label: option.toggle ?? option.label,
+      toggled: option.toggle == null ? null : option.on,
       ring: 3,
       builder: (_, hover) {
         final lit = hover || option.on;
@@ -422,26 +616,37 @@ class _Option extends StatelessWidget {
               ),
             ],
           ),
-          child: Icon(option.icon, size: 26, color: option.on ? Tone.screen : Tone.print),
+          child: Icon(option.icon, size: b * 26 / 56, color: option.on ? Tone.screen : Tone.print),
         );
-        final name = Container(
-          padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: 5),
-          decoration: BoxDecoration(
-            color: const Color.fromRGBO(12, 12, 11, 0.86),
-            borderRadius: BorderRadius.circular(12),
-            boxShadow: const [BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.5), blurRadius: 10)],
-          ),
-          child: Text(
-            option.label,
-            maxLines: 1,
-            style: textStyle(size: TypeSize.fs13, weight: option.on ? 600 : 500, height: 1.2),
+        final label = SizedBox(
+          width: name,
+          child: Container(
+            padding: _namePadding,
+            decoration: BoxDecoration(
+              color: const Color.fromRGBO(12, 12, 11, 0.86),
+              borderRadius: BorderRadius.circular(12),
+              boxShadow: const [BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.5), blurRadius: 10)],
+            ),
+            child: Text(
+              option.label,
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+              style: _nameStyle(option.on),
+            ),
           ),
         );
+        if (name == 0) {
+          return Align(
+            alignment: right ? Alignment.centerLeft : Alignment.centerRight,
+            child: circle,
+          );
+        }
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: right
-              ? [circle, const SizedBox(width: Space.s2), name]
-              : [name, const SizedBox(width: Space.s2), circle],
+              ? [circle, const SizedBox(width: ArcLayout.between), label]
+              : [label, const SizedBox(width: ArcLayout.between), circle],
         );
       },
     );

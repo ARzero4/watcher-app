@@ -95,16 +95,23 @@ if [ -f "$UPLOAD/watcher.db.json" ]; then
   gzip -t "$UPLOAD/watcher.db.gz"
   cp -p "$CAT/watcher.db.gz" "$CAT/watcher.db.gz.previous" 2>/dev/null || true
   cp -p "$CAT/watcher.db.json" "$CAT/watcher.db.json.previous" 2>/dev/null || true
-  if [ -f "$UPLOAD/watcher.db.patch.gz" ]; then
-    gzip -t "$UPLOAD/watcher.db.patch.gz"
-    install -m 644 "$UPLOAD/watcher.db.patch.gz" "$CAT/watcher.db.patch.gz.next"
-    mv -f "$CAT/watcher.db.patch.gz.next" "$CAT/watcher.db.patch.gz"
-  fi
+  # The patch and format 3's .zst (deploy.ps1 sends those the note goes with), then the .gz, and
+  # the note naming them last.
+  for file in watcher.db.patch.gz watcher.db.patch.zst watcher.db.zst; do
+    [ -f "$UPLOAD/$file" ] || continue
+    case $file in *.gz) gzip -t "$UPLOAD/$file" ;; esac
+    install -m 644 "$UPLOAD/$file" "$CAT/$file.next"
+    mv -f "$CAT/$file.next" "$CAT/$file"
+  done
   install -m 644 "$UPLOAD/watcher.db.gz" "$CAT/watcher.db.gz.next"
   install -m 644 "$UPLOAD/watcher.db.json" "$CAT/watcher.db.json.next"
   mv -f "$CAT/watcher.db.gz.next" "$CAT/watcher.db.gz"
   mv -f "$CAT/watcher.db.json.next" "$CAT/watcher.db.json"
-  [ -f "$UPLOAD/watcher.db.patch.gz" ] || rm -f "$CAT/watcher.db.patch.gz"
+  # What wasn't sent goes, as the VPS's publish does: a format 3 app is never sent a .zst or a
+  # patch from another version than the note names.
+  for file in watcher.db.patch.gz watcher.db.patch.zst watcher.db.zst; do
+    [ -f "$UPLOAD/$file" ] || rm -f "$CAT/$file"
+  done
   # The lock goes at once: nothing after this touches the catalogue.
   exec 8>&-
   echo "catalogue updated: $(cat "$CAT/watcher.db.json")"
@@ -147,6 +154,19 @@ fi
 if ! grep -q '^WATCHER_SKIP_MARKERS=' "$HOME_DIR/api.env"; then
   echo 'WATCHER_SKIP_MARKERS=arzero4' >> "$HOME_DIR/api.env"
   echo 'added the skip-time marker'
+fi
+# This VPS's own public addresses, which add-ons may not lead the service to (src/hosts.js): a
+# container reaching them arrives from inside. Added once (IPv6 by its /64); delete the line and
+# deploy again after the addresses change, or edit it.
+if ! grep -q '^WATCHER_OWN_ADDRESSES=' "$HOME_DIR/api.env"; then
+  OWN=$(ip -o addr show scope global 2>/dev/null |
+    awk '{ split($4, a, "/"); if ($3 == "inet6") print a[1] "/64"; else if ($3 == "inet") print a[1] }' | sort -u | paste -sd, -)
+  if [ -n "$OWN" ]; then
+    echo "WATCHER_OWN_ADDRESSES=$OWN" >> "$HOME_DIR/api.env"
+    echo "added this VPS's own addresses for the add-on checks: $OWN"
+  else
+    echo "WARNING: this VPS's addresses could not be read; add WATCHER_OWN_ADDRESSES to api.env by hand"
+  fi
 fi
 PROXY_SECRET=$(sed -n 's/^WATCHER_PROXY_SECRET=//p' "$HOME_DIR/api.env")
 printf 'proxy_set_header X-Watcher-Proxy "%s";\n' "$PROXY_SECRET" > "$PROXY_CONF.new"
@@ -265,7 +285,7 @@ printf 'public health: '; curl -s --max-time 10 "https://$DOMAIN/v1/health"; ech
 printf 'admin on public address (want 404): '
 curl -s -o /dev/null -w '%{http_code}\n' --max-time 10 "https://$DOMAIN/admin/v1/health"
 printf 'admin port open to the internet (want no): '
-ss -tln | grep -qE '0\.0\.0\.0:5810[01] ' && echo YES || echo no
+ss -tln | grep -qE '(0\.0\.0\.0|\[::\]|\*):5810[01] ' && echo YES || echo no
 
 # Reported, not required: a failure here doesn't undo the deploy. Only when the site changed,
 # as only that can stop renewal, and for a minute at most: Let's Encrypt's test servers can hang.

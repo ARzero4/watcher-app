@@ -3,6 +3,38 @@ What's new in Watcher
 Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
 
 
+1.0.20  (9 December)
+
+- Films no longer freeze when a copy is slow to start, and Watcher gives busy hosts a rest
+  rather than asking them again and again.
+- Closing the player stops its torrent.
+- Watch together: a pause or skip made while a film opens or changes copy now reaches everyone,
+  and a room link asks before you join.
+- A title's options show at most four choices. The rest, such as Download and Trailer, are under
+  the ... button on the title page.
+- Computers: Home's top picture runs the full width, and its text stays readable on any poster.
+- Notes close by themselves and sit small at the bottom of the screen.
+- Title pages: names open the person's page, and short facts such as language and length show on
+  the page itself.
+- Episodes not out yet show their date in place of Play.
+- Fewer, simpler options. In the player: one Sound style, one Quality page, and Audio &
+  subtitles in one button. Downloads and filters are simpler too.
+- Settings is shorter: its options sit on pages for Watching, Downloads & data, Notifications,
+  Account and About.
+- In the player, Esc (or a controller's B) pauses first; press it again to leave.
+- Game controllers work on computers too, with vibration.
+- The volume bar shows your device's own level past 200%.
+- Sign-in: password managers work, your name is remembered, and invite codes fill themselves in
+  from a link or a pasted message.
+- Touch lock is easy to undo, and "Start over" sits in the middle.
+- The header fits on one row in smaller windows, and pages are centred.
+- Phones: fixes to Home, the title page and the player's volume.
+- Watcher asks to send notifications only when you follow something or download.
+- Catalogue updates wait for Wi-Fi unless you allow mobile data.
+- Smart downloads keep episodes you marked not watched.
+- Many smaller fixes.
+
+
 1.0.19  (8 December)
 
 - Watch together: open a room from the player's menu and send its link. Everyone's film stays

@@ -214,6 +214,12 @@ class Live {
   bool _running = false;
   StreamSubscription<String>? _lines;
   Timer? _quiet;
+  // Which run of the loop is the live one: a loop from before end() that wakes from a wait after
+  // begin() started another sees it isn't, and stops, so there's never two streams open (each
+  // command would be done twice).
+  int _run = 0;
+  // The stream being read now, ended at once by end().
+  Completer<void>? _reading;
 
   // From the shell, once the app is signed in: keeps the stream open from now on, opening it
   // again when it closes or the connection drops.
@@ -222,18 +228,32 @@ class Live {
     // Tests have no service to keep a stream open to.
     if (_running || Platform.environment.containsKey('FLUTTER_TEST')) return;
     _running = true;
-    unawaited(_loop());
+    unawaited(_loop(++_run));
   }
 
+  // Signed out (or the shell closed): the stream let go, and what it said with it. The next
+  // account doesn't find itself in the last one's room.
   void end() {
     _running = false;
+    _run++;
     unawaited(_lines?.cancel());
+    _lines = null;
     _quiet?.cancel();
+    final reading = _reading;
+    _reading = null;
+    if (reading != null && !reading.isCompleted) reading.complete();
+    room.value = null;
+    me = null;
+    myName = null;
+    remoteFor = null;
+    devices.value = const [];
+    statuses.value = const {};
   }
 
-  Future<void> _loop() async {
+  Future<void> _loop(int run) async {
     var wait = const Duration(seconds: 2);
-    while (_running) {
+    bool live() => _running && run == _run;
+    while (live()) {
       if (!app.api.signedIn || app.offline.value) {
         await Future<void>.delayed(const Duration(seconds: 10));
         continue;
@@ -241,6 +261,11 @@ class Live {
       var opened = false;
       try {
         final response = await app.api.open('/v1/live${onTv ? '?kind=tv' : ''}');
+        if (!live()) {
+          // Ended while it opened: let go unread.
+          unawaited(response.drain<void>().catchError((Object _) {}));
+          return;
+        }
         if (response.statusCode == 200) {
           opened = true;
           await _read(response.transform(utf8.decoder));
@@ -250,8 +275,8 @@ class Live {
       } on Object {
         // Dropped; opened again below.
       }
+      if (!live()) return;
       _gone();
-      if (!_running) return;
       // A stream that was open is opened again at once (the service closes each after a few
       // minutes); one that couldn't be is tried again later and later, up to a minute.
       wait = opened ? const Duration(seconds: 1) : (wait * 2 > _most ? _most : wait * 2);
@@ -265,7 +290,7 @@ class Live {
   // Reads events until the stream ends. Something comes every 20 s at least; nothing for 50 s is a
   // connection gone quiet, which is let go.
   Future<void> _read(Stream<String> text) {
-    final done = Completer<void>();
+    final done = _reading = Completer<void>();
     var buffer = '', name = '', data = '';
     void quiet() {
       _quiet?.cancel();
@@ -357,7 +382,7 @@ class Live {
       case 'command':
         if (m['command'] is Map<String, dynamic>) _command(m['command'] as Map<String, dynamic>);
       case 'room':
-        room.value = Room.from(m['room']);
+        take(Room.from(m['room']));
       case 'reaction':
         reactions.add((name: '${m['name']}', reaction: '${m['reaction']}'));
       // The titles with no source changed, or this is the version as the stream opens.
@@ -442,6 +467,18 @@ class Live {
     return (room: found, error: null);
   }
 
+  // A room's state as the service last said it, unless what's here is newer: the answer to a
+  // change made here can come after the live stream's word of a later change by someone else,
+  // and taking it would put the room back. Another room (or none before) is always taken.
+  @visibleForTesting
+  void take(Room? next) {
+    final now = room.value;
+    if (next != null && now != null && next.code == now.code && next.version < now.version) {
+      return;
+    }
+    room.value = next;
+  }
+
   Future<void> leave() async {
     final r = room.value;
     room.value = null;
@@ -471,7 +508,11 @@ class Live {
       },
     );
     if (a.data['now'] case final num now) clock.heard(now.toInt());
-    if (a.ok) room.value = Room.from(a.data['room']) ?? room.value;
+    // Left, or moved to another room, while it was said: that's what counts now.
+    if (room.value?.code != r.code) return;
+    if (a.ok) {
+      if (Room.from(a.data['room']) case final next?) take(next);
+    }
     // The room went (closed after everyone left, or the service restarted).
     if (a.http == 404) room.value = null;
   }

@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <mutex>
 #include <string>
 
 namespace {
@@ -66,11 +67,22 @@ winrt::Windows::Foundation::TimeSpan Millis(int64_t ms) {
       std::chrono::milliseconds(ms));
 }
 
-// Hears Windows change the speakers or headphones it plays to, from its own thread, and posts
-// that to the window.
+// Hears Windows' speakers and headphones from its own thread, and posts to the window when the
+// one Watcher was playing to goes: unplugged, switched off, a Bluetooth headset gone. Plugging
+// headphones in (or a headset connecting) only moves the default to them, and isn't posted, so
+// the film plays on through them.
 class OutputWatch : public IMMNotificationClient {
  public:
-  explicit OutputWatch(HWND window) : window_(window) {}
+  OutputWatch(HWND window, IMMDeviceEnumerator* devices) : window_(window) {
+    Microsoft::WRL::ComPtr<IMMDevice> now;
+    if (SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eMultimedia, &now))) {
+      LPWSTR id = nullptr;
+      if (SUCCEEDED(now->GetId(&id)) && id != nullptr) {
+        current_ = id;
+        ::CoTaskMemFree(id);
+      }
+    }
+  }
 
   ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
   ULONG STDMETHODCALLTYPE Release() override {
@@ -88,23 +100,48 @@ class OutputWatch : public IMMNotificationClient {
     return E_NOINTERFACE;
   }
 
+  // The default moving is remembered, not posted: the one before may still be there (headphones
+  // plugged in beside the speakers), and its going is what counts.
   HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role,
-                                                   LPCWSTR) override {
+                                                   LPCWSTR id) override {
     if (flow == eRender && role == eMultimedia) {
-      ::PostMessage(window_, MediaControls::kOutputMessage, 0, 0);
+      std::lock_guard<std::mutex> hold(lock_);
+      previous_ = current_;
+      current_ = id != nullptr ? id : L"";
     }
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
-  HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
-  HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR id) override {
+    Gone(id);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR id, DWORD state) override {
+    if (state != DEVICE_STATE_ACTIVE) Gone(id);
+    return S_OK;
+  }
   HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override {
     return S_OK;
   }
 
  private:
+  // A device that stopped: posted when it's the one playing now, or the one just before (Windows
+  // may move the default first and say the old one went after).
+  void Gone(LPCWSTR id) {
+    if (id == nullptr) return;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      const std::wstring gone(id);
+      if (gone.empty() || (gone != current_ && gone != previous_)) return;
+      previous_.clear();
+    }
+    ::PostMessage(window_, MediaControls::kOutputMessage, 0, 0);
+  }
+
   HWND window_;
   std::atomic<ULONG> refs_{1};
+  std::mutex lock_;
+  std::wstring current_, previous_;
 };
 
 }  // namespace
@@ -224,7 +261,7 @@ MediaControls::MediaControls(HWND window, flutter::BinaryMessenger* messenger)
 
   if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                  IID_PPV_ARGS(&state->devices)))) {
-    state->output = new OutputWatch(window);
+    state->output = new OutputWatch(window, state->devices.Get());
     if (FAILED(state->devices->RegisterEndpointNotificationCallback(state->output))) {
       state->output->Release();
       state->output = nullptr;

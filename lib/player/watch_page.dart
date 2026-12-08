@@ -25,8 +25,10 @@ import '../data/catalogue.dart' as data;
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/widgets.dart';
+import '../input/controller.dart';
 import '../main.dart' show tvOverscan;
 import '../shell/note.dart' show noteText;
+import '../shell/controls_page.dart';
 import '../shell/portrait.dart';
 import '../shell/router.dart';
 import '../shell/window_bar.dart';
@@ -41,6 +43,7 @@ import 'health.dart';
 import 'intro_finder.dart';
 import 'intro_prints.dart';
 import 'lane_worker.dart';
+import 'menu_parts.dart' show MenuHead;
 import 'mini_player.dart';
 import 'net_speed.dart' show aimFor, dataSaverOn, network, saverHeight;
 import 'opened_file.dart';
@@ -133,6 +136,9 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   final checks = <String, Future<bool?>>{};
   // What each stream's check said once it came back: false for one that didn't answer.
   final answered = <String, bool?>{};
+  // Each "Try again" starts a new attempt: checks and lists from the one before that come back
+  // late are let go, rather than ruling out a copy the new attempt is opening.
+  int attempt = 0;
   // What each copy's host said to its check, handed to the fast lane so it needn't ask again.
   final heardFrom = <String, HostAnswer>{};
   // Hosts and copies the film got stuck on, so Auto doesn't go back to them for this film.
@@ -440,9 +446,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     }
     asking = true;
     lastAsked = DateTime.now();
+    final tries = attempt;
     try {
       final found = await s.findStreams(app.api, m, ep, again: true);
-      if (!mounted || found.error) return;
+      if (!mounted || found.error || tries != attempt) return;
       final known = {for (final x in order) x.url};
       final fresh = [
         for (final x in s.playOrder(found.streams, null, null, viewing: viewing))
@@ -586,8 +593,21 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // Where data costs (mobile data, a phone's hotspot, Data Saver), a sixth of that.
   int testBudget = (meteredNow() ? 4 : 24) * 1024 * 1024;
 
+  // One round of tests at a time: each spends what's left of the budget before the one before
+  // has taken off its own.
+  bool testingAhead = false;
+
   Future<void> testAhead() async {
-    if (!started || testBudget < 256 * 1024 || app.offline.value) return;
+    if (testingAhead || !started || testBudget < 256 * 1024 || app.offline.value) return;
+    testingAhead = true;
+    try {
+      await _testAhead();
+    } finally {
+      testingAhead = false;
+    }
+  }
+
+  Future<void> _testAhead() async {
     final minutes = viewing.minutes;
     final next = [
       for (final x in order.skip(at))
@@ -744,7 +764,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   Timer? hide, stall, noticeTimer, osdTimer, ticker, saver, sleepTimer, nextTimer, errorCheck;
   int sleep = 0;
   Duration? loopA, loopB;
-  double? heard, saw;
   s.Subtitle? chosen;
   // The subtitle the player has now, which may stay after subtitles are turned off: off only
   // stops drawing them, as giving the player another subtitle track (one in the file) makes it
@@ -934,17 +953,19 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       case MediaKey.previous:
         toEpisode(false);
       case MediaKey.forward:
-        skipBy(prefs.get<int>('skip'));
+        skipBy(skipSeconds);
       case MediaKey.rewind:
-        skipBy(-prefs.get<int>('skip'));
+        skipBy(-skipSeconds);
       case MediaKey.seek:
         if (c.position != null) seekTo(c.position!);
     }
   }
 
-  // The newest player on screen answers the system; the one closing behind it doesn't.
-  static int _newest = 0;
-  final int _myTurn = ++_newest;
+  // The newest player open answers the system; the one closing behind it doesn't. Kept as a list,
+  // so when the newest closes first (a full player that failed, over one in the mini player), the
+  // one left answers again.
+  static final _players = <WatchPageState>[];
+  bool get newest => _players.isNotEmpty && identical(_players.last, this);
 
   String? get nextHref => following == null
       ? null
@@ -997,8 +1018,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
           reveal();
         }
       }),
+      // Only once this copy is the engine's: until then a length is the copy before's, still
+      // playing during a switch (a live or HLS one, whose length grows).
       player.stream.duration.listen((d) {
-        if (d > Duration.zero && !started) onStarted();
+        if (d > Duration.zero && !started && handedOver == loads && answer != null) onStarted();
       }),
       // An error can arrive after the next stream has begun, so it counts only if nothing
       // has started a moment later.
@@ -1050,11 +1073,11 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         if (!started) onBuffering(b);
       }),
       SystemMedia.shared.commands.listen((c) {
-        if (_myTurn == _newest) onSystemCommand(c);
+        if (newest) onSystemCommand(c);
       }),
       // Headphones out, or the speakers changed: pause, and stay paused.
       SystemMedia.shared.headphonesOut.listen((_) {
-        if (mounted && _myTurn == _newest && playing) {
+        if (mounted && newest && playing) {
           unawaited(player.pause());
           flash('Paused: the headphones were taken out');
         }
@@ -1101,24 +1124,13 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     // next episode opens while the one before is still open.
     final binge = ep != null && _open > 0 && _lastSlug == widget.slug;
     _lastSlug = widget.slug;
-    // The speed too, and the picture turned or flipped: chosen for this title.
+    // The speed too: chosen for this title.
     if (!binge &&
         (prefs.get<String>('fit') != 'auto' ||
             prefs.get<String>('aspect').isNotEmpty ||
             prefs.number('zoom') != 1 ||
-            prefs.number('speed') != 1 ||
-            prefs.get<num>('rotate') != 0 ||
-            prefs.get<bool>('flipX') ||
-            prefs.get<bool>('flipY'))) {
-      prefs.set({
-        'fit': 'auto',
-        'aspect': '',
-        'zoom': 1.0,
-        'speed': 1.0,
-        'rotate': 0,
-        'flipX': false,
-        'flipY': false,
-      });
+            prefs.number('speed') != 1)) {
+      prefs.set({'fit': 'auto', 'aspect': '', 'zoom': 1.0, 'speed': 1.0});
     }
     // The first player in the full window: one in the mini player doesn't count, so a film
     // started while another is in the box opens as any film does.
@@ -1127,6 +1139,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     // starts with its sound.
     if (_open == 0 && prefs.get<bool>('muted')) prefs.set({'muted': false});
     _open++;
+    _players.add(this);
     if (!widget.mini) _full++;
     app.playersOpen.value = _open;
     windowModes.addListener(onWindowMode);
@@ -1154,7 +1167,11 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     }
     HardwareKeyboard.instance.addHandler(onMiniKey);
     HardwareKeyboard.instance.addHandler(onLostKey);
-    // A computer set to open films in fullscreen (Settings > More).
+    // A controller: its right stick sets a computer's volume, and while the film plays it only
+    // vibrates for what was meant (input/rumble.dart).
+    Controllers.shared.rightStick.addListener(onStick);
+    Controllers.shared.filmPlaying = filmPlaying;
+    // A computer set to open films in fullscreen (Settings > Watching).
     if (!Platform.isAndroid &&
         !Platform.isIOS &&
         !widget.mini &&
@@ -1174,11 +1191,12 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         unawaited(SystemChrome.setPreferredOrientations(const []));
       }
       AndroidHost.pip.addListener(onAndroidPip);
-      // The phone's volume buttons reach the player once they'd do nothing more on their own. A
-      // TV's volume stays the TV's.
+      // The phone's volume buttons step as every other way of setting the volume does: the
+      // player's own first, the phone's only past its ends (onVolumeKey). A TV's volume stays
+      // the TV's.
       if (!onTv) {
         AndroidHost.onVolumeKey = onVolumeKey;
-        unawaited(AndroidHost.volumeKeys(open: true, boosted: engine.volume > 1));
+        unawaited(AndroidHost.volumeKeys(open: true, boosted: true));
       }
       life = AppLifecycleListener(onHide: onHidden, onShow: onShown);
       // The sound may carry on with the screen off, when that's chosen (background_sound.dart).
@@ -1205,6 +1223,12 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   bool onBack() {
     // In the mini player, Back belongs to the pages.
     if (widget.mini) return false;
+    // Touch locked, Back unlocks rather than closing the film (TouchLock does it first; this is
+    // for while it isn't up, as in the system's small window).
+    if (touchLocked) {
+      lockTouch(false);
+      return true;
+    }
     if (countdown != null) {
       stayHere();
       return true;
@@ -1308,7 +1332,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   }
 
   // Double taps on a side that add up, as long as they come within a moment of each other: each
-  // one skips the "Skip by" setting on from where the first began ("+30 s"), shown on that side
+  // one skips 10 s more on from where the first began ("+30 s"), shown on that side
   // with a ripple. Taps that follow on the same side count too.
   ({bool forward, int total, Duration from})? tapRun;
   int taps = 0;
@@ -1320,7 +1344,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     final run = tapRun;
     final going = run != null && run.forward == forward;
     final from = going ? run.from : player.state.position;
-    final total = (going ? run.total : 0) + prefs.get<int>('skip');
+    final total = (going ? run.total : 0) + skipSeconds;
     setState(() {
       tapRun = (forward: forward, total: total, from: from);
       taps++;
@@ -1607,6 +1631,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   }) async {
     final m = movie;
     if (m == null) return;
+    final tries = attempt;
     // The add-ons' subtitles are asked for beside the list, which doesn't wait for them.
     final subtitles = findSubtitles(app.api, m, ep);
     // A list asked for ahead (streams_ahead.dart), when there's one still fresh.
@@ -1614,7 +1639,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     final wasAhead = early != null ? earlyAhead : ahead != null;
     var found = ahead == null ? await s.findStreams(app.api, m, ep, again: again) : await ahead;
     if (wasAhead && found.error) found = await s.findStreams(app.api, m, ep);
-    if (!mounted) return;
+    if (!mounted || tries != attempt) return;
     // A copy on this device plays first, and plays without the internet.
     final local = app.downloads.copyOf(saveAs);
     if (local != null) {
@@ -1635,7 +1660,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     }
     await Decoders.load();
     await screenChecked;
-    if (!mounted) return;
+    if (!mounted || tries != attempt) return;
     // In order by each copy's whole score (best_copies.dart): its name, its test, its host.
     final weighing = Weighing.here(widget.slug, ep, viewing: viewing);
     var ranked = s.playOrder(
@@ -1662,7 +1687,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     }
     // Nothing known yet of the copies Play would start on: the best few race (raceStart).
     if (params['pick'] == null && local == null) ranked = await raceStart(ranked);
-    if (!mounted) return;
+    if (!mounted || tries != attempt) return;
     listIn ??= startClock.elapsed;
     setState(() {
       answer = found;
@@ -1716,6 +1741,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     var over = false;
     String? kept;
     final resume = resumeFraction;
+    final tries = attempt;
     Future<Verdict> look(s.Stream x) async {
       if (x.kind != 'file' || !x.url.startsWith('http') || x.live) return quickRead(x);
       final lane = await Lane.shared.open(x.url, x.headers, resume: resume);
@@ -1741,7 +1767,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         final a = v.answer;
         if (a != null) heardFrom[x.url] = a;
         final alive = v.alive;
-        if (alive == null || !mounted) return;
+        if (alive == null || !mounted || tries != attempt) return;
         checks[x.url] ??= Future<bool?>.value(alive);
         if (answer == null) {
           answered[x.url] = alive;
@@ -1767,6 +1793,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   int _checking = 0;
 
   void checkAll() {
+    final tries = attempt;
     for (final stream in order) {
       if (checks.containsKey(stream.url)) continue;
       final done = Completer<bool?>();
@@ -1774,7 +1801,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       _checkQueue.add((stream, done));
       unawaited(
         check.then((alive) {
-          if (!mounted) return;
+          if (!mounted || tries != attempt) return;
           setState(() => answered[stream.url] = alive);
           // The film opened without waiting for this check, and the host turned out not to be
           // there: on to the next copy now, rather than after the stall's wait.
@@ -1912,7 +1939,14 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         // Where it resumes comes with its start and end.
         at: startAt,
       );
-      if (run != loads || !mounted) return;
+      if (run != loads || !mounted) {
+        // Opened for a load no longer wanted: the helper stops fetching and sharing it, unless
+        // the copy wanted now is this same torrent (its own load has it).
+        if (opened != null && helper != null && (!mounted || stream?.url != current.url)) {
+          unawaited(helper.stopPlaying(opened).catchError((Object _) {}));
+        }
+        return;
+      }
       if (opened == null) return skipStream('The torrent wouldn’t open');
       address = opened;
       torrentPlaying = opened;
@@ -1944,7 +1978,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       () => laneRules(
         wifi: app.downloads.onWifi && !meteredNow(),
         mobileFull: prefs.get<bool>('mobileFull') && !dataSaverNow(),
-        loadPaused: prefs.get<bool>('loadPaused'),
+        // Always, where it's at full speed: not on mobile data unless chosen, nor Data Saver.
+        loadPaused: true,
       ),
     );
     var headers = current.headers;
@@ -2088,7 +2123,11 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       bytes: info.bytes,
       tenBit: info.tenBit,
       quickLook: !lookFully.contains(current.url) && quickLookFits(current, address),
+      // Another copy asked for meanwhile (a quick skip): this one isn't opened after all.
+      still: () => run == loads && mounted,
+      handing: () => handedOver = run,
     );
+    if (run != loads || !mounted) return;
     handedOver = run;
     // The copy before has stopped now: the circle shows while this one starts (loadingShown),
     // and the health line and skip buttons that were the old copy's go until it plays.
@@ -2423,7 +2462,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   void followSkips() {
     if (!mounted) return;
     askNextAhead();
-    if (!underWay || !(prefs.get<bool>('skipButtons') || prefs.get<bool>('autoSkip'))) {
+    if (!underWay || prefs.intros == 'off') {
       if (skips.clear()) setState(() {});
       return;
     }
@@ -2439,9 +2478,9 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     countAtCredits();
   }
 
-  // The buttons show in the full window with the setting on; the mini player and the small
-  // window keep only the film.
-  bool get buttonsShown => prefs.get<bool>('skipButtons') && !pip && !widget.mini;
+  // The buttons show in the full window unless intros are set to Off (Settings); the mini player
+  // and the small window keep only the film.
+  bool get buttonsShown => prefs.intros != 'off' && !pip && !widget.mini;
 
   // What shows now: Skip only where the stream can skip ahead, and Next not once the up-next
   // countdown has taken over.
@@ -2570,42 +2609,32 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
 
   // --- A phone's touch lock ---
 
-  // Locked, touches do nothing (a film watched in bed, a child's hands); a tap shows the lock,
-  // which a tap undoes.
+  // Locked, touches do nothing (a film watched in bed, a child's hands). TouchLock, over
+  // everything, takes them: a touch shows Unlock, and Unlock, a long hold or Back undoes it.
   bool touchLocked = false;
-  bool unlockShown = false;
-  Timer? unlockTimer;
 
   void lockTouch(bool on) {
+    if (on == touchLocked) return;
     hide?.cancel();
     setState(() {
       touchLocked = on;
-      unlockShown = false;
       shown = !on;
     });
     if (!on) reveal();
-    flash(on ? 'Touch locked. Tap, then the lock, to unlock' : 'Touch unlocked');
-  }
-
-  void showUnlock() {
-    setState(() => unlockShown = true);
-    unlockTimer?.cancel();
-    unlockTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted) setState(() => unlockShown = false);
-    });
+    flash(
+      on ? 'Touch locked. Tap the screen, then Unlock' : 'Touch unlocked',
+      stay: on ? const Duration(seconds: 3) : _osdFor,
+    );
   }
 
   // --- A phone held sideways follows the picture's shape (C11) ---
-
-  // Turned by hand (the rotate button) from the way the picture's shape would have it.
-  bool turned = false;
 
   void fitPhone() {
     if (!Platform.isAndroid || !phoneHeld || widget.mini || !fullscreen || androidPip) return;
     final v = player.state.videoParams;
     var w = v.dw ?? player.state.width ?? 16, h = v.dh ?? player.state.height ?? 9;
     if ((v.rotate ?? 0) % 180 == 90) (w, h) = (h, w);
-    final upright = (h > w) != turned;
+    final upright = h > w;
     unawaited(
       SystemChrome.setPreferredOrientations(
         upright
@@ -2615,19 +2644,14 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     );
   }
 
-  void turnPhone() {
-    turned = !turned;
-    fitPhone();
-  }
-
-  // Skip intro by itself (prefs' autoSkip): an intro or recap is skipped as it starts playing,
+  // Skip intro by itself (prefs' intros, 'auto'): an intro or recap is skipped as it starts playing,
   // and "Skipped intro · Undo" shows for a few seconds. Undo goes back to where it was skipped
   // from; it isn't skipped again unless the viewer goes back to before it.
   ({Duration from, String kind})? skipped;
   Timer? skippedTimer;
 
   void skipByItself() {
-    if (!prefs.get<bool>('autoSkip') || noSeek || !playing || countdown != null) return;
+    if (prefs.intros != 'auto' || noSeek || !playing || countdown != null) return;
     final offer = skips.shown(skips.skip);
     if (offer == null) return;
     skips.used(offer);
@@ -2852,9 +2876,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         current.url.startsWith('http') &&
         current.addon != 'This device' &&
         (last == null || DateTime.now().difference(last) > const Duration(minutes: 2))) {
-      final a = await askHost(Uri.parse(current.url), current.headers);
+      final uri = Uri.tryParse(current.url);
+      final a = uri == null ? null : await askHost(uri, current.headers);
       if (!mounted || stream != current) return;
-      if (const [401, 403, 410].contains(a.status)) {
+      if (a != null && const [401, 403, 410].contains(a.status)) {
         final found = await s.findStreams(app.api, m, ep, again: true);
         if (!mounted || stream != current) return;
         final fresh = found.error ? null : s.sameFileIn(found.streams, current);
@@ -2946,11 +2971,14 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   }
 
   void again() {
+    attempt++;
     app.tester.forget(order.map((x) => x.url));
     _checkQueue.clear();
     setState(() {
       tried.clear();
       checks.clear();
+      answered.clear();
+      broken.clear();
       answer = null;
       order = const [];
       at = 0;
@@ -2995,10 +3023,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     });
   }
 
-  void flash(String text) {
+  void flash(String text, {Duration stay = _osdFor}) {
     setState(() => osd = text);
     osdTimer?.cancel();
-    osdTimer = Timer(_osdFor, () {
+    osdTimer = Timer(stay, () {
       if (mounted) setState(() => osd = '');
     });
   }
@@ -3135,15 +3163,28 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // Steps of a swipe on the picture already taken as volume steps.
   int volumeSteps = 0;
 
-  // The volume shown at the side as it changes (_VolumeShown): the player's own, or the
-  // device's, and whether it's showing or fading.
-  ({double value, bool device})? volumeShown;
+  // The volume shown at the side as it changes (_VolumeShown): the player's own, with the
+  // device's beside it while a step moved that instead, and whether it's showing or fading.
+  ({double app, double? device})? volumeShown;
   bool volumeShowing = false;
   Timer? volumeTimer;
 
-  void showVolume(double value, {bool device = false}) {
+  // What the player's ends last did to the device's volume, so the way back retraces it
+  // (volume_boost.dart). For the app, not one player: the next episode goes on from it.
+  static DeviceMark? _deviceMark;
+
+  // The device's volume, to show beside the player's own: while the player's is at an end, where
+  // a step moves the device's.
+  double? get deviceShown {
+    final level = engine.device.level;
+    if (level == null) return null;
+    final app = engine.volume;
+    return app >= boostTop - 1e-6 || app <= volumeLeast + 1e-6 ? level : null;
+  }
+
+  void showVolume({double? device}) {
     setState(() {
-      volumeShown = (value: value, device: device);
+      volumeShown = (app: engine.volume, device: device ?? deviceShown);
       volumeShowing = true;
     });
     volumeTimer?.cancel();
@@ -3152,46 +3193,76 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     });
   }
 
-  // The player's own volume, 0 to 200%, chosen outright (the slider, the menu) or by a step:
-  // it alone changes, never the device's. Remembered for the next film.
-  void setVolume(double volume, {bool say = true}) {
+  // The player's own volume, 0 to 200%, chosen outright (the slider) or by a step: it alone
+  // changes, never the device's. Remembered for the next film. [unmute]: a muted player is heard
+  // again, as for anything but a step down.
+  void setVolume(double volume, {bool say = true, bool unmute = true}) {
     final level = (volume.clamp(0.0, boostTop) * 100).round() / 100;
-    final was = engine.volume;
-    prefs.set({'appVolume': level, 'muted': false}, soon: true);
+    prefs.set({'appVolume': level, if (unmute) 'muted': false}, soon: true);
     unawaited(engine.applyVolume());
-    // A phone's volume buttons come to the player while it's above 100% (onVolumeKey).
-    if (Platform.isAndroid && !onTv && (was > 1) != (level > 1)) {
-      unawaited(AndroidHost.volumeKeys(open: true, boosted: level > 1));
-    }
-    if (say) showVolume(level);
+    if (say) showVolume();
   }
 
-  // The keys, the wheel, a swipe, a remote: a step of the player's own volume, the same size
-  // from 0 to 200%; only at its ends (200% going up, 5% going down) the device's volume instead,
-  // where it can be set (volume_boost.dart).
+  // The keys, the wheel, a swipe, a remote, a phone's volume buttons: a step of the player's own
+  // volume, the same size from 0 to 200%; only at its ends (200% going up, 5% going down) the
+  // device's volume instead, where it can be set, and the other way retraces that first
+  // (volume_boost.dart). A step down never unmutes anything.
+  // Whether the film plays in the full player now: a controller then vibrates only for what was
+  // meant (input/rumble.dart).
+  bool filmPlaying() => mounted && !widget.mini && playing;
+
+  // A controller's right stick, up or down, steps a computer's volume as Up and Down do, about
+  // seven steps a second while it's held. A TV keeps its own volume.
+  Timer? stickVolume;
+
+  void onStick() {
+    double dy() => Controllers.shared.rightStick.value.dy;
+    if (widget.mini || onTv || dy().abs() < 0.5) {
+      stickVolume?.cancel();
+      stickVolume = null;
+      return;
+    }
+    if (stickVolume != null) return;
+    void step() {
+      if (!mounted || dy().abs() < 0.5) {
+        stickVolume?.cancel();
+        stickVolume = null;
+        return;
+      }
+      reveal();
+      nudgeVolume(dy() < 0 ? 0.05 : -0.05);
+    }
+
+    step();
+    stickVolume = Timer.periodic(const Duration(milliseconds: 150), (_) => step());
+  }
+
   void nudgeVolume(double by) {
     final device = engine.device.level;
-    final next = stepLoudness(app: engine.volume, device: device, by: by);
+    final next = stepLoudness(app: engine.volume, device: device, by: by, mark: _deviceMark);
+    _deviceMark = next.mark;
     final moved = next.device;
     if (moved != null && device != null && moved != device) {
-      engine.device.write(level: moved, muted: engine.device.muted ? false : null);
-      if (prefs.get<bool>('muted')) {
+      engine.device.write(
+        level: moved,
+        muted: by > 0 && engine.device.muted ? false : null,
+        panel: true,
+      );
+      if (by > 0 && prefs.get<bool>('muted')) {
         prefs.set({'muted': false});
         unawaited(engine.applyVolume());
       }
-      return showVolume(moved, device: true);
+      return showVolume(device: moved);
     }
-    setVolume(next.app);
+    if (next.app != engine.volume) return setVolume(next.app, unmute: by > 0);
+    showVolume();
   }
 
-  // Android hands over its volume buttons while they'd do nothing more on their own: up with
-  // the phone's media volume already at its top, down while the player's own is above 100%. So
-  // they're the player's own steps alone.
+  // Android hands over the phone's volume buttons while the player is open: they step as the
+  // keys and a swipe do, the player's own volume first (nudgeVolume).
   void onVolumeKey(bool up) {
     if (!mounted) return;
-    setVolume(
-      stepLoudness(app: engine.volume, device: null, by: up ? volumeStep : -volumeStep).app,
-    );
+    nudgeVolume(up ? volumeStep : -volumeStep);
   }
 
   // Muting stays in the player: the device's own mute is left alone, so closing Watcher (or
@@ -3215,7 +3286,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     final now = await engine.device.changed();
     if (now == null || !mounted) return;
     setState(() {});
-    if (!now.muted) showVolume(now.level, device: true);
+    if (!now.muted) showVolume(device: now.level);
   }
 
   // The sound track actually playing. The player's own choice reads as "auto", which names no
@@ -3362,11 +3433,18 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     LogicalKeyboardKey.arrowDown,
   };
 
-  // The mini player has no keyboard of its own, so the page keeps it. Only on a Mac, whose media
-  // keys reach no system controls, they still play and pause the film in the box.
+  // The mini player has no keyboard of its own, so the page keeps it. A controller's X plays or
+  // pauses the film in the box from anywhere on the pages. On a Mac, whose media keys reach no
+  // system controls, they still play and pause it too.
   bool onMiniKey(KeyEvent e) {
-    if (!widget.mini || !Platform.isMacOS || e is! KeyDownEvent || !mounted) return false;
+    if (!widget.mini || e is! KeyDownEvent || !mounted) return false;
     final key = e.logicalKey;
+    if (key == LogicalKeyboardKey.gameButtonX) {
+      noteViewer();
+      unawaited(togglePlay());
+      return true;
+    }
+    if (!Platform.isMacOS) return false;
     if (key == LogicalKeyboardKey.mediaPlayPause ||
         key == LogicalKeyboardKey.mediaPlay ||
         key == LogicalKeyboardKey.mediaPause) {
@@ -3415,19 +3493,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     prefs.setDelay(delayKey, next);
     unawaited(setSubtitleDelay(next));
     flash('Subtitles ${next > 0 ? '+' : ''}${next.toStringAsFixed(1)} s');
-  }
-
-  // Spoken line, then subtitle, in either order: the gap between them is the correction.
-  void hearSee({bool? line}) {
-    final now = player.state.position.inMilliseconds / 1000;
-    setState(() {
-      if (line == true) heard = now;
-      if (line == false) saw = now;
-    });
-    if (heard != null && saw != null) {
-      moveSubtitles(heard! - saw!);
-      setState(() => heard = saw = null);
-    }
   }
 
   // The language chosen carries on to the next film: none after Off, a track's own language for
@@ -3558,7 +3623,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
           volume: engine.volume,
           subtitles: chosen != null,
           hasNext: nextHref != null,
-          skip: prefs.get<int>('skip'),
+          skip: skipSeconds,
           skipOffer: skipShown?.kind,
           sounds: [
             for (final t in audioTracks.take(30))
@@ -3585,8 +3650,9 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     return opened == null && r != null && r.plays(widget.slug, ep);
   }
 
-  // The room's last change taken in here, so each is followed once.
-  int _roomVersion = 0;
+  // The room's last change taken in here (its code and version), so each is followed once, and a
+  // room joined next with the same version number still counts as new.
+  String _roomSeen = '';
   // The speed the room's pace has this player at: 1, or a little off while it catches up.
   double roomRate = 1;
   bool _wasInRoom = false;
@@ -3613,15 +3679,20 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     final r = Live.shared.room.value;
     if (!mounted || opened != null || Live.shared.player != this) return;
     if (r == null) return leftRoom();
-    if (r.version == _roomVersion) return;
-    _roomVersion = r.version;
+    final seen = '${r.code}:${r.version}';
+    if (seen == _roomSeen) return;
     if (!r.plays(widget.slug, ep)) {
+      _roomSeen = seen;
       // Everyone on to another title or episode, at the room's place (the new player starts
       // there).
       MiniPlayer.shared.toEpisode(widget.router, s.watchHref(r.slug, r.ep), mini: widget.mini);
       return;
     }
-    if (started) applyRoom(r);
+    // Opening: taken in once it plays (keepWithRoom), not lost. During a switch the copy before,
+    // still playing, follows it at once.
+    if (!underWay) return;
+    _roomSeen = seen;
+    applyRoom(r);
   }
 
   // Played, paused or moved by someone in the room: the same here, once.
@@ -3654,15 +3725,14 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       if (_wasInRoom) leftRoom();
       return;
     }
-    if (!_wasInRoom) {
-      _wasInRoom = true;
-      // Taken in as it opened.
-      if (r!.version != _roomVersion) {
-        _roomVersion = r.version;
-        applyRoom(r);
-      }
+    _wasInRoom = true;
+    // A change made while this copy opened (or the one before it handed over) is taken in now.
+    final seen = '${r!.code}:${r.version}';
+    if (seen != _roomSeen) {
+      _roomSeen = seen;
+      applyRoom(r);
     }
-    if (waitingSince != null || r!.playing != playing) return;
+    if (waitingSince != null || r.playing != playing) return;
     final step = keepInStep(
       expected: r.placeAt(Live.shared.clock.now()),
       position: player.state.position.inMilliseconds / 1000,
@@ -3684,9 +3754,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     unawaited(player.setRate(prefs.number('speed')));
   }
 
-  // Played, paused or moved here: the room is told, so everyone does the same.
+  // Played, paused or moved here: the room is told, so everyone does the same. Also while another
+  // copy takes over, the one before still playing.
   void tellRoom({bool? playing, Duration? at}) {
-    if (!inRoom || !started) return;
+    if (!inRoom || !underWay) return;
     unawaited(
       Live.shared.move(
         playing: playing ?? this.playing,
@@ -3990,6 +4061,9 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     final length = player.state.duration.inMilliseconds / 1000;
     if (address == null || current == null || current.kind == 'torrent' || length < 600) return;
     if (meteredNow() || dataSaverNow()) return;
+    // Not on a debrid account: the film already holds what connections it allows, and a fourth
+    // risks the account. Its sync goes by what's heard as it plays.
+    if (debridOf(current.url) != null) return;
     final starts = [
       for (final f in const [0.2, 0.4, 0.6, 0.8])
         if (heardSound.loudAt(length * f + 30) == null) length * f,
@@ -4028,7 +4102,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   void syncTick() {
     final c = chosen;
     if (syncing || c == null || !syncable(c) || syncedId == c.id) return;
-    if (!prefs.get<bool>('syncSubtitles')) return;
     final heard = heardSound.seconds;
     if (heard < nextSyncAt || nextSyncAt > 900) return;
     nextSyncAt = heard + 60;
@@ -4359,16 +4432,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     unawaited(pick(entry));
   }
 
-  Future<void> screenshot() async {
-    final bytes = await player.screenshot(format: 'image/png');
-    if (!mounted) return;
-    if (bytes == null) return flash('Nothing to save yet');
-    final folder = await getDownloadsDirectory() ?? await getTemporaryDirectory();
-    final stamp = DateTime.now().millisecondsSinceEpoch;
-    await File('${folder.path}/watcher-still-$stamp.png').writeAsBytes(bytes);
-    if (mounted) flash('Saved to ${folder.path}');
-  }
-
   // When the sleep timer set last runs out, for the whole app: the next episode keeps counting
   // down to the same moment rather than losing it.
   static DateTime? _sleepAt;
@@ -4567,8 +4630,9 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     if (typing && key != LogicalKeyboardKey.escape) return KeyEventResult.ignored;
     if (typing) focused?.unfocus();
     // With a menu open and one of its rows chosen with the keyboard, the arrows, Space and
-    // Enter move through and pick in the menu instead of seeking or pausing.
-    if (tab.isNotEmpty && focused != focus && !typing && key != LogicalKeyboardKey.escape) {
+    // Enter move through and pick in the menu instead of seeking or pausing. Esc and a
+    // controller's B still step back out of it, and Start or the Menu key close it.
+    if (tab.isNotEmpty && focused != focus && !typing && !_menuKeys.contains(key)) {
       return KeyEventResult.ignored;
     }
     // Windows' media controls hear the media keys themselves; acting here too would do each
@@ -4595,13 +4659,17 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         ? 60
         : keys.isShiftPressed
         ? 3
-        : prefs.get<int>('skip');
+        : skipSeconds;
+    // A controller's Up and Down work as a TV remote's, on every device: the menu, and the time.
+    // Its right stick has the volume.
+    final tvKeys = onTv || fromPad(e);
     if (key == LogicalKeyboardKey.f11 ||
         (keys.isAltPressed &&
             (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter))) {
       // F11 and Alt+Enter, as in other players, besides f.
       unawaited(toggleFullscreen());
     } else if (_seekKeys[key] case final forward?) {
+      Controllers.shared.buzz(Buzz.seek, repeat: held);
       runSeek(forward, by, repeat: held);
     } else if (key == LogicalKeyboardKey.pageDown || key == LogicalKeyboardKey.pageUp) {
       toChapter(key == LogicalKeyboardKey.pageDown);
@@ -4638,16 +4706,24 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       }
     } else if (key == LogicalKeyboardKey.gameButtonX) {
       unawaited(togglePlay());
-    } else if (key == LogicalKeyboardKey.mediaTrackNext || key == LogicalKeyboardKey.channelUp) {
+    } else if (key == LogicalKeyboardKey.mediaTrackNext ||
+        key == LogicalKeyboardKey.channelUp ||
+        key == LogicalKeyboardKey.gameButtonRight2) {
       toEpisode(true);
     } else if (key == LogicalKeyboardKey.mediaTrackPrevious ||
-        key == LogicalKeyboardKey.channelDown) {
+        key == LogicalKeyboardKey.channelDown ||
+        key == LogicalKeyboardKey.gameButtonLeft2) {
       toEpisode(false);
-    } else if (key == LogicalKeyboardKey.closedCaptionToggle) {
+    } else if (key == LogicalKeyboardKey.closedCaptionToggle ||
+        key == LogicalKeyboardKey.gameButtonY) {
       toggleSubtitles();
-    } else if (key == LogicalKeyboardKey.mediaAudioTrack) {
+    } else if (key == LogicalKeyboardKey.mediaAudioTrack ||
+        key == LogicalKeyboardKey.gameButtonThumbLeft) {
       nextSound();
-    } else if (key == LogicalKeyboardKey.info) {
+    } else if (key == LogicalKeyboardKey.gameButtonThumbRight) {
+      // Pressing the right stick: fullscreen, on a computer.
+      if (!Platform.isAndroid) unawaited(toggleFullscreen());
+    } else if (key == LogicalKeyboardKey.info || key == LogicalKeyboardKey.gameButtonSelect) {
       flash(
         [
           if (heading.isNotEmpty) heading,
@@ -4656,12 +4732,14 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
               '${formatClock(player.state.duration.inSeconds)}',
         ].nonNulls.join(', '),
       );
+    } else if (tvKeys && key == LogicalKeyboardKey.arrowUp && held) {
+      // Up held down opens the menu once, not again and again.
     } else if (key == LogicalKeyboardKey.gameButtonStart ||
         key == LogicalKeyboardKey.contextMenu ||
-        (onTv && key == LogicalKeyboardKey.arrowUp)) {
+        (tvKeys && key == LogicalKeyboardKey.arrowUp)) {
       // A TV's Up, Menu or a controller's Start: the player's menu, worked with the arrows.
       setState(() => tab = tab.isEmpty ? 'main' : '');
-    } else if (onTv && key == LogicalKeyboardKey.arrowDown) {
+    } else if (tvKeys && key == LogicalKeyboardKey.arrowDown) {
       // Down on a TV shows the time and the controls; the TV keeps its own volume.
       flash(formatClock(player.state.position.inSeconds));
     } else if (key == LogicalKeyboardKey.arrowUp) {
@@ -4669,17 +4747,22 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     } else if (key == LogicalKeyboardKey.arrowDown) {
       nudgeVolume(-0.05);
     } else if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.gameButtonB) {
-      // A step back: out of "Next episode starts in" (staying), out of the menu, out of
-      // fullscreen or the small window. On a computer Esc stops there, as one pressed once too
-      // often closed the film; Backspace or the arrow at the top leaves. A controller's B, the
-      // way back on a TV, goes on to leave.
+      // A step back: out of "Next episode starts in" (staying), out of the menu; then the first
+      // press pauses a playing film and the next leaves the player (fullscreen with it), so one
+      // pressed once too often only pauses.
       if (countdown != null) {
         stayHere();
       } else if (tab.isNotEmpty) {
         setState(() => tab = menuParent[tab] ?? '');
-      } else if (fullscreen || pip) {
-        unawaited(toggleFullscreen());
-      } else if (key == LogicalKeyboardKey.gameButtonB) {
+      } else if (playing && !ended) {
+        togglePlay();
+        reveal();
+        flash(
+          key == LogicalKeyboardKey.gameButtonB
+              ? 'Paused. Press B again to leave'
+              : 'Paused. Press Esc again to leave',
+        );
+      } else {
         leave();
       }
     } else {
@@ -4692,8 +4775,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         'k': togglePlay,
         'j': () => skipBy(-10),
         'l': () => skipBy(10),
-        ',': () => engine.stepFrame(-1),
-        '.': () => engine.stepFrame(1),
+        ',': () => stepFrame(-1),
+        '.': () => stepFrame(1),
         '<': () => stepSpeed(-1),
         '>': () => stepSpeed(1),
         'c': toggleSubtitles,
@@ -4710,8 +4793,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         '-': () => delaySound(-0.05),
         '+': () => delaySound(0.05),
         '=': () => setSpeed(1),
-        'e': () => engine.stepFrame(1),
-        'w': () => engine.stepFrame(-1),
+        'e': () => stepFrame(1),
+        'w': () => stepFrame(-1),
         'v': toggleSubtitles,
         'g': () => moveSubtitles(-0.1),
         'h': () => moveSubtitles(0.1),
@@ -4722,13 +4805,58 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         if (skipShown != null) 's': skipPart,
         'n': () => episodeKey(true),
         't': () => flash(formatClock(player.state.position.inSeconds)),
-        '?': () => setState(() => tab = tab == 'keys' ? '' : 'keys'),
+        '?': () => unawaited(showControls()),
       };
       final action = actions[(e.character ?? '').toLowerCase()];
       if (action == null) return KeyEventResult.ignored;
       action();
     }
     return KeyEventResult.handled;
+  }
+
+  // The keys that work in the menu as well as on the film.
+  static final _menuKeys = {
+    LogicalKeyboardKey.escape,
+    LogicalKeyboardKey.gameButtonB,
+    LogicalKeyboardKey.gameButtonStart,
+    LogicalKeyboardKey.contextMenu,
+  };
+
+  // A frame back or on (, . W E): it pauses, so a room is told, as for any pause.
+  void stepFrame(int by) {
+    unawaited(engine.stepFrame(by).then((_) => tellRoom(playing: false)));
+  }
+
+  // The Controls page (every key and button Watcher answers), over the film: from ? and the
+  // menu's Keyboard shortcuts.
+  Future<void> showControls() async {
+    if (tab.isNotEmpty) setState(() => tab = '');
+    final size = MediaQuery.sizeOf(context);
+    await showDialog<void>(
+      context: context,
+      builder: (context) => Dialog(
+        backgroundColor: Tone.surface2,
+        insetPadding: const EdgeInsets.all(Space.s4),
+        child: SizedBox(
+          width: min(760.0, size.width),
+          height: size.height * 0.85,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Align(
+                alignment: Alignment.centerRight,
+                child: Padding(
+                  padding: const EdgeInsets.all(Space.s2),
+                  child: MenuHead(title: '', onClose: () => Navigator.of(context).pop()),
+                ),
+              ),
+              const Expanded(child: SingleChildScrollView(child: ControlsPage())),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (mounted && tab.isEmpty) focus.requestFocus();
   }
 
   // N and Shift+N, Shift+P: the next episode or the one before, or a word that there's none.
@@ -4901,7 +5029,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       volumeTimer,
       resumedTimer,
       seekRunTimer,
-      unlockTimer,
       _roomClick,
       tapRunTimer,
       skippedTimer,
@@ -4939,6 +5066,9 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     windowModes.removeListener(onWindowMode);
     HardwareKeyboard.instance.removeHandler(onMiniKey);
     HardwareKeyboard.instance.removeHandler(onLostKey);
+    Controllers.shared.rightStick.removeListener(onStick);
+    stickVolume?.cancel();
+    if (Controllers.shared.rumble.filmPlaying == filmPlaying) Controllers.shared.filmPlaying = null;
     // Back upright outside the player; the next episode's player is already open when this one
     // closes, so it keeps the screen free, and the window fullscreen or small as it was. A film
     // in the mini player wants the window and the screen as the pages have them, so a player
@@ -4946,6 +5076,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     // too; and one in the box closing as another film opens in full leaves them to that one.
     final stillWatching = widget.router.path.startsWith('/watch/');
     _open--;
+    _players.remove(this);
     if (!widget.mini) _full--;
     app.playersOpen.value = _open;
     // The last player gone, or the mini player's box closed (its X, or another film taking over
@@ -5093,7 +5224,12 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         },
         child: Listener(
           onPointerSignal: onWheel,
-          onPointerDown: (_) => noteViewer(),
+          onPointerDown: (e) {
+            noteViewer();
+            // The mouse's side Back button: a step back, as Back anywhere (the menu, fullscreen,
+            // then the film).
+            if (e.buttons == kBackMouseButton) onBack();
+          },
           onPointerUp: (_) {
             if (tab.isEmpty && !typingInBox()) focus.requestFocus();
           },
@@ -5121,8 +5257,11 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: onClick,
-                    // The right button opens the menu, as in other players.
-                    onSecondaryTap: () => setState(() => tab = tab.isEmpty ? 'main' : ''),
+                    // The right button opens the menu, as in other players; not in the small
+                    // window, which has no room for it.
+                    onSecondaryTap: pip
+                        ? null
+                        : () => setState(() => tab = tab.isEmpty ? 'main' : ''),
                     // Held, twice as fast while held, as under touch.
                     onLongPressStart: (_) => onHoldStart(),
                     onLongPressEnd: (_) => onHoldEnd(),
@@ -5150,16 +5289,19 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
                         child: _TopBar(page: this, title: heading, sub: sub),
                       ),
                     ),
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: MouseRegion(
-                        onEnter: (_) => overBars = true,
-                        onExit: (_) => overBars = false,
-                        child: _BottomBar(page: this),
+                    // Not under the menu where it rises from the bottom (a phone, a short
+                    // window): it would cover the bar's buttons, half there and half not.
+                    if (tab.isEmpty || !menuFromBottom(size))
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: MouseRegion(
+                          onEnter: (_) => overBars = true,
+                          onExit: (_) => overBars = false,
+                          child: _BottomBar(page: this),
+                        ),
                       ),
-                    ),
                   ],
                 ],
                 if (loadingShown) const Center(child: _Loading()),
@@ -5194,11 +5336,15 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
                   builder: (_, held, _) =>
                       held ? const Center(child: _Loading()) : const SizedBox.shrink(),
                 ),
+                // Under the title bar while it shows, so a long one doesn't cover the title
+                // and Back.
                 if (osd.isNotEmpty)
                   Positioned(
-                    top: Space.s10,
-                    left: 0,
-                    right: 0,
+                    top: (shown || !playing) && !pip
+                        ? 84 + MediaQuery.paddingOf(context).top + (onTv ? tvOverscan.top : 0)
+                        : Space.s10,
+                    left: Space.s6,
+                    right: Space.s6,
                     child: Center(child: _Osd(osd)),
                   ),
                 if (notice.isNotEmpty && !failed)
@@ -5226,22 +5372,12 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
                 if (tab.isNotEmpty) PlayerMenu(page: this),
                 if (!pip && !fullscreen && (shown || !playing))
                   const Positioned(top: 0, right: 0, child: WindowButtons()),
-                // Touch locked: every touch lands here; a tap shows the lock, a tap on it unlocks.
+                // Touch locked: every touch lands here, over everything else. Keyed, so notes
+                // coming and going above it in this list don't make it anew.
                 if (touchLocked)
                   Positioned.fill(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: showUnlock,
-                      child: unlockShown
-                          ? Center(
-                              child: _Tool(
-                                icon: Icons.lock_open,
-                                label: 'Unlock touch',
-                                onTap: () => lockTouch(false),
-                              ),
-                            )
-                          : const SizedBox.expand(),
-                    ),
+                    key: const ValueKey('touchLock'),
+                    child: TouchLock(onUnlock: () => lockTouch(false)),
                   ),
               ],
             ),
@@ -5282,17 +5418,13 @@ class _Picture extends StatelessWidget {
         };
         final (x, y) = pictureScale(
           zoom: p.number('zoom'),
-          flipX: p.get<bool>('flipX'),
-          flipY: p.get<bool>('flipY'),
           aspect: p.get<String>('aspect'),
           width: (v.dw ?? 0).toDouble(),
           height: (v.dh ?? 0).toDouble(),
         );
         return Transform(
           alignment: Alignment.center,
-          transform: Matrix4.identity()
-            ..rotateZ(p.get<num>('rotate') * 3.14159265 / 180)
-            ..scaleByDouble(x, y, 1, 1),
+          transform: Matrix4.identity()..scaleByDouble(x, y, 1, 1),
           child: Video(
             controller: page.engine.video,
             controls: NoVideoControls,
@@ -5316,7 +5448,7 @@ class _Subtitles extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = page.prefs;
-    final color = Color(int.parse('ff${p.get<String>('subColor')}', radix: 16));
+    const color = Color(0xFFFFFFFF);
     final back = _subtitleBacks[p.get<String>('subBack')];
     final fontSize =
         (small
@@ -5474,14 +5606,112 @@ class _Tool extends StatelessWidget {
     onTap: onTap,
     label: label,
     ring: 0,
+    // 48 on a TV, pointed at from across the room.
     builder: (_, hover) => Container(
-      width: 44,
-      height: 44,
+      width: onTv ? 48 : 44,
+      height: onTv ? 48 : 44,
       decoration: BoxDecoration(
         color: hover || on ? const Color.fromRGBO(255, 255, 255, 0.1) : null,
         borderRadius: BorderRadius.circular(6),
       ),
       child: child ?? Icon(icon, size: 22, color: Tone.print),
+    ),
+  );
+}
+
+// A phone's touch lock, over the whole player: no touch gets past it. Unlock, with its name on
+// it, shows as touch locks and again at any touch, for a few seconds, above the middle, clear of
+// the note at the top, the loading circle, and the notes and skip buttons at the bottom. It
+// unlocks, as do holding a finger anywhere for a second and Android's Back.
+class TouchLock extends StatefulWidget {
+  const TouchLock({super.key, required this.onUnlock});
+
+  final VoidCallback onUnlock;
+
+  static const showFor = Duration(seconds: 4);
+  static const holdFor = Duration(seconds: 1);
+
+  @override
+  State<TouchLock> createState() => _TouchLockState();
+}
+
+class _TouchLockState extends State<TouchLock> {
+  bool shown = false;
+  Timer? hideTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    // Added after the player's own step, so Back unlocks before it can close the film.
+    BackSteps.add(onBack);
+    show();
+  }
+
+  @override
+  void dispose() {
+    BackSteps.remove(onBack);
+    hideTimer?.cancel();
+    super.dispose();
+  }
+
+  bool onBack() {
+    widget.onUnlock();
+    return true;
+  }
+
+  // On the finger going down, so a swipe shows it too. The button isn't under that finger yet,
+  // so a tap where it's about to appear can't unlock by chance.
+  void show() {
+    if (!shown) setState(() => shown = true);
+    hideTimer?.cancel();
+    hideTimer = Timer(TouchLock.showFor, () {
+      if (mounted) setState(() => shown = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => Listener(
+    behavior: HitTestBehavior.opaque,
+    onPointerDown: (_) => show(),
+    child: RawGestureDetector(
+      behavior: HitTestBehavior.opaque,
+      gestures: {
+        LongPressGestureRecognizer:
+            GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+              () => LongPressGestureRecognizer(duration: TouchLock.holdFor),
+              (r) => r.onLongPress = widget.onUnlock,
+            ),
+      },
+      child: SizedBox.expand(
+        child: shown
+            ? SafeArea(
+                child: Align(
+                  alignment: const Alignment(0, -0.45),
+                  child: Tap(
+                    onTap: widget.onUnlock,
+                    label: 'Unlock touch',
+                    builder: (_, _) => Container(
+                      height: 48,
+                      padding: const EdgeInsets.symmetric(horizontal: Space.s5),
+                      decoration: BoxDecoration(
+                        color: const Color.fromRGBO(0, 0, 0, 0.8),
+                        borderRadius: BorderRadius.circular(24),
+                        border: Border.all(color: Tone.print),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.lock_open, size: 22, color: Tone.print),
+                          const SizedBox(width: Space.s2),
+                          Text('Unlock', style: textStyle(weight: 600, height: 1.2)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            : null,
+      ),
     ),
   );
 }
@@ -5527,7 +5757,15 @@ class _BottomBar extends StatelessWidget {
     final phone = phoneLayout(MediaQuery.sizeOf(context));
     final narrow = MediaQuery.sizeOf(context).width < 600;
     final tab = page.tab;
-    final inSubtitles = const ['subtitles', 'versions', 'sublang', 'timing', 'style'].contains(tab);
+    final inSubtitles = const [
+      'subtitles',
+      'versions',
+      'sublang',
+      'sublang2',
+      'timing',
+      'style',
+      'audio',
+    ].contains(tab);
     void menu(String view, bool inMenu) {
       page.refresh(() => page.tab = inMenu ? '' : view);
       page.reveal();
@@ -5569,6 +5807,8 @@ class _BottomBar extends StatelessWidget {
                 seek: !page.noSeek,
                 hasNext: page.nextHref != null,
                 android: Platform.isAndroid,
+                // A phone goes into the system's small window by itself on leaving the app.
+                phoneHeld: page.phoneHeld,
               );
               return Row(
                 children: [
@@ -5581,19 +5821,11 @@ class _BottomBar extends StatelessWidget {
                     for (final back in const [true, false])
                       _Tool(
                         icon: Icons.replay,
-                        label:
-                            '${back ? 'Back' : 'Forward'} ${page.prefs.get<num>('skip')} seconds',
-                        onTap: () =>
-                            page.skipBy((back ? -1 : 1) * page.prefs.get<num>('skip').toInt()),
-                        child: _SkipIcon(by: page.prefs.get<num>('skip').toInt(), back: back),
+                        label: '${back ? 'Back' : 'Forward'} $skipSeconds seconds',
+                        onTap: () => page.skipBy((back ? -1 : 1) * skipSeconds),
+                        child: _SkipIcon(by: skipSeconds, back: back),
                       ),
                   ],
-                  if (fit.next && page.previousHref != null)
-                    _Tool(
-                      icon: Icons.skip_previous,
-                      label: 'Previous episode',
-                      onTap: () => page.goEpisode(page.previousHref!),
-                    ),
                   if (fit.next)
                     _Tool(
                       icon: Icons.skip_next,
@@ -5603,34 +5835,19 @@ class _BottomBar extends StatelessWidget {
                   if (fit.sound) _Sound(page: page, phone: phone, slider: fit.slider),
                   const SizedBox(width: Space.s2),
                   Expanded(child: narrow ? const SizedBox.shrink() : _Times(page: page)),
-                  // Audio is also in the settings menu.
-                  if (fit.audio)
-                    _Tool(
-                      icon: Icons.graphic_eq,
-                      label: 'Audio track',
-                      on: tab == 'audio',
-                      onTap: () => menu('audio', tab == 'audio'),
-                    ),
-                  if (fit.aspect)
-                    _Tool(
-                      icon: Icons.aspect_ratio,
-                      label:
-                          'Aspect ratio: ${page.frameAt < 0 ? 'Custom' : WatchPageState.frames[page.frameAt].$1}',
-                      on: page.frameAt > 0,
-                      onTap: page.cycleFrame,
-                    ),
+                  // The sound track and the subtitles, one page of the menu (also in Options).
                   if (fit.subtitles)
                     _Tool(
                       icon: Icons.closed_caption_outlined,
-                      label: 'Subtitles',
+                      label: 'Audio & subtitles',
                       on: inSubtitles,
                       onTap: () => menu('subtitles', inSubtitles),
                     ),
                   _Tool(
                     icon: Icons.settings_outlined,
-                    label: 'Player settings',
-                    on: tab.isNotEmpty && !inSubtitles && tab != 'audio',
-                    onTap: () => menu('main', tab.isNotEmpty && !inSubtitles && tab != 'audio'),
+                    label: 'Options',
+                    on: tab.isNotEmpty && !inSubtitles,
+                    onTap: () => menu('main', tab.isNotEmpty && !inSubtitles),
                   ),
                   if (fit.pip)
                     _Tool(
@@ -5639,20 +5856,13 @@ class _BottomBar extends StatelessWidget {
                       label: onTv ? 'Picture in picture' : 'Mini player',
                       onTap: page.togglePip,
                     ),
-                  // A phone: the screen turned from the way the picture's shape has it, and
-                  // touch locked.
-                  if (page.phoneHeld) ...[
-                    _Tool(
-                      icon: Icons.screen_rotation,
-                      label: 'Turn the picture',
-                      onTap: page.turnPhone,
-                    ),
+                  // A phone: touch locked.
+                  if (page.phoneHeld)
                     _Tool(
                       icon: Icons.lock_outline,
                       label: 'Lock touch',
                       onTap: () => page.lockTouch(true),
                     ),
-                  ],
                   if (!page.phoneHeld)
                     _Tool(
                       icon: page.fullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
@@ -5696,6 +5906,10 @@ class _Health extends StatelessWidget {
     Light.red: (Color(0xFFE0625A), 'Struggling to keep up'),
   };
 
+  // Whether the line shows: only for amber or red, or while the film has stopped to load.
+  static bool shownFor(Light? light, {required bool waiting}) =>
+      waiting || light == Light.amber || light == Light.red;
+
   // Redrawn at each reading (readHealth), not with the film's place, which stands still while
   // it's paused or stopped to load.
   @override
@@ -5704,6 +5918,11 @@ class _Health extends StatelessWidget {
     builder: (_, _) {
       if (!page.underWay || page.loadedAhead <= 0) return const SizedBox.shrink();
       final light = page.stream?.addon == 'This device' ? null : _lights[page.health.light];
+      // Only when something's wrong: the film only just keeping up, struggling, or stopped to
+      // load. Stream details has the whole reading.
+      if (!shownFor(page.health.light, waiting: page.waitingSince != null)) {
+        return const SizedBox.shrink();
+      }
       return Padding(
         padding: const EdgeInsets.only(right: Space.s3, bottom: Space.s1),
         child: Row(
@@ -5968,7 +6187,7 @@ class _TapRipple extends StatelessWidget {
   }
 }
 
-// A note with one thing to do, bottom left, for a few seconds: "Resumed at 42:10 · Start over".
+// A note with one thing to do, bottom middle, for a few seconds: "Resumed at 42:10 · Start over".
 class _ActionNote extends StatelessWidget {
   const _ActionNote({
     required this.text,
@@ -5984,37 +6203,47 @@ class _ActionNote extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Positioned(
     left: Space.s6,
+    right: Space.s6,
     bottom: controls ? (touchOf(context) ? 100 : 90) : Space.s10,
     child: SafeArea(
-      child: Container(
-        padding: const EdgeInsets.only(left: Space.s3),
-        decoration: BoxDecoration(
-          color: const Color.fromRGBO(0, 0, 0, 0.75),
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: Tone.ruleStrong),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(text, style: textStyle(size: TypeSize.fs15, height: 1.3)),
-            Tap(
-              onTap: onAction,
-              label: action,
-              builder: (_, hover) => Padding(
-                padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s2),
-                child: Text(
-                  action,
-                  style: textStyle(
-                    size: TypeSize.fs15,
-                    weight: 600,
-                    height: 1.3,
-                    color: hover ? Tone.print : Tone.silver,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Flexible(
+            child: Container(
+              padding: const EdgeInsets.only(left: Space.s3),
+              decoration: BoxDecoration(
+                color: const Color.fromRGBO(0, 0, 0, 0.75),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: Tone.ruleStrong),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(text, style: textStyle(size: TypeSize.fs15, height: 1.3)),
                   ),
-                ),
+                  Tap(
+                    onTap: onAction,
+                    label: action,
+                    builder: (_, hover) => Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s2),
+                      child: Text(
+                        action,
+                        style: textStyle(
+                          size: TypeSize.fs15,
+                          weight: 600,
+                          height: 1.3,
+                          color: hover ? Tone.print : Tone.silver,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     ),
   );
@@ -6256,8 +6485,10 @@ class _SoundState extends State<_Sound> {
                   child: ListenableBuilder(
                     listenable: page.prefs,
                     builder: (_, _) => _VolumeCard(
-                      value: page.muted ? 0 : page.engine.volume,
                       label: '${(page.engine.volume * 100).round()}%',
+                      device: page.deviceShown,
+                      // Over the timeline, which sits between the buttons and the card.
+                      lift: touchOf(context) ? 32 : 22,
                       child: _VolumeBar(page: page, value: page.muted ? 0 : page.engine.volume),
                     ),
                   ),
@@ -6286,33 +6517,76 @@ class _SoundState extends State<_Sound> {
   }
 }
 
-// The upright bar's card: the percentage over the bar, on the player's dark glass.
+// The upright bar's card: the percentage over the bar, on the player's dark glass. With [device]
+// (the device's own volume, 0 to 1), a third layer stands beside the player's two: the system's
+// volume, which a step past 200% raises (or past 5% lowers), with its own percentage under it.
+//
+// The bar is at most 150 high, and a little over a third of the screen on a short one (a phone
+// held sideways); the percentages shrink to fit at a large text size. [lift] keeps it clear of
+// the timeline over the button it opens from.
 class _VolumeCard extends StatelessWidget {
-  const _VolumeCard({required this.value, required this.label, required this.child});
+  const _VolumeCard({required this.label, required this.child, this.device, this.lift = 0});
 
-  final double value;
   final String label;
   final Widget child;
+  final double? device;
+  final double lift;
 
   @override
-  Widget build(BuildContext context) => Container(
-    width: 52,
-    padding: const EdgeInsets.symmetric(vertical: Space.s2),
-    margin: const EdgeInsets.only(bottom: Space.s1),
-    decoration: BoxDecoration(
-      color: const Color.fromRGBO(0, 0, 0, 0.75),
-      borderRadius: BorderRadius.circular(8),
-      border: Border.all(color: Tone.ruleStrong),
-    ),
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(label, style: textStyle(size: TypeSize.fs13, weight: 600, height: 1.2)),
-        const SizedBox(height: Space.s1),
-        SizedBox(height: 150, child: child),
-      ],
-    ),
-  );
+  Widget build(BuildContext context) {
+    final system = device;
+    final tall = min(150.0, MediaQuery.sizeOf(context).height * 0.35);
+    return Container(
+      width: system == null ? 60 : 100,
+      padding: const EdgeInsets.symmetric(vertical: Space.s2, horizontal: Space.s1),
+      margin: EdgeInsets.only(bottom: Space.s1 + lift),
+      decoration: BoxDecoration(
+        color: const Color.fromRGBO(0, 0, 0, 0.75),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Tone.ruleStrong),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              label,
+              maxLines: 1,
+              style: textStyle(size: TypeSize.fs13, weight: 600, height: 1.2),
+            ),
+          ),
+          const SizedBox(height: Space.s1),
+          SizedBox(
+            height: tall,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                child,
+                if (system != null)
+                  Semantics(
+                    label: 'Device volume',
+                    value: '${(system * 100).round()}%',
+                    child: SizedBox(width: 36, child: _VolumeBar(value: system, device: true)),
+                  ),
+              ],
+            ),
+          ),
+          if (system != null) ...[
+            const SizedBox(height: Space.s1),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                'Device ${(system * 100).round()}%',
+                maxLines: 1,
+                style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.2),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }
 
 // The player's own volume, 0 to 200%, as one upright bar in two layers, filling from the
@@ -6343,9 +6617,13 @@ class _VolumeBarState extends State<_VolumeBar> {
     final page = widget.page, value = widget.value;
     final painted = CustomPaint(
       painter: _VolumeLayers(value, edge: _edge, device: widget.device),
-      size: const Size(44, double.infinity),
+      size: Size(widget.device ? 36 : 44, double.infinity),
     );
-    if (page == null) return IgnorePointer(child: painted);
+    if (page == null) {
+      return IgnorePointer(
+        child: SizedBox(width: widget.device ? 36 : 44, child: painted),
+      );
+    }
     return Semantics(
       slider: true,
       label: 'Volume',
@@ -6397,7 +6675,19 @@ class _VolumeLayers extends CustomPainter {
       ),
       Paint()..color = color,
     );
-    final second = !device && value > 1;
+    // The device's own layer: thinner, in the quieter colour, with a small square for its level,
+    // so it reads as the system's and not a third of the player's.
+    if (device) {
+      line(1, 3, Tone.ruleStrong);
+      line(value, 3, Tone.silver);
+      final at = bottom - height * value.clamp(0.0, 1.0);
+      canvas.drawRect(
+        Rect.fromCenter(center: Offset(middle, at), width: 10, height: 10),
+        Paint()..color = Tone.silver,
+      );
+      return;
+    }
+    final second = value > 1;
     line(1, 4, Tone.ruleStrong);
     // The first layer, quieter once the second climbs over it.
     line(value, 4, second ? Tone.silver : Tone.print);
@@ -6411,8 +6701,9 @@ class _VolumeLayers extends CustomPainter {
 }
 
 // The volume as it changes (keys, the wheel, a swipe, a remote), at the side of the picture
-// for a moment, as VLC shows it: the player's own as its two-layer bar, or the device's when a
-// step moved that instead. On the right, where a phone's volume swipe is.
+// for a moment, as VLC shows it: the player's own as its two-layer bar, with the device's beside
+// it while the player's is at an end (where a step moves the device's). On the right, where a
+// phone's volume swipe is.
 class _VolumeShown extends StatelessWidget {
   const _VolumeShown({required this.page});
 
@@ -6434,11 +6725,9 @@ class _VolumeShown extends StatelessWidget {
               child: shown == null
                   ? const SizedBox.shrink()
                   : _VolumeCard(
-                      value: shown.value,
-                      label: shown.device
-                          ? 'Device ${(shown.value * 100).round()}%'
-                          : '${(shown.value * 100).round()}%',
-                      child: _VolumeBar(value: shown.value, device: shown.device),
+                      label: '${(shown.app * 100).round()}%',
+                      device: shown.device,
+                      child: _VolumeBar(value: page.muted ? 0 : shown.app),
                     ),
             ),
           ),
@@ -6563,7 +6852,7 @@ class _SeekBarState extends State<_SeekBar> {
             GestureBinding.instance.pointerSignalResolver.register(e, (event) {
               wheel += (event as PointerScrollEvent).scrollDelta.dy;
               if (wheel.abs() < 100) return;
-              page.skipBy((wheel.sign > 0 ? -1 : 1) * page.prefs.get<int>('skip'));
+              page.skipBy((wheel.sign > 0 ? -1 : 1) * skipSeconds);
               wheel = 0;
               page.reveal();
             });
@@ -6792,7 +7081,13 @@ class _Osd extends StatelessWidget {
         color: const Color.fromRGBO(0, 0, 0, 0.75),
         borderRadius: BorderRadius.circular(4),
       ),
-      child: Text(text, style: textStyle(weight: 600, height: 1.3)),
+      child: Text(
+        text,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        textAlign: TextAlign.center,
+        style: textStyle(weight: 600, height: 1.3),
+      ),
     ),
   );
 }

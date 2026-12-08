@@ -19,6 +19,8 @@ class PlayHealth {
   static const _shortStop = Duration(seconds: 1);
 
   DateTime? _asked;
+  // A copy has opened since Play.
+  bool _opened = false;
   Duration? firstPicture;
   int stalls = 0;
   Duration stalled = Duration.zero;
@@ -30,9 +32,11 @@ class PlayHealth {
   bool falling = false;
 
   // A copy starts opening. The first copy's wait counts from Play (when this was made); one
-  // opened later, from now.
+  // opened later, from now, whether the one before played or failed: the time lost on a copy
+  // that failed isn't the next one's host's.
   void opening() {
-    if (firstPicture != null || _asked == null) _asked = now();
+    if (_opened) _asked = now();
+    _opened = true;
     firstPicture = null;
     stalls = 0;
     stalled = watched = Duration.zero;

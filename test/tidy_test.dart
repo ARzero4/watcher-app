@@ -49,13 +49,18 @@ void catalogue(String path, {Map<String, String> titles = const {'a-film': 'tt1'
   db.close();
 }
 
-TidyPlaces places({String? downloads, Set<String> kept = const {}}) => TidyPlaces(
+TidyPlaces places({
+  String? downloads,
+  Set<String> kept = const {},
+  bool catalogueUpdating = false,
+}) => TidyPlaces(
   support: at('support'),
   cache: at('cache'),
   temp: at('temp'),
   version: '1.0.18',
   started: _now.subtract(const Duration(minutes: 1)),
   catalogue: at('support/watcher.db'),
+  catalogueUpdating: catalogueUpdating,
   downloads: downloads,
   downloadsKept: kept,
 );
@@ -92,6 +97,18 @@ void main() {
     put('support/watcher.db.gz.part', modified: _twoDays);
     put('support/watcher.db.gz.part.version', text: 'v3');
     expect(tidyFiles(places()).items, 0);
+  });
+
+  test('a patch going in keeps its copy, though the copy kept the old file’s time', () {
+    Directory(at('support')).createSync();
+    catalogue(at('support/watcher.db'));
+    put('support/watcher.db.version', text: 'v2');
+    // The copy made for the patch, its version not yet written (CatalogueFile._patched).
+    put('support/watcher.db.next', modified: _twoDays);
+    expect(tidyFiles(places(catalogueUpdating: true)).items, 0);
+    expect(here('support/watcher.db.next'), isTrue);
+    // Once nothing is updating, it's a leftover.
+    expect(tidyFiles(places()).items, 1);
   });
 
   test('nothing of the catalogue goes while the one in use is broken', () {

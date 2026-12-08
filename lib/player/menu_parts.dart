@@ -8,6 +8,9 @@ import '../design/tokens.dart';
 const menuHover = Color.fromRGBO(255, 255, 255, 0.08);
 const menuEdge = Tone.edgeSide;
 
+// A row's least height: 48 on a TV, pointed at from across the room.
+double get menuRowHeight => onTv ? 48 : 42;
+
 class MenuHead extends StatelessWidget {
   const MenuHead({
     super.key,
@@ -42,8 +45,8 @@ class MenuHead extends StatelessWidget {
             label: 'Back',
             ring: 0,
             builder: (_, hover) => Container(
-              width: 32,
-              height: 32,
+              width: onTv ? 48 : 32,
+              height: onTv ? 48 : 32,
               decoration: BoxDecoration(
                 color: hover ? menuHover : null,
                 borderRadius: BorderRadius.circular(6),
@@ -52,43 +55,57 @@ class MenuHead extends StatelessWidget {
             ),
           ),
         const SizedBox(width: Space.s1),
-        // The title keeps to one line; a note beside it gives way first, cut short if it must.
-        Text(
-          title,
-          maxLines: 1,
-          softWrap: false,
-          style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2),
-        ),
-        if (on != null) ...[
-          const SizedBox(width: Space.s3),
-          MenuSwitch(on: on!, label: title, onChange: onSwitch),
-        ],
-        const SizedBox(width: Space.s3),
+        // The title keeps to one line, with all the room before Close when there's no note; a
+        // note beside it shares the room, then the title is cut short if it must (a long one at
+        // a large text size). Close stays at the end of the row either way.
         Expanded(
-          child: note == null
-              ? const SizedBox.shrink()
-              : Padding(
-                  padding: const EdgeInsets.only(right: Space.s2),
-                  child: Text(
-                    note!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.right,
-                    style: textStyle(
-                      size: TypeSize.fs13,
-                      weight: 500,
-                      color: Tone.silver,
-                      height: 1.2,
+          child: Row(
+            children: [
+              Flexible(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2),
+                ),
+              ),
+              if (on != null) ...[
+                const SizedBox(width: Space.s3),
+                MenuSwitch(on: on!, label: title, onChange: onSwitch),
+              ],
+              if (note != null) ...[
+                const SizedBox(width: Space.s3),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: Space.s2),
+                    child: Text(
+                      note!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.right,
+                      style: textStyle(
+                        size: TypeSize.fs13,
+                        weight: 500,
+                        color: Tone.silver,
+                        height: 1.2,
+                      ),
                     ),
                   ),
                 ),
+              ],
+            ],
+          ),
         ),
+        const SizedBox(width: Space.s3),
         // A button with an edge of its own, so it reads as one and not as a word in the heading.
         if (onClose != null)
           Tap(
             onTap: onClose,
             ring: 2,
             builder: (_, hover) => Container(
+              constraints: BoxConstraints(minHeight: onTv ? 48 : 0),
+              alignment: Alignment.center,
               padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s2),
               decoration: BoxDecoration(
                 color: hover ? menuHover : null,
@@ -122,7 +139,7 @@ class MenuRow extends StatelessWidget {
     onTap: onTap,
     ring: 0,
     builder: (_, hover) => Container(
-      constraints: const BoxConstraints(minHeight: 42),
+      constraints: BoxConstraints(minHeight: menuRowHeight),
       padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s2),
       color: hover ? menuHover : null,
       child: Row(
@@ -132,8 +149,9 @@ class MenuRow extends StatelessWidget {
           ),
           if (value != null) ...[
             const SizedBox(width: Space.s2),
+            // Room for "Auto (4K Dolby Vision)" at a larger text size.
             ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 170),
+              constraints: const BoxConstraints(maxWidth: 230),
               child: Text(
                 value!,
                 maxLines: 1,
@@ -172,7 +190,7 @@ class MenuOption extends StatelessWidget {
     onTap: onTap,
     ring: 0,
     builder: (_, hover) => Container(
-      constraints: const BoxConstraints(minHeight: 42),
+      constraints: BoxConstraints(minHeight: menuRowHeight),
       padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s2),
       color: hover ? menuHover : null,
       child: Row(
@@ -236,7 +254,10 @@ class MenuChoice<T> extends StatelessWidget {
   );
 }
 
-class MenuSlider extends StatelessWidget {
+// A slider in the menu. Left and Right move it; Up and Down leave it for the row above or below,
+// as a remote's or a controller's arrows must (in Flutter's own way they'd move it too, and the
+// remote would be stuck on it). The app's focus ring shows round it while it has the keyboard.
+class MenuSlider extends StatefulWidget {
   const MenuSlider({
     super.key,
     required this.label,
@@ -254,40 +275,84 @@ class MenuSlider extends StatelessWidget {
   final String Function(double) show;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Row(
-        children: [
-          Expanded(
-            child: Text(label, style: textStyle(size: TypeSize.fs15, height: 1.3)),
-          ),
-          Text(
-            show(value),
-            style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.3),
-          ),
-        ],
-      ),
-      SliderTheme(
-        data: const SliderThemeData(
-          trackHeight: 2,
-          activeTrackColor: Tone.print,
-          inactiveTrackColor: Tone.ruleStrong,
-          thumbColor: Tone.print,
-          overlayShape: RoundSliderOverlayShape(overlayRadius: 10),
-          thumbShape: RoundSliderThumbShape(enabledThumbRadius: 7),
-          padding: EdgeInsets.symmetric(vertical: Space.s2),
+  State<MenuSlider> createState() => _MenuSliderState();
+}
+
+class _MenuSliderState extends State<MenuSlider> {
+  bool focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final w = widget;
+    final ring = focused && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(w.label, style: textStyle(size: TypeSize.fs15, height: 1.3)),
+            ),
+            Text(
+              w.show(w.value),
+              style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.3),
+            ),
+          ],
         ),
-        child: Slider(
-          value: value.clamp(min, max),
-          min: min,
-          max: max,
-          divisions: ((max - min) / step).round(),
-          onChanged: onChange,
+        Focus(
+          canRequestFocus: false,
+          skipTraversal: true,
+          onFocusChange: (on) => setState(() => focused = on),
+          child: CustomPaint(
+            foregroundPainter: ring ? const _SliderRing() : null,
+            child: SliderTheme(
+              data: SliderThemeData(
+                trackHeight: 2,
+                activeTrackColor: Tone.print,
+                inactiveTrackColor: Tone.ruleStrong,
+                thumbColor: Tone.print,
+                // The ring shows focus; no grey halo as well.
+                overlayColor: const Color(0x00000000),
+                overlayShape: const RoundSliderOverlayShape(overlayRadius: 10),
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+                // A finger's or a remote's target: 48 high with the thumb.
+                padding: EdgeInsets.symmetric(vertical: onTv || touchOf(context) ? 17 : Space.s2),
+              ),
+              child: ArrowsLeave(
+                // Directional: the slider itself takes only Left and Right.
+                child: MediaQuery(
+                  data: MediaQuery.of(context).copyWith(navigationMode: NavigationMode.directional),
+                  child: Slider(
+                    value: w.value.clamp(w.min, w.max),
+                    min: w.min,
+                    max: w.max,
+                    divisions: ((w.max - w.min) / w.step).round(),
+                    onChanged: w.onChange,
+                  ),
+                ),
+              ),
+            ),
+          ),
         ),
-      ),
-    ],
+      ],
+    );
+  }
+}
+
+// The app's focus ring (design/tap.dart's), a little outside the slider.
+class _SliderRing extends CustomPainter {
+  const _SliderRing();
+
+  @override
+  void paint(Canvas canvas, Size size) => canvas.drawRect(
+    (Offset.zero & size).inflate(2),
+    Paint()
+      ..color = Tone.print
+      ..style = PaintingStyle.stroke,
   );
+
+  @override
+  bool shouldRepaint(_SliderRing old) => false;
 }
 
 // Two or three short choices side by side, for a setting with few values.
@@ -369,9 +434,11 @@ class MenuFacts extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  term,
-                  style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.3),
+                Flexible(
+                  child: Text(
+                    term,
+                    style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.3),
+                  ),
                 ),
                 const SizedBox(width: Space.s4),
                 Expanded(

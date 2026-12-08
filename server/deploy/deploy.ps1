@@ -76,12 +76,27 @@ try {
     $SentCatalogue = $true
     Copy-Item "$App\dist\watcher.db.gz", "$App\dist\watcher.db.json" $Work
     $Send += @("$Work\watcher.db.gz", "$Work\watcher.db.json")
-    # The change from the catalogue before, when watcher.db.json names one (tool/build-patch.mjs).
-    if (Test-Path "$App\dist\watcher.db.patch.gz") {
-      Copy-Item "$App\dist\watcher.db.patch.gz" $Work
-      $Send += @("$Work\watcher.db.patch.gz")
+    # Format 3 (tool/build-db.mjs) has a .zst beside the .gz, which format 3 apps download; and
+    # the change from the catalogue before goes as .patch.gz, or .patch.zst for format 3, when
+    # watcher.db.json names one (tool/build-patch.mjs). Only those this catalogue's note goes with
+    # are sent: deploy.sh removes the served ones not sent, so a format 3 app is never given an
+    # older .zst or patch than the note names.
+    $Info = Get-Content -Raw "$App\dist\watcher.db.json" | ConvertFrom-Json
+    $Format = 1
+    if ($Info.format) { $Format = [int]$Info.format }
+    $Extra = @()
+    if ($Format -ge 3) {
+      $Extra += 'watcher.db.zst'
+      if ($Info.patch) { $Extra += 'watcher.db.patch.zst' }
+    } elseif ($Info.patch) {
+      $Extra += 'watcher.db.patch.gz'
     }
-    Write-Host 'Catalogue changed: sending it.'
+    foreach ($Name in $Extra) {
+      if (-not (Test-Path "$App\dist\$Name")) { throw "Missing: $App\dist\$Name, which watcher.db.json goes with" }
+      Copy-Item "$App\dist\$Name" $Work
+      $Send += @("$Work\$Name")
+    }
+    Write-Host "Catalogue changed: sending it (format $Format$(if ($Extra.Count) { ', with ' + ($Extra -join ', ') }))."
   } else {
     Write-Host 'Catalogue unchanged.'
   }

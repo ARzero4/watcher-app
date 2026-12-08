@@ -6,6 +6,6 @@
   "engines": { "node": ">=24" },
   "scripts": {
     "start": "node src/main.js",
-    "test": "node --no-warnings --test test/service.test.js test/availability.test.js"
+    "test": "node --no-warnings --test test/service.test.js test/availability.test.js test/sources.test.js"
   }
 }

@@ -106,8 +106,11 @@ typedef Shared = ({double startA, double endA, double startB, double endB, doubl
 Shared? sharedStretch(Int32List a, Int32List b, {double least = 15, double most = 180}) {
   final w = (least / printStep).round();
   if (a.length < w || b.length < w) return null;
-  // Bits the same in each pair, by 16-bit halves.
+  // Bits the same in each pair, by 16-bit halves. A hash of 0 is a moment where nothing in the
+  // sound changed (digital silence, or a steady hum): two of those are no more alike than chance,
+  // or two episodes' silences would match perfectly and be taken for an intro.
   int same(int x, int y) {
+    if (x == 0 && y == 0) return 16;
     final d = (x ^ y) & 0xffffffff;
     return 32 - _ones[d & 0xffff] - _ones[d >> 16];
   }

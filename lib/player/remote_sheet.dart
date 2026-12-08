@@ -186,16 +186,24 @@ class _RemoteState extends State<_Remote> {
             if (length > 0) ...[
               Material(
                 type: MaterialType.transparency,
-                child: Slider(
-                  value: (dragging ?? at).clamp(0, length),
-                  max: length,
-                  activeColor: Tone.print,
-                  inactiveColor: Tone.ruleStrong,
-                  onChanged: (v) => setState(() => dragging = v),
-                  onChangeEnd: (v) {
-                    setState(() => dragging = null);
-                    send({'type': 'seek', 'at': v});
-                  },
+                // Up and Down leave the slider, as a remote's or a controller's arrows must;
+                // only Left and Right move it.
+                child: ArrowsLeave(
+                  child: MediaQuery(
+                    data: MediaQuery.of(context)
+                        .copyWith(navigationMode: NavigationMode.directional),
+                    child: Slider(
+                      value: (dragging ?? at).clamp(0, length),
+                      max: length,
+                      activeColor: Tone.print,
+                      inactiveColor: Tone.ruleStrong,
+                      onChanged: (v) => setState(() => dragging = v),
+                      onChangeEnd: (v) {
+                        setState(() => dragging = null);
+                        send({'type': 'seek', 'at': v});
+                      },
+                    ),
+                  ),
                 ),
               ),
               Row(

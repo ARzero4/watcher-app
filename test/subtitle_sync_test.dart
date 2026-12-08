@@ -76,6 +76,14 @@ void main() {
     expect(subFitOf(cues, hear(cues, r, 0.5).speech()), isNull);
   });
 
+  test('a damaged time with endless hours is read as a time, never a crash', () {
+    final huge = '${'9' * 40}:00:01,000 --> ${'9' * 40}:00:02,000\nHi\n';
+    expect(() => cuesOf(huge), returnsNormally);
+    for (final c in cuesOf(huge)) {
+      expect(c.from.isFinite, isTrue);
+    }
+  });
+
   test('cues are read from WebVTT and SubRip, and retimed in place', () {
     const vtt =
         'WEBVTT\n\n1\n00:00:01.500 --> 00:00:03.000 align:start\nHello\n\n'

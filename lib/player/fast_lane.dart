@@ -170,16 +170,25 @@ String _originOf(Uri uri) => '${uri.scheme}://${uri.host}:${uri.port}';
 void noteLanding(Uri from, Uri to) {
   if (from.host.isEmpty) return;
   final key = _originOf(from);
-  if (_landings.length >= 500 && !_landings.containsKey(key)) {
-    _landings.clear();
-    _landedWhen.clear();
-  }
   final account = debridAccount(to) ?? '';
-  final changed = _landings[key] != account;
+  // Kept in the order last seen: past [_mostLandings], the address seen longest ago is
+  // forgotten, not every one at once (which would forget the debrid accounts in use, and their
+  // connections would go uncounted).
+  final was = _landings.remove(key);
+  while (_landings.length >= _mostLandings) {
+    final oldest = _landings.keys.first;
+    _landings.remove(oldest);
+    _landedWhen.remove(oldest);
+  }
   _landings[key] = account;
   _landedWhen[key] = DateTime.now();
-  if (changed) _HostMemory.soon();
+  if (was != account) _HostMemory.soon();
 }
+
+const _mostLandings = 500;
+
+// Development only: how many addresses' landings are kept.
+int get landingsKept => _landings.length;
 
 // The debrid service a link belongs to: by its own address, or for a link sent on elsewhere, by
 // where links from its address were seen to land. Null for any other.
@@ -359,12 +368,22 @@ class FastLane {
   // no new lookup of its address and no new handshake. One left unused for a minute is closed.
   // dart:io speaks only HTTP/1.1, so a host's parts come over several connections (lane_net.dart).
   static final _clients = <String, _HostNet>{};
+  // When each host's was last asked for; one not asked for in [_clientKept] is closed (its
+  // connections closed a minute after their last use already), so a long session of many hosts
+  // doesn't keep one for every host it ever met.
+  static final _clientUsed = <String, DateTime>{};
+  static const _clientKept = Duration(minutes: 10);
+  static DateTime _swept = DateTime.now();
 
   static LaneClient _clientFor(Uri uri) {
     final test = LaneNet.test;
     if (test != null) return test(uri);
+    final key = '${uri.scheme}://${uri.host}:${uri.port}';
+    final now = DateTime.now();
+    if (now.difference(_swept) > const Duration(minutes: 1)) _sweepClients(now);
+    _clientUsed[key] = now;
     return _clients.putIfAbsent(
-      '${uri.scheme}://${uri.host}:${uri.port}',
+      key,
       () => _HostNet(
         _client()
           ..idleTimeout = const Duration(seconds: 60)
@@ -373,6 +392,27 @@ class FastLane {
           ..maxConnectionsPerHost = accountOf(uri) != null ? 5 : 16,
       ),
     );
+  }
+
+  // Closes the hosts' clients not asked for lately. A request still under way on one finishes
+  // (it isn't forced); the next request to that host opens a new client.
+  static void _sweepClients(DateTime now) {
+    _swept = now;
+    for (final key in _clients.keys.toList()) {
+      final used = _clientUsed[key];
+      if (used != null && now.difference(used) <= _clientKept) continue;
+      _clients.remove(key)!.io.close();
+      _clientUsed.remove(key);
+    }
+  }
+
+  // Development only: every host's client counts as last asked for [ago], and they're swept.
+  static void ageClients(Duration ago) {
+    final then = DateTime.now().subtract(ago);
+    for (final key in _clients.keys) {
+      _clientUsed[key] = then;
+    }
+    _sweepClients(DateTime.now());
   }
 
   // Development only: how many hosts have connections kept for them.
@@ -443,9 +483,8 @@ class FastLane {
     if (uri == null || !uri.isScheme('http') && !uri.isScheme('https')) {
       return (address: url, heard: null, landed: null);
     }
-    final starting = _starting ??= _start();
     // Waited on below when it's needed; a server that couldn't start is said there.
-    unawaited(starting.then((_) {}, onError: (Object _) {}));
+    final starting = _ready();
     // The copy warmed up for a switch, or the one playing when it opens again, keeps its parts:
     // they're what make the switch quick.
     final warmed = _fileOf(uri);
@@ -465,6 +504,10 @@ class FastLane {
     final clock = Stopwatch()..start();
     LaneRequest? request;
     final LaneResponse response;
+    // Counted for its debrid account while it waits for the host's answer (up to 10 s), so
+    // checks meanwhile don't take the account past its most. Once answered, the film's first
+    // fetch carries it on (counted again there, with nothing in between).
+    host.running++;
     try {
       request = await _laneGet(host.http, uri, limit: const Duration(seconds: 10));
       _send(request, headers, 'bytes=0-${part - 1}');
@@ -481,6 +524,8 @@ class FastLane {
     } on Object {
       request?.abort();
       return (address: url, heard: const HostAnswer(), landed: null);
+    } finally {
+      host.running--;
     }
     final status = response.statusCode;
     final range = response.header(HttpHeaders.contentRangeHeader) ?? '';
@@ -532,7 +577,7 @@ class FastLane {
   Future<String?> _address(String id, _Source source, Uri uri, List<_Mirror> mirrors) async {
     final HttpServer server;
     try {
-      server = await (_starting ??= _start());
+      server = await _ready();
     } on Object {
       return null;
     }
@@ -561,7 +606,7 @@ class FastLane {
     if (uri == null || !uri.isScheme('http') && !uri.isScheme('https')) return url;
     final HttpServer server;
     try {
-      server = await (_starting ??= _start());
+      server = await _ready();
     } on Object {
       return url;
     }
@@ -599,7 +644,7 @@ class FastLane {
     if (_sources.values.any((f) => f is _Hls && f.uri == uri && !f._closed)) return true;
     final HttpServer server;
     try {
-      server = await (_starting ??= _start());
+      server = await _ready();
     } on Object {
       return false;
     }
@@ -715,7 +760,7 @@ class FastLane {
     final probe = await _probe(uri, headers);
     if (probe == null) return false;
     try {
-      await (_starting ??= _start());
+      await _ready();
     } on Object {
       return false;
     }
@@ -782,7 +827,26 @@ class FastLane {
     }
   }
 
+  // The server, started once. One that couldn't start is tried again at the next call, rather
+  // than every film after it played directly for the rest of the session.
+  Future<HttpServer> _ready() {
+    final starting = _starting ??= _start();
+    unawaited(
+      starting.then<void>(
+        (_) {},
+        onError: (Object _) {
+          if (identical(_starting, starting)) _starting = null;
+        },
+      ),
+    );
+    return starting;
+  }
+
+  // Development only: the server can't start, as when the device refuses it a port.
+  static bool breakServer = false;
+
   Future<HttpServer> _start() async {
+    if (breakServer) throw const SocketException('No port');
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) => unawaited(_serve(request)));
     _server = server;
@@ -830,6 +894,23 @@ class FastLane {
   }
 
   static const _roomEvery = Duration(milliseconds: 200);
+
+  // Room on debrid account [account] for [want] connections opened outside the lane (a speed
+  // test's), counted with the lane's own until they're given back ([giveBack]), so neither takes
+  // the account past its most. As many as fit now; none while the lane's films fill it.
+  int borrow(String account, int want) {
+    final n = min(want, max(0, _Host.debridMost - (_Host._accounts[account] ?? 0)));
+    if (n > 0) _Host._accounts[account] = (_Host._accounts[account] ?? 0) + n;
+    return n;
+  }
+
+  void giveBack(String account, int n) {
+    if (n <= 0) return;
+    _Host._accounts[account] = max(0, (_Host._accounts[account] ?? 0) - n);
+  }
+
+  // Development only: connections counted for debrid account [account] now.
+  static int countedFor(String account) => _Host._accounts[account] ?? 0;
 
   // As askHost (probe.dart), on the lane's own connections for the host. Where the link landed
   // (after its redirects) is noted for its address, and told to [landed].
@@ -1040,10 +1121,17 @@ class FastLane {
         : response.listen(null).cancel().catchError((Object _) {});
   }
 
+  // A header the request refuses (an add-on's with letters outside ASCII) stops the request
+  // there, so it doesn't hold one of the host's few connections while nobody sends it.
   static void _send(LaneRequest request, Map<String, String> headers, String? range) {
-    headers.forEach(request.set);
-    request.set(HttpHeaders.acceptEncodingHeader, 'identity');
-    if (range != null) request.set(HttpHeaders.rangeHeader, range);
+    try {
+      headers.forEach(request.set);
+      request.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      if (range != null) request.set(HttpHeaders.rangeHeader, range);
+    } on Object {
+      request.abort();
+      rethrow;
+    }
   }
 
   // For the player's Stream details: the film playing through the lane, how many hosts it comes
@@ -1246,6 +1334,9 @@ class _Pull {
   LaneRequest? request;
   // Stopped from outside (its part taken over or let go), or finished.
   bool stopped = false;
+  // Completes when it's stopped from outside, so a fetch waiting to ask again (a host's
+  // Retry-After, up to a minute) lets go of its connection's place at once.
+  final halted = Completer<void>();
   final began = DateTime.now();
   int bytes = 0, _counted = 0;
   // Bytes a second over the last moments; null until it has run a while.
@@ -1439,6 +1530,10 @@ class _Host {
   int failures = 0;
   DateTime? _restUntil;
   static const _rest = Duration(seconds: 45);
+  // The least it's left alone after refusing (too many at once, or busy) without saying how
+  // long: asked again at once, it would only refuse again, many times a second, which is what
+  // gets a debrid account banned.
+  static const leastRest = Duration(seconds: 2);
   // The host's final word on the file from its own address (401, 403, 404 or 410): nothing more
   // is asked of it for this film.
   int? refusedWith;
@@ -1451,8 +1546,16 @@ class _Host {
       refusedWith != null || (_restUntil != null && DateTime.now().isBefore(_restUntil!));
 
   void rest() {
-    _restUntil = DateTime.now().add(_rest);
+    pause(_rest);
     failures = 0;
+  }
+
+  // Left alone for [wait] (a minute at most), unless it rests longer already.
+  void pause([Duration wait = leastRest]) {
+    final until = DateTime.now().add(
+      wait > const Duration(minutes: 1) ? const Duration(minutes: 1) : wait,
+    );
+    if (_restUntil == null || until.isAfter(_restUntil!)) _restUntil = until;
   }
 
   // How much longer it rests (told to wait, or after failing); zero when it doesn't.
@@ -1513,7 +1616,8 @@ class _Host {
 
   // Too many at once (429 or 503): fewer from now on, and more tried again after a minute. Every
   // connection refused in the same moment is one refusal, not one each. A host that says how
-  // long to wait ([wait], its Retry-After) is left alone that long, a minute at most.
+  // long to wait ([wait], its Retry-After) is left alone that long, a minute at most; one that
+  // doesn't, [leastRest].
   void refused([Duration? wait]) {
     final now = DateTime.now();
     final last = _refusedAt;
@@ -1523,10 +1627,7 @@ class _Host {
     _refusedAt = now;
     growing = false;
     _growAgain = now.add(const Duration(minutes: 1));
-    if (wait != null && wait > Duration.zero) {
-      final until = now.add(wait > const Duration(minutes: 1) ? const Duration(minutes: 1) : wait);
-      if (_restUntil == null || until.isAfter(_restUntil!)) _restUntil = until;
-    }
+    pause(wait != null && wait > leastRest ? wait : leastRest);
     remember();
   }
 
@@ -1614,6 +1715,10 @@ class _Source extends _Film {
   var _ticks = 0, _idle = 0;
   static const _idleTicks = 6;
   bool _closed = false;
+  // Completes when the film is let go, waking fetches that wait to ask a host again.
+  final _closing = Completer<void>();
+  // For each host told to rest, the moment its rest ends (see [_afterRest]).
+  final _restEnds = <_Host, Timer>{};
   // Requests under way, cut when the film is let go: the connections are shared, so they can't
   // just be closed.
   final _asking = <LaneRequest>{};
@@ -2023,6 +2128,7 @@ class _Source extends _Film {
   void _stop(_Pull pull) {
     if (pull.stopped) return;
     pull.stopped = true;
+    if (!pull.halted.isCompleted) pull.halted.complete();
     for (final p in pull.parts) {
       // A stretch let go is no one's: the fetch before it brings it, or another split.
       if (pull is _Span) p.spans.remove(pull);
@@ -2103,6 +2209,9 @@ class _Source extends _Film {
     final speed = h.speed;
     if (speed == null) return identical(h, hosts.first) || best == 0 ? 0 : 4;
     if (best == 0 || speed >= best * 0.5) return 0;
+    // Nothing from it lately (its connection still waits for the host's first byte): no part is
+    // near enough for it until it brings some.
+    if (speed <= 0) return 1 << 20;
     // What the faster hosts bring in all, in parts a second, against this one's part time.
     final faster = open
         .where((x) => (x.speed ?? 0) >= best * 0.5)
@@ -2342,7 +2451,10 @@ class _Source extends _Film {
     final freed = pull != null && pull.host.account != null && pull.host.account == host.account;
     if (host.gone || !host.roomFor(freed: freed ? 1 : 0)) return;
     // A host that went quiet on a part counts against it, so a mirror carries on meanwhile.
-    if (was != null && others.isNotEmpty && ++was.failures >= 3) was.rest();
+    if (was != null && others.isNotEmpty && ++was.failures >= 3) {
+      was.rest();
+      _afterRest(was);
+    }
     p.rescues++;
     // The old request is cut now rather than left holding a connection until its wait runs
     // out, and the part after this one, when it asked for two, goes to another fetch. First, so
@@ -2350,6 +2462,25 @@ class _Source extends _Film {
     if (pull != null) _stop(pull);
     _start([(k, p)], host);
     _pump();
+  }
+
+  // Host [host] was told to rest (it refused, or failed again and again): once the rest ends,
+  // the parts left for it are asked for again. The ticks do that too, but they stop while
+  // nothing is being fetched, as when every host rests at once, and a reader waiting on a part
+  // no host could take meanwhile would wait on until the player gave up.
+  void _afterRest(_Host host) {
+    final left = host.resting;
+    if (_closed || left <= Duration.zero) return;
+    _restEnds.remove(host)?.cancel();
+    _restEnds[host] = Timer(left + const Duration(milliseconds: 20), () {
+      _restEnds.remove(host);
+      if (_closed) return;
+      // Told to rest longer meanwhile: woken when that ends.
+      if (host.resting > Duration.zero) return _afterRest(host);
+      host.rested();
+      _wake();
+      _pump();
+    });
   }
 
   // Host [host] gave its final word on the film from its own address (see _finalAnswer): it's
@@ -2514,17 +2645,26 @@ class _Source extends _Film {
               break;
             }
             if (host.at != host.uri && status >= 400 && status < 500) {
-              // A signed link that expired: the host's own address sends a fresh one.
+              // A signed link that expired: the host's own address sends a fresh one, asked at
+              // once.
               host.at = host.uri;
+              if (status != 429) {
+                tries++;
+                continue;
+              }
             }
-            // Too many at once for this host: fewer from now on, and this stretch left. Not a
-            // 403: that's a link that expired or a file refused, not too many connections.
+            // Too many at once for this host (not a 403: that's a link that expired or a file
+            // refused): fewer from now on. Any other answer that isn't the stretch (a host in
+            // trouble, one that sent the whole film) rests it a moment too. Either way the
+            // stretch is left, and nothing is split off for the host until its rest ends:
+            // split again at once, it would hear the same, many times a second.
             if (status == 429 || status == 503) {
               host.refused(_retryAfter(response.header(HttpHeaders.retryAfterHeader)));
-              break;
+            } else {
+              host.pause();
             }
-            tries++;
-            continue;
+            _afterRest(host);
+            break;
           }
           var cut = false;
           await for (final chunk in response.timeout(const Duration(seconds: 20))) {
@@ -2568,6 +2708,12 @@ class _Source extends _Film {
           span.request = null;
         }
         tries = span.at > before ? 0 : tries + 1;
+      }
+      // Given up on after failing twice with nothing coming (a host that drops every
+      // connection): left a moment, rather than split off again at once.
+      if (tries >= 2 && _spanWanted(span)) {
+        host.pause();
+        _afterRest(host);
       }
     } finally {
       span.stopped = true;
@@ -2688,7 +2834,10 @@ class _Source extends _Film {
         }
         if (tries >= 2) {
           final other = hosts.where((h) => !h.gone && h != host && fits(h)).toList();
-          if (++host.failures >= 3 && other.isNotEmpty) host.rest();
+          if (++host.failures >= 3 && other.isNotEmpty) {
+            host.rest();
+            _afterRest(host);
+          }
           if (other.isNotEmpty) {
             moveTo(_fastest(other));
           } else if (tries >= 4) {
@@ -2699,7 +2848,13 @@ class _Source extends _Film {
           // A host that said how long to wait (Retry-After) is waited for that long.
           final again = Duration(milliseconds: 400 * tries);
           final hold = host.resting;
-          await Future<void>.delayed(hold > again ? hold : again);
+          // Woken early when the film is let go or the fetch stopped, so a wait of up to a
+          // minute doesn't hold the host's (and its debrid account's) place meanwhile.
+          await Future.any([
+            Future<void>.delayed(hold > again ? hold : again),
+            _closing.future,
+            pull.halted.future,
+          ]);
           // Stopped meanwhile: its parts went to another fetch.
           if (pull.stopped) continue;
         }
@@ -2780,6 +2935,7 @@ class _Source extends _Film {
             // Too many at once for this host: fewer from now on. Not a 403: that's a link that
             // expired or a file refused, which fewer connections wouldn't change.
             host.refused(_retryAfter(response.header(HttpHeaders.retryAfterHeader)));
+            _afterRest(host);
             throw HttpException('Host answered $status');
           }
           if (!good) throw HttpException('Host answered $status for bytes $from-$to');
@@ -2882,6 +3038,11 @@ class _Source extends _Film {
   @override
   void close() {
     _closed = true;
+    if (!_closing.isCompleted) _closing.complete();
+    for (final t in _restEnds.values) {
+      t.cancel();
+    }
+    _restEnds.clear();
     _ticker?.cancel();
     _ticker = null;
     // What was learned of its hosts is kept from now, as it was while the film was open.

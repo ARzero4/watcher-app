@@ -214,19 +214,68 @@ class People {
     return out ?? const {};
   }
 
-  // The first-billed director and lead actor of every title, read once each, for the sorts.
-  late final Map<String, String> directors = _firsts('director');
-  late final Map<String, String> leads = _firsts('cast');
+  // The first-billed director and lead actor of every title, for the sorts. Reading them goes
+  // through the whole credits table, so it's done once, away from the screen: until they're in,
+  // null, and the sorts go by each title's own credit; then [creditSearches] ticks and the lists
+  // are sorted again.
+  Map<String, String>? get directors => _firstsNow?.directors;
+  Map<String, String>? get leads => _firstsNow?.leads;
+
+  ({Map<String, String> directors, Map<String, String> leads})? get _firstsNow {
+    final now = _firsts;
+    if (now != null || _readingFirsts) return now;
+    _readingFirsts = true;
+    _firstsAway(path).then(
+      (found) {
+        _firsts = found;
+        _keys = Expando<Map<String, String>>();
+        creditSearches.value++;
+      },
+      onError: (Object _) {
+        _firsts = (directors: const {}, leads: const {});
+      },
+    );
+    return null;
+  }
+
+  ({Map<String, String> directors, Map<String, String> leads})? _firsts;
+  bool _readingFirsts = false;
+
+  // The same read here and now, for a test.
+  @visibleForTesting
+  void readFirstsNow() {
+    _firsts = firstsFrom(_db);
+    _keys = Expando<Map<String, String>>();
+  }
+
+  // On another thread, sent only the path (a closure here would take the database along).
+  static Future<({Map<String, String> directors, Map<String, String> leads})> _firstsAway(
+    String path,
+  ) => Isolate.run(() => firstsIn(path));
+
   // Each title's first in the role: its ord 0, as the build counts from 0 (a title without one
-  // falls back to its own credit, directorOf and leadOf).
-  Map<String, String> _firsts(String role) => {
-    for (final r in _db.select(
-      'SELECT t.slug, p.name FROM credits c JOIN titles t ON t.id = c.title '
-      'JOIN persons p ON p.id = c.person WHERE c.role = ? AND c.ord = 0',
-      [roles.indexOf(role)],
-    ))
-      r['slug'] as String: r['name'] as String,
-  };
+  // falls back to its own credit, directorOf and leadOf). Both roles in one pass over credits.
+  static ({Map<String, String> directors, Map<String, String> leads}) firstsIn(String path) {
+    final db = sqlite3.open(path, mode: OpenMode.readOnly);
+    try {
+      return _hasPeople(db) ? firstsFrom(db) : (directors: const {}, leads: const {});
+    } finally {
+      db.close();
+    }
+  }
+
+  static ({Map<String, String> directors, Map<String, String> leads}) firstsFrom(Database db) {
+    final directors = <String, String>{}, leads = <String, String>{};
+    final director = roles.indexOf('director'), cast = roles.indexOf('cast');
+    for (final r in db.select(
+      'SELECT t.slug, p.name, c.role FROM credits c JOIN titles t ON t.id = c.title '
+      'JOIN persons p ON p.id = c.person WHERE c.ord = 0 AND c.role IN (?, ?)',
+      [director, cast],
+    )) {
+      (r['role'] == director ? directors : leads)[r['slug'] as String] = r['name'] as String;
+    }
+    return (directors: directors, leads: leads);
+  }
 
   List<PersonHit> find(String words, {int limit = 8}) => findIn(_db, words, limit: limit);
 
@@ -277,10 +326,12 @@ String surnameKey(String name) {
 
 // A title's first director and lead actor: from the people table where there is one, else from
 // what the title's row says (a film's director, a series' leads).
-String? directorOf(Title m) => people?.directors[m.slug] ?? m.director.firstOrNull;
-String? leadOf(Title m) => people?.leads[m.slug] ?? m.cast.firstOrNull;
+String? directorOf(Title m) => people?.directors?[m.slug] ?? m.director.firstOrNull;
+String? leadOf(Title m) => people?.leads?[m.slug] ?? m.cast.firstOrNull;
 
-final _keys = Expando<Map<String, String>>();
+// Each title's surname keys, kept until the people's firsts arrive (People.directors), when
+// they're worked out again.
+var _keys = Expando<Map<String, String>>();
 String? _keyOf(Title m, String which, String? Function(Title) name) {
   final kept = _keys[m] ??= {};
   if (kept.containsKey(which)) return kept[which]!.isEmpty ? null : kept[which];
@@ -375,6 +426,10 @@ Map<String, CreditHit>? creditHits(String query) {
   return null;
 }
 
+// Whether the titles found through people for this search are still being looked for: a page
+// waits for them before it says nothing was found.
+bool creditsPending(String query) => people != null && creditHits(query) == null;
+
 // A search's words long enough to be part of a name.
 List<String> _searchWords(String query) => {
   for (final w in foldName(query).split(' '))
@@ -390,26 +445,47 @@ Map<String, CreditHit> creditHitsIn(String path, List<String> words) {
   }
 }
 
+// How many credits a search reads at most. The people answering the most words are read first, so
+// a common surname ("khan") can't crowd out the one person a whole name ("shah rukh khan") means.
+const _mostCredits = 60000;
+
 @visibleForTesting
 Map<String, CreditHit> creditHitsFrom(Database db, List<String> words) {
-  // Each person's words, by title: the person answering most of them says who it was found by.
-  final byTitle = <String, Map<String, ({Set<String> words, String role, int ord, String name})>>{};
+  // Each person whose name has a word of the search at a word's start, with the words they answer.
+  final wordsOf = <int, Set<String>>{};
   for (final w in words) {
     final escaped = w.replaceAllMapped(RegExp(r'[\\%_]'), (m) => '\\${m[0]}');
     for (final r in db.select(
-      'SELECT t.slug, $_key AS fold, p.name, c.role, c.ord FROM persons p '
-      'CROSS JOIN credits c ON c.person = p.id JOIN titles t ON t.id = c.title '
-      "WHERE (' ' || $_key) LIKE ? ESCAPE '\\' LIMIT 20000",
+      "SELECT p.id FROM persons p WHERE (' ' || $_key) LIKE ? ESCAPE '\\'",
       ['% $escaped%'],
     )) {
-      final slug = r['slug'] as String, fold = r['fold'] as String;
+      (wordsOf[r['id'] as int] ??= {}).add(w);
+    }
+  }
+  if (wordsOf.isEmpty) return const {};
+  // Then their credits, those answering the most words first, a few hundred people at a time.
+  final order = wordsOf.keys.toList()
+    ..sort((a, b) => wordsOf[b]!.length.compareTo(wordsOf[a]!.length));
+  // Each person's part in each title: the person answering most words says who it was found by.
+  final byTitle = <String, Map<int, ({Set<String> words, String role, int ord, String name})>>{};
+  var read = 0;
+  for (var at = 0; at < order.length && read < _mostCredits; at += 500) {
+    final some = order.sublist(at, (at + 500).clamp(0, order.length));
+    for (final r in db.select(
+      'SELECT t.slug, c.person, p.name, c.role, c.ord FROM credits c '
+      'JOIN persons p ON p.id = c.person JOIN titles t ON t.id = c.title '
+      'WHERE c.person IN (SELECT value FROM json_each(?))',
+      [jsonEncode(some)],
+    )) {
+      read++;
+      final slug = r['slug'] as String, person = r['person'] as int;
       final people = byTitle[slug] ??= {};
       final role = roleOf(r['role'] as int), ord = r['ord'] as int;
-      final was = people[fold];
+      final was = people[person];
       // A person credited twice (directed and wrote) is found by their first role.
       final first = was == null || roles.indexOf(role) < roles.indexOf(was.role);
-      people[fold] = (
-        words: {...?was?.words, w},
+      people[person] = (
+        words: wordsOf[person]!,
         role: first ? role : was.role,
         ord: first ? ord : was.ord,
         name: r['name'] as String,
@@ -419,14 +495,14 @@ Map<String, CreditHit> creditHitsFrom(Database db, List<String> words) {
   return {
     for (final MapEntry(key: slug, value: people) in byTitle.entries)
       slug: () {
-        final all = {for (final p in people.values) ...p.words};
         // Most words answered, then the first role, then the first billed.
         int rank(({Set<String> words, String role, int ord, String name}) p) =>
             -p.words.length * 100000 +
             (roles.contains(p.role) ? roles.indexOf(p.role) : 99) * 1000 +
             p.ord;
         final best = people.values.reduce((a, b) => rank(b) < rank(a) ? b : a);
-        return (words: all, why: '${_foundBy[best.role] ?? 'with'} ${best.name}');
+        // Only one person's words count: "tom hanks" isn't Tom Cruise and Colin Hanks together.
+        return (words: best.words, why: '${_foundBy[best.role] ?? 'with'} ${best.name}');
       }(),
   };
 }

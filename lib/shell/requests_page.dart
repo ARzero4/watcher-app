@@ -1,6 +1,6 @@
 // Titles asked for: a film, or a series' season, Watcher doesn't have yet, asked of the admin,
 // and what came of it. Asked where a search finds nothing and on a series' page for a season it
-// lacks; listed on the Requests page, opened from Settings' account card. The service keeps one
+// lacks; listed on the Requests page, opened from Settings' Account page. The service keeps one
 // request for a title however many ask (server/src/requests.js), and marks it Added once the
 // catalogue has it; the app says so once, at the next start.
 import 'dart:async';
@@ -10,7 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import '../access/access_client.dart' show Answer;
 import '../access/access_screen.dart' show AccessField;
 import '../app.dart';
-import '../browse/browse_page.dart' show Intro, PageColumn, PageHeading;
+import '../browse/browse_page.dart' show CentredPage, Intro, PageColumn, PageHeading;
 import '../data/catalogue.dart' as data;
 import '../data/library.dart' show fold;
 import '../design/tap.dart';
@@ -105,7 +105,8 @@ data.Title? titleOfRequest(TitleRequest r, [List<data.Title>? given]) {
   if (rows == null || name == null || name.isEmpty) return null;
   final wanted = fold(name);
   for (final m in rows) {
-    if (m.folder || fold(m.title) != wanted) continue;
+    // The whole catalogue's rows carry their name folded already.
+    if (m.folder || (m.fold.isNotEmpty ? m.fold : fold(m.title)) != wanted) continue;
     if (r.year == null || m.year == null || m.year == r.year) return m;
   }
   return null;
@@ -189,32 +190,34 @@ class _RequestsPageState extends State<RequestsPage> {
   @override
   Widget build(BuildContext context) {
     final list = items;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: Space.s24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          PageHeading(
-            title: 'Requests',
-            intro: failed
-                ? Intro('Your requests couldn’t load.', action: 'Try again', onAction: load)
-                : const Intro('Titles you asked for, and what came of them.'),
-          ),
-          PageColumn(
-            child: list == null
-                ? const SizedBox(height: Space.s10)
-                : list.isEmpty
-                ? Text(
-                    'You haven’t asked for anything yet. Where a search finds nothing, or a series '
-                    'is missing a season, you can ask for it.',
-                    style: textStyle(color: Tone.silver, height: 1.4),
-                  )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [for (final r in list) _RequestRow(request: r)],
-                  ),
-          ),
-        ],
+    return CentredPage(
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: Space.s24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            PageHeading(
+              title: 'Requests',
+              intro: failed
+                  ? Intro('Your requests couldn’t load.', action: 'Try again', onAction: load)
+                  : const Intro('Titles you asked for, and what came of them.'),
+            ),
+            PageColumn(
+              child: list == null
+                  ? const SizedBox(height: Space.s10)
+                  : list.isEmpty
+                  ? Text(
+                      'You haven’t asked for anything yet. Where a search finds nothing, or a series '
+                      'is missing a season, you can ask for it.',
+                      style: textStyle(color: Tone.silver, height: 1.4),
+                    )
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [for (final r in list) _RequestRow(request: r)],
+                    ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -477,21 +480,34 @@ class _AskFormState extends State<AskForm> {
 }
 
 // The seasons a series' page lacks, by the number of seasons its details give, each with a
-// way to ask for it. Nothing when every season is here.
+// way to ask for it. Nothing when every season is here. A series still running counts the
+// season announced next, which isn't asked for: its last, past the newest with an episode out.
 class MissingSeasons extends StatelessWidget {
   const MissingSeasons({super.key, required this.movie, required this.seasons});
 
   final data.Title movie;
   final List<data.Season> seasons;
 
-  static List<int> of(data.Title movie, List<data.Season> seasons) {
+  static List<int> of(data.Title movie, List<data.Season> seasons, {DateTime? now}) {
     final have = {
       for (final s in seasons)
         if (s.episodes.isNotEmpty) s.number,
     };
+    var newest = 0;
+    for (final s in seasons) {
+      if (s.number > newest && s.episodes.any((e) => data.episodeOut(e, now: now))) {
+        newest = s.number;
+      }
+    }
+    final running = const {
+      'Returning Series',
+      'In Production',
+      'Planned',
+    }.contains(movie.record?['status']);
+    final last = movie.seasons ?? 0;
     return [
-      for (var n = 1; n <= (movie.seasons ?? 0); n++)
-        if (!have.contains(n)) n,
+      for (var n = 1; n <= last; n++)
+        if (!have.contains(n) && !(running && n == last && n > newest)) n,
     ];
   }
 

@@ -8,6 +8,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pointycastle/export.dart';
+import 'package:watcher/app.dart' show fetchAloneAllowed;
 import 'package:watcher/downloads/downloads.dart';
 import 'package:watcher/downloads/playlists.dart';
 import 'package:watcher/player/streams.dart' as s;
@@ -984,8 +985,58 @@ void main() {
       );
     final d = Downloads(list);
     expect(d.items.map((i) => i.id), ['1']);
-    expect(d.atOnce, 2);
+    // Boost and "Downloads at once" are no longer choices: saved values give way to the defaults.
+    expect(d.atOnce, 3);
     expect(d.boost, 4);
+  });
+
+  test('an older list’s settings: boost and at-once dropped, Only on Wi-Fi as Mobile data', () {
+    final folder = Directory.systemTemp.createTempSync('watcher-mobile-');
+    addTearDown(() => folder.deleteSync(recursive: true));
+    MobileData read(Map<String, Object?> settings) {
+      final list = File('${folder.path}/list.json')
+        ..writeAsStringSync(jsonEncode({'items': [], 'settings': settings}));
+      final d = Downloads(list);
+      addTearDown(d.dispose);
+      return d.mobileData;
+    }
+
+    expect(read({}), MobileData.wifi);
+    expect(read({'wifiOnly': true}), MobileData.wifi);
+    expect(read({'wifiOnly': false}), MobileData.save);
+    expect(read({'wifiOnly': true, 'mobileData': 'free'}), MobileData.free);
+    final list = File('${folder.path}/saved.json')
+      ..writeAsStringSync(
+        jsonEncode({
+          'items': [],
+          'settings': {'boost': 8, 'atOnce': 6, 'wifiOnly': false, 'limit': 1024},
+        }),
+      );
+    final d = Downloads(list)..setSettings(smart: true);
+    addTearDown(d.dispose);
+    final saved = (jsonDecode(list.readAsStringSync()) as Map)['settings'] as Map;
+    expect(saved.containsKey('boost'), isFalse);
+    expect(saved.containsKey('atOnce'), isFalse);
+    expect(saved.containsKey('wifiOnly'), isFalse);
+    expect(saved['mobileData'], 'save');
+    expect(saved['limit'], 1024);
+  });
+
+  test('Watcher fetches by itself on a phone only on Wi-Fi, or with Use freely, never under '
+      'Data Saver', () {
+    bool may({
+      bool android = true,
+      bool wifi = false,
+      MobileData m = MobileData.wifi,
+      bool saver = false,
+    }) => fetchAloneAllowed(android: android, onWifi: wifi, mobileData: m, dataSaver: saver);
+    expect(may(android: false), isTrue);
+    expect(may(wifi: true), isTrue);
+    expect(may(), isFalse);
+    expect(may(m: MobileData.save), isFalse);
+    expect(may(m: MobileData.free), isTrue);
+    expect(may(m: MobileData.free, saver: true), isFalse);
+    expect(may(wifi: true, saver: true), isFalse);
   });
 
   test('names every system takes', () {
@@ -1171,8 +1222,8 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 200));
     expect(list.existsSync(), isFalse);
     // A change is saved at once, as before.
-    d.setSettings(boost: 3);
-    expect(jsonDecode(list.readAsStringSync())['settings']['boost'], 3);
+    d.setSettings(limit: 3 * 1024 * 1024);
+    expect(jsonDecode(list.readAsStringSync())['settings']['limit'], 3 * 1024 * 1024);
     expect(list.readAsStringSync(), isNot(first));
     d.dispose();
   });

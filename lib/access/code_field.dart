@@ -27,10 +27,27 @@ String showCode(String code) =>
     [for (var i = 0; i < code.length; i += 4) code.substring(i, (i + 4).clamp(0, code.length))]
         .join('-');
 
+// A whole code inside pasted text, such as a message "Your invite code: K7QM-2HXP-9RTA-W4NC" or
+// a link: its four groups of four, with or without dashes or spaces, standing on their own.
+// Null when there's none, so a message's other words never end up in the boxes.
+final _inText = RegExp(
+  r'(?<![A-Za-z0-9])([A-HJKMNP-Za-hjkmnp-z2-9]{4})[-\s]?([A-HJKMNP-Za-hjkmnp-z2-9]{4})[-\s]?'
+  r'([A-HJKMNP-Za-hjkmnp-z2-9]{4})[-\s]?([A-HJKMNP-Za-hjkmnp-z2-9]{4})(?![A-Za-z0-9])',
+);
+
+String? findCode(String text) {
+  final m = _inText.firstMatch(text);
+  return m == null ? null : [for (var i = 1; i <= 4; i++) m.group(i)!].join().toUpperCase();
+}
+
 class _CodeOnly extends TextInputFormatter {
   @override
   TextEditingValue formatEditUpdate(TextEditingValue old, TextEditingValue next) {
-    final clean = cleanCode(next.text);
+    // A paste (more than a few characters at once) that holds a whole code takes the boxes over,
+    // whatever was in them and whatever words came with it.
+    final added = next.text.length - old.text.length;
+    final pasted = added > 3 ? findCode(next.text) : null;
+    final clean = pasted ?? cleanCode(next.text);
     return TextEditingValue(
       text: clean,
       selection: TextSelection.collapsed(offset: clean.length),

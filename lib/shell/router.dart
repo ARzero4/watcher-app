@@ -33,6 +33,9 @@ class AppRouter extends ChangeNotifier {
   String get path => here.path;
   bool get canGoBack => _at > 0;
   bool get canGoForward => _at < _entries.length - 1;
+  // The page just stepped back from, while Forward would open it again: Settings puts the focus
+  // back on the row that opened it.
+  Uri? get ahead => canGoForward ? _entries[_at + 1] : null;
   // True when the last move refined the same page, which keeps the scroll position.
   bool refined = false;
   // Turns an address into the one to show instead, as a phone does with /movies and the like.
@@ -44,6 +47,10 @@ class AppRouter extends ChangeNotifier {
     for (var i = _at; i >= 0; i--) {
       final p = _entries[i].path;
       if (p == '/' || sections.contains(p)) return p;
+      // Settings' own pages (Watching, Account and the rest) belong to it.
+      if (p.startsWith('/settings/')) return '/settings';
+      // Coming soon is opened from My list, and belongs to it.
+      if (p == '/coming') return '/list';
     }
     return '/';
   }
@@ -64,10 +71,16 @@ class AppRouter extends ChangeNotifier {
     } else {
       final kept = _entries.take(_at + 1).toList();
       final isPlace = uri.path == '/' || sections.contains(uri.path);
+      // One of Settings' own pages sits on Settings, however it was reached, so Back goes there.
+      final inSettings = uri.path.startsWith('/settings/');
       final placeAt = kept.lastIndexWhere((e) => sections.contains(e.path));
-      final place = isPlace || placeAt < 0 ? null : kept[placeAt];
+      final place = inSettings
+          ? Uri.parse('/settings')
+          : isPlace || placeAt < 0
+          ? null
+          : kept[placeAt];
       // The pages opened since that place, players left out.
-      var trail = isPlace
+      var trail = isPlace || inSettings
           ? <Uri>[]
           : [
               for (final e in kept.skip(placeAt + 1))

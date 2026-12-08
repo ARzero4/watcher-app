@@ -1,6 +1,8 @@
 // The service's own copy of TMDB's pictures, so the apps never need TMDB: each is fetched from
-// TMDB once and kept for good under /data/posters/w<size>/<name>.<ext>. Every title's poster is fetched
-// ahead at one size, the pack (fill-pictures.js); other sizes are fetched when first asked for.
+// TMDB once and kept under /data/posters/w<size>/<name>.<ext>. Every title's poster is fetched
+// ahead at one size, the pack (fill-pictures.js), kept for good; other sizes are fetched when
+// first asked for (never while the disk is low, viewer.js), and deploy/tidy.sh removes those not
+// looked at in 30 days, and the least recently looked at once they pass a size.
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 

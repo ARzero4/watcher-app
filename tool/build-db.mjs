@@ -625,8 +625,10 @@ db.close()
 // source check and requests). Format 3 apps download the .zst (see zstdParams), which
 // watcher.db.json's `bytes` counts then.
 await pipeline(createReadStream(file), createGzip({ level: 9 }), createWriteStream(`${file}.gz`))
+// A format 2 build leaves no .zst from an earlier format 3 one beside it, which a publish would
+// send with it.
+rmSync(`${file}.zst`, { force: true })
 if (credited) {
-  rmSync(`${file}.zst`, { force: true })
   await pipeline(createReadStream(file), createZstdCompress({ params: zstdParams, pledgedSrcSize: statSync(file).size }), createWriteStream(`${file}.zst`))
 }
 const sent = credited ? `${file}.zst` : `${file}.gz`

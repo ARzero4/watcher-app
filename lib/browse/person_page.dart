@@ -8,9 +8,12 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../android/notify_ask.dart';
 import '../app.dart';
 import '../data/catalogue.dart' as data;
+import '../data/coming.dart' show releaseOf;
 import '../data/filters.dart' show Option;
+import '../data/hidden.dart' show HiddenTitles;
 import '../data/people.dart';
 import '../data/people_follow.dart';
 import '../design/tap.dart';
@@ -55,6 +58,8 @@ class _PersonPageState extends State<PersonPage> {
   void initState() {
     super.initState();
     app.library.addListener(redraw);
+    // A title watched or marked changes "N watched" and what Play offers.
+    app.store.addListener(redraw);
     followedPeople.addListener(redraw);
     if (app.library.rows == null) unawaited(app.library.load(app.store.region));
   }
@@ -62,8 +67,27 @@ class _PersonPageState extends State<PersonPage> {
   @override
   void dispose() {
     app.library.removeListener(redraw);
+    app.store.removeListener(redraw);
     followedPeople.removeListener(redraw);
     super.dispose();
+  }
+
+  // Whether a title is out yet (coming.dart's releaseOf). Only one from this year or with no year
+  // is read in full to tell, once each.
+  final _out = <String, bool>{};
+  bool outNow(data.Title m) {
+    final year = DateTime.now().year;
+    if (m.year != null && m.year! < year) return true;
+    if (m.year != null && m.year! > year) return false;
+    return _out.putIfAbsent(m.slug, () {
+      try {
+        final full = app.catalogue.title(m.slug);
+        if (full == null) return true;
+        return releaseOf(full, full.series ? app.catalogue.seasons(m.slug) : const []).out;
+      } on Object {
+        return m.year == null || m.year! <= year;
+      }
+    });
   }
 
   void redraw() {
@@ -95,11 +119,16 @@ class _PersonPageState extends State<PersonPage> {
       (rolesOf[c.slug] ??= {}).add(c.role);
     }
     final rows = app.library.bySlug;
-    // Only titles with a source (Title.noSource): a person's page offers what can be played.
+    // Only titles with a source (Title.noSource): a person's page offers what can be played. How
+    // many is known before the whole catalogue is read, so the count doesn't change as it comes.
     final all = [for (final slug in rolesOf.keys) ?app.library.shownBySlug(slug)];
+    final offered = rows.isNotEmpty
+        ? all.length
+        : rolesOf.keys.where((slug) => !app.catalogue.noSource(slug)).length;
+    // The roles of the titles offered: a chip never leads to an empty list.
     final present = [
       for (final r in roles)
-        if (rolesOf.values.any((s) => s.contains(r))) r,
+        if (all.any((m) => rolesOf[m.slug]!.contains(r))) r,
     ];
     final list =
         all
@@ -111,12 +140,18 @@ class _PersonPageState extends State<PersonPage> {
             .toList()
           ..sort(switch (sort) {
             'oldest' => (a, b) => (a.year ?? 9999).compareTo(b.year ?? 9999),
-            'rated' => (a, b) => (b.score ?? -1).compareTo(a.score ?? -1),
+            // As the lists' Highest rated: a score from a handful of votes counts for nothing.
+            'rated' => (a, b) {
+              if (a.rated != b.rated) return a.rated ? -1 : 1;
+              if (!a.rated) return a.rank.compareTo(b.rank);
+              return b.score!.compareTo(a.score!);
+            },
             'popular' => (a, b) => a.rank.compareTo(b.rank),
             _ => (a, b) => (b.year ?? 0).compareTo(a.year ?? 0),
           });
     final seen = all.where((m) => _seen(m.slug)).length;
-    final next = list.where((m) => !_seen(m.slug)).firstOrNull;
+    // Play: the first not seen that's out (one announced for next year can't be played).
+    final next = list.where((m) => !_seen(m.slug) && outNow(m)).firstOrNull;
     final follows = followedPeople.follows(widget.fold);
     final kinds = {for (final m in all) m.series};
     return SliverMainAxisGroup(
@@ -128,9 +163,8 @@ class _PersonPageState extends State<PersonPage> {
             bottom: Space.s6,
             intro: Intro(
               rows.isEmpty
-                  ? '${rolesOf.length} title${rolesOf.length == 1 ? '' : 's'} in Watcher.'
-                  : '${all.length} title${all.length == 1 ? '' : 's'} in Watcher, '
-                        '$seen watched.',
+                  ? '$offered title${offered == 1 ? '' : 's'} in Watcher.'
+                  : '$offered title${offered == 1 ? '' : 's'} in Watcher, $seen watched.',
             ),
             action: PersonButton(
               icon: follows ? Icons.notifications_active : Icons.notifications_none,
@@ -141,6 +175,7 @@ class _PersonPageState extends State<PersonPage> {
                 } else {
                   followedPeople.follow(widget.fold, name, rolesOf.keys.toSet());
                   showNote(context, 'You’ll see new titles of $name in Coming soon.');
+                  unawaited(NotifyAsk.shared.after(context, NotifyWhy.person));
                 }
               },
             ),
@@ -177,10 +212,12 @@ class _PersonPageState extends State<PersonPage> {
                       onTap: () => setState(() => type = t),
                     ),
                 SizedBox(
-                  width: 200,
+                  width: dropdownWidth(context, 200),
                   child: Dropdown(
                     label: 'Sort by',
                     single: true,
+                    // Over the page, so the row of buttons doesn't grow as it opens.
+                    floating: true,
                     options: [for (final e in _sorts.entries) Option(e.key, e.value, -1)],
                     chosen: [sort],
                     onToggle: (v) => setState(() => sort = v),
@@ -259,37 +296,134 @@ class PersonButton extends StatelessWidget {
   }
 }
 
-// A name that opens its person's page.
+// A name that opens its person's page: only when that page offers something besides the title it
+// was found on (personHasTitles), else the name as plain text.
 class PersonLink extends StatelessWidget {
-  const PersonLink({super.key, required this.name, required this.fold, this.part});
+  const PersonLink({
+    super.key,
+    required this.name,
+    required this.fold,
+    this.part,
+    this.except,
+    this.style,
+  });
 
   final String name, fold;
   final String? part;
+  // The title the name is shown on, which doesn't count as something of theirs to offer.
+  final String? except;
+  // The name's style; a small one by default.
+  final TextStyle? style;
 
   @override
-  Widget build(BuildContext context) => Tap(
-    onTap: () => RouterScope.of(context)?.go(personHref(fold)),
-    label: name,
-    builder: (_, hover) => Text.rich(
-      TextSpan(
-        children: [
-          TextSpan(
-            text: name,
-            style: textStyle(size: TypeSize.fs15, weight: 500, height: 1.4).copyWith(
-              decoration: hover ? TextDecoration.underline : TextDecoration.none,
-              decorationColor: Tone.print,
-            ),
-          ),
-          if (part != null && part!.isNotEmpty)
+  Widget build(BuildContext context) {
+    final base = style ?? textStyle(size: TypeSize.fs15, weight: 500, height: 1.4);
+    TextSpan? partOf() => part != null && part!.isNotEmpty
+        ? TextSpan(
+            text: ' as $part',
+            style: base.copyWith(color: Tone.silver, fontWeight: FontWeight.w400),
+          )
+        : null;
+    if (!personHasTitles(fold, except: except)) {
+      return Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(text: name, style: base),
+            ?partOf(),
+          ],
+        ),
+      );
+    }
+    return Tap(
+      onTap: () => RouterScope.of(context)?.go(personHref(fold)),
+      label: name,
+      builder: (_, hover) => Text.rich(
+        TextSpan(
+          children: [
             TextSpan(
-              text: ' as $part',
-              style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
+              text: name,
+              style: base.copyWith(
+                decoration: hover ? TextDecoration.underline : TextDecoration.none,
+                decorationColor: Tone.print,
+              ),
             ),
-        ],
+            ?partOf(),
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 }
+
+// Names one after another ("Christopher Nolan, Emma Thomas"), each a link to its person's page
+// where that page has something to offer (PersonLink), then [after] ("2010"). The title page's
+// names and Home's hero line use it: the names come as the catalogue's rows give them, and are
+// found in its people by their folded name. [joiner] goes between them.
+class NameLinks extends StatelessWidget {
+  const NameLinks({
+    super.key,
+    required this.names,
+    required this.style,
+    this.except,
+    this.joiner = ', ',
+    this.after = '',
+  });
+
+  final List<String> names;
+  final TextStyle style;
+  final String? except;
+  final String joiner, after;
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = [
+      for (final n in names)
+        if (n.trim().isNotEmpty) n.trim(),
+    ];
+    return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.end,
+      children: [
+        for (final (i, n) in shown.indexed)
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              PersonLink(name: n, fold: foldName(n), except: except, style: style),
+              if (i < shown.length - 1)
+                Text(joiner, style: style)
+              else if (after.isNotEmpty)
+                Text(after, style: style),
+            ],
+          ),
+        if (shown.isEmpty && after.isNotEmpty) Text(after, style: style),
+      ],
+    );
+  }
+}
+
+// Whether a person's page has something to offer: at least one title of theirs in Watcher with a
+// source, other than [except] (the title the name is on). Nobody has without the catalogue's
+// people. Kept until the catalogue or the titles with no source change.
+bool personHasTitles(String fold, {String? except}) {
+  final p = people;
+  if (p == null || fold.isEmpty) return false;
+  final key = (p.db, HiddenTitles.shared.generation);
+  if (key != _linkableFor) {
+    _linkable.clear();
+    _linkableFor = key;
+  }
+  final mine = '$fold|${except ?? ''}';
+  return _linkable[mine] ??= () {
+    try {
+      final catalogue = app.catalogue;
+      return p.slugsOf(fold).any((slug) => slug != except && !catalogue.noSource(slug));
+    } on Object {
+      return false;
+    }
+  }();
+}
+
+final _linkable = <String, bool>{};
+Object? _linkableFor;
 
 // Whether a title page shows its people as links (and so not as plain text in its facts).
 bool hasCredits(String slug) {
@@ -331,42 +465,58 @@ class TitleCredits extends StatelessWidget {
           if (credits.where((c) => c.role == r).toList() case final mine when mine.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: Space.s3),
-              child: Flex(
-                direction: phone ? Axis.vertical : Axis.horizontal,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: phone ? null : 140,
-                    child: Text(
-                      _headings[r]!,
-                      style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
-                    ),
-                  ),
-                  Flexible(
-                    fit: FlexFit.loose,
-                    child: Wrap(
-                      spacing: Space.s1,
-                      runSpacing: Space.s1,
-                      children: [
-                        for (final (i, c) in mine.take(r == 'cast' ? 10 : 6).indexed)
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              PersonLink(name: c.name, fold: c.fold, part: c.part),
-                              if (i < mine.take(r == 'cast' ? 10 : 6).length - 1)
-                                Text(', ', style: textStyle(size: TypeSize.fs15, height: 1.4)),
-                            ],
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
+              child: labelled(
+                phone: phone,
+                labelWidth: 140,
+                label: Text(
+                  _headings[r]!,
+                  style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
+                ),
+                value: creditLinks(mine.take(r == 'cast' ? 10 : 6).toList(), except: movie.slug),
               ),
             ),
       ],
     );
   }
 }
+
+// A label and what it labels: side by side, the label in a column of [labelWidth]; on a phone,
+// one above the other. (A Flex turned on its side would give its Flexible no height to share.)
+Widget labelled({
+  required bool phone,
+  required double labelWidth,
+  required Widget label,
+  required Widget value,
+}) => phone
+    ? Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [label, value],
+      )
+    : Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(width: labelWidth, child: label),
+          Expanded(child: value),
+        ],
+      );
+
+// People's names, each a link to their page where it has something to offer (PersonLink), with
+// the parts they play, a comma between them.
+Widget creditLinks(List<Credit> list, {String? except}) => Wrap(
+  spacing: Space.s1,
+  runSpacing: Space.s1,
+  children: [
+    for (final (i, c) in list.indexed)
+      Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          PersonLink(name: c.name, fold: c.fold, part: c.part, except: except),
+          if (i < list.length - 1) Text(', ', style: textStyle(size: TypeSize.fs15, height: 1.4)),
+        ],
+      ),
+  ],
+);
 
 // "More from Christopher Nolan": the other titles of a film's first director (a series' creator,
 // else its lead), most popular first. Nothing when there are fewer than three.
@@ -448,6 +598,8 @@ class _PeopleRowState extends State<PeopleRow> {
     soon?.cancel();
     final words = widget.words;
     if (people == null || foldName(words).replaceAll(' ', '').length < 3) {
+      // A look still under way for earlier words mustn't show when it comes back.
+      asked = null;
       if (hits.isNotEmpty) setState(() => hits = const []);
       return;
     }
@@ -557,23 +709,26 @@ class _PeopleBoxState extends State<PeopleBox> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        TextField(
-          controller: words,
-          style: textStyle(size: TypeSize.fs15),
-          cursorColor: Tone.print,
-          decoration: InputDecoration(
-            isDense: true,
-            hintText: 'A director or an actor',
-            hintStyle: textStyle(size: TypeSize.fs15, color: Tone.silver),
-            border: const OutlineInputBorder(borderSide: BorderSide(color: Tone.controlEdge)),
-            enabledBorder: const OutlineInputBorder(
-              borderSide: BorderSide(color: Tone.controlEdge),
+        // Up and Down leave the box for what's around it, as a remote needs.
+        ArrowsLeave(
+          child: TextField(
+            controller: words,
+            style: textStyle(size: TypeSize.fs15),
+            cursorColor: Tone.print,
+            decoration: InputDecoration(
+              isDense: true,
+              hintText: 'A director or an actor',
+              hintStyle: textStyle(size: TypeSize.fs15, color: Tone.silver),
+              border: const OutlineInputBorder(borderSide: BorderSide(color: Tone.controlEdge)),
+              enabledBorder: const OutlineInputBorder(
+                borderSide: BorderSide(color: Tone.controlEdge),
+              ),
+              focusedBorder: const OutlineInputBorder(borderSide: BorderSide(color: Tone.print)),
             ),
-            focusedBorder: const OutlineInputBorder(borderSide: BorderSide(color: Tone.print)),
+            onSubmitted: (_) {
+              if (hits.isNotEmpty) pick(hits.first.fold);
+            },
           ),
-          onSubmitted: (_) {
-            if (hits.isNotEmpty) pick(hits.first.fold);
-          },
         ),
         for (final h in hits)
           Tap(

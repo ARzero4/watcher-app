@@ -1,12 +1,12 @@
 // A moving shelf can be pushed by hand, forwards and back, without losing or repeating titles.
-import 'dart:ui' as ui;
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/access/access_screen.dart';
 import 'package:watcher/data/catalogue.dart' as data;
 import 'package:watcher/home/conveyor.dart';
+import 'package:watcher/home/shelves.dart';
+import 'package:watcher/shell/router.dart';
 
 data.Title film(int i) => data.Title(
   slug: 'film-$i',
@@ -134,41 +134,137 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('the trail drawn less often takes the steps it missed, and looks the same', (
+  testWidgets('the trail is drawn once as the cards change, and slides along in between', (
     tester,
   ) async {
-    ui.Image poster(Color color) {
-      final r = ui.PictureRecorder();
-      Canvas(r).drawRect(const Rect.fromLTWH(0, 0, 40, 60), Paint()..color = color);
-      return r.endRecording().toImageSync(40, 60);
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(40, trail));
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.pump(const Duration(milliseconds: 16));
+    final first = trail.draws;
+    expect(first, greaterThan(0));
+    // Two seconds moving at its own speed: no card has left yet, so nothing is drawn again; the
+    // picture only moves, with the posters.
+    for (var i = 0; i < 120; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
     }
-
-    final posters = [poster(Colors.red), poster(Colors.teal)];
-    const band = Size(800, 400);
-    List<(ui.Image, Rect)> at(int step) => [
-      for (final (i, p) in posters.indexed) (p, Rect.fromLTWH(i * 300 + step * 0.9, 120, 160, 240)),
-    ];
-    // Every step drawn, as at 30 draws a second, and every other step drawn twice over.
-    final each = Trail(), paired = Trail();
-    addTearDown(each.dispose);
-    addTearDown(paired.dispose);
-    for (var step = 0; step < 200; step += 2) {
-      each.draw(band, at(step + 1));
-      each.draw(band, at(step + 1));
-      paired.draw(band, at(step + 1), steps: 2);
-    }
-    late List<int> a, b, shown;
+    expect(trail.draws, first);
+    expect(trail.shift.value, lessThan(-30));
+    // Blurred and faded at its top and bottom: nothing at the very top, a band wider than the
+    // window so the slide never shows its end.
+    expect(trail.pad, greaterThan(100));
+    late List<int> shown;
     await tester.runAsync(() async {
-      a = (await each.image!.toByteData())!.buffer.asUint8List();
-      b = (await paired.image!.toByteData())!.buffer.asUint8List();
-      shown = (await paired.shown!.toByteData())!.buffer.asUint8List();
+      shown = (await trail.shown!.toByteData())!.buffer.asUint8List();
     });
-    expect(b, a);
-    expect(paired.shown!.width, paired.image!.width);
-    // Blurred and faded at its top and bottom: nothing at the very top, colour in the middle.
-    final w = paired.shown!.width, h = paired.shown!.height;
     expect(shown[3], 0);
-    expect(shown[((h ~/ 2) * w + w ~/ 4) * 4 + 3], greaterThan(0));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a shelf with nothing to show asks for no frames', (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(0, trail));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a title given a thumbs down, or gone from the list, leaves the shelf at once', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    final down = <String>{};
+    var rows = [for (var i = 0; i < 40; i++) film(i)];
+    Widget shelf() => MaterialApp(
+      home: Scaffold(
+        body: SingleChildScrollView(
+          child: Conveyor(
+            shelf: data.Shelf(title: 'Shelf', href: null, rows: rows),
+            seen: {},
+            hide: (slug) => down.contains(slug),
+            direction: 1,
+            trail: trail,
+            onOpen: (_) {},
+            onHead: null,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpWidget(shelf());
+    await tester.pump(const Duration(milliseconds: 16));
+    final shown = shownTitles(tester).toList();
+    down.add('film-${shown.first.split(' ').last}');
+    await tester.pumpWidget(shelf());
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(shownTitles(tester), isNot(contains(shown.first)));
+    // Its list changed: a title no longer in it goes too, and the shelf fills up again.
+    final gone = shown[1];
+    rows = [
+      for (final m in rows)
+        if (m.title != gone) m,
+    ];
+    await tester.pumpWidget(shelf());
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(shownTitles(tester), isNot(contains(gone)));
+    expect(shownTitles(tester).length, greaterThanOrEqualTo(shown.length - 2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('shelves keep their way of moving and their trails as shelves arrive above them', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1366, 2000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    data.Shelf shelf(String id) => data.Shelf(
+      title: id,
+      href: null,
+      id: id,
+      rows: [for (var i = 0; i < 20; i++) film(id.hashCode % 1000 * 100 + i)],
+    );
+    Widget page(List<String> ids) => MaterialApp(
+      home: SingleChildScrollView(
+        child: MovingShelves(
+          head: const SizedBox(height: 10),
+          router: AppRouter(),
+          shelves: [for (final id in ids) shelf(id)],
+        ),
+      ),
+    );
+    Map<String, (int, Trail)> ways() => {
+      for (final c in tester.widgetList<Conveyor>(find.byType(Conveyor)))
+        c.shelf.id!: (c.direction, c.trail),
+    };
+    await tester.pumpWidget(page(['a', 'b', 'c']));
+    await tester.pump(const Duration(milliseconds: 16));
+    final before = ways();
+    expect(before['a']!.$1, isNot(before['b']!.$1), reason: 'neighbours move apart');
+    // Home's own shelves arrive above: the catalogue's keep their way and their trails.
+    await tester.pumpWidget(page(['mine', 'new', 'a', 'b', 'c']));
+    await tester.pump(const Duration(milliseconds: 16));
+    final after = ways();
+    for (final id in ['a', 'b', 'c']) {
+      expect(after[id]!.$1, before[id]!.$1, reason: '$id turned round');
+      expect(identical(after[id]!.$2, before[id]!.$2), isTrue, reason: '$id took another trail');
+    }
+    expect(after['new']!.$1, isNot(after['a']!.$1));
+    // A shelf that goes takes its trail with it.
+    await tester.pumpWidget(page(['a', 'c']));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(ways().keys, ['a', 'c']);
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('a shelf that runs out of titles goes round them again, and never stops', (

@@ -11,8 +11,9 @@
 // Windows' own media controls for the film playing, over "watcher/media": the keyboard's and a
 // headset's media keys, and the controls in the volume overlay, also when Watcher isn't in
 // front. The player says what's playing ("show") and when it stops ("clear"); presses come back
-// to Dart as "command". The speakers or headphones Windows plays to changing (headphones
-// unplugged, a Bluetooth headset gone) comes back as "headphonesOut", for the player to pause.
+// to Dart as "command". The speakers or headphones Windows plays to going (headphones
+// unplugged, a Bluetooth headset gone) comes back as "headphonesOut", for the player to pause;
+// headphones plugged in don't pause it.
 class MediaControls {
  public:
   // Messages posted to the window from Windows' own threads, handled on the window's.

@@ -37,7 +37,21 @@ class _DashTrack {
   final bool whole;
 
   Future<List<_Seg>>? _found;
-  Future<List<_Seg>> segments() => index == null ? Future.value(segs) : _found ??= index!();
+  // Its index is read once; one that didn't come (a host busy a moment) is read again the next
+  // time the track is wanted, rather than the track having none for the rest of the film.
+  Future<List<_Seg>> segments() {
+    if (index == null) return Future.value(segs);
+    final found = _found ??= index!();
+    unawaited(
+      found.then<void>(
+        (_) {},
+        onError: (Object _) {
+          if (identical(_found, found)) _found = null;
+        },
+      ),
+    );
+    return found;
+  }
 }
 
 // Seconds from an ISO 8601 length ("PT1H2M3.5S", "P0Y0M0DT1H2M3S"); null for none. Years and

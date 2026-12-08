@@ -10,8 +10,8 @@ import '../data/catalogue.dart' as data;
 import '../data/filters.dart';
 import '../data/hidden.dart';
 import '../data/library.dart';
-import '../data/names.dart';
-import '../data/people.dart' show creditSearches;
+import '../data/people.dart' show creditSearches, creditsPending;
+import '../data/source_checks.dart';
 import '../data/view_choice.dart';
 import '../design/picture.dart';
 import '../design/tap.dart';
@@ -56,8 +56,10 @@ String _census(Map<String, int> counts) {
 const pageColumnWidth = 720.0;
 
 class PageColumn extends StatelessWidget {
-  const PageColumn({super.key, required this.child});
+  const PageColumn({super.key, this.width = pageColumnWidth, required this.child});
 
+  // The column's widest, inside the page's margins: Settings' is narrower.
+  final double width;
   final Widget child;
 
   @override
@@ -66,11 +68,33 @@ class PageColumn extends StatelessWidget {
     child: Align(
       alignment: Alignment.topLeft,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: pageColumnWidth),
+        constraints: BoxConstraints(maxWidth: width),
         child: child,
       ),
     ),
   );
+}
+
+// A page that is one column (Controls, Requests, Downloads): its heading and its column
+// together in the middle of a wide window, rather than down the left of it with the rest empty.
+class CentredPage extends StatelessWidget {
+  const CentredPage({super.key, this.width = pageColumnWidth, required this.child});
+
+  // The column's width, inside the page's margins.
+  final double width;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final side = gutter(MediaQuery.sizeOf(context).width);
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: width + 2 * side),
+        child: child,
+      ),
+    );
+  }
 }
 
 class PageHeading extends StatefulWidget {
@@ -272,6 +296,9 @@ class BrowsePage extends StatefulWidget {
 }
 
 class _BrowsePageState extends State<BrowsePage> {
+  (String, int)? _hiddenFor;
+  // Titles with no source this list would offer if they had one (hiddenOffered).
+  List<data.Title> hiddenNear = const [];
   // A page's opening shelves, kept once read, and the catalogue they were read from. A newer
   // catalogue taking over empties them.
   static final _openings = <String, data.Opening>{};
@@ -419,11 +446,7 @@ class _BrowsePageState extends State<BrowsePage> {
       );
     }
 
-    final heading = q.isNotEmpty
-        ? '${kind == 'all' ? 'Results' : label} for "$q"'
-        : kind == 'movies' && programmes.containsKey(params['programme'])
-        ? programmes[params['programme']]!.$1
-        : label;
+    final heading = q.isNotEmpty ? '${kind == 'all' ? 'Results' : label} for "$q"' : label;
     final rows = app.library.rows;
     if (rows == null) {
       if (!failed && asking == null) {
@@ -448,6 +471,12 @@ class _BrowsePageState extends State<BrowsePage> {
 
     final view = browse(widget.kind, params, app.store, rows, app.library.version);
     final address = '${widget.kind}?$params';
+    // Hidden titles this list would offer are asked about again when due (data/source_checks.dart).
+    if ((address, app.library.version) != _hiddenFor) {
+      _hiddenFor = (address, app.library.version);
+      hiddenNear = hiddenOffered(widget.kind, view, app.store, app.library.hidden);
+      SourceChecks.shared.hiddenNear([for (final m in hiddenNear) m.slug]);
+    }
     final shown = _shownBefore[address] ?? _page;
     // A phone's chip is the type filter, lit in the bar, so it isn't counted as one here.
     final chip = phone && widget.kind == 'all' ? view.active['type']!.length : 0;
@@ -469,8 +498,6 @@ class _BrowsePageState extends State<BrowsePage> {
           : phone
           ? '${count(view.results.length)} found.'
           : '${count(view.found.length)} found, popular in ${regionName(region)} first.';
-    } else if (view.programme.isNotEmpty) {
-      intro = programmes[view.programme]!.$2;
     } else if (view.pool.isNotEmpty && kind == 'all') {
       intro =
           '${_census({for (final k in kindTypes.keys) k: view.pool.where((m) => m.type == kindTypes[k]).length})}.';
@@ -485,14 +512,33 @@ class _BrowsePageState extends State<BrowsePage> {
         ? 'Nothing matches these filters.'
         : q.isNotEmpty
         ? 'Nothing matches “$q”. Try a title, a director or a year.'
-        : 'Nothing in this programme yet.';
+        : 'Nothing here yet.';
 
     final g = gutter(MediaQuery.sizeOf(context).width);
     final list = view.results.take(shown).toList();
     final more = view.results.length > shown;
+    // A search that found nothing, once the titles found through people are in too.
+    final nothing = q.isNotEmpty && view.results.isEmpty && !filtered && !creditsPending(q);
+    // A phone's List or Posters is one small button at the end of the line under the bar, not a
+    // row of its own above the results.
+    final introLine = intro.isEmpty && !filtered ? null : Intro(intro);
+    final toggle = phone && list.isNotEmpty;
     return SliverMainAxisGroup(
       slivers: [
-        box(PageHeading(title: heading, intro: intro.isEmpty && !filtered ? null : Intro(intro))),
+        box(
+          PageHeading(
+            title: heading,
+            intro: toggle
+                ? Row(
+                    children: [
+                      Expanded(child: introLine ?? const SizedBox.shrink()),
+                      const SizedBox(width: Space.s3),
+                      const ViewToggle(),
+                    ],
+                  )
+                : introLine,
+          ),
+        ),
         // What the filters have chosen, each with an x, and Clear all.
         box(ChosenFilters(router: router, kind: widget.kind, view: view)),
         // People whose names answer the search, before the titles (person_page.dart).
@@ -500,9 +546,28 @@ class _BrowsePageState extends State<BrowsePage> {
         // A TV's search page offers its recent searches where the remote reaches them.
         if (onTv && widget.kind == 'all' && q.isEmpty && !filtered)
           box(RecentSearchRow(router: router)),
-        IndexSliver(movies: list, kind: kind, empty: empty, router: router),
+        IndexSliver(
+          movies: list,
+          kind: kind,
+          empty: empty,
+          router: router,
+          why: view.why,
+          switchable: !toggle,
+        ),
+        // A search that found titles only with nothing to play: said so, rather than offered as
+        // not in Watcher (they're asked about again when due, data/source_checks.dart).
+        if (nothing && hiddenNear.isNotEmpty)
+          box(
+            Padding(
+              padding: EdgeInsets.fromLTRB(g, 0, g, Space.s8),
+              child: Intro(
+                '${hiddenNear.first.title}${hiddenNear.length > 1 ? ' and others are' : ' is'} '
+                'in Watcher, with nothing to play from right now. Watcher looks again soon.',
+              ),
+            ),
+          ),
         // A search that found nothing: the title it may have meant, a few letters off.
-        if (q.isNotEmpty && view.results.isEmpty && !filtered)
+        if (nothing && hiddenNear.isEmpty)
           if (meant(q, rows) case final name?)
             box(
               Padding(
@@ -515,7 +580,7 @@ class _BrowsePageState extends State<BrowsePage> {
               ),
             ),
         // A search that found nothing: ask for it (requests_page.dart).
-        if (q.isNotEmpty && view.results.isEmpty && !filtered)
+        if (nothing && hiddenNear.isEmpty)
           box(
             Padding(
               padding: EdgeInsets.symmetric(horizontal: g),
@@ -532,8 +597,11 @@ class _BrowsePageState extends State<BrowsePage> {
                 ? EdgeInsets.fromLTRB(g, more ? Space.s6 : 0, g, more ? Space.s6 : 0)
                 : EdgeInsets.fromLTRB(g, Space.s8, g, Space.s24),
             child: more
-                ? Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                ? Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: Space.s4,
+                    runSpacing: Space.s3,
                     children: [
                       Text(
                         'Showing ${count(shown)} of ${count(view.results.length)}',
@@ -631,12 +699,16 @@ class IndexSliver extends StatelessWidget {
     this.kind = 'all',
     this.place = 'results',
     this.switchable = true,
+    this.why = const {},
   });
 
   final List<data.Title> movies;
   final String kind;
   final String empty;
   final AppRouter router;
+  // Why a search found each title through someone, for its row to say (Browsed.why); only a
+  // search's own list has any.
+  final Map<String, String> why;
   // Which remembered choice of rows or posters this list follows (results_view.dart), and
   // whether it shows the switch itself (a page with two lists shows it once).
   final String place;
@@ -675,7 +747,7 @@ class IndexSliver extends StatelessWidget {
     final g = gutter(width);
     final phone = width <= phoneWidth;
     if (movies.isNotEmpty && app.views.of(place) == ResultsView.posters) {
-      return PosterGrid(movies: movies, kind: kind, router: router);
+      return PosterGrid(movies: movies, kind: kind, router: router, why: why);
     }
     if (movies.isEmpty) {
       return SliverToBoxAdapter(
@@ -701,6 +773,7 @@ class IndexSliver extends StatelessWidget {
             movie: m,
             kind: kind,
             phone: phone,
+            why: why[m.slug],
             onTap: () => router.go(data.hrefOf(m)),
           );
         },
@@ -755,17 +828,22 @@ class IndexRow extends StatelessWidget {
     required this.kind,
     required this.phone,
     required this.onTap,
+    this.why,
   });
 
   final data.Title movie;
   final String kind;
   final bool phone;
   final VoidCallback onTap;
+  // Why a search found it through someone ("with Michael Caine"), said in place of its names.
+  final String? why;
 
   @override
   Widget build(BuildContext context) {
     final m = movie;
-    final names = creditOrPlace(m);
+    // About to be shown: checked for a source if it's due (data/source_checks.dart).
+    SourceChecks.shared.seen(m.slug);
+    final names = why ?? creditOrPlace(m);
     return Tap(
       onTap: onTap,
       onHold: () => showPosterOptions(context, m),

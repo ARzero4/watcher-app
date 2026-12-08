@@ -23,6 +23,7 @@ const settings = () => ({
   WATCHER_POSTERS: join(dir, 'posters'),
   WATCHER_SEGMENT_GAP: '0',
   WATCHER_RELEASES: join(dir, 'releases'),
+  SOURCES_GAP_MS: '0',
 })
 const viewer = (method, path, body, headers = {}) =>
   s.viewer(new Request(`http://service${path}`, {
@@ -111,6 +112,7 @@ test('one PC and one phone: others are refused until the admin unlinks', async (
   assert.equal(second.status, 403)
   assert.equal(second.body.error.code, 'DEVICE_LIMIT')
   assert.match(second.body.error.message, /another PC/)
+  assert.equal(second.body.error.device, 'Desk', 'the device holding the place, for the app to name')
   assert.equal((await signIn('ravi', phone('d'))).body.error.code, 'DEVICE_LIMIT')
 
   const { body: people } = await read(await admin('GET', '/people'))
@@ -208,7 +210,9 @@ test('a reset code changes the password once and signs other sessions out', asyn
 test('sign-in attempts are limited', async () => {
   await signUp()
   for (let i = 0; i < 10; i++) await signIn('ravi', pc(), 'wrong password')
-  assert.equal((await signIn('ravi', pc())).status, 429)
+  const held = await viewer('POST', '/v1/signin', { username: 'ravi', password: 'correct horse', device: pc() })
+  assert.equal(held.status, 429)
+  assert.ok(Number(held.headers.get('retry-after')) >= 1, 'says how long to wait')
   await admin('POST', '/limits/clear', {})
   assert.equal((await signIn('ravi', pc())).status, 200)
 })
@@ -274,6 +278,13 @@ test('TMDB pictures are fetched once, kept, and only with a session', async () =
   net.fetch = async () => new Response(png)
   const logo = await viewer('GET', '/v1/picture/w300/4Hu4w5p0mwL2Wvyk3gqu2JRDGHl.png', null, h)
   assert.equal(logo.headers.get('content-type'), 'image/png')
+  // With the disk low, no new picture is fetched; those kept are still sent.
+  s = build({ ...settings(), WATCHER_PICTURES_MIN_FREE_MB: String(1e12) }, net, clock)
+  const again = bearer((await signIn('ravi', pc())).body.session)
+  asked.length = 0
+  assert.equal((await viewer('GET', '/v1/picture/w500/4Hu4w5p0mwL2Wvyk3gqu2JRDGHl.png', null, again)).status, 503)
+  assert.equal((await viewer('GET', path, null, again)).status, 200)
+  assert.deepEqual(asked, [])
 })
 
 test('a long series takes turns with others, and a later look asks only for new episodes', async () => {
@@ -1588,6 +1599,39 @@ test('failing on purpose from elsewhere doesn’t keep a friend from signing in'
   assert.equal((await from('1.2.3.4', 'correct horse')).status, 200, 'the friend gets in')
 })
 
+test('an account gets 20 failed sign-ins an hour from everywhere together, but not where it signs in', async () => {
+  now = 1_000_000_000_000
+  const proxySecret = 'p'.repeat(40)
+  s = build({ ...settings(), WATCHER_PROXY_SECRET: proxySecret }, net, clock)
+  await signUp()
+  const from = (ip, password) =>
+    viewer('POST', '/v1/signin', { username: 'ravi', password, device: pc() }, {
+      'x-real-ip': ip,
+      'x-watcher-proxy': proxySecret,
+    })
+  // Ravi signs in at home.
+  assert.equal((await from('1.2.3.4', 'correct horse')).status, 200)
+  // A guess each from 20 different /64s, each well within its own limits.
+  for (let i = 0; i < 20; i++) assert.equal((await from(`2001:db8:${i.toString(16)}::1`, 'wrong password')).status, 401)
+  // The next, from yet another, is told to wait, and for how long.
+  const held = await from('2001:db8:99::1', 'correct horse')
+  assert.equal(held.status, 429)
+  assert.equal(held.headers.get('retry-after'), '1')
+  assert.match((await held.json()).error.message, /failed sign-ins for this account/)
+  // At home it still works.
+  assert.equal((await from('1.2.3.4', 'correct horse')).status, 200)
+  // The wait doubles with each failure past the 20: the queue of password checks can't be
+  // filled for one account.
+  now += 1000
+  assert.equal((await from('2001:db8:98::1', 'wrong password')).status, 401)
+  const longer = await from('2001:db8:97::1', 'wrong password')
+  assert.equal(longer.status, 429)
+  assert.equal(longer.headers.get('retry-after'), '2')
+  // An hour after the last failure it's forgotten.
+  now += 60 * 60 * 1000 + 1000
+  assert.equal((await from('2001:db8:96::1', 'correct horse')).status, 200)
+})
+
 test('X-Real-IP counts only with the secret nginx sends', async () => {
   const proxySecret = 'p'.repeat(40)
   s = build({ ...settings(), WATCHER_PROXY_SECRET: proxySecret }, net, clock)
@@ -1924,6 +1968,43 @@ test('a name is looked up once, and the connection goes only where the check loo
   assert.deepEqual((await ask(PUBLIC, { all: true })).found, [[{ address: '93.184.216.34', family: 4 }]])
 })
 
+test('add-ons can’t lead back into the VPS: its own addresses, its gateway, IPv4 inside IPv6, other ports', async () => {
+  const { gatewaysIn, isPrivateAddress, setOwnAddresses } = await import('../src/hosts.js')
+  const { fetchSafely, manifestAddress } = await import('../src/addons.js')
+  // The container's default routes, as Linux lists them.
+  assert.deepEqual(
+    gatewaysIn('Iface\tDestination\tGateway\tFlags\neth0\t00000000\t010012AC\t0003\neth0\t000012AC\t00000000\t0001\n',
+      `${'0'.repeat(32)} 00 ${'0'.repeat(32)} 00 2a020000000000000000000000000001 00000400 00000001 00000000 00000003 eth0\n`),
+    ['172.18.0.1', '2a02:0000:0000:0000:0000:0000:0000:0001']
+  )
+  setOwnAddresses('72.60.205.15, 2a02:4780:1:2::/64')
+  try {
+    assert.equal(isPrivateAddress('72.60.205.15'), true)
+    assert.equal(isPrivateAddress('::ffff:72.60.205.15'), true)
+    assert.equal(isPrivateAddress('2a02:4780:1:2::99'), true)
+    assert.equal(isPrivateAddress('72.60.205.16'), false)
+    assert.equal(isPrivateAddress('2a02:4780:1:3::1'), false)
+    // NAT64, 6to4 and Teredo carry an IPv4 address a host routing them would reach.
+    for (const a of ['64:ff9b::a00:1', '64:ff9b::808:808', '64:ff9b:1::1', '2002:a00:1::1', '2001:0:4136:e378::1'])
+      assert.equal(isPrivateAddress(a), true, a)
+    assert.equal(isPrivateAddress('2606:4700::1111'), false)
+    let connected = false
+    const never = async () => {
+      connected = true
+    }
+    // A name that points at the VPS itself is refused before any connection.
+    const own = async () => [{ address: '72.60.205.15', family: 4 }]
+    await assert.rejects(fetchSafely('https://own.example/x.json', { limit: 100, ms: 2000, net: { lookup: own, fetch: never } }), /somewhere private/)
+    // Only https's own port and 80.
+    await assert.rejects(fetchSafely('https://addon.example:8443/x.json', { limit: 100, ms: 2000, net: { lookup: PUBLIC, fetch: never } }), /usual https port/)
+    assert.equal(connected, false)
+    assert.throws(() => manifestAddress('https://addon.example:2375/manifest.json'), /usual https port/)
+    assert.equal(manifestAddress('https://addon.example:443/manifest.json').href, 'https://addon.example/manifest.json')
+  } finally {
+    setOwnAddresses(null)
+  }
+})
+
 test('one counted share download is one download: one follow-on, then only resumes', async () => {
   const apk = 'Watcher-1.0.2-android.apk'
   writeFileSync(join(dir, 'releases', apk), 'apkbytes')
@@ -1965,6 +2046,29 @@ test('one counted share download is one download: one follow-on, then only resum
   // Used up, HEAD answers as a download would: gone, unless it carries a mark.
   assert.equal((await viewer('HEAD', `${path}/${apk}`)).status, 410)
   assert.equal((await viewer('HEAD', marked)).status, 200)
+  // A resume mark isn't an endless download: it's good for 30 resumes in all...
+  for (let i = 2; i < 30; i++) assert.equal((await viewer('GET', marked, null, { range: 'bytes=1-' })).status, 206, `resume ${i}`)
+  assert.equal((await viewer('GET', marked, null, { range: 'bytes=1-' })).status, 410)
+})
+
+test('a share link’s resume mark works only from the address the download was counted for', async () => {
+  const apk = 'Watcher-1.0.2-android.apk'
+  writeFileSync(join(dir, 'releases', apk), 'apkbytes')
+  writeFileSync(join(dir, 'releases/latest.json'), JSON.stringify({
+    version: '1.0.2',
+    files: { android: { name: apk, sha256: 'a'.repeat(64), size: 8 } },
+  }))
+  const proxySecret = 'p'.repeat(40)
+  s = build({ ...settings(), WATCHER_PROXY_SECRET: proxySecret }, net, clock)
+  const made = await read(await admin('POST', '/share-links', { maxDownloads: 1 }))
+  const path = new URL(made.body.url).pathname
+  const from = (ip, url, more = {}) => viewer('GET', url, null, { 'x-real-ip': ip, 'x-watcher-proxy': proxySecret, ...more })
+  now = Date.now()
+  const marked = (await from('2001:db8:1:2::5', `${path}/${apk}`)).headers.get('location')
+  assert.equal((await from('2001:db8:1:2::5', marked)).status, 200)
+  // The same /64 resumes; anywhere else it's a new download, and there are none left.
+  assert.equal((await from('2001:db8:1:2::9', marked, { range: 'bytes=1-' })).status, 206)
+  assert.equal((await from('203.0.113.9', marked, { range: 'bytes=1-' })).status, 410)
 })
 
 test('a ranged file answers If-Range: the part while unchanged, the whole file once it changed', async () => {
@@ -3008,4 +3112,23 @@ test('the admin hides a title or shows one anyway, found by name, and every app 
   await admin('POST', '/hidden', { slug: 'heat-1995' })
   s = build(settings(), net, clock)
   assert.deepEqual(s.hidden.served().slugs, ['heat-1995', 'lost-film-2001'])
+})
+
+test('IntroDB: answers not read are let go of, and the queue of series has an end', async () => {
+  const { segmentFinder, QUEUE_MOST } = await import('../src/segments.js')
+  // IntroDB not answering at all: many series asked for, and only so many wait their turn.
+  const stuck = segmentFinder({ store: s.store, get: () => new Promise(() => {}), gap: 0, log: () => {} })
+  const show = (i) => `tt${String(1000000 + i).padStart(7, '0')}`
+  for (let i = 0; i < QUEUE_MOST + 20; i++) await stuck.lookup(show(i), [[1, 1]])
+  const states = []
+  for (let i = 0; i < QUEUE_MOST + 20; i++) states.push((await stuck.lookup(show(i), [[1, 1]])).state)
+  assert.ok(states.filter((x) => x === 'fetching').length <= QUEUE_MOST + 1)
+  assert.equal(states.at(-1), 'none')
+  // A 404's body is cancelled rather than left holding its connection.
+  let cancelled = 0
+  const get = async () => new Response(new ReadableStream({ cancel: () => void cancelled++ }), { status: 404 })
+  const finder = segmentFinder({ store: s.store, get, gap: 0, log: () => {} })
+  await finder.lookup('tt0000701', [[1, 1]])
+  await finder.idle()
+  assert.equal(cancelled, 1)
 })

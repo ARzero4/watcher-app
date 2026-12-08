@@ -3,26 +3,23 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
-import '../android/host.dart' show AndroidHost;
 import '../app.dart';
 import '../browse/browse_page.dart';
-import '../browse/coming_page.dart' show comesOut;
-import '../browse/person_page.dart' show MoreFrom, TitleCredits, hasCredits;
+import '../browse/coming_page.dart' show comesOut, dayLabel;
+import '../browse/person_page.dart' show MoreFrom, NameLinks, TitleCredits, hasCredits;
 import '../data/catalogue.dart' as data;
-import '../data/catalogue.dart' show imageUrl, posterUrl;
+import '../data/catalogue.dart' show episodeOut, imageUrl, outDayOf, posterUrl;
 import '../data/coming.dart' show releaseOf;
 import '../data/filters.dart' show genreLabel;
 import '../data/library.dart' show regionName;
 import '../data/names.dart';
 import '../design/picture.dart';
-import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/for_you.dart' show alike;
 import '../home/home_page.dart' show Spill;
 import '../home/shelves.dart' show MovingShelves;
 import '../home/widgets.dart';
 import '../downloads/save_best.dart';
-import '../player/remote_sheet.dart' show PlayOnButton;
 import '../player/streams.dart' show watchHref;
 import '../player/best_copies.dart' show playLabel;
 import '../player/streams_ahead.dart';
@@ -32,7 +29,7 @@ import '../shell/router.dart';
 import 'ask_ahead.dart';
 import 'episodes.dart';
 import 'more_info.dart';
-import 'follow_bell.dart';
+import 'title_menu.dart';
 
 String formatClock(num seconds) {
   final s = seconds.floor();
@@ -92,7 +89,7 @@ class _TitlePageState extends State<TitlePage> {
     app.library.addListener(refresh);
     askAhead = Timer(pageAsksAfter, () {
       final m = movie;
-      if (!mounted || m == null || app.offline.value) return;
+      if (!mounted || m == null || app.offline.value || waitingNext != null) return;
       StreamsAhead.ask(app.api, m, Uri.parse(watchAddress).queryParameters['ep']);
     });
   }
@@ -132,6 +129,15 @@ class _TitlePageState extends State<TitlePage> {
     return '/watch/$slug';
   }
 
+  // The episode waiting next ("2:5") when it isn't out yet: the one before was the newest, so
+  // there's nothing to play until it comes out. Null otherwise.
+  String? get waitingNext {
+    final left = resume;
+    if (left == null || !upNext(left)) return null;
+    final ep = left['ep'] as String;
+    return episodeIsOut(seasons, ep) ? null : ep;
+  }
+
   List<(String, String)> facts(data.Title m, String? years) {
     final tv = m.series;
     final language = m.language == null ? '' : languageNames[m.language] ?? '';
@@ -142,11 +148,12 @@ class _TitlePageState extends State<TitlePage> {
       ('Genre', m.genres.map(genreLabel).join(', ')),
       ('Network', m.networks.join(', ')),
       ('Country', m.countries.map(regionName).join(', ')),
-      ('Language', language == 'English' ? '' : language),
+      ('Language', language),
       (tv ? 'Years' : 'Year', years ?? ''),
       ('Seasons', m.seasons == null || m.seasons == 0 ? '' : '${m.seasons}'),
       ('Episodes', m.episodes == null || m.episodes == 0 ? '' : '${m.episodes}'),
       ('Running time', m.runtime == null ? '' : '${m.runtime} minutes'),
+      ('Certificate', certificateOf(m) ?? ''),
       ('Fan score', m.fans == null ? '' : '${m.fans}'),
       // The score is the catalogue row's (the list is read soon after Watcher starts).
       ('Rating', ratingLine(app.library.bySlug[m.slug])),
@@ -187,6 +194,7 @@ class _TitlePageState extends State<TitlePage> {
         : m.year == null
         ? null
         : '${m.year}';
+    final waiting = waitingNext;
     final top = _Top(
       movie: m,
       years: years,
@@ -197,6 +205,7 @@ class _TitlePageState extends State<TitlePage> {
       phone: phone,
       gutter: g,
       seasons: seasons,
+      waiting: waiting,
     );
     final list = facts(m, years);
     final like = moreLikeThis;
@@ -226,7 +235,8 @@ class _TitlePageState extends State<TitlePage> {
                   SizedBox(height: gap),
                   body,
                   if (linked) ...[SizedBox(height: gap), TitleCredits(movie: m)],
-                  MoreInfo(movie: m, top: gap),
+                  // Close under the names on a phone: the episodes keep their own gap below it.
+                  MoreInfo(movie: m, top: phone ? Space.s4 : gap),
                   if (m.series && seasons.isNotEmpty) ...[
                     SizedBox(height: gap),
                     Episodes(
@@ -235,7 +245,7 @@ class _TitlePageState extends State<TitlePage> {
                       saveSlug: m.slug,
                       onOpenDownloads: () => widget.router.go('/downloads'),
                       watching: watchingSeason,
-                      upNext: progress != null && upNext(progress)
+                      upNext: progress != null && upNext(progress) && waiting == null
                           ? progress['ep'] as String
                           : null,
                       seasons: seasons,
@@ -302,14 +312,46 @@ class _TitlePageState extends State<TitlePage> {
   (int, int)? _likeFor;
 }
 
-// Every episode a series can save, as "season:episode", in order. Episodes with no season or
-// number can't be looked up by add-ons, so they're left out.
-List<String> episodesOf(Iterable<data.Season> seasons) => [
+// Every episode a series can save, as "season:episode", in order: those out ([now] by default;
+// catalogue.dart's episodeOut). Episodes with no season or number can't be looked up by add-ons,
+// so they're left out.
+List<String> episodesOf(Iterable<data.Season> seasons, {DateTime? now}) => [
   for (final s in seasons)
     if (s.number != 0)
       for (final e in s.episodes)
-        if (e.number != null && e.number != 0) '${s.number}:${e.number}',
+        if (e.number != null && e.number != 0 && episodeOut(e, now: now)) '${s.number}:${e.number}',
 ];
+
+// Whether the episode "season:episode" is out; one the catalogue doesn't list counts as out.
+bool episodeIsOut(List<data.Season> seasons, String ep, {DateTime? now}) {
+  final parts = ep.split(':');
+  if (parts.length != 2) return true;
+  final season = int.tryParse(parts[0]), number = int.tryParse(parts[1]);
+  for (final s in seasons) {
+    if (s.number != season) continue;
+    for (final e in s.episodes) {
+      if (e.number == number) return episodeOut(e, now: now);
+    }
+  }
+  return true;
+}
+
+// "S2 E5 comes out 14 Dec", for an episode waiting next that isn't out yet.
+String waitingLine(List<data.Season> seasons, String ep, {DateTime? now}) {
+  final parts = ep.split(':');
+  final season = int.tryParse(parts.first), number = int.tryParse(parts.last);
+  for (final s in seasons) {
+    if (s.number != season) continue;
+    for (final e in s.episodes) {
+      if (e.number != number) continue;
+      final aired = e.aired;
+      if (aired != null) {
+        return '${episodeName(ep)} comes out ${dayLabel(outDayOf(aired), now: now)}.';
+      }
+    }
+  }
+  return '${episodeName(ep)} isn’t out yet.';
+}
 
 // The same address, played from its very start.
 String fromStart(String href) {
@@ -343,6 +385,7 @@ class _Top extends StatelessWidget {
     required this.phone,
     required this.gutter,
     required this.seasons,
+    this.waiting,
   });
 
   final data.Title movie;
@@ -353,6 +396,8 @@ class _Top extends StatelessWidget {
   final AppRouter router;
   final double gutter;
   final List<data.Season> seasons;
+  // The episode waiting next when it isn't out yet (_TitlePageState.waitingNext).
+  final String? waiting;
 
   // An episode says which: "Resume S2 E4 at 12:30", or "Play S2 E5" for the one up next.
   String resumeLabel(Map<String, dynamic> p) {
@@ -370,9 +415,34 @@ class _Top extends StatelessWidget {
     // A phone's picture runs the screen's width.
     final pixels = (width * (phone ? 1 : 0.58) * MediaQuery.devicePixelRatioOf(context)).round();
     final p = progress;
-    final credit = m.series ? ['Series', ?years].join(', ') : m.directedBy;
-    // Not out yet: the day it comes out stands where Play would, beside My list and the bell.
+    final creditStyle = textStyle(
+      size: phone ? TypeSize.fs17 : TypeSize.fs21,
+      weight: 500,
+      height: 1.35,
+    );
+    // A film's directors, each a link to their page where it has more of theirs (person_page.dart),
+    // and its year; a series says it's one, and its years.
+    final Widget? credit = m.series
+        ? Text(['Series', ?years].join(', '), style: creditStyle)
+        : m.director.isNotEmpty
+        ? NameLinks(
+            names: m.director,
+            style: creditStyle,
+            except: m.slug,
+            joiner: ' and ',
+            after: m.year == null ? '' : ', ${m.year}',
+          )
+        : m.year == null
+        ? null
+        : Text('${m.year}', style: creditStyle);
+    // Not out yet: the day it comes out stands where Play would, beside My list and "⋯".
     final release = releaseOf(m, seasons);
+    final menu = TitleMenuButton(
+      movie: m,
+      out: release.out,
+      episodes: m.series ? episodesOf(seasons) : const [],
+      watch: watch,
+    );
     final text = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -381,18 +451,11 @@ class _Top extends StatelessWidget {
         // Its Hindi dub's names (more_info.dart).
         AlsoKnownAs(slug: m.slug),
         const SizedBox(height: Space.s5),
-        if (credit.isNotEmpty)
-          Text(
-            credit,
-            style: textStyle(
-              size: phone ? TypeSize.fs17 : TypeSize.fs21,
-              weight: 500,
-              height: 1.35,
-            ),
-          ),
+        ?credit,
         if (m.tagline != null && m.tagline!.isNotEmpty)
           Text(m.tagline!, style: textStyle(color: Tone.silver, height: 1.35)),
         const SizedBox(height: Space.s5),
+        // Few buttons: Play (or Resume), My list and "⋯" for the rest (title_menu.dart).
         Wrap(
           spacing: Space.s6,
           runSpacing: Space.s3,
@@ -401,6 +464,11 @@ class _Top extends StatelessWidget {
             if (!release.out)
               Text(
                 comesOut(release),
+                style: textStyle(size: phone ? TypeSize.fs17 : TypeSize.fs21, weight: 600),
+              )
+            else if (waiting != null)
+              Text(
+                waitingLine(seasons, waiting!),
                 style: textStyle(size: phone ? TypeSize.fs17 : TypeSize.fs21, weight: 600),
               )
             else ...[
@@ -426,45 +494,20 @@ class _Top extends StatelessWidget {
                   );
                 },
               ),
-              // On the TV or the computer instead, while one is on, with this device as its
-              // remote (player/remote_sheet.dart).
-              PlayOnButton(href: watch, title: m.title),
-              // A series saves a season from its list below, or every season from here, each in
-              // one quality chosen once.
-              if (!m.series)
-                SaveButton(
-                  onSave: () => saveChosen(context, m, null),
-                  saves: [m.slug],
-                  onOpen: () => router.go('/downloads'),
-                )
-              else if (episodesOf(seasons).isNotEmpty)
-                SaveButton(
-                  label: 'Download series',
-                  onSave: () => saveEpisodes(context, m, episodesOf(seasons), 'the series'),
-                  saves: [for (final ep in episodesOf(seasons)) '${m.slug}/$ep'],
-                  onOpen: () => router.go('/downloads'),
-                ),
             ],
             LinkButton(
               label: inList ? 'Remove from my list' : 'Add to my list',
               onTap: () => app.store.toggleList(m.slug),
             ),
-            Thumbs(slug: m.slug),
-            if (m.series) FollowBell(slug: m.slug),
-            // Not on a TV with nothing to play it (AndroidHost.linksOpen).
-            if (m.trailer != null && AndroidHost.linksOpen)
-              LinkButton(
-                label: 'Watch trailer',
-                onTap: () =>
-                    openLink('https://www.youtube.com/watch?v=${Uri.encodeComponent(m.trailer!)}'),
-              ),
+            menu,
           ],
         ),
-        if (p != null && upNext(p)) ...[
-          const SizedBox(height: Space.s5),
+        // An episode waiting that isn't out yet is said where Play would be.
+        if (waiting == null && p != null && upNext(p)) ...[
+          SizedBox(height: phone ? Space.s3 : Space.s5),
           Intro('Up next: ${episodeName(p['ep'] as String)}.'),
-        ] else if (p != null) ...[
-          const SizedBox(height: Space.s5),
+        ] else if (p != null && !upNext(p)) ...[
+          SizedBox(height: phone ? Space.s3 : Space.s5),
           Intro(
             'You stopped at ${formatClock(p['time'] as num)} of ${formatClock(p['duration'] as num)}.',
             action: 'Start from the beginning',
@@ -519,45 +562,6 @@ class _Top extends StatelessWidget {
         Expanded(flex: 7, child: frame),
         const SizedBox(width: Space.s10),
         Expanded(flex: 5, child: text),
-      ],
-    );
-  }
-}
-
-// Thumbs up or down, for what For you and "Because you watched" suggest. The same one again
-// takes it off. Kept with the account, as the watched mark is.
-class Thumbs extends StatelessWidget {
-  const Thumbs({super.key, required this.slug});
-
-  final String slug;
-
-  @override
-  Widget build(BuildContext context) {
-    final rated = app.store.rating(slug);
-    Widget thumb(int value, IconData on, IconData off, String label) {
-      final chosen = rated == value;
-      return Semantics(
-        toggled: chosen,
-        child: Tap(
-          label: label,
-          onTap: () => app.store.setRating(slug, chosen ? 0 : value),
-          builder: (_, hover) => Padding(
-            padding: const EdgeInsets.all(Space.s2),
-            child: Icon(
-              chosen ? on : off,
-              size: 22,
-              color: hover || chosen ? Tone.print : Tone.silver,
-            ),
-          ),
-        ),
-      );
-    }
-
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        thumb(1, Icons.thumb_up, Icons.thumb_up_outlined, 'I like this'),
-        thumb(-1, Icons.thumb_down, Icons.thumb_down_outlined, 'Not for me'),
       ],
     );
   }

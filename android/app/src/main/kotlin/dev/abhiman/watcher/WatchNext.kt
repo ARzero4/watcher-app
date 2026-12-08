@@ -16,6 +16,28 @@ object WatchNext {
     // Set on a row's tap: the place in Watcher to open, as Watcher's own address.
     const val OPEN_PLACE = "dev.abhiman.watcher.OPEN_PLACE"
     const val PLACE = "place"
+    // Watcher's own taps (its notifications, its rows on a TV) carry this device's seal: a place
+    // asked for without it came from another app, and a player asked for that way opens the
+    // title's page instead (MainActivity), so nothing streams without the viewer choosing it.
+    const val SEAL = "seal"
+
+    fun seal(context: Context): String {
+        val prefs = context.getSharedPreferences("watcher", Context.MODE_PRIVATE)
+        prefs.getString("placeSeal", null)?.let { return it }
+        val made = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString("placeSeal", made).apply()
+        return made
+    }
+
+    fun sealed(context: Context, intent: Intent): Boolean =
+        intent.getStringExtra(SEAL)?.let { it == seal(context) } ?: false
+
+    // "/watch/<slug>?ep=1:2" as the title's own page, "/title/<slug>"; any other place as it is.
+    fun asTitlePage(place: String): String {
+        if (!place.startsWith("/watch/")) return place
+        val slug = place.removePrefix("/watch/").substringBefore('?').substringBefore('/')
+        return if (slug.isEmpty()) "" else "/title/$slug"
+    }
     // One change at a time, in the order sent, so two can't both add the same title.
     private val worker = Executors.newSingleThreadExecutor()
 
@@ -83,6 +105,7 @@ object WatchNext {
         val open = Intent(context, MainActivity::class.java)
             .setAction(OPEN_PLACE)
             .putExtra(PLACE, e["place"] as? String ?: "")
+            .putExtra(SEAL, seal(context))
         return ContentValues().apply {
             put(WatchNextPrograms.COLUMN_INTERNAL_PROVIDER_ID, key)
             put(

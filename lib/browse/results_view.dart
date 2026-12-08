@@ -8,8 +8,8 @@ import 'dart:math';
 import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
-import '../data/people.dart' show creditedWhy;
 import '../data/catalogue.dart' as data;
+import '../data/source_checks.dart';
 import '../data/view_choice.dart';
 import '../design/picture.dart';
 import '../design/tap.dart';
@@ -85,6 +85,40 @@ class ViewSwitch extends StatelessWidget {
   }
 }
 
+// The same choice as one small button, for a row with other controls in it (a phone's, My
+// list's): it shows the other way to see the list, and switches to it.
+class ViewToggle extends StatelessWidget {
+  const ViewToggle({super.key, this.choice});
+
+  final ViewChoice? choice;
+
+  @override
+  Widget build(BuildContext context) {
+    final views = choice ?? app.views;
+    return ListenableBuilder(
+      listenable: views,
+      builder: (context, _) {
+        final posters = views.of() == ResultsView.posters;
+        return Tap(
+          onTap: () => views.choose(null, posters ? ResultsView.list : ResultsView.posters),
+          label: posters ? 'Show as a list' : 'Show as posters',
+          builder: (_, hover) => Container(
+            width: controlHeight,
+            height: controlHeight,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: hover ? Tone.controlHover : null,
+              borderRadius: BorderRadius.circular(controlHeight / 2),
+              border: Border.all(color: hover ? Tone.print : Tone.controlEdge),
+            ),
+            child: Icon(posters ? Icons.view_list : Icons.grid_view, size: 20, color: Tone.print),
+          ),
+        );
+      },
+    );
+  }
+}
+
 // How many posters across: two or three on a phone, four on a tablet, five to seven on a
 // computer, five on a TV, so each is big enough to read from the sofa.
 int posterColumns(double width) {
@@ -96,11 +130,19 @@ int posterColumns(double width) {
 }
 
 class PosterGrid extends StatelessWidget {
-  const PosterGrid({super.key, required this.movies, required this.kind, required this.router});
+  const PosterGrid({
+    super.key,
+    required this.movies,
+    required this.kind,
+    required this.router,
+    this.why = const {},
+  });
 
   final List<data.Title> movies;
   final String kind;
   final AppRouter router;
+  // Why a search found each one through someone (Browsed.why).
+  final Map<String, String> why;
 
   @override
   Widget build(BuildContext context) {
@@ -126,6 +168,7 @@ class PosterGrid extends StatelessWidget {
           movie: movies[i],
           kind: kind,
           width: tile,
+          why: why[movies[i].slug],
           onTap: () => router.go(data.hrefOf(movies[i])),
         ),
       ),
@@ -134,10 +177,9 @@ class PosterGrid extends StatelessWidget {
 }
 
 // A series in progress says where it was left ("Season 2, episode 4"); anything else, its
-// director or first stars.
+// director or first stars. A search's own rows say instead why it was found, when it was through
+// someone (Browsed.why).
 String creditOrPlace(data.Title m, {int stars = 99}) {
-  // Found by a search through someone credited in it: "with Michael Caine" (people.dart).
-  if (creditedWhy[m.slug] case final why?) return why;
   if (m.series) {
     final ep = _placesNow()[m.slug];
     if (ep != null && ep.contains(':')) {
@@ -194,12 +236,15 @@ class PosterTile extends StatefulWidget {
     required this.kind,
     required this.width,
     required this.onTap,
+    this.why,
   });
 
   final data.Title movie;
   final String kind;
   final double width;
   final VoidCallback onTap;
+  // Why a search found it through someone, said in place of its names.
+  final String? why;
 
   @override
   State<PosterTile> createState() => _PosterTileState();
@@ -225,8 +270,10 @@ class _PosterTileState extends State<PosterTile> {
   @override
   Widget build(BuildContext context) {
     final m = movie;
+    // About to be shown: checked for a source if it's due (data/source_checks.dart).
+    SourceChecks.shared.seen(m.slug);
     final pixels = (width * MediaQuery.devicePixelRatioOf(context)).round();
-    final names = creditOrPlace(m, stars: 2);
+    final names = widget.why ?? creditOrPlace(m, stars: 2);
     final facts = [
       if (m.year != null) '${m.year}',
       if (kind == 'all' && _typeLabel.containsKey(m.type)) _typeLabel[m.type]!,

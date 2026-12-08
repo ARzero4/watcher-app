@@ -1,7 +1,8 @@
 // A year of watching, worked out from the progress the account keeps (both devices' together):
 // hours watched, titles, top genres and the longest binge. Each place keeps only its latest
 // time, so a film watched twice counts once, and one cleared from Continue watching (its time
-// gone) doesn't count. A finished one keeps how far it went.
+// gone) doesn't count. A finished one keeps how far it went. Episodes ticked as watched by hand
+// say the series was watched, but not when or for how long: they add no time, episodes or binge.
 import 'catalogue.dart';
 import 'store.dart';
 
@@ -44,6 +45,10 @@ YearReview yearInReview(Store store, int year, Title? Function(String slug) titl
     // Started or finished. Not cleared (time 0) or the next episode waiting at its start.
     if (time <= 0 || (duration > 0 && duration <= 1)) continue;
     final slug = key.split('/').first;
+    if (Store.markedByHand(value)) {
+      if (key.contains('/')) series.add(slug);
+      continue;
+    }
     seconds[slug] = (seconds[slug] ?? 0) + time;
     if (key.contains('/')) {
       series.add(slug);

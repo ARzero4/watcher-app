@@ -9,6 +9,7 @@ import 'package:sqlite3/sqlite3.dart';
 
 import '../access/access_client.dart';
 import 'hidden.dart';
+import 'source_checks.dart';
 import 'library.dart' show fold, sortKey;
 
 const _img = 'https://image.tmdb.org/t/p';
@@ -205,7 +206,29 @@ class Episode {
   final DateTime? aired;
 }
 
-DateTime? _day(Object? v) => v is String && v.length >= 10 ? DateTime.tryParse(v) : null;
+DateTime? _day(Object? v) => switch (v is String && v.length >= 10 ? DateTime.tryParse(v) : null) {
+  final DateTime d => DateTime(d.year, d.month, d.day),
+  _ => null,
+};
+
+// The start of [when]'s day, where this device is.
+DateTime dayOf(DateTime when) => DateTime(when.year, when.month, when.day);
+
+// The day an episode can be watched here: the day after its air date. The dates are the
+// broadcaster's, mostly an American evening, which is already the next day in India, and copies
+// take a while to appear. Counted in days, so a clock change doesn't move it.
+DateTime outDayOf(DateTime aired) => DateTime(aired.year, aired.month, aired.day + 1);
+
+// Whether an episode is out by [now] (today by default): from the day after its air date, or,
+// with no date, unless its year is still to come. Not out: no Play, no Download, not "Up next"
+// (title page, Download season or series, and the player's next episode, streams.dart).
+bool episodeOut(Episode e, {DateTime? now}) {
+  final today = dayOf(now ?? DateTime.now());
+  final aired = e.aired;
+  if (aired != null) return !outDayOf(aired).isAfter(today);
+  final year = e.year;
+  return year == null || year <= today.year;
+}
 
 class Season {
   const Season(this.number, this.episodes);
@@ -242,6 +265,64 @@ class Catalogue {
   // A format 2 catalogue's details and episodes are packed; a format 1 one's are plain JSON.
   late final bool packed = hasColumn(db, 'details', 'packed');
   late final List<int>? _words = packed ? utf8.encode(_meta('words') ?? '') : null;
+
+  // The file, for reading it again away from the screen.
+  late final String path =
+      db.select("SELECT file FROM pragma_database_list WHERE name = 'main'").first['file']
+          as String;
+
+  // The titles whose details list [keyword] (TMDB's, "based on novel or book"; any case), by
+  // slug. Goes through every title's details, so it's for another thread (filters.dart's
+  // keywordTitles).
+  static Set<String> slugsWithKeyword(String path, String keyword) {
+    final c = Catalogue(path);
+    try {
+      final want = keyword.trim().toLowerCase();
+      if (want.isEmpty) return const {};
+      final out = <String>{};
+      final rows = c.packed
+          ? c.db.select('SELECT slug, packed AS record FROM details')
+          : c.db.select('SELECT slug, record FROM details WHERE record LIKE ?', ['%keywords%']);
+      for (final r in rows) {
+        final value = r['record'];
+        final String text;
+        try {
+          text = value is Uint8List ? unpack(value, c._words) : value as String;
+        } on Object {
+          continue;
+        }
+        // Most details don't have it at all: only those that may are read in full.
+        if (!text.toLowerCase().contains(want)) continue;
+        final d = jsonDecode(text);
+        final list = d is Map ? d['keywords'] : null;
+        if (list is! List) continue;
+        for (final k in list) {
+          final name = k is Map ? k['name'] : k;
+          if (name is String && name.trim().toLowerCase() == want) {
+            out.add(r['slug'] as String);
+            break;
+          }
+        }
+      }
+      return out;
+    } finally {
+      c.db.close();
+    }
+  }
+
+  // Each of these titles' year (null when it has none), by slug; titles not in this catalogue are
+  // left out. One look at the index, for a page that needs only that much of them.
+  Map<String, int?> yearsOf(Iterable<String> slugs) {
+    final list = slugs.toList();
+    if (list.isEmpty || closed) return const {};
+    return {
+      for (final r in db.select(
+        'SELECT slug, year FROM titles WHERE slug IN (SELECT value FROM json_each(?))',
+        [jsonEncode(list)],
+      ))
+        r['slug'] as String: r['year'] as int?,
+    };
+  }
 
   String? _meta(String key) {
     final found = db.select('SELECT value FROM meta WHERE key = ?', [key]);
@@ -479,12 +560,20 @@ class Catalogue {
   // own poster, or else the poster of its most popular film there. `only` picks these folders, in
   // this order.
   List<Title> folderCards(String region, {int? limit, List<String>? only}) {
-    // The same folders asked for again come from what was worked out the last time.
-    final key = '$region|$limit|${only?.join(',')}|${HiddenTitles.shared.generation}';
+    // The same folders asked for again come from what was worked out the last time. Only for the
+    // titles with no source as they are now: a change to them starts afresh. A few kept at most,
+    // as each My list's folders are a key of their own.
+    final generation = HiddenTitles.shared.generation;
+    if (generation != _folderCardsFor || _folderCards.length >= 24) {
+      _folderCards.clear();
+      _folderCardsFor = generation;
+    }
+    final key = '$region|$limit|${only?.join(',')}';
     return _folderCards[key] ??= List.unmodifiable(_folderCards1(region, limit: limit, only: only));
   }
 
   final _folderCards = <String, List<Title>>{};
+  int? _folderCardsFor;
 
   List<Title> _folderCards1(String region, {int? limit, List<String>? only}) {
     var all = franchises();
@@ -492,6 +581,14 @@ class Catalogue {
     if (only != null) {
       final byId = {for (final f in all) f.id: f};
       all = [for (final id in only) ?byId[id]];
+    } else {
+      // Offered only with a film to play: a folder whose films all have no source isn't. One in
+      // My list ([only]) still shows, so it can be opened and taken off.
+      final hidden = unplayable;
+      all = [
+        for (final f in all)
+          if (f.films.any((at) => !hidden.contains(at))) f,
+      ];
     }
     final order = rankOf(region);
     final place = order == null ? null : {for (final (i, at) in order.indexed) at: i};
@@ -619,11 +716,19 @@ class Catalogue {
   static String? _text(Object? v) => v is String && v.isNotEmpty ? v : null;
 
   // These index positions, in this order, less those with no source (Title.noSource) unless
-  // [withHidden]: shelves, franchise folders and the like offer only what can be played.
+  // [withHidden]: shelves, franchise folders and the like offer only what can be played. Those
+  // left out are asked about again when due, so one that has gained a source comes back
+  // (data/source_checks.dart).
   List<Title> titlesAt(List<int> positions, {bool withHidden = false}) {
     if (positions.isEmpty) return const [];
     final found = db.select('SELECT * FROM titles WHERE at IN (${positions.join(',')})');
     final byAt = {for (final r in found) r['at'] as int: _row(r)};
+    if (!withHidden) {
+      SourceChecks.shared.hiddenNear([
+        for (final at in positions)
+          if (unplayable.contains(at)) ?byAt[at]?.slug,
+      ]);
+    }
     return [
       for (final at in positions)
         if (withHidden || !unplayable.contains(at)) ?byAt[at],
@@ -648,6 +753,13 @@ class Catalogue {
     if (all == null) return null;
     final generation = HiddenTitles.shared.generation;
     if (_offeredHomes[region] case (final g, final offered) when g == generation) return offered;
+    // A shelf's titles with no source are asked about again when due (data/source_checks.dart).
+    for (final s in [...all.moving, ...all.rows]) {
+      SourceChecks.shared.hiddenNear([
+        for (final m in s.rows)
+          if (m.noSource) m.slug,
+      ]);
+    }
     List<Shelf> offered(List<Shelf> shelves) => [
       for (final s in shelves)
         Shelf(

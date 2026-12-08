@@ -116,6 +116,7 @@ object TvChannel {
         val open = Intent(context, MainActivity::class.java)
             .setAction(WatchNext.OPEN_PLACE)
             .putExtra(WatchNext.PLACE, e["place"] as? String ?: "")
+            .putExtra(WatchNext.SEAL, WatchNext.seal(context))
         return ContentValues().apply {
             put(PreviewPrograms.COLUMN_CHANNEL_ID, channel)
             put(PreviewPrograms.COLUMN_INTERNAL_PROVIDER_ID, key)

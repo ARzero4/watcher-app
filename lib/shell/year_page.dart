@@ -1,5 +1,7 @@
-// The year in review, from Settings' account card: this year's watching from the progress kept
-// with the account, so both devices count (year_review.dart).
+// The year in review, from a card on Home and a row on Settings' Account page in December and
+// January (yearReviewDue): the year's watching from the progress kept with the account, so both
+// devices count (year_review.dart).
+// In January it's the year just ended.
 import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
@@ -9,6 +11,12 @@ import '../data/catalogue.dart' as data;
 import '../data/filters.dart' show genreLabel;
 import '../data/year_review.dart';
 import '../design/tokens.dart';
+
+// Whether Home offers the year in review: through December and January.
+bool yearReviewDue(DateTime now) => now.month == 12 || now.month == 1;
+
+// The year the review is of: this one, or in January the one just ended.
+int yearReviewed(DateTime now) => now.month == 1 ? now.year - 1 : now.year;
 
 class YearPage extends StatelessWidget {
   const YearPage({super.key});
@@ -29,7 +37,9 @@ class YearPage extends StatelessWidget {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: Listenable.merge([app.store, app.library]),
     builder: (context, _) {
-      final year = DateTime.now().year;
+      final now = DateTime.now();
+      final year = yearReviewed(now);
+      final ended = year != now.year;
       final r = yearInReview(app.store, year, _titleOf);
       final hours = r.hours >= 10 ? '${r.hours.round()}' : r.hours.toStringAsFixed(1);
       final binge = r.binge;
@@ -48,8 +58,12 @@ class YearPage extends StatelessWidget {
               title: 'Your $year',
               intro: Intro(
                 r.empty
-                    ? 'Nothing watched yet this year. What you watch on any of your devices '
-                          'counts here.'
+                    ? ended
+                          ? 'Nothing was watched in $year.'
+                          : 'Nothing watched yet this year. What you watch on any of your '
+                                'devices counts here.'
+                    : ended
+                    ? 'What you watched in $year, on all your devices.'
                     : 'What you watched this year, on all your devices.',
               ),
             ),

@@ -19,10 +19,22 @@ abstract final class BackSteps {
   }
 
   // One press of back. `leave` closes the app.
-  static void press(AppRouter router, {required void Function() leave}) {
-    if (closeOne()) return;
-    if (router.canGoBack) return router.back();
-    if (router.path != '/') return router.go('/', replace: true);
-    leave();
+  static void press(AppRouter router, {required void Function() leave}) =>
+      back(router, leave: leave);
+
+  // The same for any Back, such as a controller's B: with no [leave] (a computer, where Back
+  // never closes Watcher), Home stays. Returns whether it went anywhere.
+  static bool back(AppRouter router, {void Function()? leave}) {
+    if (closeOne()) return true;
+    if (router.canGoBack) {
+      router.back();
+    } else if (router.path != '/') {
+      router.go('/', replace: true);
+    } else if (leave != null) {
+      leave();
+    } else {
+      return false;
+    }
+    return true;
   }
 }

@@ -14,6 +14,10 @@ services:
       - ./data:/data
     mem_limit: 512m
     cpus: 1
+    # A small init as PID 1: it passes Docker's SIGTERM on to Node (which then ends between two
+    # steps, main.js) and reaps what exits. The full source check runs in a container of its own
+    # from this image (MoviePedia's scripts/daily-vps/daily.sh), not in this one.
+    init: true
     read_only: true
     tmpfs:
       - /tmp

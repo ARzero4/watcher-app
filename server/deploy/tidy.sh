@@ -15,9 +15,15 @@
 #     source check's half-written copies older than a day
 #   - backups/watcher-*.db older than 14 days, always keeping the newest 3 (backup.sh keeps 14
 #     days too, but this keeps some when backups have stopped)
-#   - leftovers a day old: a database copy backup.sh didn't move (data/backup-*.db), the
-#     requests check's unpacked catalogue (data/.requests-catalogue.db), a poster swap
-#     (data/.art-new, data/.art-old) and posters half fetched (data/posters/w*/*.part)
+#   - leftovers a day old: a database copy backup.sh didn't move (data/backup-*.db), catalogues
+#     unpacked by a step that stopped (data/.requests-catalogue.db, .hidden-catalogue.db,
+#     .availability-catalogue.db and .sources-catalogue.db.tmp; the service keeps
+#     .sources-catalogue.db open, so it stays), a poster swap (data/.art-new, data/.art-old) and
+#     pictures half fetched (data/posters/w*/*.part)
+#   - TMDB pictures fetched when asked for (data/posters, every size but the pack's, w342, which
+#     fill-pictures.js fetched ahead): those not looked at in TIDY_PICTURE_DAYS (30), and then the
+#     least recently looked at until they take no more than TIDY_PICTURES_MB (3072). The service
+#     fetches one again if it's asked for (and none while the disk is low)
 #   - /var/log/watcher-backup.log cut to its last 2,000 lines once over 1 MB
 #   - Docker: Watcher's own images only. Untagged ones (left by each build) and watcher-api tags
 #     other than latest and previous, made more than 7 days ago and used by no container. An image
@@ -33,6 +39,8 @@ DATA=$HOME_DIR/data
 BACKUP_LOG=/var/log/watcher-backup.log
 PUBLISH_LOCK=${DAILY_ROOT:-/opt/moviepedia-collect/daily}/publish.lock
 image_days=${TIDY_IMAGE_DAYS:-7}
+picture_days=${TIDY_PICTURE_DAYS:-30}
+pictures_mb=${TIDY_PICTURES_MB:-3072}
 
 dry=''
 for a in "$@"; do
@@ -142,9 +150,29 @@ drop_each 'an accounts backup older than 14 days (the newest 3 are kept)' \
 
 # Leftovers of steps that stopped.
 drop_each 'left by a step that stopped' \
-  find "$DATA" -maxdepth 1 \( -name 'backup-*.db' -o -name '.requests-catalogue.db' -o -name '.art-new' -o -name '.art-old' \) -mmin +1440
-drop_each 'a poster half fetched' \
+  find "$DATA" -maxdepth 1 \( -name 'backup-*.db' -o -name '.requests-catalogue.db' -o -name '.hidden-catalogue.db' \
+    -o -name '.availability-catalogue.db' -o -name '.sources-catalogue.db.tmp' -o -name '.art-new' -o -name '.art-old' \) -mmin +1440
+drop_each 'a picture half fetched' \
   find "$DATA/posters" -mindepth 2 -maxdepth 2 -type f -name '*.part' -mmin +1440
+
+# TMDB pictures fetched as asked for (not the pack): unused for a month, then the least recently
+# looked at past the size. By when each was last read (atime; Linux's relatime updates it at least
+# daily), so pictures the apps still show stay.
+pictures_on_demand() {
+  [ -d "$DATA/posters" ] || return 0
+  find "$DATA/posters" -mindepth 2 -maxdepth 2 -type f \( -name '*.jpg' -o -name '*.png' \) ! -path "$DATA/posters/w342/*" -printf '%A@ %s %p\n'
+}
+old_pictures() {
+  local cutoff
+  cutoff=$(date -u -d "$picture_days days ago" +%s)
+  pictures_on_demand | awk -v c="$cutoff" '$1 < c { sub(/^[^ ]+ [^ ]+ /, ""); print }'
+}
+drop_each "a picture not looked at in $picture_days days (fetched again if asked for)" old_pictures
+too_many_pictures() {
+  # The most recently looked at first; those after the size is reached go.
+  pictures_on_demand | sort -rn | awk -v most="$((pictures_mb * 1024 * 1024))" '{ total += $2; if (total > most) { sub(/^[^ ]+ [^ ]+ /, ""); print } }'
+}
+drop_each "a picture past the ${pictures_mb} MB kept (the least recently looked at go first)" too_many_pictures
 
 # The backup cron's log, which only grows.
 if [ -f "$BACKUP_LOG" ] && [ "$(stat -c %s "$BACKUP_LOG")" -gt 1000000 ]; then

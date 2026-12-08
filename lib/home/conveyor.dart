@@ -2,15 +2,18 @@
 // goes behind the shelf and the next unseen one joins at the other end; once the shelf's own
 // titles run out it goes round them again, so it never comes to an end. It stops when the
 // pointer rests on a poster, a finger is on it or the keyboard is on one, when it's off screen,
-// and for good when the system asks for less motion. Dragging, swiping, or a sideways wheel
-// moves it by hand, back through earlier titles too, and it carries on after a moment. A card
-// reached with the keyboard or a remote slides into view. Its colour trail is the site's: each
-// step dims a tiny canvas a little and paints the posters faintly, stretched behind them. Off
-// screen, or still once the trail has settled, it draws nothing at all.
+// while a film plays in the mini player or Watcher is out of sight, and for good when the system
+// asks for less motion. Dragging, swiping, or a sideways wheel moves it by hand, back through
+// earlier titles too, and it carries on after a moment. A card reached with the keyboard or a
+// remote slides into view. Titles given a thumbs down, or that leave the shelf's list (no source
+// any more), go from it at once; titles that come back join it as it moves. Its colour trail is
+// the posters smeared behind their way of travel, blurred: drawn once as the cards change, and
+// slid along with them in between, so a moving shelf draws next to nothing.
 import 'dart:async';
 import 'dart:math';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
@@ -18,6 +21,7 @@ import 'package:flutter/services.dart';
 
 import '../data/catalogue.dart' as data;
 import '../design/picture.dart';
+import '../player/mini_player.dart' show MiniPlayer;
 import '../design/tokens.dart';
 import 'poster_options.dart' show posterOptionsOpen;
 import 'widgets.dart';
@@ -25,23 +29,21 @@ import 'widgets.dart';
 const _speed = 26.0; // px per second
 const _gap = 20.0;
 const _trailScale = 10;
-const _trailFade = 0.006;
-const _trailInk = 0.1;
 const _trailSmear = 1.6;
-// The trail moves on by steps, 30 a second (as it did drawing every other frame of a 60 Hz
-// screen), but is drawn only every [_trailBatch] of them, 15 times a second: under its blur
-// nothing shows in between, and each draw is a blur. A draw takes all the steps owed, each
-// dimming and inking the canvas as one draw used to, so the trail looks the same at any rate.
-const _trailSteps = 30.0;
-const _trailBatch = 2;
+// Behind each poster, copies of it fading away, as the trail left by a shelf moving at its own
+// speed for a few seconds: each [_trailStep] further back and [_trailFade] as strong.
+const _trailCopies = 14;
+const _trailStep = 20.0;
+const _trailFade = 0.87;
+const _trailInk = 0.7;
 const _trailBlur = 56.0;
 const _trailSaturate = 1.6;
 const _trailOpacity = 0.75;
 const _dwell = Duration(milliseconds: 450);
 const _handRest = Duration(seconds: 2);
 const _flingFade = 0.325; // seconds
-// Standing still this long, the trail has faded as far as it shows: drawing stops until it moves.
-const _settle = 15.0; // seconds
+// Standing still this long, nothing is left to draw: the ticker stops until it moves.
+const _settle = 0.5; // seconds
 // How many titles that slid out of view are kept to scroll back to.
 const _pastKept = 200;
 
@@ -55,10 +57,10 @@ double shelfHeadHeight(double width, [double text = 1]) =>
     headingSize(width) * 1.2 * text + shelfHeadGap(width);
 double textScaleOf(BuildContext context) => MediaQuery.textScalerOf(context).scale(1);
 
-// Shuffled the same way all day, as on the site.
+// Shuffled the same way all day, as on the site: the day here, as the hero's is, not in UTC.
 List<T> shuffled<T>(List<T> list, String name) {
   final a = [...list];
-  var h = DateTime.now().millisecondsSinceEpoch ~/ 86400000;
+  var h = _today;
   int wrap(int v) => v.toSigned(32);
   for (final c in name.codeUnits) {
     h = wrap(wrap(h * 31) + c);
@@ -77,51 +79,56 @@ List<T> shuffled<T>(List<T> list, String name) {
   return a;
 }
 
-// The trail, drawn by the shelf and shown behind the page by whoever lays shelves out. [image] is
-// the trail itself, a tenth of the band's size; [shown] is what shows: it saturated, blurred
-// and faded out at its top and bottom, at that same small size, stretched over the band. Blurred
-// there once a draw (a tenth of the blur, in pixels ten times the size) rather than over the
-// whole band at every frame, it looks the same at a sliver of the work.
+// The trail, drawn by the shelf and shown behind the page by whoever lays shelves out. [shown]
+// is the posters smeared behind their way of travel, saturated, blurred and faded out at its top
+// and bottom, a tenth of the band's size, stretched over it. It's drawn only when the cards
+// change (one slides out, a poster arrives) and is moved along with the shelf in between by
+// [shift], so a moving shelf costs a sliding picture, not a blur at every step. The band reaches
+// [pad] past each side of the window, so the slide never shows its end.
 class Trail extends ChangeNotifier {
-  ui.Image? image;
   ui.Image? shown;
+  double pad = 0;
+  // How far the posters have moved on screen since it was drawn.
+  final shift = ValueNotifier<double>(0);
+  // How many times it has been drawn (tests).
+  int draws = 0;
 
-  // [steps] of the trail's 30 a second have passed since the last draw.
-  void draw(Size size, List<(ui.Image, Rect)> posters, {int steps = 1}) {
+  // [posters] in the band's own space, which starts [pad] left of the window. [direction] is
+  // the way the posters move: 1 to the left, so the trail lies to their right.
+  void draw(Size size, List<(ui.Image, Rect)> posters, {int direction = 1, double pad = 0}) {
     final w = max(1, (size.width / _trailScale).round());
     final h = max(1, (size.height / _trailScale).round());
     final bounds = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
-    final previous = image;
-    if (previous != null) canvas.drawImage(previous, Offset.zero, Paint());
-    final fade = Paint()..color = const Color.fromRGBO(0, 0, 0, _trailFade);
-    final ink = Paint()
-      ..color = const Color.fromRGBO(255, 255, 255, _trailInk)
-      ..filterQuality = FilterQuality.low;
-    for (var step = 0; step < max(1, steps); step++) {
-      canvas.drawRect(bounds, fade);
+    final ink = Paint()..filterQuality = FilterQuality.low;
+    for (var k = _trailCopies - 1; k >= 0; k--) {
+      ink.color = Color.fromRGBO(255, 255, 255, _trailInk * pow(_trailFade, k));
       for (final (poster, rect) in posters) {
+        final back = rect.shift(Offset(direction * k * _trailStep, 0));
         canvas.drawImageRect(
           poster,
           Offset.zero & Size(poster.width.toDouble(), poster.height.toDouble()),
           Rect.fromLTWH(
-            rect.left / _trailScale,
-            rect.top / _trailScale,
-            rect.width / _trailScale,
-            rect.height / _trailScale,
+            back.left / _trailScale,
+            back.top / _trailScale,
+            back.width / _trailScale,
+            back.height / _trailScale,
           ),
           ink,
         );
       }
     }
     final picture = recorder.endRecording();
-    image = picture.toImageSync(w, h);
+    final image = picture.toImageSync(w, h);
     picture.dispose();
-    previous?.dispose();
     final before = shown;
-    shown = _soften(image!, bounds);
+    shown = _soften(image, bounds);
+    image.dispose();
     before?.dispose();
+    this.pad = pad;
+    shift.value = 0;
+    draws++;
     notifyListeners();
   }
 
@@ -173,8 +180,8 @@ class Trail extends ChangeNotifier {
 
   @override
   void dispose() {
-    image?.dispose();
     shown?.dispose();
+    shift.dispose();
     super.dispose();
   }
 }
@@ -187,13 +194,33 @@ class TrailView extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: trail,
-    builder: (_, _) => RawImage(
-      image: trail.shown,
-      width: double.infinity,
-      height: double.infinity,
-      fit: BoxFit.fill,
-      filterQuality: FilterQuality.medium,
-    ),
+    builder: (_, _) {
+      final image = trail.shown;
+      if (image == null) return const SizedBox.shrink();
+      return LayoutBuilder(
+        builder: (_, box) => ValueListenableBuilder<double>(
+          valueListenable: trail.shift,
+          // Only moved: the picture itself is its own layer, drawn once.
+          child: RepaintBoundary(
+            child: RawImage(
+              image: image,
+              width: box.maxWidth + 2 * trail.pad,
+              height: box.maxHeight,
+              fit: BoxFit.fill,
+              filterQuality: FilterQuality.medium,
+            ),
+          ),
+          builder: (_, dx, child) => Transform.translate(
+            offset: Offset(dx, 0),
+            child: OverflowBox(
+              minWidth: box.maxWidth + 2 * trail.pad,
+              maxWidth: box.maxWidth + 2 * trail.pad,
+              child: child,
+            ),
+          ),
+        ),
+      );
+    },
   );
 }
 
@@ -249,7 +276,7 @@ final _kept = <String, _Kept>{};
 @visibleForTesting
 void forgetShelves() => _kept.clear();
 
-int get _today => DateTime.now().millisecondsSinceEpoch ~/ 86400000;
+int get _today => DateTime.now().difference(DateTime(2000)).inDays;
 
 // A card on the shelf. A title can come round again, so each card has its own number.
 class _Card {
@@ -260,7 +287,7 @@ class _Card {
 }
 
 class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin {
-  late final List<data.Title> order = shuffled(widget.shelf.rows, widget.shelf.title);
+  late List<data.Title> order = shuffled(widget.shelf.rows, widget.shelf.title);
   int next = 0;
   // The titles this shelf has taken, in order, to go round again once there are no new ones.
   final mine = <data.Title>[];
@@ -272,8 +299,12 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
   final offset = ValueNotifier<double>(0);
   late final Ticker ticker = createTicker(tick);
   Duration last = Duration.zero;
-  // The trail's steps (of [_trailSteps] a second) since it was last drawn.
-  double owed = 0;
+  // The cards changed since the trail was drawn, and where the shelf was when it was.
+  bool stale = true;
+  double drawnAt = 0;
+  // Watcher is out of sight (minimised, or behind other apps on a phone).
+  bool hidden = false;
+  late final AppLifecycleListener life;
   bool hovering = false;
   Timer? dwell;
   double window = 0;
@@ -319,8 +350,12 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
       final m = round[again++ % round.length];
       if (!showing.contains(m.slug) && !(widget.hide?.call(m.slug) ?? false)) return m;
     }
-    // Fewer titles than fit on the screen: one shows twice.
-    return round[again++ % round.length];
+    // Fewer titles than fit on the screen: one shows twice, never one kept off.
+    for (var tries = 0; tries < round.length; tries++) {
+      final m = round[again++ % round.length];
+      if (!(widget.hide?.call(m.slug) ?? false)) return m;
+    }
+    return null;
   }
 
   // A title can be on two cards at once, so its poster is watched once and kept while either
@@ -335,7 +370,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     final listener = ImageStreamListener((info, _) {
       posters[m.slug]?.dispose();
       posters[m.slug] = info.image;
-      // A still shelf draws once more, for the new poster's colour in the trail.
+      // The trail is drawn again, with the new poster's colour.
+      stale = true;
       wake();
     }, onError: (_, _) {});
     stream.addListener(listener);
@@ -376,9 +412,62 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
   @override
   void initState() {
     super.initState();
-    // Options closed over the shelf: it carries on.
+    // Options closed over the shelf: it carries on. So does a film leaving the mini player.
     posterOptionsOpen.addListener(wake);
+    MiniPlayer.shared.addListener(wake);
+    life = AppLifecycleListener(
+      onStateChange: (state) {
+        hidden = state == AppLifecycleState.hidden || state == AppLifecycleState.paused;
+        hidden ? ticker.stop() : wake();
+      },
+    );
     restore();
+  }
+
+  // A film playing in the mini player over Home: the shelves stand still under it.
+  bool get paused => MiniPlayer.shared.docked != null || hidden;
+
+  // The shelf's list changed (Home's own shelves made again, a title with no source left out or
+  // one back), or a title was kept off it (a thumbs down): the shelf takes it in as it is.
+  @override
+  void didUpdateWidget(Conveyor old) {
+    super.didUpdateWidget(old);
+    Set<String>? allowed;
+    if (!identical(old.shelf.rows, widget.shelf.rows)) {
+      final was = [for (final m in old.shelf.rows) m.slug];
+      final now = [for (final m in widget.shelf.rows) m.slug];
+      if (!listEquals(was, now)) {
+        allowed = now.toSet();
+        order = shuffled(widget.shelf.rows, widget.shelf.title);
+        // From the start of the new order: titles this shelf already showed are in [seen], so
+        // only the new ones are taken.
+        next = 0;
+        mine.removeWhere((m) => !allowed!.contains(m.slug));
+      }
+    }
+    prune(allowed);
+  }
+
+  // Takes off the shelf what it may no longer show: kept off ([Conveyor.hide]), or not in
+  // [allowed] (its list now).
+  void prune([Set<String>? allowed]) {
+    bool gone(_Card c) =>
+        (widget.hide?.call(c.movie.slug) ?? false) ||
+        (allowed != null && !allowed.contains(c.movie.slug));
+    past.removeWhere(gone);
+    ahead.removeWhere(gone);
+    final going = items.where(gone).toList();
+    if (going.isEmpty) return;
+    items.removeWhere(gone);
+    for (final c in going) {
+      forget(c.movie);
+    }
+    stale = true;
+    if (window > 0 && mounted) {
+      if (items.isEmpty) offset.value = 0;
+      topUp(window);
+    }
+    wake();
   }
 
   // The shelf as it was left, if it's the same shelf on the same day (its order is the day's).
@@ -395,6 +484,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     ahead.addAll(was.ahead);
     offset.value = was.offset;
     widget.seen.addAll([for (final m in mine) m.slug]);
+    // Anything given a thumbs down since stays off.
+    prune();
   }
 
   @override
@@ -403,7 +494,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     window = MediaQuery.sizeOf(context).width;
     if (items.isEmpty) {
       fill(window, _pixels);
-      ticker.start();
+      // A shelf with nothing to show asks for no frames at all.
+      if (items.isNotEmpty && !ticker.isActive) ticker.start();
     } else {
       // Brought back as it was: its posters are looked for again.
       for (final c in items) {
@@ -423,7 +515,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
   // Starts drawing again once the shelf is back on screen, moved by hand, or free to move.
   void wake() {
     still = 0;
-    if (!mounted || items.isEmpty || ticker.isActive || onScreen == false) return;
+    if (!mounted || items.isEmpty || ticker.isActive || paused || onScreen == false) return;
     last = Duration.zero;
     ticker.start();
   }
@@ -453,7 +545,12 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
   void tick(Duration now) {
     final dt = min(64, (now - last).inMilliseconds);
     last = now;
-    if (!mounted || items.isEmpty) return;
+    if (!mounted) return;
+    if (items.isEmpty || paused) {
+      // Nothing to move, or held under the mini player: a change wakes it (wake).
+      ticker.stop();
+      return;
+    }
     final visible = onScreen;
     if (visible == null) return;
     if (!visible) {
@@ -466,9 +563,12 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     final w = cardWidth(window);
     final side = edge(window);
     final height = context.size?.height ?? 0;
-    owed += dt * _trailSteps / 1000;
-    final drawn = owed >= _trailBatch;
-    if (drawn) paintTrail(w, side, height);
+    // Drawn when the cards changed; slid along with the shelf otherwise.
+    if (stale) {
+      paintTrail(w, side, height);
+    } else {
+      widget.trail.shift.value = -widget.direction * (offset.value - drawnAt);
+    }
     // A poster's options are open: everything stands still under them.
     if (posterOptionsOpen.value) {
       fling = 0;
@@ -476,6 +576,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     }
     // A focused card coming into view: quickly at first, slowing as it arrives.
     if (aim != 0) {
+      // The first frame after a start has no time in it yet: nothing to move by.
+      if (dt == 0) return;
       final by = aim.sign * min(aim.abs(), max(400.0, aim.abs() * 10) * dt / 1000);
       aim = move(by) ? aim - by : 0;
       if (aim.abs() < 0.5) aim = 0;
@@ -498,7 +600,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     // Less motion, as the system asks: still by itself, still moved by hand. Once a hand's move
     // has settled there's nothing left to draw until the next one.
     if (MediaQuery.maybeDisableAnimationsOf(context) ?? false) {
-      if (!drawn) paintTrail(w, side, height);
+      widget.trail.shift.value = -widget.direction * (offset.value - drawnAt);
       ticker.stop();
       return;
     }
@@ -506,8 +608,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     still = 0;
   }
 
-  // Held still: the trail settles, and then nothing is drawn until the shelf can move again
-  // (wake).
+  // Held still: after a moment nothing is drawn until the shelf can move again (wake).
   void rest(int dt) {
     still += dt / 1000;
     if (still > _settle) ticker.stop();
@@ -576,7 +677,10 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
       changed = true;
     }
     offset.value = max(0, at);
-    if (changed) setState(() {});
+    if (changed) {
+      stale = true;
+      setState(() {});
+    }
     return changed || offset.value != before;
   }
 
@@ -606,22 +710,24 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     });
   }
 
-  // Draws the trail with the steps owed, one at least.
+  // Draws the trail for the cards as they are now, over a band a card wider than the window on
+  // each side, which it then slides along within.
   void paintTrail(double w, double side, double shelfHeight) {
-    final steps = max(1, owed.floor());
-    owed = max(0, owed - steps);
-    final band = Size(window, shelfHeight * 2.6);
+    stale = false;
+    drawnAt = offset.value;
+    final pad = w + _gap;
+    final band = Size(window + 2 * pad, shelfHeight * 2.6);
     final top = shelfHeight * 0.8 + shelfHeadHeight(window, textScaleOf(context)) + Space.s2;
     final list = <(ui.Image, Rect)>[];
     for (final (i, card) in items.indexed) {
       final image = posters[card.movie.slug];
       if (image == null) continue;
-      final x = xOf(i, window, side) - widget.direction * offset.value;
+      final x = xOf(i, window, side) - widget.direction * offset.value + pad;
       final width = w * _trailSmear;
       final left = widget.direction > 0 ? x : x + w - width;
       list.add((image, Rect.fromLTWH(left, top, width, w * 1.5)));
     }
-    widget.trail.draw(band, list, steps: steps);
+    widget.trail.draw(band, list, direction: widget.direction, pad: pad);
   }
 
   void lift() {
@@ -647,6 +753,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     if (_kept.length > 40) _kept.remove(_kept.keys.first);
     page?.removeListener(wake);
     posterOptionsOpen.removeListener(wake);
+    MiniPlayer.shared.removeListener(wake);
+    life.dispose();
     ticker.dispose();
     dwell?.cancel();
     for (final (stream, listener) in streams.values) {

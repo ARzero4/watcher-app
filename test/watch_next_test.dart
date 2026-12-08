@@ -120,4 +120,21 @@ void main() {
     expect(AndroidHost.heldReason('user'), contains('running apps'));
     expect(AndroidHost.heldReason('1731400000000'), contains('six hours'));
   });
+
+  test('a "New from <person>" tap opens the person; an invite link waits for Join', () {
+    expect(placeFrom('/person/tom%20hanks'), '/person/tom%20hanks');
+    expect(placeFrom('/person/${Uri.encodeComponent('zoë')}'), '/person/zo%C3%AB');
+    for (final bad in [
+      '/person/',
+      '/person/a/b',
+      '/person/a%2Fb',
+      '/person/a?x=1',
+      '/person/%E0%A4',
+      '/person/${'x' * 201}',
+    ]) {
+      expect(placeFrom(bad), isNull, reason: bad);
+    }
+    expect(placeFrom('watcher://invite/K7QM-2HXP-9RTA-W4NC'), '/invite/K7QM2HXP9RTAW4NC');
+    expect(placeFrom('watcher://invite/k7qm2hxp9rtaw4nc/'), '/invite/K7QM2HXP9RTAW4NC');
+  });
 }

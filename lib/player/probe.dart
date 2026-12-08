@@ -33,11 +33,16 @@ class HostAnswer {
   bool get answered => status != null;
   bool get parts => status == 206 && fromStart;
   bool get html => type == 'text/html';
-  // The file isn't there, or the host is broken: nothing it sends will play.
+  // The file isn't there, or the host is broken: nothing it sends will play. Not a host busy
+  // for a moment (see [busy]).
   bool get gone =>
-      unreachable || status == 404 || status == 410 || (status != null && status! >= 500);
+      unreachable || status == 404 || status == 410 || (status != null && status! >= 500 && !busy);
+  // Busy or in trouble for a moment (a debrid account at its limit, a proxy whose host didn't
+  // answer in time): it says nothing of whether the file is there, so it's asked again later
+  // rather than taken as dead.
+  bool get busy => status == 429 || status == 502 || status == 503 || status == 504;
   // The host wants something this request didn't bring (a fresh link, a sign-in), or is busy.
-  bool get refused => status == 401 || status == 403 || status == 429;
+  bool get refused => status == 401 || status == 403 || busy;
   // An answer the host was slow or troubled to give, which counts against it.
   bool get trouble => gone || timedOut;
 }

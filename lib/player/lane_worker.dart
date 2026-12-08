@@ -55,6 +55,7 @@ class Lane {
   Future<bool> get onItsOwnThread async => await _started != null;
 
   Future<SendPort?> _start() async {
+    ReceivePort? exits;
     try {
       // Found here: the folder plugin answers only on this thread.
       final folder = await FastLane.diskFolder();
@@ -74,19 +75,51 @@ class Lane {
             _waiting.remove(m[1] as int)?.complete(m[2]);
         }
       });
-      await Isolate.spawn(
+      // Its thread ending (it shouldn't) is heard at once: see [_lost].
+      final heard = exits = ReceivePort();
+      heard.listen((_) {
+        heard.close();
+        answers.close();
+        _lost();
+      });
+      final isolate = await Isolate.spawn(
         _run,
         [answers.sendPort, folder?.path, _network],
         debugName: 'fast lane',
         errorsAreFatal: false,
+        onExit: heard.sendPort,
       );
+      _isolate = isolate;
       return await ready.future.timeout(const Duration(seconds: 10));
     } on Object {
       // No thread of its own: the lane runs here.
+      if (_isolate == null) exits?.close();
       final network = _network;
       if (network != null) unawaited(FastLane.setNetwork(network));
       return null;
     }
+  }
+
+  Isolate? _isolate;
+
+  // The lane's thread has ended: every call waiting on it hears so now, rather than each one
+  // waiting out its limit (a minute) for an answer that won't come, and the lane runs on this
+  // thread from now on, as when its own couldn't start. What it held went with it.
+  void _lost() {
+    _isolate = null;
+    _worker = Future.value(null);
+    _playing = null;
+    final waiting = [..._waiting.values];
+    _waiting.clear();
+    for (final w in waiting) {
+      if (!w.isCompleted) w.completeError(TimeoutException("The lane's thread has stopped"));
+    }
+  }
+
+  // Development only: the lane's thread is ended, as if it had failed.
+  Future<void> stopThread() async {
+    await _started;
+    _isolate?.kill(priority: Isolate.immediate);
   }
 
   void _stats(List<Object?> m, int at) {
@@ -210,6 +243,20 @@ class Lane {
     final uri = Uri.tryParse(url), landed = answer.landed;
     if (uri != null && landed != null) noteLanding(uri, landed);
     return answer.heard;
+  }
+
+  // As FastLane.borrow: room on a debrid account for connections a speed test opens itself,
+  // counted with the lane's until [giveBack]. None when the lane doesn't answer at once.
+  Future<int> borrow(String account, int want) async {
+    try {
+      return await _call('borrow', [account, want], limit: const Duration(seconds: 2)) as int;
+    } on Object {
+      return 0;
+    }
+  }
+
+  void giveBack(String account, int n) {
+    if (n > 0) _tell('giveBack', [account, n]);
   }
 
   // The longest opening a copy may take through the lane before it plays directly instead.
@@ -436,6 +483,10 @@ Future<Object?> _do(FastLane lane, String method, List<Object?> a) async {
       } on Object {
         return false;
       }
+    case 'borrow':
+      return lane.borrow(a[0] as String, a[1] as int);
+    case 'giveBack':
+      lane.giveBack(a[0] as String, a[1] as int);
     case 'unwarm':
       lane.unwarm(a[0] as String);
     case 'keepOnly':

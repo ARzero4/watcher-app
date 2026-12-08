@@ -17,11 +17,15 @@ import android.os.Looper
 
 // Once a day, while Watcher is still running in the background, a look for new episodes of the
 // series the viewer follows (lib/android/new_episodes.dart does the looking, in Dart). Android
-// runs it with a connection and the battery not low; a run that finds Watcher closed does
-// nothing, and the next start of Watcher looks instead. Nothing is started for it.
+// runs it on Wi-Fi or another connection that costs nothing (it may fetch the catalogue's daily
+// patch) and with the battery not low; a run that finds Watcher closed does nothing, and the next
+// start of Watcher looks instead. Nothing is started for it. It's let go when the alerts are
+// turned off or the viewer signs out.
 class EpisodeJob : JobService() {
     companion object {
-        private const val JOB = 4111
+        // 4111 ran on any network, mobile data included: let go for this one.
+        private const val OLD_JOB = 4111
+        private const val JOB = 4113
         private const val CHANNEL = "episodes"
         private const val NOTE_ID = 4112
         private const val DAY = 24 * 60 * 60 * 1000L
@@ -30,10 +34,11 @@ class EpisodeJob : JobService() {
 
         fun schedule(context: Context) {
             val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
+            scheduler.cancel(OLD_JOB)
             if (scheduler.getPendingJob(JOB) != null) return
             val job = JobInfo.Builder(JOB, ComponentName(context, EpisodeJob::class.java))
                 .setPeriodic(DAY)
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
                 .setRequiresBatteryNotLow(true)
                 .build()
             try {
@@ -41,6 +46,12 @@ class EpisodeJob : JobService() {
             } catch (e: Exception) {
                 // Looked for at each start instead.
             }
+        }
+
+        fun cancel(context: Context) {
+            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
+            scheduler.cancel(OLD_JOB)
+            scheduler.cancel(JOB)
         }
 
         // New episodes found: one notification, replacing any before it. [place] is a title's
@@ -56,7 +67,11 @@ class EpisodeJob : JobService() {
                 }
                 val intent = Intent(context, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                if (place.isNotEmpty()) intent.setAction(WatchNext.OPEN_PLACE).putExtra(WatchNext.PLACE, place)
+                if (place.isNotEmpty()) {
+                    intent.setAction(WatchNext.OPEN_PLACE)
+                        .putExtra(WatchNext.PLACE, place)
+                        .putExtra(WatchNext.SEAL, WatchNext.seal(context))
+                }
                 val open = PendingIntent.getActivity(
                     context,
                     NOTE_ID,

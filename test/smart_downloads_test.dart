@@ -44,17 +44,23 @@ void main() {
     addTearDown(downloads.dispose);
     final store = Store(File('${folder.path}/w.json'));
     final now = DateTime(2026, 11, 20);
-    // 1:1 finished long ago, 1:2 finished yesterday, 1:4 being watched.
+    // 1:1 finished long ago, 1:2 finished yesterday, 1:3 marked "not watched" long ago (no time
+    // kept: it stays), 1:4 being watched.
     store.progress = {
       'dark/1:1': {
-        'time': 0,
+        'time': 2900,
         'duration': 0,
         'updated': DateTime(2026, 11, 1).millisecondsSinceEpoch,
       },
       'dark/1:2': {
-        'time': 0,
+        'time': 2900,
         'duration': 0,
         'updated': DateTime(2026, 11, 19).millisecondsSinceEpoch,
+      },
+      'dark/1:3': {
+        'time': 0,
+        'duration': 0,
+        'updated': DateTime(2026, 11, 1).millisecondsSinceEpoch,
       },
       'dark/1:4': {'time': 300, 'duration': 3000, 'updated': now.millisecondsSinceEpoch},
     };

@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- A game controller's vibration, as feedback for its buttons (Pads.kt). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- From Android 14 the downloads run as a job the viewer started (DownloadJob), which
          Android lets carry on in the background with no daily limit. -->
     <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
@@ -79,12 +81,15 @@
                 <data android:mimeType="application/x-mpegts"/>
             </intent-filter>
             <!-- A room's link (watcher://join/<CODE>, which the website's join page opens):
-                 Watcher joins the room (room_link.dart). Dart checks the code. -->
+                 Watcher asks, then joins the room (room_link.dart). An invite's link
+                 (watcher://invite/<CODE>) opens Join with the code filled in
+                 (invite_link.dart). Dart checks the codes. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW"/>
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="watcher" android:host="join"/>
+                <data android:scheme="watcher" android:host="invite"/>
             </intent-filter>
             <!-- The system's search and a TV's voice search (xml/searchable.xml): a search opens
                  Watcher's own, and a result its title. -->

@@ -518,6 +518,27 @@ void main() {
       expect(file.bytes, 2000000000);
     });
 
+    test('tests stop starting once told to (a player opened)', () async {
+      final asked = <String>[];
+      var go = true;
+      final tester = Tester(
+        clock: () => now,
+        run: (o) async {
+          asked.add(o.url);
+          // Play is pressed while the first test runs.
+          go = false;
+          return Verdict(at: now, alive: true, speed: 4e6, read: 1000);
+        },
+      );
+      final list = [for (var i = 0; i < 4; i++) copy('https://same.example/$i.mkv')];
+      await tester.ahead(list, still: () => go);
+      expect(asked, ['https://same.example/0.mkv']);
+      // Not marked as tested: a later call tests them.
+      go = true;
+      await tester.ahead(list, still: () => go);
+      expect(asked, hasLength(2));
+    });
+
     test('checks and readings from elsewhere count, and Try again forgets them', () {
       final tester = Tester(clock: () => now);
       tester.answered('https://x.example/a.mkv', const HostAnswer(status: 404));

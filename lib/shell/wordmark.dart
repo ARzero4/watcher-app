@@ -43,6 +43,9 @@ class Wordmark extends StatefulWidget {
   final ValueListenable<Offset?> pointer;
   final VoidCallback onTap;
 
+  // How much room it takes at [size], for the header to work out whether it fits on one row.
+  static Size sizeAt(double size) => _Layout(size).size;
+
   @override
   State<Wordmark> createState() => _WordmarkState();
 }
@@ -96,7 +99,12 @@ class _WordmarkState extends State<Wordmark> with TickerProviderStateMixin {
     return Offset(d.dx / far * k * g.tx, d.dy / far * k * g.ty);
   }
 
+  // Less motion asked for (the system's setting): the eyes stay still and don't blink.
+  bool get _still =>
+      WidgetsBinding.instance.platformDispatcher.accessibilityFeatures.disableAnimations;
+
   void onPointer() {
+    if (_still) return;
     final at = widget.pointer.value;
     final box = context.findRenderObject() as RenderBox?;
     if (at == null || box == null || !box.attached) return;
@@ -110,6 +118,7 @@ class _WordmarkState extends State<Wordmark> with TickerProviderStateMixin {
   }
 
   void blink() {
+    if (_still) return;
     blinkState.forward();
     opening?.cancel();
     opening = Timer(const Duration(milliseconds: 160), () => blinkState.reverse());

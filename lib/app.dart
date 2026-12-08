@@ -16,6 +16,7 @@ import 'data/catalogue.dart';
 import 'data/catalogue_file.dart';
 import 'data/coming.dart';
 import 'data/hidden.dart';
+import 'data/source_checks.dart';
 import 'data/library.dart';
 import 'data/store.dart';
 import 'data/tidy.dart';
@@ -36,6 +37,15 @@ import 'player/tester.dart';
 import 'player/torrents.dart';
 import 'shell/update_check.dart';
 
+// Whether Watcher may fetch something big by itself (not asked for this moment): anywhere but a
+// phone, always; on a phone, on Wi-Fi, or on mobile data with "Use freely"; never under Data Saver.
+bool fetchAloneAllowed({
+  required bool android,
+  required bool onWifi,
+  required MobileData mobileData,
+  required bool dataSaver,
+}) => !android || (!dataSaver && (onWifi || mobileData == MobileData.free));
+
 class App {
   App._(this.api, this.store, this.imageCache, this.databasePath, this.file);
 
@@ -49,13 +59,22 @@ class App {
   // limit, and the app reconnects by itself.
   final offline = ValueNotifier<bool>(false);
   // Watcher updating itself from the service: found, fetched in the background and installed
-  // with a tap. A phone fetches on its own only on Wi-Fi, and not under Data Saver.
+  // with a tap. A phone fetches on its own only as mayFetchAlone says.
   late final Updater updates = Updater(
     source: ServiceUpdates((path) async {
       final answer = await api.send('GET', path);
       return answer.ok ? answer.data : null;
     }, (path, headers) => api.open(path, headers: headers)),
-  )..mayFetchAlone = () => !Platform.isAndroid || (downloads.onWifi && !network.value.dataSaver);
+  )..mayFetchAlone = () => mayFetchAlone;
+
+  // What Watcher fetches by itself (its updates, newer catalogues): on a phone only on Wi-Fi,
+  // or on mobile data when Settings' Mobile data says "Use freely", and never under Data Saver.
+  bool get mayFetchAlone => fetchAloneAllowed(
+    android: Platform.isAndroid,
+    onWifi: downloads.onWifi,
+    mobileData: downloads.mobileData,
+    dataSaver: network.value.dataSaver,
+  );
 
   // Open only once the device is signed in: that's when the file is available to it.
   Catalogue get catalogue => _catalogue ??= Catalogue(databasePath);
@@ -149,6 +168,29 @@ class App {
     // A running download shows how fast the connection can go.
     ..addListener(() => netSpeed.saw(downloads.speed));
   late final PlayerPrefs playerPrefs = PlayerPrefs(File('${store.file.parent.path}/player.json'));
+
+  // Settings' one "Mobile data" choice is kept with the downloads (downloads.dart, MobileData);
+  // the player's lane reads it through its older setting, kept in step here: full speed on
+  // mobile data only with "Use freely" (lane_worker.dart's laneRules, which also loads ahead
+  // while paused only at full speed). A player's "full speed on mobile data" from before the
+  // choice existed becomes "Use freely".
+  void keepMobileDataInStep() {
+    if (!Platform.isAndroid) return;
+    if (!downloads.mobileDataChosen && playerPrefs.get<bool>('mobileFull')) {
+      downloads.setSettings(mobileData: MobileData.free);
+    }
+    _mobileDataFromPlayer();
+    downloads
+      ..removeListener(_mobileDataFromPlayer)
+      ..addListener(_mobileDataFromPlayer);
+  }
+
+  void _mobileDataFromPlayer() {
+    if (!Platform.isAndroid) return;
+    final free = downloads.mobileData == MobileData.free;
+    if (playerPrefs.get<bool>('mobileFull') != free) playerPrefs.set({'mobileFull': free});
+  }
+
   // The next episodes of a series being watched, downloaded by themselves when that's turned on.
   late final SmartDownloads smartDownloads = SmartDownloads(
     downloads: downloads,
@@ -192,6 +234,7 @@ class App {
 
   Future<void> pullSync() async {
     _pulled = DateTime.now();
+    keepMobileDataInStep();
     try {
       final hosts = await api.send('GET', '/v1/torrent-hosts');
       if (hosts.ok) Torrents.sites = (hosts.data['hosts'] as List? ?? const []).cast<String>();
@@ -217,7 +260,13 @@ class App {
       catalogueChanged: catalogueChanged,
     );
     // And a phone's notifications of new episodes (lib/android/new_episodes.dart).
-    AndroidHost.watchNewEpisodes(store, () => catalogue, catalogueChanged, refresh: _freshen);
+    AndroidHost.watchNewEpisodes(
+      store,
+      () => catalogue,
+      catalogueChanged,
+      refresh: _freshen,
+      signOuts: signOuts,
+    );
     // Titles with no source, as the service says now (data/hidden.dart): fetched now (and so on
     // coming back to the app, which pulls again), when the live stream says it changed, and
     // every 6 hours. A change takes those titles out of (or back into) everything offered.
@@ -225,6 +274,10 @@ class App {
       ..removeListener(library.refilter)
       ..addListener(library.refilter)
       ..begin((headers) => api.send('GET', '/v1/hidden', headers: headers));
+    // Titles about to be shown are checked for a source by the service (data/source_checks.dart).
+    SourceChecks.shared.begin(
+      (slugs) => api.send('POST', '/v1/sources/check', body: {'slugs': slugs}),
+    );
     // Coming back to the app takes in what the other device did meanwhile.
     _foreground ??= AppLifecycleListener(
       onResume: () {
@@ -253,8 +306,9 @@ class App {
 
   void lookForCatalogue() {
     // Not before the first copy (the start screen fetches that), not twice for one waiting
-    // to take over, not while Watcher can't be reached, and not more than every 5 minutes.
-    if (!file.present || file.ready || offline.value) return;
+    // to take over, not while Watcher can't be reached, not on a phone's mobile data or under
+    // Data Saver (mayFetchAlone), and not more than every 5 minutes.
+    if (!file.present || file.ready || offline.value || !mayFetchAlone) return;
     final now = DateTime.now();
     if (now.difference(_lookedForCatalogue) < const Duration(minutes: 5)) return;
     _lookedForCatalogue = now;
@@ -274,12 +328,19 @@ class App {
   Future<void> signOut() async {
     // Waited for, a few seconds at most: sent after the sign-in has gone, it would be refused.
     await flushSync().timeout(const Duration(seconds: 5), onTimeout: () {});
+    // A send still under way belongs to this account: from here it stops at its next step
+    // rather than take this account's copy into the next one's (_send).
+    _signIns++;
     await api.signOut();
-    // Nothing is tried again for an account that's gone from here.
+    // Nothing is tried again for an account that's gone from here, nor sent later.
     _retry?.cancel();
+    _pending?.cancel();
     _failures = 0;
     signOuts.value++;
   }
+
+  // Counts sign-outs, so a send begun for one account never carries on into the next.
+  int _signIns = 0;
 
   Future<void> updateCatalogue() async {
     await file.update();
@@ -292,9 +353,10 @@ class App {
     if (playersOpen.value == 0 && file.ready) unawaited(useNewCatalogue());
   }
 
-  // For Android's daily look for new episodes: a newer catalogue, put in place if it can be.
+  // For Android's daily look for new episodes: a newer catalogue, put in place if it can be,
+  // fetched only where Watcher may fetch by itself (mayFetchAlone).
   Future<void> _freshen() async {
-    if (file.present && !file.ready && !offline.value) await updateCatalogue();
+    if (file.present && !file.ready && !offline.value && mayFetchAlone) await updateCatalogue();
     takeCatalogueIfFree();
   }
 
@@ -387,10 +449,15 @@ class App {
     var sent = false;
     var failed = false;
     var raced = 0;
+    // The account this send is for: signed out meanwhile, it stops, rather than take the old
+    // account's copy into the next one's store or send under the next one's sign-in.
+    final account = _signIns, owner = store.owner;
+    bool gone() => account != _signIns || store.owner != owner;
     try {
       while (store.unsent) {
         _pushed = DateTime.now();
         final latest = await api.send('GET', '/v1/sync');
+        if (gone()) return;
         _heard(latest);
         if (!latest.ok) {
           failed = true;
@@ -406,6 +473,7 @@ class App {
           body: store.toSync(),
           headers: {HttpHeaders.ifMatchHeader: ?tag},
         );
+        if (gone()) return;
         _heard(answer);
         // The other device saved in between: its copy is taken in, and this one sent again,
         // a few times at most.
@@ -430,7 +498,7 @@ class App {
         _failures = 0;
         _retry?.cancel();
       }
-      if (sent) _pushSoon();
+      if (sent && !gone()) _pushSoon();
     }
   }
 
@@ -477,6 +545,7 @@ class App {
         version: appVersion,
         started: started,
         catalogue: file.present ? databasePath : null,
+        catalogueUpdating: file.updating,
         downloads: own,
         downloadsKept: {
           for (final d in downloads.items) ...[
@@ -583,6 +652,8 @@ class App {
     final file = CatalogueFile(api, path);
     // The service's list of titles with no source, as last fetched (data/hidden.dart).
     HiddenTitles.shared.open(File('${File(path).parent.path}/hidden.json'));
+    // When the service last checked titles this device showed (data/source_checks.dart).
+    SourceChecks.shared.open(File('${File(path).parent.path}/sources.json'));
     await file.adoptUpdate();
     await file.dropIfBroken();
     final saved = Platform.environment['WATCHER_STORE'] ?? '${support.path}/watcher.json';

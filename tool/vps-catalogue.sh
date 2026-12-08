@@ -137,6 +137,18 @@ for format in $formats; do
     against=$(work_of "$first")/published.db
     against_gz=$serve/watcher.db.gz
   fi
+  # The cut-over: the folder's own becomes this format while its folder of its own (format3/) is
+  # still served. Devices reading this format have that folder's catalogue, so the patch is made
+  # from it (build-patch.mjs makes none across formats) and the new one checked against it; the
+  # folder goes once the swap is done (below).
+  own_base=$app/work/format$format/published.db
+  if [ "$dest" = "$serve" ] && [ -f "$own_base" ] && [ -f "$serve/format$format/watcher.db.json" ] &&
+      [ "$(cat "$app/work/format$format/published.version" 2>/dev/null || true)" = "$(json "$serve/format$format/watcher.db.json" version)" ]; then
+    echo "Format $format becomes the folder's own: patched from format$format/'s $(json "$serve/format$format/watcher.db.json" version)"
+    base=$own_base
+    against=$own_base
+    against_gz=$serve/format$format/watcher.db.gz
+  fi
 
   if [ -f "$against" ]; then
     echo "--- the new catalogue (format $format) against the one served"
@@ -179,9 +191,10 @@ for format in $formats; do
   for file in watcher.db.patch.gz watcher.db.patch.zst watcher.db.zst; do
     [ -f "$work/$file" ] || rm -f "$dest/$file"
   done
-  # What devices have from now on, for the next patch.
-  cp -f "$work/watcher.db" "$base.next"
-  mv -f "$base.next" "$base"
+  # What devices have from now on, for the next patch (in this format's own work folder, also
+  # at the cut-over, when the patch came from format3/'s).
+  cp -f "$work/watcher.db" "$work/published.db.next"
+  mv -f "$work/published.db.next" "$work/published.db"
   echo "$version" >"$work/published.version"
   echo "The service now offers in $dest: $(cat "$dest/watcher.db.json")"
   # Only now is the folder's own published: daily.sh reads this for status.json.

@@ -1,4 +1,6 @@
-// The account in Settings: who's signed in, a new password, and signing out.
+// Settings' Account page: a new password, the titles asked for, the year in review (in December
+// and January; Home has a card for it too), and signing out. Who's signed in heads Settings'
+// main page (settings_page.dart's AccountLine).
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
@@ -11,47 +13,51 @@ import '../design/tokens.dart';
 import 'note.dart';
 import 'router.dart';
 import 'settings_page.dart';
+import 'year_page.dart' show yearReviewDue, yearReviewed;
 
 // The service's own rule: at least this many characters.
 const _passwordMin = 10;
 
 class AccountCard extends StatelessWidget {
-  const AccountCard({super.key});
+  const AccountCard({super.key, this.router, required this.now});
+
+  final AppRouter? router;
+  // Today, which says whether the year in review is offered.
+  final DateTime now;
 
   @override
-  Widget build(BuildContext context) => SettingsCard(
-    rows: [
-      SettingsRow(
-        icon: Icons.person_outline,
-        title: 'Account',
-        value: app.api.username == null ? 'Signed in' : 'Signed in as ${app.api.username}',
-      ),
-      SettingsRow(
-        icon: Icons.insights_outlined,
-        title: 'Your year in review',
-        value: 'Hours, titles and genres watched this year',
-        onTap: () => RouterScope.of(context)?.go('/year'),
-      ),
-      SettingsRow(
-        icon: Icons.password,
-        title: 'Change password',
-        value: 'Your other devices will ask you to sign in again',
-        onTap: () => showChangePassword(context),
-      ),
-      SettingsRow(
-        icon: Icons.playlist_add,
-        title: 'Requests',
-        value: 'Titles you asked for, and what came of them',
-        onTap: () => RouterScope.of(context)?.go('/requests'),
-      ),
-      SettingsRow(
-        icon: Icons.logout,
-        title: 'Sign out',
-        value: 'Downloaded films stay on this device',
-        onTap: () => _confirmSignOut(context),
-      ),
-    ],
-  );
+  Widget build(BuildContext context) {
+    void go(String to) => (router ?? RouterScope.of(context))?.go(to);
+    return SettingsCard(
+      rows: [
+        SettingsRow(
+          icon: Icons.password,
+          title: 'Change password',
+          value: 'Your other devices will ask you to sign in again',
+          onTap: () => showChangePassword(context),
+        ),
+        SettingsRow(
+          icon: Icons.playlist_add,
+          title: 'Requests',
+          value: 'Titles you asked for, and what came of them',
+          onTap: () => go('/requests'),
+        ),
+        if (yearReviewDue(now))
+          SettingsRow(
+            icon: Icons.auto_awesome_outlined,
+            title: 'Your ${yearReviewed(now)} in review',
+            value: 'Hours, films and series you watched',
+            onTap: () => go('/year'),
+          ),
+        SettingsRow(
+          icon: Icons.logout,
+          title: 'Sign out',
+          value: 'Downloaded films stay on this device',
+          onTap: () => _confirmSignOut(context),
+        ),
+      ],
+    );
+  }
 }
 
 Future<void> _confirmSignOut(BuildContext context) async {
@@ -69,11 +75,12 @@ Future<void> _confirmSignOut(BuildContext context) async {
           style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
         ),
         const SizedBox(height: Space.s6),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.end,
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: Space.s3,
+          runSpacing: Space.s3,
           children: [
             _Button(label: 'Cancel', onTap: () => Navigator.of(panel).pop(false)),
-            const SizedBox(width: Space.s3),
             _Button(label: 'Sign out', primary: true, onTap: () => Navigator.of(panel).pop(true)),
           ],
         ),
@@ -184,11 +191,13 @@ class _PasswordFormState extends State<PasswordForm> {
           ),
         ],
         const SizedBox(height: Space.s6),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.end,
+        // On a narrow phone with large text the two drop one under the other.
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: Space.s3,
+          runSpacing: Space.s3,
           children: [
             _Button(label: 'Cancel', onTap: () => Navigator.of(context).pop(false)),
-            const SizedBox(width: Space.s3),
             _Button(
               label: sending ? 'Changing…' : 'Change password',
               primary: true,

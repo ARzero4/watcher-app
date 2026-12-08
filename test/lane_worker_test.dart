@@ -67,4 +67,33 @@ void main() {
     expect(opened.heard, isNull);
     expect(clock.elapsed, lessThan(const Duration(seconds: 4)));
   }, timeout: const Timeout(Duration(seconds: 30)));
+
+  // Last: it ends the lane's thread for the rest of this file.
+  test('a call waiting when the lane’s thread ends hears so at once', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    // Takes the request and never answers: the lane's first request waits its 10 s.
+    server.listen((_) {});
+    final deadline = Lane.deadline;
+    Lane.deadline = const Duration(seconds: 30);
+    addTearDown(() => Lane.deadline = deadline);
+    expect(await Lane.shared.onItsOwnThread, isTrue);
+    final url = 'http://127.0.0.1:${server.port}/film.mkv';
+    final clock = Stopwatch()..start();
+    final opening = Lane.shared.open(url, const {});
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    await Lane.shared.stopThread();
+    final opened = await opening;
+    // Played directly, at once, not after the call's own limit.
+    expect(opened.address, url);
+    expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+    // From now on the lane runs on this thread.
+    expect(await Lane.shared.onItsOwnThread, isFalse);
+    final host = await slowHost(file);
+    addTearDown(() => host.close(force: true));
+    addTearDown(Lane.shared.release);
+    final lane = await Lane.shared.wrap('http://127.0.0.1:${host.port}/film.mkv', const {});
+    expect(lane, isNot('http://127.0.0.1:${host.port}/film.mkv'));
+    expect(await fetch(lane, 'bytes=0-99'), file.sublist(0, 100));
+  }, timeout: const Timeout(Duration(seconds: 30)));
 }

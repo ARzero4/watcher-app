@@ -362,15 +362,21 @@ List<Stream> playOrder(
 }
 
 // The episode after `ep` ("season:episode"), running on into the next season.
-String? nextEpisode(List<data.Season> seasons, String ep) {
+// Only an episode that's out (data.episodeOut): one not aired yet is never Up next, the next
+// episode's button or played by itself. [now] for tests.
+String? nextEpisode(List<data.Season> seasons, String ep, {DateTime? now}) {
   final list = [
     for (final s in seasons)
       if (s.number != 0)
         for (final e in s.episodes)
-          if (e.number != null && e.number != 0) '${s.number}:${e.number}',
+          if (e.number != null && e.number != 0) ('${s.number}:${e.number}', e),
   ];
-  final at = list.indexOf(ep);
-  return at >= 0 && at + 1 < list.length ? list[at + 1] : null;
+  final at = list.indexWhere((x) => x.$1 == ep);
+  if (at < 0) return null;
+  for (final (key, e) in list.skip(at + 1)) {
+    if (data.episodeOut(e, now: now)) return key;
+  }
+  return null;
 }
 
 // The episode before `ep`, back into the season before.
@@ -709,9 +715,10 @@ Future<List<int>?> readHead(
   return (total: total, type: a.type);
 }
 
-// Seconds from "1:02:03", "2:03" or "90"; null for anything else.
+// Seconds from "1:02:03", "2:03" or "90"; null for anything else, a number too long to be a
+// time included.
 int? parseTime(String text) {
   final parts = text.trim().split(':');
-  if (parts.length > 3 || parts.any((p) => !RegExp(r'^\d+$').hasMatch(p))) return null;
+  if (parts.length > 3 || parts.any((p) => !RegExp(r'^\d{1,9}$').hasMatch(p))) return null;
   return parts.fold<int>(0, (total, p) => total * 60 + int.parse(p));
 }

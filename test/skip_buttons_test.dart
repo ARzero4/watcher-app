@@ -53,6 +53,23 @@ void main() {
     expect(nextAt(SkipTimes.none, 20, 40), isNull, reason: 'a clip too short to have an end');
   });
 
+  test('an intro running to the film’s end, or far too long, is never skipped to', () {
+    // Times from another cut, or in the wrong units: skipping would land on the end.
+    const late = SkipTimes(intro: (start: 30, end: 1298));
+    expect(skipAt(late, 40, duration: 1300), isNull);
+    const long = SkipTimes(recap: (start: 0, end: 400));
+    expect(skipAt(long, 10, duration: 3000), isNull);
+    // Past the copy's end entirely.
+    const past = SkipTimes(intro: (start: 60, end: 5000));
+    expect(skipAt(past, 70, duration: 1300), isNull);
+    // A good one still shows, and the buttons follow the copy's length.
+    const good = SkipTimes(intro: (start: 30, end: 120));
+    expect(skipAt(good, 40, duration: 1300)?.end, 120);
+    final b = SkipButtons();
+    b.follow(late, 40, 1300, hasNext: false);
+    expect(b.skip, isNull);
+  });
+
   test('a button shows for its whole part, and once used, not until the viewer goes back', () {
     const t = SkipTimes(intro: (start: 30, end: 90));
     final b = SkipButtons();

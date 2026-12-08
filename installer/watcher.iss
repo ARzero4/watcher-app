@@ -77,8 +77,9 @@ Type: files; Name: "{app}\d3dcompiler_47.dll"
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
-; Rooms' links (watcher://join/<CODE>, from the website's join page) open Watcher. Watcher
-; writes the same at each start when it's missing or names another copy (windows\runner\main.cpp).
+; Rooms' links (watcher://join/<CODE>) and invites (watcher://invite/<CODE>) open Watcher. The
+; installed Watcher writes the same at each start if another copy took them; other copies take
+; them only when none is registered, it's gone, or it's older (windows\runner\main.cpp).
 Root: HKCU; Subkey: "Software\Classes\watcher"; ValueType: string; ValueName: ""; ValueData: "URL:Watcher room link"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\watcher"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\watcher\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\watcher.exe"",0"

@@ -183,7 +183,8 @@ class DownloadService : Service() {
                 Intent(context, MainActivity::class.java)
                     .setAction(WatchNext.OPEN_PLACE)
                     .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    .putExtra(WatchNext.PLACE, place),
+                    .putExtra(WatchNext.PLACE, place)
+                    .putExtra(WatchNext.SEAL, WatchNext.seal(context)),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             @Suppress("DEPRECATION")

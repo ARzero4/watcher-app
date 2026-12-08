@@ -7,11 +7,14 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
 import { accounts as makeAccounts, usernameOf } from './accounts.js'
+import { noteViewerAsksIn } from './addons.js'
 import { adminApi } from './admin.js'
 import { openDb } from './db.js'
 import { CHECK_EVERY_MS, hiddenTitles } from './hidden.js'
 import { titleRequests } from './requests.js'
+import { servedCatalogue } from './served.js'
 import { shareLinks } from './shares.js'
+import { sourceChecks } from './sources.js'
 import { liveHub } from './together.js'
 import { torrentLedger } from './torrents.js'
 import { viewerApi } from './viewer.js'
@@ -33,6 +36,8 @@ export function build(env, net, clock = Date.now) {
     art: env.WATCHER_ART ?? '/data/art',
     // TMDB posters kept for phones that can't reach TMDB well.
     posters: env.WATCHER_POSTERS ?? '/data/posters',
+    // No new picture is fetched while the disk has less than this free (viewer.js).
+    picturesMinFree: Number(env.WATCHER_PICTURES_MIN_FREE_MB ?? 2048) * 1024 ** 2,
     // The pause between skip-time requests to IntroDB (segments.js).
     segmentGap: Number(env.WATCHER_SEGMENT_GAP ?? 600),
     // Usernames, comma-separated, whose hand-marked skip times (or sure matches) are served at
@@ -50,6 +55,9 @@ export function build(env, net, clock = Date.now) {
   config.work = dirname(dbPath)
   // The source check's results (availability.js), as it names its file.
   config.availability = env.WATCHER_AVAILABILITY ?? join(config.work, 'availability.json')
+  // When viewers last asked each add-on host, for the full source check in its own container,
+  // which waits while a viewer has just asked one (availability.js).
+  noteViewerAsksIn(join(config.work, '.addon-asks.json'))
   const { db, store } = openDb(dbPath, clock)
   const accounts = makeAccounts({ db, secret, clock })
   const torrents = torrentLedger({ db, clock })
@@ -57,10 +65,14 @@ export function build(env, net, clock = Date.now) {
   const requests = titleRequests({ db, store, config, clock })
   // The apps' live streams, which the admin's changes to hidden titles go down too.
   const live = liveHub({ clock })
-  const hidden = hiddenTitles({ db, config, clock, live })
+  // The catalogue being served, unpacked once and read by both below (served.js).
+  const catalogue = servedCatalogue({ config, clock })
+  const hidden = hiddenTitles({ db, config, clock, live, catalogue })
   hidden.refreshCheck()
+  // Titles checked for a source as the apps are about to show them (sources.js).
+  const sources = sourceChecks({ config, store, db, torrents, net, clock, hidden, env, served: catalogue })
   return {
-    viewer: viewerApi({ db, accounts, store, config, net, clock, torrents, shares, requests, live, hidden }),
+    viewer: viewerApi({ db, accounts, store, config, net, clock, torrents, shares, requests, live, hidden, sources }),
     admin: adminApi({ db, accounts, store, config, net, clock, torrents, shares, requests, hidden }),
     store,
     db,
@@ -68,6 +80,7 @@ export function build(env, net, clock = Date.now) {
     requests,
     hidden,
     live,
+    sources,
   }
 }
 
@@ -140,7 +153,11 @@ export function serve(handle, port, host = '0.0.0.0', log = console.log) {
 }
 
 if (process.argv[1]?.endsWith('main.js')) {
-  const { viewer, admin, store, requests, hidden } = build(process.env)
+  // Docker's stop (and a redeploy) sends SIGTERM: the service ends at once, between two steps, so
+  // never half way through writing a file or holding its write lock (availability.js), rather
+  // than being killed 10 seconds later wherever it is. (As PID 1, Node would ignore it.)
+  for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => process.exit(0))
+  const { viewer, admin, store, requests, hidden, sources } = build(process.env)
   // 0.0.0.0 inside Docker, where compose keeps both ports on the VPS's loopback. Local runs
   // set 127.0.0.1, so nothing else on the network reaches them.
   const host = process.env.WATCHER_HOST || '0.0.0.0'
@@ -153,5 +170,7 @@ if (process.argv[1]?.endsWith('main.js')) {
   setTimeout(() => requests.checkCatalogue(), 60 * 1000).unref()
   // A source check that finished reaches the apps within a minute (hidden.js).
   setInterval(() => hidden.refreshCheck(), CHECK_EVERY_MS).unref()
+  // Titles found with no source once are looked at again some minutes later (sources.js).
+  setInterval(() => sources.confirmDue(), 60 * 1000).unref()
   console.log('watcher-api is listening')
 }

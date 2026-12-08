@@ -16,26 +16,26 @@ import 'package:flutter/services.dart'
 import 'package:flutter/widgets.dart';
 
 import '../app.dart';
-import '../browse/dropdown.dart';
 import '../browse/filter_sheet.dart';
 import '../data/filters.dart';
 import '../data/library.dart';
 import '../data/recent_searches.dart';
+import '../design/display_size.dart' show displayScale;
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../data/coming.dart' show Following;
 import 'router.dart';
+import 'settings_page.dart' show SettingsSection;
 import 'window_bar.dart';
 import 'wordmark.dart';
 
+// Search (/all) is the box beside them, and Add-ons and the country are in Settings.
 const links = [
   ('/', 'Home'),
-  ('/all', 'All'),
   ('/movies', 'Movies'),
   ('/series', 'Series'),
   ('/anime', 'Anime'),
   ('/list', 'My list'),
-  ('/addons', 'Add-ons'),
 ];
 
 const _duration = Duration(milliseconds: 150);
@@ -83,9 +83,10 @@ class Header extends StatelessWidget {
     if (onTv) return tvHeaderHeight;
     if (phoneLayout(size)) return phoneBarHeight;
     final room = buttonsRoom;
-    return size.width > headerWraps
-        ? (room > 0 ? room + _bandWithButtons : _band)
-        : 134 + (room > 0 ? buttonsHeight - Space.s3 : 0);
+    final band = room > 0 ? room + _bandWithButtons : _band;
+    return fitsOneRow(size.width)
+        ? band
+        : band + _scaler.scale(TypeSize.fs15) * _linkHeight + _belowLinks;
   }
 
   // Which of the header's layouts a screen this size gets, so each keeps its own measured
@@ -94,8 +95,67 @@ class Header extends StatelessWidget {
       ? 'tv'
       : phoneLayout(size)
       ? 'phone'
-      : '${size.width > headerWraps ? 'one row' : 'two rows'}'
+      : '${fitsOneRow(size.width) ? 'one row' : 'two rows'}'
             '${buttonsWidth > 0 && buttonsRoom == 0 ? ', fullscreen' : ''}';
+
+  // The text size the header was last drawn at (the window's, held to the bars' most), for the
+  // page to work out the header's layout before it's drawn.
+  static TextScaler _scaler = TextScaler.noScaling;
+
+  // Whether the header fits on one row in a window this wide: the wordmark, the links and the
+  // tools side by side, with the search box at its least. Measured from the words themselves at
+  // the text size in use, and with Filter's room kept on every page, so the header keeps one
+  // shape from page to page. Otherwise the links go to a second row.
+  static bool fitsOneRow(double width, [TextScaler? scaler]) {
+    final s = scaler ?? _scaler;
+    final side = gutter(width);
+    // Up to the wordmark: the window's margin, with the Back arrow in it or in the row.
+    final lead = _inline(side) ? max(side, macButtonsWidth) + backArrowWidth + backArrowGap : side;
+    final link = textStyle(size: TypeSize.fs15, weight: 500);
+    final widths = [for (final (_, label) in links) _widthOf(label, link, s)];
+    // With the dot a new episode puts by My list.
+    final nav = widths.fold(0.0, (a, b) => a + b) + _linkGap * (widths.length - 1) + Space.s1 + 7;
+    final filter =
+        Space.s4 * 2 +
+        2 +
+        _widthOf('Filter', textStyle(size: TypeSize.fs15, weight: 500, height: 1.2), s) +
+        Space.s2 +
+        20;
+    final tools = _searchLeast + Space.s2 + filter + Space.s3 + 44 * 2;
+    final need =
+        lead +
+        Wordmark.sizeAt(TypeSize.fs42).width +
+        Space.s4 +
+        Space.s10 +
+        nav +
+        Space.s6 +
+        tools +
+        max(0.0, side - iconInset);
+    return need <= width;
+  }
+
+  static double _widthOf(String text, TextStyle style, TextScaler scaler) {
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      textScaler: scaler,
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width;
+  }
+
+  // The search box at its narrowest on one row; the links' gap, their line's height (in em) and
+  // the room under them on a second row.
+  static const _searchLeast = 200.0, _linkGap = Space.s6, _linkHeight = 1.6;
+  static const _belowLinks = Space.s2;
+
+  // Whether a margin [side] wide has no room for the Back arrow, which then sits in the row.
+  // A few points short is let go: the glyph still sits clear of the window's edge.
+  static bool _inline(double side) {
+    const slot = backArrowWidth + backArrowGap;
+    return macButtonsWidth > 0 ? side - slot < macButtonsWidth : side - slot < -4;
+  }
 
   // The window's own buttons (Windows and Linux) keep the top right corner, above the header's
   // rows rather than beside them, so the header's controls can reach the page's right edge
@@ -120,25 +180,26 @@ class Header extends StatelessWidget {
 
   // Where the header's parts sit in a computer's window this wide. The wordmark starts at the
   // page's left edge, with the Back arrow ([arrow] wide, then [gap]) hanging in the margin before
-  // it; in a narrow window, whose margin is smaller than the arrow, the arrow narrows to fit
-  // rather than pushing the wordmark in. A Mac's own buttons keep the top left corner. The last
-  // icon, Settings, ends at the page's right edge: its glyph, not the empty part of its target.
-  // [top] is the room above the rows: the window's buttons, or two rows' usual margin.
-  static ({double left, double arrow, double gap, double right, double top}) edgesFor(
+  // it, about 24 clear of it to the eye. A margin with no room for that ([inline]: a narrower
+  // window, or a Mac's own buttons in the corner) has the arrow in the row instead, on the page's
+  // edge, the same gap before the wordmark, and only where there's somewhere to go back to. The
+  // last icon, Settings, ends at the page's right edge: its glyph, not the empty part of its
+  // target. [top] is the room above the rows, for the window's buttons.
+  static ({double left, double arrow, double gap, double right, double top, bool inline}) edgesFor(
     double width,
   ) {
     final side = gutter(width);
-    final left = max(side - _backSlot, macButtonsWidth);
-    final slot = macButtonsWidth > 0 ? _backSlot : side - left;
-    final arrow = min(40.0, slot - Space.s1);
-    final room = buttonsRoom;
+    const slot = backArrowWidth + backArrowGap;
+    final inline = _inline(side);
+    final left = inline ? max(side, macButtonsWidth) : max(0.0, side - slot);
     return (
       left: left,
-      arrow: arrow,
-      gap: slot - arrow,
+      arrow: backArrowWidth,
+      gap: inline ? backArrowGap : side - left - backArrowWidth,
       right: max(0.0, side - iconInset),
-      // Two rows: the first starts below the window's buttons.
-      top: width > headerWraps ? room : max(Space.s3, room > 0 ? buttonsHeight : 0),
+      // Two rows start as one does, the links' row under the first.
+      top: buttonsRoom,
+      inline: inline,
     );
   }
 
@@ -147,69 +208,82 @@ class Header extends StatelessWidget {
 
   Widget bar(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
-    final oneRow = width > headerWraps;
-    final (:left, :arrow, :gap, :right, :top) = edgesFor(width);
+    // Kept for the page, which works out the header's height before it's drawn (heightFor).
+    _scaler = MediaQuery.textScalerOf(context);
+    final oneRow = fitsOneRow(width, _scaler);
+    final (:left, :arrow, :gap, :right, :top, :inline) = edgesFor(width);
     final mark = Padding(
       padding: const EdgeInsets.only(right: Space.s4),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // A computer gets a Back arrow once there's somewhere to go. Its place is kept on
-          // Home too, so the wordmark and the links never shift from page to page.
-          SizedBox(
-            width: arrow,
-            height: 40,
-            child: router.canGoBack ? BackArrow(onTap: router.back) : null,
-          ),
-          SizedBox(width: gap),
+          // A computer gets a Back arrow once there's somewhere to go. In the margin its place
+          // is kept on Home too, so the wordmark and the links never shift from page to page.
+          if (!inline || router.canGoBack) ...[
+            SizedBox(
+              width: arrow,
+              height: backArrowWidth,
+              child: router.canGoBack ? BackArrow(onTap: router.back) : null,
+            ),
+            SizedBox(width: gap),
+          ],
           Wordmark(size: TypeSize.fs42, pointer: pointer, onTap: () => router.go('/')),
         ],
       ),
     );
-    final nav = _Nav(router: router, gap: Space.s6);
+    final nav = _Nav(router: router, gap: _linkGap);
     final tools = _Tools(router: router);
+    // The first row: as tall as one row alone, its controls clear of the window's buttons.
+    final band = top > 0 ? _bandWithButtons : _band;
 
-    final Widget row;
+    final Widget rows;
     if (oneRow) {
-      row = Row(
-        children: [
-          mark,
-          const SizedBox(width: Space.s10),
-          nav,
-          const SizedBox(width: Space.s6),
-          Expanded(
-            child: Align(alignment: Alignment.centerRight, child: tools),
-          ),
-        ],
-      );
-    } else {
-      row = Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
+      rows = Padding(
+        padding: EdgeInsets.fromLTRB(left, top, right, 0),
+        child: SizedBox(
+          height: band,
+          child: Row(
             children: [
               mark,
+              const SizedBox(width: Space.s10),
+              nav,
+              const SizedBox(width: Space.s6),
               Expanded(
                 child: Align(alignment: Alignment.centerRight, child: tools),
               ),
             ],
           ),
-          const SizedBox(height: Space.s2),
-          nav,
-        ],
+        ),
+      );
+    } else {
+      // Too narrow for one: the links go to a short second row, starting on the page's left
+      // edge (where the wordmark starts, or the arrow in the row), not in the margin.
+      final indent = max(0.0, gutter(width) - left);
+      rows = Padding(
+        padding: EdgeInsets.fromLTRB(left, top, right, _belowLinks),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              height: band,
+              child: Row(
+                children: [
+                  mark,
+                  Expanded(
+                    child: Align(alignment: Alignment.centerRight, child: tools),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: EdgeInsets.only(left: indent),
+              child: nav,
+            ),
+          ],
+        ),
       );
     }
-
-    final Widget rows = oneRow
-        ? Padding(
-            padding: EdgeInsets.fromLTRB(left, top, right, 0),
-            child: SizedBox(
-              height: top > 0 ? _bandWithButtons : _band,
-              child: Align(alignment: Alignment.centerLeft, child: row),
-            ),
-          )
-        : Padding(padding: EdgeInsets.fromLTRB(left, top, right, Space.s3), child: row);
     final bar = AnimatedContainer(
       duration: _duration,
       curve: ease,
@@ -231,8 +305,9 @@ class Header extends StatelessWidget {
   }
 }
 
-// The Back arrow's place before the wordmark, in the margin.
-const _backSlot = 40.0 + Space.s2;
+// The Back arrow's target, and the gap after it to the wordmark: its glyph sits 10 inside the
+// target, so the two look about 24 apart.
+const backArrowWidth = 44.0, backArrowGap = 14.0;
 
 // A TV's header is one row, so it takes little of a screen seen from across the room: Back,
 // the wordmark and the links, then Search, Downloads and Settings as icons. On the search page
@@ -266,11 +341,11 @@ class _TvBar extends StatelessWidget {
           builder: (context, _) => Row(
             children: [
               SizedBox(
-                width: 40,
-                height: 40,
+                width: backArrowWidth,
+                height: backArrowWidth,
                 child: router.canGoBack ? BackArrow(onTap: router.back) : null,
               ),
-              const SizedBox(width: Space.s2),
+              const SizedBox(width: backArrowGap),
               Wordmark(size: TypeSize.fs28, pointer: pointer, onTap: () => router.go('/')),
               const SizedBox(width: Space.s6),
               if (search) ...[
@@ -280,7 +355,7 @@ class _TvBar extends StatelessWidget {
                   label: 'Filter',
                   keepRoom: true,
                   height: 40,
-                  count: _chosenFilters(router),
+                  count: _chosenFilters(router, chips: false),
                   onTap: () => _openFilters(context, router),
                 ),
               ] else ...[
@@ -343,8 +418,8 @@ class BackArrow extends StatelessWidget {
     onTap: onTap,
     label: 'Back',
     builder: (_, hover) => SizedBox(
-      width: 40,
-      height: 40,
+      width: backArrowWidth,
+      height: backArrowWidth,
       child: Icon(
         Icons.arrow_back,
         size: 24,
@@ -366,14 +441,15 @@ bool pictureOnTop(String path) => path == '/' || path.startsWith('/title/');
 // on every page.
 double phoneBarSpace(BuildContext context) => MediaQuery.paddingOf(context).top + phoneBarHeight;
 
-// How many filters the search has chosen, for the Filter button's count. The chip lit under
-// the box isn't counted: it shows already.
-int _chosenFilters(AppRouter router) {
+// How many filters the search has chosen, for the Filter button's count. On a phone the chip
+// lit under the box isn't counted: it shows already. A TV has no chips ([chips] false), so its
+// count has every one.
+int _chosenFilters(AppRouter router, {bool chips = true}) {
   final rows = app.library.rows;
   if (rows == null) return 0;
   final place = ListPlace(router);
   final view = browse(place.kind, place.params, app.store, rows, app.library.version);
-  return view.chosen - (place.kind == 'all' ? view.active['type']!.length : 0);
+  return view.chosen - (chips && place.kind == 'all' ? view.active['type']!.length : 0);
 }
 
 void _openFilters(BuildContext context, AppRouter router) {
@@ -537,7 +613,7 @@ class _PhoneBarState extends State<_PhoneBar> {
         ],
       );
     } else {
-      final name = _barNames[path];
+      final name = _barNames[path] ?? SettingsSection.at(path)?.title;
       final action = phoneBarAction.value;
       row = Row(
         children: [
@@ -625,8 +701,9 @@ class SearchChips extends StatelessWidget {
   final AppRouter router;
 
   @override
+  // A finger's 48 on screen, whatever the display size draws it at.
   Widget build(BuildContext context) => SizedBox(
-    height: touchTarget,
+    height: touchTarget / min(1, displayScale),
     child: _ChipRow(
       type: router.here.queryParameters['type'],
       onPick: (type) => pickType(router, type),
@@ -959,10 +1036,8 @@ class _NavItem extends StatelessWidget {
   );
 }
 
-// Below this width the header's row has no room for the country as well; it's in Settings.
-const countryInHeaderFrom = 900.0;
-
-// Country, search, the filter menu, then Downloads and Settings as icons.
+// Search, the filter menu on a page with a list, then Downloads and Settings as icons. The
+// country is chosen in Settings.
 class _Tools extends StatelessWidget {
   const _Tools({required this.router});
 
@@ -972,51 +1047,36 @@ class _Tools extends StatelessWidget {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: Listenable.merge([app.library, app.store, _unfinished]),
     builder: (context, _) {
+      final listing = browsePaths.contains(router.path);
       final place = ListPlace(router);
       final rows = app.library.rows;
-      final view = rows == null
+      final view = rows == null || !listing
           ? null
           : browse(place.kind, place.params, app.store, rows, app.library.version);
       final width = MediaQuery.sizeOf(context).width;
-      final codes = app.catalogue.regions;
       return Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (width >= countryInHeaderFrom) ...[
-            Dropdown(
-              label: 'Country',
-              single: true,
-              searchable: true,
-              floating: true,
-              noun: 'countries',
-              fieldHeight: 40,
-              fieldMaxWidth: 160,
-              options: [for (final c in codes) Option(c, regionName(c), -1)],
-              chosen: [app.store.region],
-              onToggle: (code) {
-                app.store.setRegion(code);
-                app.library.rank(code);
-              },
-            ),
-            const SizedBox(width: Space.s2),
-          ],
           Flexible(
             child: SizedBox(
               width: (width * 0.36).clamp(0, 300),
               child: SearchBox(router: router),
             ),
           ),
-          const SizedBox(width: Space.s2),
-          FilterButton(
-            label: 'Filter',
-            keepRoom: true,
-            height: 40,
-            count: view?.chosen ?? 0,
-            onTap: () {
-              app.library.load(app.store.region);
-              showFilters(context, router);
-            },
-          ),
+          // Only where there's a list for it to filter; Ctrl+F and the Menu key still open it.
+          if (listing) ...[
+            const SizedBox(width: Space.s2),
+            FilterButton(
+              label: 'Filter',
+              keepRoom: true,
+              height: 40,
+              count: view?.chosen ?? 0,
+              onTap: () {
+                app.library.load(app.store.region);
+                showFilters(context, router);
+              },
+            ),
+          ],
           const SizedBox(width: Space.s3),
           _IconTap(
             icon: router.path == '/downloads' ? Icons.download : Icons.download_outlined,
@@ -1035,7 +1095,7 @@ class _Tools extends StatelessWidget {
   );
 }
 
-// Two groups, so when one line isn't enough the second deck is My list and Add-ons together.
+// Two groups, so when one line isn't enough My list goes to the second deck on its own.
 class _Nav extends StatelessWidget {
   const _Nav({required this.router, required this.gap});
 
@@ -1070,7 +1130,7 @@ class _Nav extends StatelessWidget {
       return Wrap(
         spacing: gap,
         runSpacing: Space.s1,
-        children: [group(links.take(5), fresh), group(links.skip(5), fresh)],
+        children: [group(links.take(4), fresh), group(links.skip(4), fresh)],
       );
     }
 
@@ -1092,11 +1152,18 @@ class _NavLink extends StatelessWidget {
   final bool current, news;
   final VoidCallback onTap;
 
+  // On a TV each is at least 48 across and high, for the remote's ring to sit around.
   @override
   Widget build(BuildContext context) => Tap(
     onTap: onTap,
-    builder: (_, hover) =>
-        Semantics(link: true, selected: current, child: news ? _withDot(link(hover)) : link(hover)),
+    builder: (_, hover) {
+      final drawn = Semantics(
+        link: true,
+        selected: current,
+        child: news ? _withDot(link(hover)) : link(hover),
+      );
+      return onTv ? MinTarget(child: drawn) : drawn;
+    },
   );
 
   Widget _withDot(Widget child) => Row(
@@ -1228,12 +1295,24 @@ class _SearchBoxState extends State<SearchBox> {
       setState(() => active--);
       return KeyEventResult.handled;
     }
-    if ((key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) &&
+    if ((key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter ||
+            key == LogicalKeyboardKey.select ||
+            key == LogicalKeyboardKey.gameButtonA) &&
         active >= 0 &&
         active < list.length) {
       final choose = list[active];
       active = -1;
       choose();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.gameButtonB && e is KeyDownEvent && panel.isShowing) {
+      // A controller's B puts the suggestions away; with none showing it's Back.
+      setState(() {
+        dismissed = true;
+        active = -1;
+        showPanel();
+      });
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.escape && e is KeyDownEvent) {
@@ -1277,15 +1356,8 @@ class _SearchBoxState extends State<SearchBox> {
       matches = const [];
       genresFound = const [];
     } else {
-      final found = search(q, '', rows);
-      final tiers = {for (final m in found.take(400)) m: searchTier(m, q)};
-      matches =
-          (tiers.keys.toList()..sort((a, b) {
-                final t = tiers[a]!.compareTo(tiers[b]!);
-                return t != 0 ? t : a.rank.compareTo(b.rank);
-              }))
-              .take(5)
-              .toList();
+      // The best five of every match, not of the first few in the catalogue's order.
+      matches = bestMatches(q, rows, 5);
       final f = fold(q);
       genresFound = [
         for (final g in app.catalogue.genres)
@@ -1472,7 +1544,7 @@ class _SearchBoxState extends State<SearchBox> {
               Padding(
                 padding: EdgeInsets.only(
                   left: 37,
-                  right: widget.phone || text.text.isNotEmpty ? 40 : Space.s3,
+                  right: widget.phone || text.text.isNotEmpty ? _clearWidth : Space.s3,
                 ),
                 child: ArrowsLeave(
                   child: Focus(
@@ -1506,7 +1578,7 @@ class _SearchBoxState extends State<SearchBox> {
                     onTap: clear,
                     label: 'Clear search',
                     builder: (_, hover) => SizedBox(
-                      width: 40,
+                      width: _clearWidth,
                       height: 38,
                       child: Icon(Icons.close, size: 20, color: hover ? Tone.print : Tone.silver),
                     ),
@@ -1519,6 +1591,10 @@ class _SearchBoxState extends State<SearchBox> {
     );
   }
 }
+
+// The search box's ×, as wide as a finger's target on a touch screen, so it never grows over
+// the end of the words.
+double get _clearWidth => bigTargets ? touchTarget : 40;
 
 // The panel under the search box: recent searches, or titles and genres the words match.
 class _Suggestions extends StatelessWidget {

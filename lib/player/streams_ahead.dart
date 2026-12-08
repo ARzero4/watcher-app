@@ -120,19 +120,34 @@ class StreamsAhead {
   // With a film playing meanwhile (the episode before this one, or a film in the mini player),
   // the tests share its line: what they find is only "at least this fast", and the copy playing
   // and others on its debrid account are left alone (best_copies.dart's testBeforePlay).
+  //
+  // A player opening while they run (Play pressed meanwhile) stops them: they'd share its line,
+  // and its debrid account, whose few connections the film needs. The copy isn't got ready
+  // either: Play has chosen.
   static Future<void> _test(data.Title movie, String? ep, List<Stream> copies) async {
     if (app.offline.value) return;
     final weighing = Weighing.here(movie.slug, ep);
     final playing = Lane.shared.playingUrl;
+    final open = app.playersOpen.value;
+    bool still() => _stillBeside(open, playing);
     await testBeforePlay(
       copies,
       tester: app.tester,
       weighing: weighing,
       metered: meteredNow(),
-      alongside: playing != null || app.playersOpen.value > 0,
+      alongside: playing != null || open > 0,
       playing: playing,
+      still: still,
     );
+    if (!still()) return;
     await _warmStart(movie, ep, copies, weighing);
+  }
+
+  // Whether tests made before Play go on: no player has opened since they began with [open]
+  // players open and [playing] the copy playing, and none has gone on to another copy.
+  static bool _stillBeside(int open, String? playing) {
+    final now = Lane.shared.playingUrl;
+    return app.playersOpen.value <= open && (now == null || now == playing);
   }
 
   // When Play would start on a torrent (the best copy is one, and none tested good comes before

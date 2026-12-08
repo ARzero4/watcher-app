@@ -323,6 +323,13 @@ class NetSpeed extends ChangeNotifier {
     return uri == null ? null : accountOf(uri);
   }
 
+  // A debrid account counts every connection to it, and bans one that opens too many: a test's
+  // connections to one are counted with the lane's (Lane.borrow), as many as it has room for, and
+  // a copy on an account the lane has full (a film, a copy got ready, checks) isn't tested.
+  // Tests choose their own.
+  static Future<int> Function(String account, int want) borrow = Lane.shared.borrow;
+  static void Function(String account, int n) giveBack = Lane.shared.giveBack;
+
   // Bytes a second from one host over several connections, timed from the first byte so the wait
   // for an answer doesn't count, and leaving out the first moments while the connections get
   // going. Null when too little arrived to tell. [atLeast]: the test reached [most] before it got
@@ -335,8 +342,11 @@ class NetSpeed extends ChangeNotifier {
     Duration window = _window,
     int most = _most,
   }) async {
-    // A debrid account bans one that opens many connections at once: as few as the lane uses.
-    final connections = _accountOf(s.url) != null ? 3 : _connections;
+    // A debrid account bans one that opens many connections at once: as few as the lane uses,
+    // and only those it has room for beside what the lane has open on it.
+    final account = _accountOf(s.url);
+    final connections = account == null ? _connections : await borrow(account, 3);
+    if (connections <= 0) return null;
     final http = HttpClient()
       ..connectionTimeout = const Duration(seconds: 4)
       ..maxConnectionsPerHost = connections
@@ -405,6 +415,7 @@ class NetSpeed extends ChangeNotifier {
       return null;
     } finally {
       http.close(force: true);
+      if (account != null) giveBack(account, connections);
     }
   }
 }

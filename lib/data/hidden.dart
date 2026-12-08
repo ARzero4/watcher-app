@@ -6,6 +6,10 @@
 // (once signed in), when the live stream says it changed (player/together.dart), on coming back
 // to the app, and every 6 hours. The last one is kept on this device (hidden.json, beside the
 // catalogue, where Android's SearchProvider.kt reads it too), so it holds offline.
+//
+// A title newly hidden while it's on screen (it came into view in the last few minutes,
+// data/source_checks.dart) isn't taken out from under the person: it's [held] until the page's
+// next rebuild ([settle]: a new page, or the search changing), and then goes.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -14,6 +18,7 @@ import 'package:flutter/foundation.dart';
 
 import '../access/access_client.dart' show Answer;
 import 'safe_write.dart';
+import 'source_checks.dart';
 
 // Asks the service for the list, with these headers (If-None-Match).
 typedef HiddenFetch = Future<Answer> Function(Map<String, String> headers);
@@ -26,8 +31,12 @@ class HiddenTitles extends ChangeNotifier {
 
   static const every = Duration(hours: 6);
 
-  // Hidden, and shown anyway, as the service last said.
+  // Hidden, and shown anyway, as the service last said (less those [held]).
   Set<String> slugs = const {};
+  // Newly hidden while on screen: hidden at the next [settle].
+  Set<String> held = const {};
+  // Whether a title is on screen now. Tests set their own.
+  bool Function(String slug) onScreen = SourceChecks.shared.onScreen;
   Set<String> shown = const {};
   // The service read the source check's results: [slugs] stand in for the catalogue's page.
   bool checked = false;
@@ -64,38 +73,63 @@ class HiddenTitles extends ChangeNotifier {
     }
   }
 
-  // Takes in a list as the service sends it. False when it's the one already here, or not one.
-  bool _take(Map<String, dynamic> m) {
+  // Takes in a list as the service sends it: null when it's the one already here, or not one;
+  // otherwise whether what's hidden now changed (not when all that's new is [held]).
+  bool? _take(Map<String, dynamic> m) {
     final v = m['version'];
-    if (v is! String || v.isEmpty || v == version) return false;
+    if (v is! String || v.isEmpty || v == version) return null;
     final hidden = m['slugs'], anyway = m['shown'];
-    if (hidden is! List) return false;
-    slugs = {...hidden.whereType<String>()};
-    shown = {...(anyway is List ? anyway : const []).whereType<String>()};
-    checked = m['checked'] == true;
+    if (hidden is! List) return null;
+    final all = {...hidden.whereType<String>()};
+    final nowShown = {...(anyway is List ? anyway : const []).whereType<String>()};
+    final nowChecked = m['checked'] == true;
+    // Newly hidden and on screen: held (never at the start, when nothing is on screen yet).
+    final hold = {
+      ...held.intersection(all),
+      if (version != null)
+        for (final slug in all.difference(slugs))
+          if (onScreen(slug) && !nowShown.contains(slug)) slug,
+    };
+    final next = all.difference(hold);
+    final changed = !setEquals(next, slugs) || !setEquals(nowShown, shown) || nowChecked != checked;
+    slugs = next;
+    held = hold;
+    shown = nowShown;
+    checked = nowChecked;
     version = v;
-    generation++;
-    return true;
+    if (changed) generation++;
+    return changed;
   }
 
-  // A list from the service, used now and kept.
+  // A list from the service, used now (all but what's [held]) and kept whole.
   @visibleForTesting
   bool use(Map<String, dynamic> m) {
-    if (!_take(m)) return false;
+    final changed = _take(m);
+    if (changed == null) return false;
     final file = _file;
     if (file != null) {
       writeSafely(
         file,
         jsonEncode({
           'version': version,
-          'slugs': slugs.toList(),
+          'slugs': {...slugs, ...held}.toList(),
           'shown': shown.toList(),
           'checked': checked,
         }),
       );
     }
-    notifyListeners();
+    if (changed) notifyListeners();
     return true;
+  }
+
+  // The page is being built afresh (a new page, or the search changed): titles held back while
+  // they were on screen are hidden now.
+  void settle() {
+    if (held.isEmpty) return;
+    slugs = {...slugs, ...held};
+    held = const {};
+    generation++;
+    notifyListeners();
   }
 
   // Once signed in: fetched now and every 6 hours from now on.
@@ -145,9 +179,11 @@ class HiddenTitles extends ChangeNotifier {
     _fetch = null;
     _file = null;
     slugs = const {};
+    held = const {};
     shown = const {};
     checked = false;
     version = null;
+    onScreen = SourceChecks.shared.onScreen;
     generation++;
   }
 }

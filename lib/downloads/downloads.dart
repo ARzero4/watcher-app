@@ -1,5 +1,5 @@
 // Films saved to this device: a queue that downloads a few at a time, each in several parts at
-// once ("boost"), with a speed limit, and picks up where it stopped after a restart.
+// once, with a speed limit, and picks up where it stopped after a restart.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -820,6 +820,24 @@ class _Joins {
   }
 }
 
+// What Watcher may do on a phone's mobile data, one choice for streaming and downloads alike:
+// [free] streams at full speed, loads ahead while paused, downloads, and fetches updates and the
+// catalogue on mobile data; [save] streams lighter (reading as it plays) but still downloads what
+// was asked for; [wifi] streams lighter and keeps downloads and updates for Wi-Fi.
+enum MobileData { free, save, wifi }
+
+const mobileDataNames = {
+  MobileData.free: 'Use freely',
+  MobileData.save: 'Save data',
+  MobileData.wifi: 'Wi-Fi only',
+};
+
+const mobileDataLines = {
+  MobileData.free: 'Films at full speed, downloads and updates on mobile data too',
+  MobileData.save: 'Films stream lighter; downloads still run',
+  MobileData.wifi: 'Films stream lighter; downloads and updates wait for Wi-Fi',
+};
+
 class Downloads extends ChangeNotifier {
   Downloads(this.file) {
     try {
@@ -833,11 +851,17 @@ class Downloads extends ChangeNotifier {
         }
       }
       final settings = (saved['settings'] as Map? ?? const {}).cast<String, Object?>();
-      if (settings['boost'] case final int n) boost = n;
-      if (settings['atOnce'] case final int n) atOnce = n;
+      // Boost and "Downloads at once" are no longer choices: older lists' values are dropped,
+      // and the defaults (4 parts, 3 at once) used.
       if (settings['limit'] case final int n) limit = n;
       if (settings['folder'] case final String f) folder = f;
-      if (settings['wifiOnly'] case final bool w) wifiOnly = w;
+      // One "Mobile data" choice; an older list's "Only on Wi-Fi" maps onto it.
+      if (MobileData.values.asNameMap()[settings['mobileData']] case final m?) {
+        mobileData = m;
+        mobileDataChosen = true;
+      } else if (settings['wifiOnly'] case final bool w) {
+        mobileData = w ? MobileData.wifi : MobileData.save;
+      }
       if (settings['smart'] case final bool w) smart = w;
       if (saved['held'] case final String h) held = h;
     } on Object {
@@ -859,10 +883,16 @@ class Downloads extends ChangeNotifier {
   int atOnce = 3;
   int limit = 0;
   String folder = '';
-  // Phones: downloads wait for Wi-Fi unless this is turned off. The phone reports the
-  // connection through setNetwork; anywhere else it's never asked, so nothing waits. A phone
-  // starts as off Wi-Fi, so nothing queued starts on mobile data before its first report.
-  bool wifiOnly = true;
+  // Phones: what Watcher may do on mobile data (MobileData). Downloads wait for Wi-Fi with
+  // MobileData.wifi. The phone reports the connection through setNetwork; anywhere else it's
+  // never asked, so nothing waits. A phone starts as off Wi-Fi, so nothing queued starts on
+  // mobile data before its first report.
+  MobileData mobileData = MobileData.wifi;
+  // Whether mobileData was saved as such (false: the default, or mapped from "Only on Wi-Fi"),
+  // so the player's older "full speed on mobile data" can still be taken in (app.dart).
+  bool mobileDataChosen = false;
+  bool get wifiOnly => mobileData == MobileData.wifi;
+  set wifiOnly(bool on) => mobileData = on ? MobileData.wifi : MobileData.save;
   // Smart downloads (smart_downloads.dart): the next episodes of a series being watched come by
   // themselves, and watched ones go a week after.
   bool smart = false;
@@ -1032,14 +1062,7 @@ class Downloads extends ChangeNotifier {
 
   String _listText() => jsonEncode({
     'items': items.map((d) => d.toJson()).toList(),
-    'settings': {
-      'boost': boost,
-      'atOnce': atOnce,
-      'limit': limit,
-      'folder': folder,
-      'wifiOnly': wifiOnly,
-      'smart': smart,
-    },
+    'settings': {'limit': limit, 'folder': folder, 'mobileData': mobileData.name, 'smart': smart},
     'held': held,
   });
 
@@ -1049,6 +1072,7 @@ class Downloads extends ChangeNotifier {
     int? limit,
     String? folder,
     bool? wifiOnly,
+    MobileData? mobileData,
     bool? smart,
   }) {
     this.smart = smart ?? this.smart;
@@ -1056,7 +1080,11 @@ class Downloads extends ChangeNotifier {
     this.atOnce = atOnce ?? this.atOnce;
     this.limit = limit ?? this.limit;
     this.folder = folder ?? this.folder;
-    this.wifiOnly = wifiOnly ?? this.wifiOnly;
+    if (wifiOnly != null) this.wifiOnly = wifiOnly;
+    if (mobileData != null) {
+      this.mobileData = mobileData;
+      mobileDataChosen = true;
+    }
     _limiter.perSecond = this.limit;
     _hold();
     save();

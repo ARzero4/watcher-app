@@ -1,14 +1,15 @@
-// A title page's More info: what a title's details carry beyond the page's facts, where the
-// catalogue has it (original title and language, spoken languages, companies, release
-// date and age certificate, India's first, budget and box office, keywords) and the crew and
-// full cast from the people table (composer, cinematographer, editor, producers, the top 20
-// billed with their parts). Closed until asked for; anything missing is left out, and a title
-// with none of it shows nothing, as in catalogues from before.
+// A title page's More info: what a title's details carry beyond the page's own short facts
+// (language, running time, certificate, year, genres), where the catalogue has it (original
+// title, spoken languages, companies, release date, India's first, budget and box office,
+// keywords) and the crew and full cast from the people table (composer, cinematographer,
+// editor, producers, the top 20 billed with their parts). Closed until asked for; anything
+// missing is left out, and a title with none of it has no More info at all.
 import 'package:material_ui/material_ui.dart';
 
-import '../browse/person_page.dart' show PersonButton, PersonLink;
+import '../browse/person_page.dart' show PersonButton, creditLinks, labelled;
 import '../data/catalogue.dart' as data;
 import '../data/dub_names.dart' show dubNames;
+import '../data/filters.dart' show keywordKey;
 import '../data/names.dart' show languageNames;
 import '../data/people.dart';
 import '../design/tap.dart';
@@ -86,17 +87,27 @@ String money(num n) {
 
 const _countries = {'IN': 'India', 'US': 'the US', 'GB': 'the UK'};
 
-// The plain lines, as (label, text); empty when the details have none of them.
+// The age certificate, India's first ("U in India"), or as the details give it; null with none.
+String? certificateOf(data.Title m) {
+  final d = m.record;
+  if (d == null) return null;
+  final rated = _byCountry(
+    _field(d, ['certificates', 'certifications', 'certification', 'certificate']),
+    'certificate',
+  );
+  if (rated != null) return '${rated.$2} in ${_countries[rated.$1] ?? rated.$1}';
+  final plain = _field(d, ['certification', 'certificate']);
+  return plain is String ? plain : null;
+}
+
+// The plain lines, as (label, text); empty when the details have none of them. The language and
+// the certificate are among the page's own facts, not here.
 List<(String, String)> moreFacts(data.Title m) {
   final d = m.record;
   if (d == null) return const [];
   final lines = <(String, String)>[];
   final original = _field(d, ['original', 'original_title', 'originalTitle']);
   if (original is String && original != m.title) lines.add(('Original title', original));
-  final language = m.language;
-  if (language != null && languageNames[language] != null) {
-    lines.add(('Original language', languageNames[language]!));
-  }
   final spoken = [
     for (final s in _names(_field(d, ['spoken', 'spokenLanguages', 'spoken_languages'])))
       languageNames[s] ?? s,
@@ -113,17 +124,6 @@ List<(String, String)> moreFacts(data.Title m) {
   if (released != null) {
     final where = _countries[released.$1] ?? released.$1;
     lines.add(('Released', '${_day(released.$2)}${where.isEmpty ? '' : ' in $where'}'));
-  }
-  final rated = _byCountry(
-    _field(d, ['certificates', 'certifications', 'certification', 'certificate']),
-    'certificate',
-  );
-  final ratedPlain = _field(d, ['certification', 'certificate']);
-  if (rated != null) {
-    final where = _countries[rated.$1] ?? rated.$1;
-    lines.add(('Certificate', '${rated.$2} in $where'));
-  } else if (ratedPlain is String) {
-    lines.add(('Certificate', ratedPlain));
   }
   final budget = _field(d, ['budget']);
   if (budget is num && budget > 0) lines.add(('Budget', money(budget)));
@@ -180,32 +180,14 @@ class _MoreInfoState extends State<MoreInfo> {
     final quiet = textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4);
     Widget line(String label, Widget value) => Padding(
       padding: const EdgeInsets.only(bottom: Space.s3),
-      child: Flex(
-        direction: phone ? Axis.vertical : Axis.horizontal,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: phone ? null : 160,
-            child: Text(label, style: quiet),
-          ),
-          Flexible(fit: FlexFit.loose, child: value),
-        ],
+      child: labelled(
+        phone: phone,
+        labelWidth: 160,
+        label: Text(label, style: quiet),
+        value: value,
       ),
     );
-    Widget linksOf(List<Credit> list) => Wrap(
-      spacing: Space.s1,
-      runSpacing: Space.s1,
-      children: [
-        for (final (i, c) in list.indexed)
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              PersonLink(name: c.name, fold: c.fold, part: c.part),
-              if (i < list.length - 1) Text(', ', style: textStyle(size: TypeSize.fs15)),
-            ],
-          ),
-      ],
-    );
+    Widget linksOf(List<Credit> list) => creditLinks(list, except: m.slug);
 
     return Padding(
       padding: EdgeInsets.only(top: widget.top),
@@ -243,12 +225,12 @@ class _MoreInfoState extends State<MoreInfo> {
                   spacing: Space.s2,
                   runSpacing: Space.s2,
                   children: [
+                    // Every title with the same keyword (filters.dart), not a search for its words.
                     for (final k in keywords)
                       PersonButton(
                         label: k,
-                        onTap: () =>
-                            RouterScope.of(context)
-                                ?.go(Uri(path: '/all', queryParameters: {'q': k}).toString()),
+                        onTap: () => RouterScope.of(context)
+                            ?.go(Uri(path: '/all', queryParameters: {keywordKey: k}).toString()),
                       ),
                   ],
                 ),

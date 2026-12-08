@@ -229,7 +229,9 @@ void main() {
     await start(tester);
     player(tester).toMini();
     await tester.pump();
-    expect(find.byIcon(Icons.close), findsNothing, reason: 'the buttons wait for the pointer');
+    // Hidden, but still there for the arrows to reach (controller_test.dart).
+    final close = find.ancestor(of: find.byIcon(Icons.close), matching: find.byType(Opacity));
+    expect(tester.widget<Opacity>(close.first).opacity, 0, reason: 'the buttons wait');
     await hover(tester, find.byType(MiniFrame));
     await tester.tap(find.byIcon(Icons.open_in_full));
     await tester.pump();
@@ -319,5 +321,17 @@ void main() {
     expect(miniSize(const Size(400, 800), phone: true).width, closeTo(176, 0.01));
     // Kept on a narrow window.
     expect(miniSize(const Size(300, 600), phone: false).width, 268);
+  });
+
+  test('a very short window keeps the whole box on screen, clear of the header', () {
+    const window = Size(1280, 220), clear = EdgeInsets.only(top: 80);
+    final box = miniSize(window, phone: false, clear: clear);
+    expect(box.height, lessThanOrEqualTo(220 - 80 - 32));
+    expect(box.width / box.height, closeTo(16 / 9, 0.001));
+    for (final corner in const [Alignment.topLeft, Alignment.bottomRight]) {
+      final at = miniPlace(corner, window, box, clear);
+      expect(at.dy, greaterThanOrEqualTo(0));
+      expect(at.dy + box.height, lessThanOrEqualTo(window.height));
+    }
   });
 }

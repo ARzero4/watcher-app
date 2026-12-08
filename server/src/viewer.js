@@ -9,6 +9,7 @@ import { AccountError, SESSION_MS, usernameOf } from './accounts.js'
 import { fetchPicture, keptAt, PACK, PACKED, PICTURE_TYPES } from './pictures.js'
 import { ASK_LIMIT } from './requests.js'
 import { checkReport, REPORT_LIMIT, segmentFinder, segmentReports, SHOW } from './segments.js'
+import { MOST_SLUGS, SLUG } from './sources.js'
 import { liveHub } from './together.js'
 import {
   addAddon,
@@ -33,8 +34,11 @@ const NAMES = { count: 4, length: 200 }
 const NO_STREAMS = { streams: [], subtitles: [], skipped: 0, skippedWhy: {}, failed: [] }
 // Failed sign-ins and resets: the first few are free, and each after that doubles the wait
 // before the next try, from a second up to 15 minutes. They're forgotten an hour after the
-// latest. An address gets more, as friends can share one.
-const BACKOFF = { user: 5, address: 20, seconds: 60 * 60, longest: 15 * 60 * 1000 }
+// latest. An address gets more, as friends can share one. An account gets `account` from all
+// addresses together, so many addresses (a /48 is 65,536 /64s) can't each guess a few: from an
+// address it was signed in from in the last `knownDays` days that count doesn't apply, so someone
+// failing on purpose elsewhere can't keep its owner out at home.
+const BACKOFF = { user: 5, address: 20, account: 20, knownDays: 30, seconds: 60 * 60, longest: 15 * 60 * 1000 }
 const FAILURES = ['BAD_CREDENTIALS', 'BAD_CODE']
 const waitAfter = (count, free) =>
   count < free ? 0 : Math.min(1000 * 2 ** (count - free), BACKOFF.longest)
@@ -58,6 +62,11 @@ const ART = /^\/art\/[a-z0-9/_-]+\.webp$/i
 const POSTER = /^\/v1\/picture\/w(92|154|185|300|342|500|780|1280)\/([A-Za-z0-9]{10,40})\.(jpg|png)$/
 // Pictures fetched for one person in an hour; those already here don't count.
 const POSTER_LIMIT = { count: 3000, seconds: 60 * 60 }
+// No new picture is fetched while the disk has less than this free (config.picturesMinFree), so
+// they can't fill it and stop the database and the catalogue; deploy/tidy.sh removes those not
+// looked at in a month, and the oldest past a size. Looked at once a minute.
+const PICTURES_MIN_FREE = 2 * 1024 ** 3
+const ROOM_MS = 60 * 1000
 // Skip times: a series' list of episodes, and how often one person may ask.
 const SEGMENTS_BODY = 256 * 1024
 const MAX_EPISODES = 5000
@@ -69,11 +78,18 @@ const SHA256 = /^[0-9a-f]{64}$/
 // Watch together: at most 30 wrong room codes an hour from one person, so rooms can't be found by
 // trying codes.
 const ROOM_MISSES = { count: 30, seconds: 60 * 60 }
+// Source checks (sources.js): an app asks at most once a few seconds, for titles coming into
+// view; these are well past that, for one device and for one account's devices together.
+const SOURCES_DEVICE_LIMIT = { count: 150, seconds: 60 * 60 }
+const SOURCES_LIMIT = { count: 300, seconds: 60 * 60 }
 // Share links: at most 60 wrong codes an hour from one address, so codes can't be found by trying.
 const SHARE_LIMIT = { count: 60, seconds: 60 * 60 }
 // A counted download can be carried on for a day; the browser has a minute to follow on to it,
 // once.
-const RESUME = { ms: 24 * 60 * 60 * 1000, follow: 60 * 1000 }
+// The mark is good only from the address (its /64) the download was counted for, and for at most
+// `most` resumes, so a mark passed on, or "Range: bytes=1-" asked again and again, isn't a free
+// download each time.
+const RESUME = { ms: 24 * 60 * 60 * 1000, follow: 60 * 1000, most: 30 }
 // A share link is for one person to pass on, never to be found: not indexed, kept or referred.
 const PRIVATE = {
   'X-Robots-Tag': 'noindex, nofollow, noarchive',
@@ -139,7 +155,13 @@ export async function readBody(request, limit = MAX_BODY) {
   throw new AccountError(400, 'BAD_REQUEST', 'Bad request.')
 }
 
-const busy = () => new AccountError(429, 'TOO_MANY', 'Too many attempts. Try again later.')
+// Too many tries: with how long to wait, when known (also sent as Retry-After).
+const busy = (seconds = null, message = 'Too many attempts. Try again later.') => {
+  const error = new AccountError(429, 'TOO_MANY', message)
+  if (seconds) error.retryAfter = Math.max(1, Math.ceil(seconds))
+  return error
+}
+const inMinutes = (seconds) => (seconds < 90 ? `${Math.max(1, Math.ceil(seconds))} seconds` : `${Math.ceil(seconds / 60)} minutes`)
 
 const lastModified = (stat) => new Date(stat.mtimeMs).toUTCString()
 
@@ -283,8 +305,18 @@ export function limitKey(address) {
   return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`
 }
 
-export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests, live = liveHub({ clock }), hidden = null }) {
-  const over = async (name, limit) => (await store.hit(name, limit.seconds)) > limit.count
+export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests, live = liveHub({ clock }), hidden = null, sources = null }) {
+  // 0 while under a limit; past it, the seconds until its count starts again (at least 1).
+  const over = async (name, limit) => {
+    if ((await store.hit(name, limit.seconds)) <= limit.count) return 0
+    const at = await store.resetsAt(name)
+    return Math.max(1, Math.ceil(((at ?? clock() + limit.seconds * 1000) - clock()) / 1000))
+  }
+  // Refuses past a limit, saying how long to wait (Retry-After).
+  const hold = async (name, limit) => {
+    const left = await over(name, limit)
+    if (left) throw busy(left, `Too many attempts. Try again in ${inMinutes(left)}.`)
+  }
   // Skip times the apps report, served after IntroDB's once agreed enough.
   const reports = segmentReports({ db, clock, trusted: config.skipMarkers ?? [] })
   // Tests stand in for IntroDB with net.introdb.
@@ -314,24 +346,36 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
   // that have only just happened, so a burst sent at once can't all read the old count and get
   // dozens of guesses; each is let off once it turns out not to have failed.
   const trying = new Map()
+  const knownKey = (user, address) => `signin-known:${user}@${address}`
   async function attempt(request, name, username, work) {
     const user = usernameOf(username)
     const address = addressOf(request)
+    const known = user ? Boolean(await store.read(knownKey(user, address))) : false
     const counts = [
       [`${name}-ip:${address}`, BACKOFF.address],
       ...(user ? [[`${name}-user:${user}@${address}`, BACKOFF.user]] : []),
+      ...(user && !known ? [[`${name}-account:${user}`, BACKOFF.account, true]] : []),
     ]
     const held = []
     try {
-      for (const [key, free] of counts) {
+      for (const [key, free, account] of counts) {
         const { count, last } = await store.failures(key, BACKOFF.seconds)
         const going = trying.get(key) ?? 0
-        if ((going ? 0 : clock() - last) < waitAfter(count + going, free)) throw busy()
+        const left = waitAfter(count + going, free) - (going ? 0 : clock() - last)
+        if (left > 0) {
+          const seconds = left / 1000
+          throw account
+            ? busy(seconds, `Too many failed sign-ins for this account. Try again in ${inMinutes(seconds)}.`)
+            : busy(seconds, `Too many attempts. Try again in ${inMinutes(seconds)}.`)
+        }
         trying.set(key, going + 1)
         held.push(key)
       }
       const result = await work()
-      if (user) await store.forgive(`${name}-user:${user}@${address}`)
+      if (user) {
+        await store.forgive(`${name}-user:${user}@${address}`)
+        await store.write(knownKey(user, address), true, BACKOFF.knownDays * 24 * 60 * 60)
+      }
       return result
     } catch (error) {
       if (error instanceof AccountError && FAILURES.includes(error.code))
@@ -383,8 +427,11 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
   const routes = {
     'POST /v1/signup': async (request) => {
       const body = await readBody(request)
-      if (await over(`signup-ip:${addressOf(request)}`, SIGN_UP_LIMIT)) throw busy()
-      return json(await accounts.signUp(body, appOf(request)), 201)
+      await hold(`signup-ip:${addressOf(request)}`, SIGN_UP_LIMIT)
+      const made = await accounts.signUp(body, appOf(request))
+      // Where an account was made counts as one it was signed in from (attempt).
+      await store.write(knownKey(made.username, addressOf(request)), true, BACKOFF.knownDays * 24 * 60 * 60)
+      return json(made, 201)
     },
     'POST /v1/signin': async (request) => {
       const body = await readBody(request)
@@ -397,12 +444,12 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       const kind = body.kind === 'reset' ? 'reset' : 'invite'
       const code = typeof body.code === 'string' ? body.code.toUpperCase().replace(/[^A-Z0-9]/g, '') : ''
       if (code.length !== 16) return fail(400, 'BAD_REQUEST', 'A code has 16 letters and numbers.')
-      if (await over(`codes-ip:${addressOf(request)}`, CODE_CHECK_LIMIT)) throw busy()
+      await hold(`codes-ip:${addressOf(request)}`, CODE_CHECK_LIMIT)
       return json(accounts.checkCode(kind, code))
     },
     'POST /v1/renew': async (request) => {
       const body = await readBody(request)
-      if (await over(`renew-ip:${addressOf(request)}`, RENEW_LIMIT)) throw busy()
+      await hold(`renew-ip:${addressOf(request)}`, RENEW_LIMIT)
       return json(accounts.renew(body, appOf(request)))
     },
     'POST /v1/reset': async (request) => {
@@ -445,6 +492,20 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       if (given.includes(tag)) return new Response(null, { status: 304, headers })
       return json(list, 200, headers)
     },
+    // Titles an app is about to show, or a list would have offered but are hidden for having no
+    // source: { slugs } (at most 50). Each is answered with what's known, { ok, at } (ok null:
+    // not known yet), queued: true when it's being checked now, or skip: true when it isn't one
+    // to check (not out yet, Watcher's own). sources.js says when a title is checked again.
+    'POST /v1/sources/check': async (request, me) => {
+      const body = await readBody(request)
+      const slugs = Array.isArray(body.slugs) ? [...new Set(body.slugs)] : null
+      if (!slugs || slugs.length > MOST_SLUGS || !slugs.every((s) => typeof s === 'string' && SLUG.test(s)))
+        return fail(400, 'BAD_REQUEST', `Give up to ${MOST_SLUGS} titles’ slugs.`)
+      await hold(`sources-device:${me.deviceId}`, SOURCES_DEVICE_LIMIT)
+      await hold(`sources:${me.user.id}`, SOURCES_LIMIT)
+      if (!sources) return json({ titles: {} })
+      return json(await sources.check(slugs))
+    },
     'POST /v1/live/command': async (request, me) => json(live.command(me, await readBody(request))),
     'POST /v1/live/status': async (request, me) => json(live.status(me, await readBody(request))),
     'GET /v1/rooms/mine': async (_, me) => json(live.room(me)),
@@ -454,7 +515,11 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     'POST /v1/rooms/join': async (request, me) => {
       const body = await readBody(request)
       const key = `room-miss:${me.user.id}`
-      if ((await store.failures(key, ROOM_MISSES.seconds)).count >= ROOM_MISSES.count) throw busy()
+      const misses = await store.failures(key, ROOM_MISSES.seconds)
+      if (misses.count >= ROOM_MISSES.count) {
+        const left = Math.max(1, Math.ceil((misses.last + ROOM_MISSES.seconds * 1000 - clock()) / 1000))
+        throw busy(left, `Too many attempts. Try again in ${inMinutes(left)}.`)
+      }
       const joined = live.join(me, body)
       if (joined) return json(joined)
       await store.fail(key, ROOM_MISSES.seconds)
@@ -503,7 +568,7 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       const want = Array.isArray(body.want) && body.want.length === 2 && whole(body.want[0], 200) && whole(body.want[1], 20000) && body.want[0] > 0
         ? body.want
         : null
-      if (await over(`segments:${me.user.id}`, SEGMENTS_LIMIT)) throw busy()
+      await hold(`segments:${me.user.id}`, SEGMENTS_LIMIT)
       const airing = body.airing === true
       return json(await segments.lookup(imdb, episodes.filter(([s]) => s > 0), want, { airing }))
     },
@@ -516,7 +581,7 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       const body = await readBody(request)
       const report = checkReport(body)
       if (typeof report === 'string') return fail(400, 'BAD_REQUEST', report)
-      if (await over(`segment-reports:${me.user.id}`, REPORT_LIMIT)) throw busy()
+      await hold(`segment-reports:${me.user.id}`, REPORT_LIMIT)
       reports.add(me.user.id, report)
       return json({ ok: true })
     },
@@ -527,7 +592,7 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     // series'), note }. The same title asked again is the same request.
     'POST /v1/requests': async (request, me) => {
       const body = await readBody(request)
-      if (await over(`requests:${me.user.id}`, ASK_LIMIT)) throw busy()
+      await hold(`requests:${me.user.id}`, ASK_LIMIT)
       return json({ request: requests.ask(me.user, body) }, 201)
     },
     // The app told the person these were added: { ids }.
@@ -628,13 +693,13 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
 
   // The mark a counted download carries, so carrying it on later isn't counted again. It names the
   // link, the file and when the download started, signed so it can't be made up or moved.
-  const resumeMark = (link, file, started) =>
-    createHmac('sha256', config.secret).update(`share-resume:${link.id}:${started}:${file.name}`).digest('base64url')
-  const resumeAge = (given, link, file) => {
+  const resumeMark = (link, file, started, address) =>
+    createHmac('sha256', config.secret).update(`share-resume:${link.id}:${started}:${file.name}:${address}`).digest('base64url')
+  const resumeAge = (given, link, file, address) => {
     const [time, mark] = given.split('.')
     const started = parseInt(time, 36)
     if (!/^[0-9a-z]{1,12}$/.test(time ?? '') || !mark || !Number.isSafeInteger(started)) return null
-    const expected = Buffer.from(resumeMark(link, file, started))
+    const expected = Buffer.from(resumeMark(link, file, started, address))
     const sent = Buffer.from(mark)
     if (sent.length !== expected.length || !timingSafeEqual(sent, expected)) return null
     const age = clock() - started
@@ -659,7 +724,12 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     // Only wrong codes count against an address, so guessing is slow while a working link (its
     // page, its files, Discord's preview of it) is never held up.
     if (!link) {
-      if (await over(`share-miss-ip:${addressOf(request)}`, SHARE_LIMIT)) return page(429, 'Too many tries', '<p>Wait a while, then open the link again.</p>')
+      const left = await over(`share-miss-ip:${addressOf(request)}`, SHARE_LIMIT)
+      if (left) {
+        const answer = page(429, 'Too many tries', '<p>Wait a while, then open the link again.</p>')
+        answer.headers.set('Retry-After', String(left))
+        return answer
+      }
       return page(404, 'Link not found', '<p>This link doesn’t work. Ask whoever sent it for a new one.</p>')
     }
     const latest = await latestApp()
@@ -685,15 +755,17 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     // same file. The range is read as sendFile reads it, so what's let through is what's sent.
     // Anything else is a new download.
     const given = new URL(request.url).searchParams.get('r') ?? ''
-    const age = resumeAge(given, link, file)
+    const address = addressOf(request)
+    const age = resumeAge(given, link, file, address)
     if (request.method === 'HEAD') return age !== null || link.downloads < link.maxDownloads ? send() : usedUp(link)
     const range = rangeOf(request, stat)
-    if (age !== null && range && range.start > 0) return send()
+    if (age !== null && range && range.start > 0 && (await store.hit(`share-resume:${given}`, RESUME.ms / 1000)) <= RESUME.most)
+      return send()
     const following = age !== null && age < RESUME.follow
     if (following && (await store.hit(`share-follow:${given}`, RESUME.follow / 1000)) === 1) return send()
     if (!shares.take(link.id)) return usedUp(link)
     const started = clock()
-    const mark = `${started.toString(36)}.${resumeMark(link, file, started)}`
+    const mark = `${started.toString(36)}.${resumeMark(link, file, started, address)}`
     return new Response(null, {
       status: 302,
       headers: {
@@ -742,6 +814,15 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
 
   // One fetch per poster at a time, however many ask for it at once.
   const posterFetches = new Map()
+  let room = { at: -Infinity, ok: true }
+  async function roomForPictures() {
+    if (clock() - room.at < ROOM_MS) return room.ok
+    const where = await fs.statfs(config.posters).catch(() => fs.statfs(config.work ?? '.').catch(() => null))
+    const free = where ? Number(where.bavail) * Number(where.bsize) : Infinity
+    room = { at: clock(), ok: free >= (config.picturesMinFree ?? PICTURES_MIN_FREE) }
+    if (!room.ok) console.error(`pictures: only ${Math.round(free / 1024 ** 2)} MB free; no new ones fetched for now`)
+    return room.ok
+  }
 
   async function poster(request, pathname, me) {
     const [, size, name, ext] = POSTER.exec(pathname)
@@ -756,11 +837,12 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       const kept = await fs.stat(file).catch(() => null)
       if (kept?.isFile()) return sendFile(file, type, request, cache)
     }
-    if (await over(`poster:${me.user.id}`, POSTER_LIMIT)) throw busy()
+    await hold(`poster:${me.user.id}`, POSTER_LIMIT)
+    if (!(await roomForPictures())) return fail(503, 'PICTURE', 'There’s no room for more pictures just now.')
     const file = places[0]
     let fetching = posterFetches.get(file)
     if (!fetching) {
-      // Kept for good: every picture, once here, stays.
+      // Kept until deploy/tidy.sh finds it unused for a month (or the oldest past a size).
       fetching = fetchPicture(config.posters, size, name, ext, net).finally(() =>
         posterFetches.delete(file)
       )
@@ -790,7 +872,7 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       if (!me) return fail(401, 'SIGNED_OUT', 'Please sign in again.')
       if (isArt) return await art(request, pathname)
       if (isPoster) return await poster(request, pathname, me)
-      if (await over(`api:${me.user.id}`, API_LIMIT)) throw busy()
+      await hold(`api:${me.user.id}`, API_LIMIT)
       return await signedIn[route](request, me, {
         store,
         secret: config.secret,
@@ -803,7 +885,12 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
         mayAskAfresh: async () => !(await over(`fresh:${me.user.id}`, FRESH_LIMIT)),
       })
     } catch (error) {
-      if (error instanceof AccountError) return fail(error.status, error.code, error.message)
+      if (error instanceof AccountError) {
+        const answer = json({ error: { code: error.code, message: error.message, ...error.extra } }, error.status)
+        // Every 429 says how long to wait; one that doesn't know, a minute.
+        if (error.retryAfter || error.status === 429) answer.headers.set('Retry-After', String(error.retryAfter ?? 60))
+        return answer
+      }
       if (error instanceof AddonError) return fail(400, 'ADDON', error.message)
       console.error('viewer api:', error?.message)
       return fail(500, 'SERVER', 'Something went wrong.')

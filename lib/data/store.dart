@@ -50,34 +50,98 @@ class Store extends ChangeNotifier {
   // once, so their folders can be cleared straight after.
   Store(this.file, {bool? away})
     : away = away ?? !Platform.environment.containsKey('FLUTTER_TEST') {
+    final Object? data;
+    try {
+      // Nothing there at all: a first start.
+      if (FileSystemEntity.typeSync(file.path) == FileSystemEntityType.notFound) return;
+      data = jsonDecode(file.readAsStringSync());
+    } on Object {
+      // Held by another program, or damaged: Watcher opens with nothing rather than refuse to, but
+      // the file isn't written over until what it holds is safe (_write).
+      _unread = true;
+      _keptAside = _setAside();
+      return;
+    }
+    if (data is Map) _takeIn(data, mine: false);
+  }
+
+  // The saved file couldn't be read at start. Until it's read, or a copy of it is set aside
+  // (watcher.json.bad), nothing is written over it: unsent changes, another account's parked
+  // ones and the date finished titles kept their time from live only there.
+  bool _unread = false;
+  bool _keptAside = false;
+  File get _aside => File('${file.path}.bad');
+
+  bool _setAside() {
+    try {
+      file.copySync(_aside.path);
+      return true;
+    } on Object {
+      return false;
+    }
+  }
+
+  // What a saved copy holds, taken a piece at a time: anything damaged is skipped, and the rest
+  // kept. [mine]: this run has changes of its own already, which the copy's older entries don't
+  // undo (the newer entry wins, as with the account's copy).
+  void _takeIn(Map<dynamic, dynamic> data, {required bool mine}) {
+    final saved = data['progress'];
+    if (saved is Map) {
+      final theirs = {
+        for (final e in saved.entries)
+          if (e.key is String && e.value is Map)
+            e.key as String: (e.value as Map).cast<String, dynamic>(),
+      };
+      if (!mine) {
+        progress = theirs;
+      } else {
+        num at(Object? v) => v is Map ? (v['updated'] as num?) ?? 0 : 0;
+        progress = {
+          ...theirs,
+          for (final e in progress.entries)
+            if (at(e.value) >= at(theirs[e.key])) e.key: e.value,
+        };
+      }
+    }
+    final listed = data['list'];
+    if (listed is List) {
+      final kept = listed.whereType<String>().toList();
+      list = mine ? _applyListMarks({...list, ...kept}.toList()) : kept;
+    }
+    if (data['region'] case final String r) {
+      region = (mine ? _regionOf(progress[_regionMark]) : null) ?? r;
+    }
+    if (data['unsent'] case final bool u) unsent = unsent || u;
+    if (data['owner'] case final String o) owner ??= o;
+    if (data['finishedSince'] case final num at) finishedSince = at.toInt();
+    if (data['parked'] case final Map p) {
+      parked = {
+        for (final e in p.entries)
+          if (e.key is String && e.value is Map)
+            e.key as String: (e.value as Map).cast<String, dynamic>(),
+        ...parked,
+      };
+    }
+  }
+
+  // Tried again before each write while the file at start couldn't be read: once it reads, what it
+  // holds is taken in with this run's changes; once a copy of it is set aside, it may be written.
+  bool _mayWrite() {
+    if (!_unread) return true;
     try {
       final data = jsonDecode(file.readAsStringSync());
-      if (data is! Map) return;
-      // Taken a piece at a time: anything damaged is skipped, and the rest kept.
-      final saved = data['progress'];
-      if (saved is Map) {
-        progress = {
-          for (final e in saved.entries)
-            if (e.key is String && e.value is Map)
-              e.key as String: (e.value as Map).cast<String, dynamic>(),
-        };
-      }
-      final listed = data['list'];
-      if (listed is List) list = listed.whereType<String>().toList();
-      if (data['region'] case final String r) region = r;
-      if (data['unsent'] case final bool u) unsent = u;
-      if (data['owner'] case final String o) owner = o;
-      if (data['finishedSince'] case final num at) finishedSince = at.toInt();
-      if (data['parked'] case final Map p) {
-        parked = {
-          for (final e in p.entries)
-            if (e.key is String && e.value is Map)
-              e.key as String: (e.value as Map).cast<String, dynamic>(),
-        };
-      }
+      if (data is Map) _takeIn(data, mine: true);
+      _unread = false;
+      return true;
+    } on FormatException {
+      // Damaged: kept aside, then written over.
     } on Object {
-      // Nothing saved yet, or a damaged file: start again rather than refuse to open.
+      // Still held: tried again at the next change.
+      return false;
     }
+    if (!_keptAside) _keptAside = _setAside();
+    _unread = !_keptAside;
+    return _keptAside;
   }
 
   final File file;
@@ -124,6 +188,7 @@ class Store extends ChangeNotifier {
   Future<void>? _writing;
 
   void _write() {
+    if (!_mayWrite()) return;
     if (!away) {
       writeSafely(file, _json());
       return;
@@ -319,13 +384,18 @@ class Store extends ChangeNotifier {
     return updated < finishedSince;
   }
 
-  bool finished(String key) {
-    final e = progress[key];
-    return !key.startsWith('#') &&
-        e is Map &&
-        ((e['duration'] as num?) ?? 0) == 0 &&
-        ((e['time'] as num?) ?? 0) > 0;
-  }
+  bool finished(String key) => !key.startsWith('#') && isFinished(progress[key]);
+
+  // Whether a saved entry is a place played to its end (or marked watched by hand): no length
+  // left, and how far it went kept. One cleared, or marked not watched, has no time either, and
+  // isn't (smart downloads ask this of an episode before deleting its file).
+  static bool isFinished(Object? entry) =>
+      entry is Map && ((entry['duration'] as num?) ?? 0) == 0 && ((entry['time'] as num?) ?? 0) > 0;
+
+  // Marked watched by hand (setEpisodesWatched) rather than played: its time is the mark's 1.
+  static bool markedByHand(Object? entry) =>
+      isFinished(entry) && ((entry as Map)['time'] as num) <= _handMark;
+  static const _handMark = 1;
 
   // 1 for thumbs up, -1 for thumbs down, 0 for neither.
   int rating(String slug) => switch ((progress['$_rateMark$slug'] as Map?)?['time']) {
@@ -433,7 +503,7 @@ class Store extends ChangeNotifier {
   void setEpisodesWatched(Iterable<String> keys, bool on) {
     for (final key in keys) {
       if (on) {
-        if (!finished(key)) _mark(key, time: 1);
+        if (!finished(key)) _mark(key, time: _handMark.toDouble());
       } else if (finished(key) || resumeOf(key) != null) {
         _clear(key);
       }

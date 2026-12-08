@@ -53,11 +53,18 @@ void main() {
   tearDown(() => onTv = false);
 
   group('shelf headings', () {
-    test('about 30 on a computer, smaller in a narrow window, 22 on a phone', () {
+    test('the arrow hangs in the margin of a wide window, and sits in the row of a narrow one', () {
+      if (macButtonsWidth > 0) return;
+      expect(Header.edgesFor(1920).inline, isFalse);
+      expect(Header.edgesFor(1366).inline, isFalse);
+      expect(Header.edgesFor(1000).inline, isTrue);
+    });
+
+    test('about 30 on a computer, smaller in a narrow window, 20 on a phone', () {
       expect(headingSize(1920), 30);
       expect(headingSize(1366), inInclusiveRange(28, 30));
       expect(headingSize(900), 24);
-      expect(headingSize(400), 22);
+      expect(headingSize(400), 20);
       onTv = true;
       expect(headingSize(960), 28);
     });
@@ -108,9 +115,16 @@ void main() {
       for (final w in widths) {
         final e = Header.edgesFor(w);
         final g = gutter(w);
-        // Back arrow, gap, then the wordmark, at the page's left edge.
-        expect(e.left + e.arrow + e.gap, moreOrLessEquals(g), reason: 'at $w');
-        expect(e.arrow, greaterThanOrEqualTo(24), reason: 'the arrow still fits at $w');
+        if (e.inline) {
+          // No room in the margin: the arrow in the row, on the page's edge.
+          expect(e.left, moreOrLessEquals(g), reason: 'at $w');
+        } else {
+          // Back arrow in the margin, gap, then the wordmark, at the page's left edge.
+          expect(e.left + e.arrow + e.gap, moreOrLessEquals(g), reason: 'at $w');
+        }
+        // A whole target, and about 24 between its glyph and the wordmark either way.
+        expect(e.arrow, greaterThanOrEqualTo(44), reason: 'at $w');
+        expect(e.gap + (e.arrow - 24) / 2, inInclusiveRange(20, 26), reason: 'the gap at $w');
         expect(e.left, greaterThanOrEqualTo(0));
         // Settings' glyph at the right edge.
         expect(e.right + Header.iconInset, moreOrLessEquals(g), reason: 'at $w');
@@ -122,8 +136,8 @@ void main() {
       addTearDown(() => fullscreen.value = false);
       for (final w in widths) {
         final top = Header.edgesFor(w).top;
-        // One row centres 44 high controls in its 64; two rows start their first below.
-        final controls = w > headerWraps ? top + (64 - 44) / 2 : top;
+        // Both layouts centre 44 high controls in a first row 64 high.
+        final controls = top + (64 - 44) / 2;
         expect(controls, greaterThanOrEqualTo(buttonsHeight), reason: 'at $w');
       }
       expect(Header.heightFor(const Size(1500, 900)), 88);

@@ -1,8 +1,12 @@
 // The bell on a series' page: whether its new episodes are told (in Coming soon, by the dot on
 // My list and, on a phone, in a notification). Lit while the series is followed, by My list, a
-// recent episode or the bell itself; a press turns it off or on (series_alerts.dart).
+// recent episode or the bell itself; a press turns it off or on (series_alerts.dart). Turned on,
+// an Android phone may ask for notifications (notify_ask.dart).
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
+import '../android/notify_ask.dart';
 import '../app.dart';
 import '../data/coming.dart' show followedTitles;
 import '../data/series_alerts.dart';
@@ -27,6 +31,7 @@ class FollowBell extends StatelessWidget {
             // A thumbs down stops them; following again takes it off.
             if (!on && app.store.rating(slug) < 0) app.store.setRating(slug, 0);
             SeriesAlerts.shared.follow(slug, !on);
+            if (!on) unawaited(NotifyAsk.shared.after(context, NotifyWhy.series));
           },
           builder: (_, hover) => Padding(
             padding: const EdgeInsets.all(Space.s2),

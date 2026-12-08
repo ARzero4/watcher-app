@@ -5,10 +5,12 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart' show KeyDownEvent, KeyEvent, KeyUpEvent, LogicalKeyboardKey;
+import 'package:flutter/services.dart'
+    show HardwareKeyboard, KeyDownEvent, KeyEvent, KeyUpEvent, LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 
 import '../android/host.dart';
+import '../input/controller.dart' show Buzz, Controllers;
 import 'display_size.dart';
 import 'tokens.dart';
 
@@ -20,9 +22,14 @@ bool bigTargets = Platform.isAndroid || Platform.isIOS;
 const touchTarget = 48.0;
 
 // One height for the controls that stand side by side in a row (chips, dropdown fields, buttons
-// such as Select, and the List and Posters switch), so their tops and bottoms line up: 44, and 48
-// on a TV, seen from across the room. A phone's are drawn at 44 too, in a finger's 48 (MinTarget).
-double get controlHeight => onTv ? 48 : 44;
+// such as Select, and the List and Posters switch), so their tops and bottoms line up: 44, 48 on
+// a TV, seen from across the room, and 40 drawn on a phone or tablet, in a finger's 48
+// (MinTarget).
+double get controlHeight => onTv
+    ? 48
+    : handheld
+    ? 40
+    : 44;
 
 bool get isTouch => touchDevice.value;
 
@@ -117,6 +124,19 @@ class ArrowsLeave extends StatelessWidget {
   );
 }
 
+// The keys that press a thing: OK on a remote, Enter, a controller's A.
+final okKeys = {
+  LogicalKeyboardKey.select,
+  LogicalKeyboardKey.enter,
+  LogicalKeyboardKey.numpadEnter,
+  LogicalKeyboardKey.gameButtonA,
+};
+
+// Whether one of them is held down now, or a controller's Y (options, at once).
+bool get okHeld => HardwareKeyboard.instance.logicalKeysPressed.any(
+  (k) => okKeys.contains(k) || k == LogicalKeyboardKey.gameButtonY,
+);
+
 class Tap extends StatefulWidget {
   const Tap({
     super.key,
@@ -128,6 +148,7 @@ class Tap extends StatefulWidget {
     this.label,
     this.onHold,
     this.autofocus = false,
+    this.toggled,
   });
 
   final Widget Function(BuildContext context, bool hover) builder;
@@ -143,6 +164,8 @@ class Tap extends StatefulWidget {
   // Told when the keyboard's or a remote's focus comes and goes.
   final ValueChanged<bool>? onFocus;
   final String? label;
+  // A switch's state, on or off, read out with its label ("My list", on). Null for a button.
+  final bool? toggled;
 
   @override
   State<Tap> createState() => _TapState();
@@ -153,22 +176,25 @@ class _TapState extends State<Tap> {
   Timer? holding;
   bool held = false;
 
-  static final _ok = {
-    LogicalKeyboardKey.select,
-    LogicalKeyboardKey.enter,
-    LogicalKeyboardKey.numpadEnter,
-    LogicalKeyboardKey.gameButtonA,
-  };
   static const _hold = Duration(milliseconds: 600);
 
-  // OK goes down: held long enough, it's the second thing; up sooner, it's a press.
+  // OK goes down: held long enough, it's the second thing; up sooner, it's a press. A
+  // controller's Y is the second thing at once (a poster's options).
   KeyEventResult onKey(FocusNode _, KeyEvent e) {
-    if (!_ok.contains(e.logicalKey)) return KeyEventResult.ignored;
+    if (e.logicalKey == LogicalKeyboardKey.gameButtonY) {
+      if (e is KeyDownEvent) {
+        Controllers.shared.buzz(Buzz.hold);
+        widget.onHold?.call();
+      }
+      return KeyEventResult.handled;
+    }
+    if (!okKeys.contains(e.logicalKey)) return KeyEventResult.ignored;
     if (e is KeyDownEvent) {
       held = false;
       holding?.cancel();
       holding = Timer(_hold, () {
         held = true;
+        Controllers.shared.buzz(Buzz.hold);
         widget.onHold?.call();
       });
     } else if (e is KeyUpEvent) {
@@ -223,6 +249,7 @@ class _TapState extends State<Tap> {
       button: true,
       enabled: onTap != null,
       label: widget.label,
+      toggled: widget.toggled,
       excludeSemantics: widget.label != null,
       child: widget.onHold == null || onTap == null
           ? detector

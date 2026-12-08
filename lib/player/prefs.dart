@@ -7,6 +7,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import '../data/safe_write.dart';
+import '../design/tokens.dart' show onTv;
 import 'audio.dart';
 import 'sound_order.dart';
 
@@ -14,35 +15,64 @@ const pictureDefaults = <String, Object>{
   'fit': 'auto',
   'aspect': '',
   'zoom': 1.0,
-  'rotate': 0,
-  'flipX': false,
-  'flipY': false,
   'brightness': 1.0,
-  'contrast': 1.0,
-  'saturate': 1.0,
-  'gamma': 1.0,
 };
+
+// Settings no longer offered (9 Dec's options sweep), dropped from what's saved: the picture
+// turned or flipped, contrast, colour and gamma, Skip by (10 s now), the switch for syncing
+// subtitles by ear (always on), the subtitles' colour (white), loading ahead while paused (the
+// lane decides by the network), and the old volume and boost. The equaliser, Clearer voices and
+// Night mode become one Sound style; the two intro switches one choice ([PlayerPrefs.migrate]).
+const retiredPrefs = {
+  'rotate',
+  'flipX',
+  'flipY',
+  'contrast',
+  'saturate',
+  'gamma',
+  'skip',
+  'syncSubtitles',
+  'subColor',
+  'loadPaused',
+  'volume',
+  'boost',
+  'eq',
+  'voiceBoost',
+  'nightMode',
+  'skipButtons',
+  'autoSkip',
+};
+
+// How far a key, a double tap, the media keys or a remote skip: fixed, as double taps add up and
+// held keys go further the longer they're held.
+const skipSeconds = 10;
+
+// The sound styles (prefs 'soundStyle'), in the menu's order, with their names.
+const soundStyles = {
+  'normal': 'Normal',
+  'voices': 'Clearer voices',
+  'night': 'Night',
+  'music': 'Music',
+};
+
+// What Skip intro does where an intro's or recap's times are known (prefs 'intros'): a button to
+// press, skipped by itself with a moment to undo, or nothing. Shown in the app's Settings.
+const introChoices = {'button': 'Show a Skip button', 'auto': 'Skip by themselves', 'off': 'Off'};
 
 const _defaults = <String, Object>{
   // The player's own volume, 0 to 2 (200%); the device's is only moved at its ends
-  // (volume_boost.dart). 'volume' and 'boost' are older settings, no longer used.
+  // (volume_boost.dart).
   'appVolume': 1.0,
-  'volume': 1.0,
   'muted': false,
   'speed': 1.0,
-  'skip': 10,
   ...pictureDefaults,
-  'boost': 1.0,
-  'eq': [0, 0, 0, 0, 0],
   // The sound earlier (negative) or later than the picture, in seconds: for speakers or
   // headphones that lag (Bluetooth). Kept for the device, not per film.
   'audioDelay': 0.0,
-  // Loud parts quieter and quiet parts louder, for watching at night.
-  'nightMode': false,
-  // Speech lifted over music and effects.
-  'voiceBoost': false,
+  // One of [soundStyles]: as made, speech lifted over music and effects, loud parts quieter and
+  // quiet parts louder for watching at night, or fuller for music.
+  'soundStyle': 'normal',
   'subSize': 100,
-  'subColor': 'ffffff',
   'subBack': 'soft',
   'subLine': 88,
   // Subtitles show, in English until another language is chosen; the switch beside Subtitles
@@ -53,24 +83,20 @@ const _defaults = <String, Object>{
   // people watching); '' for none.
   'subLang2': '',
   'audioLang': 'hin',
-  // A subtitle from an add-on (or one of the viewer's own) is moved to when the film's lines are
-  // spoken, once enough of the film has been heard (subtitle_sync.dart).
-  'syncSubtitles': true,
   'surround': 'automatic',
   'delays': <String, double>{},
   // Per title (by its address): whether subtitles show, and the sound track chosen.
   'subtitlesFor': <String, bool>{},
   'soundsFor': <String, Map<String, String>>{},
-  // On a computer: films open in fullscreen.
+  // On a computer: films open in fullscreen. Shown in the app's Settings.
   'openFullscreen': false,
   // How fast streams arrive here, in bytes a second; 0 until a film has played.
   'netSpeed': 0.0,
   // On a phone: per kind of copy ("HEVC 10"), the height at which it dropped frames.
   'tooHeavy': <String, int>{},
-  // Skip intro, Skip recap and Next episode, when their times are known.
-  'skipButtons': true,
-  // Intros and recaps skipped by themselves, with a moment to undo it.
-  'autoSkip': false,
+  // Skip intro and Skip recap, when their times are known: one of [introChoices]. Next episode
+  // shows unless it's 'off'. Shown in the app's Settings.
+  'intros': 'button',
   // What the clock by the timeline shows: 'elapsed' (12:03 / 45:00), 'left' (time left at the
   // speed playing) or 'ends' (the time of day it ends). Tapped through in turn.
   'clock': 'elapsed',
@@ -79,13 +105,14 @@ const _defaults = <String, Object>{
   // chosen.
   'enhance': false,
   // On a phone: the chip's decoder draws straight onto the screen, for phones too weak for the
-  // usual drawing. Brightness, contrast and copies the chip can't decode don't show then.
+  // usual drawing. Brightness and copies the chip can't decode don't show then. Shown in the
+  // app's Settings, on Android phones.
   'directToScreen': false,
   // On a phone: the film's sound carries on with the screen off or Watcher left, the picture
   // coming back on return (lib/android/background_sound.dart).
   'keepSound': false,
-  // The fast lane goes on fetching while a film is paused, into its store on this device, so a
-  // pause fills it. On a phone, only on Wi-Fi unless the next is on.
+  // No longer chosen (retiredPrefs): the lane loads ahead while paused except where data costs.
+  // Read only by the app's Settings until its row goes; never saved again.
   'loadPaused': true,
   // On a phone's mobile data: the lane at full speed, as on Wi-Fi (more connections, reading
   // further ahead), rather than as a player reads, which uses less data on a film left early.
@@ -102,7 +129,8 @@ const _seriesKept = 300;
 class PlayerPrefs extends ChangeNotifier {
   PlayerPrefs(this.file) {
     try {
-      final found = (jsonDecode(file.readAsStringSync()) as Map).cast<String, Object?>();
+      final saved = (jsonDecode(file.readAsStringSync()) as Map).cast<String, Object?>();
+      final found = migrate(saved);
       // Older copies saved every setting; one still at its default follows the default again.
       for (final e in found.entries) {
         if (_defaults.containsKey(e.key) && jsonEncode(e.value) == jsonEncode(_defaults[e.key])) {
@@ -113,6 +141,8 @@ class PlayerPrefs extends ChangeNotifier {
         _chosen[e.key] = e.value;
       }
       values.addAll(_chosen);
+      // Written again without the settings no longer offered, once.
+      if (saved.keys.any(retiredPrefs.contains)) save();
     } on FileSystemException {
       // Nothing saved yet.
     } on FormatException {
@@ -155,12 +185,70 @@ class PlayerPrefs extends ChangeNotifier {
   }
 
   double number(String key) => (values[key] as num).toDouble();
-  List<double> get eq => (values['eq'] as List).map((n) => (n as num).toDouble()).toList();
   double delayOf(String saveAs) => ((values['delays'] as Map)[saveAs] as num? ?? 0).toDouble();
-  Surround get surround => Surround.values.firstWhere(
-    (s) => s.name == values['surround'],
-    orElse: () => Surround.automatic,
-  );
+
+  // The speakers: chosen on a computer or TV; a phone (whose row is hidden) fits the sound to
+  // itself.
+  Surround get surround => phoneSpeakers
+      ? Surround.automatic
+      : Surround.values.firstWhere(
+          (s) => s.name == values['surround'],
+          orElse: () => Surround.automatic,
+        );
+
+  // Whether this is a phone or tablet (not a TV), whose Speakers row isn't offered. Tests may
+  // set [phoneSpeakersFor].
+  static bool? phoneSpeakersFor;
+  static bool get phoneSpeakers =>
+      phoneSpeakersFor ?? ((Platform.isAndroid || Platform.isIOS) && !onTv);
+
+  String get soundStyle {
+    final style = values['soundStyle'];
+    return soundStyles.containsKey(style) ? style as String : 'normal';
+  }
+
+  String get intros {
+    final choice = values['intros'];
+    return introChoices.containsKey(choice) ? choice as String : 'button';
+  }
+
+  // Settings saved by an older Watcher, as they are now: the equaliser and its two switches as
+  // one Sound style, the two intro switches as one choice, and those no longer offered dropped.
+  // A choice already made the new way stays.
+  static Map<String, Object?> migrate(Map<String, Object?> saved) {
+    final out = {
+      for (final e in saved.entries)
+        if (!retiredPrefs.contains(e.key)) e.key: e.value,
+    };
+    if (!saved.containsKey('soundStyle')) {
+      final eq = saved['eq'];
+      final bands = eq is List && eq.every((n) => n is num)
+          ? [for (final n in eq) (n as num).toDouble()]
+          : null;
+      String? preset;
+      if (bands != null) {
+        for (final e in _eqPresets.entries) {
+          if (listEquals(e.value.map((n) => n.toDouble()).toList(), bands)) preset = e.key;
+        }
+      }
+      final style = saved['nightMode'] == true
+          ? 'night'
+          : saved['voiceBoost'] == true
+          ? 'voices'
+          : preset ?? 'normal';
+      if (style != 'normal') out['soundStyle'] = style;
+    }
+    if (!saved.containsKey('intros') &&
+        (saved.containsKey('autoSkip') || saved.containsKey('skipButtons'))) {
+      final intros = saved['autoSkip'] == true
+          ? 'auto'
+          : saved['skipButtons'] == false
+          ? 'off'
+          : 'button';
+      if (intros != 'button') out['intros'] = intros;
+    }
+    return out;
+  }
 
   // [soon]: a setting changed many times a second (a volume swipe, a pinch) is written a moment
   // after it settles, not at each step, which would stutter on a phone. [save] writes it now.
@@ -226,14 +314,12 @@ int level(double value) => ((value - 1) * 100).round().clamp(-100, 100);
 // A forced aspect ratio squeezes the picture rather than resizing it, so it stays centred.
 (double, double) pictureScale({
   required double zoom,
-  required bool flipX,
-  required bool flipY,
   required String aspect,
   required double width,
   required double height,
 }) {
-  var x = zoom * (flipX ? -1 : 1);
-  var y = zoom * (flipY ? -1 : 1);
+  var x = zoom;
+  var y = zoom;
   if (aspect.isNotEmpty && width > 0 && height > 0) {
     final [a, b] = aspect.split(':').map(double.parse).toList();
     final ratio = a / b / (width / height);
@@ -269,26 +355,32 @@ String bestFit({
   return lost <= fillsWithin ? 'cover' : 'contain';
 }
 
-const bands = [(60, 'Bass'), (230, 'Low'), (910, 'Mid'), (3600, 'High'), (14000, 'Air')];
-const eqPresets = {
-  'Flat': [0, 0, 0, 0, 0],
-  'Voices': [-3, -1, 4, 3, 0],
-  'Music': [4, 1, -1, 2, 4],
-  'Night': [-6, -2, 2, 2, -2],
+// The old equaliser's presets, by their saved bands (60, 230, 910, 3600 and 14000 Hz), for
+// [PlayerPrefs.migrate]: Flat became Normal, the others the style of their name.
+const _eqPresets = {
+  'normal': [0, 0, 0, 0, 0],
+  'voices': [-3, -1, 4, 3, 0],
+  'music': [4, 1, -1, 2, 4],
+  'night': [-6, -2, 2, 2, -2],
 };
 
-String presetName(List<double> eq) =>
-    eqPresets.entries
-        .where((e) => listEquals(e.value.map((n) => n.toDouble()).toList(), eq))
-        .firstOrNull
-        ?.key ??
-    'Custom';
-
-// mpv's audio filter for the equaliser; empty when it's flat.
-String equaliser(List<double> eq) {
-  final used = [
-    for (final (i, gain) in eq.indexed)
-      if (gain != 0) 'equalizer=f=${bands[i].$1}:t=o:w=1.5:g=${gain.toStringAsFixed(0)}',
-  ];
-  return used.isEmpty ? '' : 'lavfi=[${used.join(',')}]';
-}
+// mpv's sound filters for a style; empty for Normal.
+List<String> soundFilters(String style) => switch (style) {
+  // Clearer voices: the band speech carries lifted, rumble lowered.
+  'voices' => const [
+    'lavfi=[equalizer=f=2500:t=o:w=1.2:g=5,equalizer=f=1000:t=o:w=1:g=2,'
+        'equalizer=f=120:t=o:w=1:g=-4]',
+  ],
+  // Night: loud parts pressed down, the whole lifted back, and nothing let past full.
+  'night' => const [
+    'lavfi=[acompressor=threshold=0.05:ratio=6:attack=10:release=300:makeup=4,'
+        'alimiter=limit=0.95]',
+  ],
+  // Music: fuller lows and highs.
+  'music' => const [
+    'lavfi=[equalizer=f=60:t=o:w=1.5:g=4,equalizer=f=230:t=o:w=1.5:g=1,'
+        'equalizer=f=910:t=o:w=1.5:g=-1,equalizer=f=3600:t=o:w=1.5:g=2,'
+        'equalizer=f=14000:t=o:w=1.5:g=4]',
+  ],
+  _ => const [],
+};

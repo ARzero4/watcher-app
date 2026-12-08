@@ -351,8 +351,9 @@ void main() {
           Episode(2, 'Two', 2027, null, null, DateTime(2027, 1, 17)),
         ]),
       ];
-      expect(releaseOf(show(), coming, now: now), (out: false, day: DateTime(2027, 1, 10)));
-      expect(comesOut(releaseOf(show(), coming, now: now), now: now), 'Comes out 10 Jan 2027');
+      // Out here the day after its air date (catalogue.dart's outDayOf).
+      expect(releaseOf(show(), coming, now: now), (out: false, day: DateTime(2027, 1, 11)));
+      expect(comesOut(releaseOf(show(), coming, now: now), now: now), 'Comes out 11 Jan 2027');
       final aired = [
         season(1, [Episode(1, 'One', 2026, null, null, DateTime(2026, 12, 1))]),
         ...coming.skip(1),
@@ -397,11 +398,9 @@ void main() {
       expect(soon, isNot(contains('Play')));
       expect(soon, isNot(contains('Download')));
       expect(soon, contains('Add to my list'));
-      expect(soon, contains('Details'));
-      // Out, with no source: Play says so, and still looks.
+      // Out, with no source: nothing that would open the player.
       final none = labels(film(released: '2001-01-01', year: 2001, noSource: true));
-      expect(none.first, 'No source right now');
-      expect(none, contains('Download'));
+      expect(none, ['Add to my list', 'Details']);
       // Out, with a source: Play.
       expect(labels(film(released: '2001-01-01', year: 2001)).first, 'Play');
     });

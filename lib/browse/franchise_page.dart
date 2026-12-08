@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 import '../data/catalogue.dart' as data;
+import '../data/hidden.dart' show HiddenTitles;
 import '../design/picture.dart';
 import '../design/tokens.dart';
 import '../home/widgets.dart' show MoreText;
@@ -22,20 +23,43 @@ class FranchisePage extends StatefulWidget {
 }
 
 class _FranchisePageState extends State<FranchisePage> {
-  late final data.Franchise? folder = app.catalogue.franchise(widget.id);
-  late final List<data.Title> films = folder == null
-      ? const []
-      : app.catalogue.titlesAt(folder!.films);
+  // The folder and its films offered (those with a source), read again when the catalogue or the
+  // titles with no source change.
+  data.Franchise? get folder {
+    _read();
+    return _folder;
+  }
+
+  List<data.Title> get films {
+    _read();
+    return _films;
+  }
+
+  void _read() {
+    final from = (app.catalogue, HiddenTitles.shared.generation);
+    if (from == _readFrom) return;
+    _readFrom = from;
+    final f = _folder = app.catalogue.franchise(widget.id);
+    _films = f == null ? const [] : app.catalogue.titlesAt(f.films);
+  }
+
+  data.Franchise? _folder;
+  List<data.Title> _films = const [];
+  (data.Catalogue, int)? _readFrom;
 
   @override
   void initState() {
     super.initState();
     app.store.addListener(refresh);
+    HiddenTitles.shared.addListener(refresh);
+    app.catalogueChanged.addListener(refresh);
   }
 
   @override
   void dispose() {
     app.store.removeListener(refresh);
+    HiddenTitles.shared.removeListener(refresh);
+    app.catalogueChanged.removeListener(refresh);
     super.dispose();
   }
 

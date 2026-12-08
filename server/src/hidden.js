@@ -1,12 +1,16 @@
 // Titles the apps leave out because they have nothing to play, told to the apps at once rather
 // than with the next daily catalogue. Two sources, put together:
 //
-//   the source check (availability.js): released titles its latest trusted run found no source
-//   for, read from its file (/data/availability.json) as tool/build-db.mjs reads it for the
-//   catalogue's `unplayable` page: only results marked { ok: false } (a run the guard held marks
-//   none), and a file that doesn't parse leaves the last good list in place (or, at a start, its
-//   newest dated backup). The file is looked at every 30 seconds, so a run's results reach the
-//   apps within a minute of it finishing.
+//   the source check (availability.js, and the checks of titles the apps are about to show,
+//   sources.js): released titles last found with no source, read from its file
+//   (/data/availability.json) as tool/build-db.mjs reads it for the catalogue's `unplayable` page:
+//   only results marked { ok: false } (a run the guard held marks none), and a file that doesn't
+//   parse leaves the last good list in place (or, at a start, its newest dated backup). The file
+//   is looked at every 30 seconds, so a run's results reach the apps within a minute of it
+//   finishing; sources.js's are read the moment it writes them. As build-db.mjs does, a title
+//   the check can't check again is left out: one not in the catalogue being served, one that comes
+//   with Watcher (its own copy plays), and one whose release date is still to come. (Until the
+//   served catalogue has been read, at a start, nothing is left out.)
 //
 //   the admin (admin.js, the VPS Dashboard): "Hide (no source)" for a title the check hasn't
 //   caught, and "Show anyway" for one it marked wrongly. Kept in hidden_titles.
@@ -19,14 +23,12 @@
 // within seconds. Hidden titles behave as the catalogue's `unplayable` ones: left out wherever
 // titles are offered, kept in My list, Continue watching, history and downloads.
 import { createHash } from 'node:crypto'
-import { createReadStream, createWriteStream, existsSync, promises as fs, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
-import { pipeline } from 'node:stream/promises'
-import { createGunzip } from 'node:zlib'
 
 import { AccountError } from './accounts.js'
 import { plainName } from './requests.js'
+import { servedCatalogue } from './served.js'
 
 export const CHECK_EVERY_MS = 30 * 1000
 const SLUG = /^[a-z0-9][a-z0-9-]{0,150}$/
@@ -35,6 +37,7 @@ const BY = 60
 const FOUND = 20
 const PAGE = 50
 const KINDS = ['movie', 'series', 'anime']
+const DAY = /^\d{4}-\d{2}-\d{2}$/
 
 const bad = (message) => new AccountError(400, 'BAD_REQUEST', message)
 const iso = (ms) => (ms ? new Date(ms).toISOString() : null)
@@ -70,13 +73,20 @@ function backupsOf(path) {
     .map((n) => join(dir, n))
 }
 
-export function hiddenTitles({ db, config, clock = Date.now, live = null, log = console.log }) {
+export function hiddenTitles({ db, config, clock = Date.now, live = null, log = console.log, catalogue = null }) {
   const file = config.availability ?? join(config.work ?? '.', 'availability.json')
+  // The catalogue being served (served.js), shared with sources.js.
+  const onDisk = catalogue ?? servedCatalogue({ config, clock, log })
   // The check's list as last read well: null until then.
   let check = null
   let seen = null
   let version = null
   let served = null
+  let today = null
+  // What the served catalogue says of each title the check marked, for its version.
+  let facts = { version: null, bySlug: new Map() }
+  let looking = null
+  let again = false
 
   const rows = () => db.prepare('SELECT * FROM hidden_titles ORDER BY added_at DESC').all()
   const record = (type, detail) =>
@@ -84,12 +94,35 @@ export function hiddenTitles({ db, config, clock = Date.now, live = null, log = 
       .prepare('INSERT INTO activity (at, type, person_id, username, detail) VALUES (?,?,NULL,NULL,?)')
       .run(clock(), type, detail)
 
+  // Whether a title the check marked is one it can check again, as build-db.mjs's `unplayable`
+  // page has it: in the catalogue served, not Watcher's own, and out. All of them while no
+  // catalogue has been read.
+  function checkable(slug) {
+    const reader = onDisk.now()
+    if (!reader) return true
+    if (facts.version !== reader.version) facts = { version: reader.version, bySlug: new Map() }
+    if (!facts.bySlug.has(slug)) {
+      let f
+      try {
+        f = reader.titles.facts(slug)
+      } catch {
+        f = { play: false, released: null }
+      }
+      facts.bySlug.set(slug, f)
+    }
+    const f = facts.bySlug.get(slug)
+    if (!f || f.play) return false
+    return !(typeof f.released === 'string' && DAY.test(f.released) && f.released > today)
+  }
+
   // Works out what the apps get, and tells them when it changed.
   function settle() {
+    today = new Date(clock()).toISOString().slice(0, 10)
     const admin = rows()
     const shown = admin.filter((r) => r.mode === 'show').map((r) => r.slug).sort()
     const away = new Set(shown)
-    const slugs = [...new Set([...(check?.slugs ?? []), ...admin.filter((r) => r.mode === 'hide').map((r) => r.slug)])]
+    const fromCheck = [...(check?.slugs ?? [])].filter(checkable)
+    const slugs = [...new Set([...fromCheck, ...admin.filter((r) => r.mode === 'hide').map((r) => r.slug)])]
       .filter((slug) => !away.has(slug))
       .sort()
     const checked = check !== null
@@ -108,15 +141,46 @@ export function hiddenTitles({ db, config, clock = Date.now, live = null, log = 
 
   // Reads the check's file again if it changed. A file that can't be read keeps the last good
   // list; with none yet (a start), its newest dated backup that reads is used. True when what
-  // the apps get changed. Never throws: it runs on a timer.
-  function refreshCheck() {
+  // the apps get changed. Never throws: it runs on a timer. { force: true } reads it whatever its
+  // time and size say (the service's own checks have just written it, sources.js).
+  function refreshCheck({ force = false } = {}) {
+    if (force) seen = null
+    look()
     try {
-      return readAgain()
+      const changed = readAgain()
+      // A new day: titles whose release date has come are hidden now if marked.
+      if (!changed && today !== new Date(clock()).toISOString().slice(0, 10)) {
+        const was = version
+        settle()
+        return version !== was
+      }
+      return changed
     } catch (error) {
       log(`hidden: source check list not read (${error?.message})`)
       return false
     }
   }
+
+  // The served catalogue, looked at again (only its note's version is read unless it changed);
+  // once a new one is open, what the apps get is worked out again. In the background, one look
+  // at a time.
+  function look() {
+    if (looking) {
+      // Asked while a look is going, which may have read the note before it changed: once more.
+      again = true
+      return looking
+    }
+    looking = (async () => {
+      do {
+        again = false
+        await onDisk.current().catch((error) => log(`hidden: the served catalogue not read (${error?.message})`))
+      } while (again)
+    })().finally(() => {
+      looking = null
+    })
+    return looking
+  }
+  onDisk.onChange(() => settle())
 
   function readAgain() {
     let stat = null
@@ -156,40 +220,25 @@ export function hiddenTitles({ db, config, clock = Date.now, live = null, log = 
 
   let names = null
   async function catalogueTitles() {
-    const info = await fs.readFile(join(config.catalogue, 'watcher.db.json'), 'utf8').catch(() => null)
-    let at = null
+    const reader = await onDisk.current().catch(() => null)
+    if (!reader) return names?.list ?? []
+    if (names?.version === reader.version) return names.list
     try {
-      at = JSON.parse(info)?.version ?? null
-    } catch {
-      at = null
-    }
-    if (!at) return []
-    if (names?.version === at) return names.list
-    const temp = join(config.work ?? '.', '.hidden-catalogue.db')
-    try {
-      await pipeline(createReadStream(join(config.catalogue, 'watcher.db.gz')), createGunzip(), createWriteStream(temp))
-      const cat = new DatabaseSync(temp, { readOnly: true })
-      try {
-        const list = cat
-          .prepare('SELECT at, slug, title, year, type, episodes FROM titles ORDER BY at')
-          .all()
-          .map((r) => ({
-            slug: r.slug,
-            name: r.title,
-            year: r.year ?? null,
-            kind: KINDS[r.type] ?? (r.episodes === null ? 'movie' : 'series'),
-            plain: plainName(r.title),
-          }))
-        names = { version: at, list, bySlug: new Map(list.map((t) => [t.slug, t])) }
-        return list
-      } finally {
-        cat.close()
-      }
+      const list = reader.db
+        .prepare('SELECT at, slug, title, year, type, episodes FROM titles ORDER BY at')
+        .all()
+        .map((r) => ({
+          slug: r.slug,
+          name: r.title,
+          year: r.year ?? null,
+          kind: KINDS[r.type] ?? (r.episodes === null ? 'movie' : 'series'),
+          plain: plainName(r.title),
+        }))
+      names = { version: reader.version, list, bySlug: new Map(list.map((t) => [t.slug, t])) }
+      return list
     } catch (error) {
       log(`hidden: catalogue titles unreadable (${error?.message})`)
       return names?.list ?? []
-    } finally {
-      await fs.rm(temp, { force: true })
     }
   }
   const titleOf = (slug) => names?.bySlug.get(slug) ?? null
@@ -217,6 +266,11 @@ export function hiddenTitles({ db, config, clock = Date.now, live = null, log = 
 
   return {
     refreshCheck,
+    // For tests: done once the served catalogue has been looked at and what the apps get settled.
+    settled: async () => {
+      await look()
+      return served ?? settle()
+    },
     // What the apps get.
     served: () => served ?? settle(),
     version: () => (served ?? settle()).version,

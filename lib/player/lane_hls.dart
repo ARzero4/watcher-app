@@ -546,6 +546,8 @@ class _Hls extends _Film {
   Future<void> _readAside(int n) async {
     final list = lists[n];
     if (list.kept != null) return;
+    await _roomAhead(list.uri);
+    if (_closed || list.kept != null) return;
     final t = await _textOrNull(list.uri);
     if (t == null || _closed || list.kept != null || !_safe(t.text, t.base)) return;
     list.kept = t;
@@ -724,6 +726,8 @@ class _Hls extends _Film {
       for (final v in _variants)
         if (v.list != slot.list && v.audio == slot.audio && lists[v.list].kept == null)
           () async {
+            await _roomAhead(lists[v.list].uri);
+            if (_closed || lists[v.list].kept != null) return;
             final t = await _textOrNull(lists[v.list].uri);
             if (t == null || _closed || !_safe(t.text, t.base)) return;
             lists[v.list].kept = t;
@@ -1164,6 +1168,7 @@ class _Hls extends _Film {
   // didn't come; a refusal throws _HostSaid.
   Future<({Uint8List bytes, Uri base})?> _whole(Uri u) async {
     LaneRequest? request;
+    final account = _take(u);
     try {
       request = await _laneGet(FastLane._clientFor(u), u);
       _asking.add(request);
@@ -1192,6 +1197,7 @@ class _Hls extends _Film {
       if (e is TimeoutException) request?.abort(const HttpException('No answer'));
       return null;
     } finally {
+      _give(account);
       if (request != null) _asking.remove(request);
     }
   }
@@ -1201,6 +1207,7 @@ class _Hls extends _Film {
   // [from] to [to] of [u], for a DASH stream's index; null when it doesn't come.
   Future<Uint8List?> _bytesOf(Uri u, int from, int to) async {
     LaneRequest? request;
+    final account = _take(u);
     try {
       request = await _laneGet(FastLane._clientFor(u), u);
       _asking.add(request);
@@ -1223,21 +1230,60 @@ class _Hls extends _Film {
       if (e is TimeoutException) request?.abort(const HttpException('No answer'));
       return null;
     } finally {
+      _give(account);
       if (request != null) _asking.remove(request);
     }
   }
 
+  // A debrid account counts every connection to it as one (wherever the lane opens them: films,
+  // checks, mirrors, and these), and bans one that opens too many: a segment, list or key from
+  // one is counted with the rest while it's asked (_Host._accounts). Gives the account, to give
+  // back with [_give].
+  static String? _take(Uri u) {
+    final account = accountOf(u);
+    if (account != null) _Host._accounts[account] = (_Host._accounts[account] ?? 0) + 1;
+    return account;
+  }
+
+  static void _give(String? account) {
+    if (account == null) return;
+    _Host._accounts[account] = max(0, (_Host._accounts[account] ?? 0) - 1);
+  }
+
+  // A list read in the background (one the player hasn't asked for yet) waits while [u]'s
+  // debrid account has its most under way, a while at most, as the lane's checks do.
+  Future<void> _roomAhead(Uri u) async {
+    for (var waited = 0; !_roomAt(u) && !_closed && waited < 50; waited++) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+  }
+
+  // Whether a segment from [u] may be fetched ahead now: always, but on a debrid account only
+  // while it has fewer than its most under way. The one the player asks for goes regardless, as
+  // the film's own parts do over the one connection kept free.
+  static bool _roomAt(Uri u) {
+    final account = accountOf(u);
+    return account == null || (_Host._accounts[account] ?? 0) < _Host.debridMost;
+  }
+
+  // A header the request refuses (an add-on's with letters outside ASCII) stops it there, so it
+  // doesn't hold one of the host's connections while nobody sends it.
   void _ask(LaneRequest request, Uri u) {
-    headers.forEach(request.set);
-    request.set(HttpHeaders.acceptEncodingHeader, 'identity');
-    final cookies = _cookies[u.host];
-    if (cookies != null &&
-        cookies.isNotEmpty &&
-        !headers.keys.any((k) => k.toLowerCase() == 'cookie')) {
-      request.set(
-        HttpHeaders.cookieHeader,
-        cookies.entries.map((e) => '${e.key}=${e.value}').join('; '),
-      );
+    try {
+      headers.forEach(request.set);
+      request.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      final cookies = _cookies[u.host];
+      if (cookies != null &&
+          cookies.isNotEmpty &&
+          !headers.keys.any((k) => k.toLowerCase() == 'cookie')) {
+        request.set(
+          HttpHeaders.cookieHeader,
+          cookies.entries.map((e) => '${e.key}=${e.value}').join('; '),
+        );
+      }
+    } on Object {
+      request.abort();
+      rethrow;
     }
   }
 
@@ -1652,7 +1698,7 @@ class _Hls extends _Film {
       if (running >= atOnce || held >= _most) break;
       final piece = _pieces[key] ?? _newPiece(n, number);
       final host = hostOf(piece.seg.uri);
-      if ((byHost[host] ?? 0) >= perHost) continue;
+      if ((byHost[host] ?? 0) >= perHost || !_roomAt(piece.seg.uri)) continue;
       _pieces[key] = piece;
       _start(key, piece);
       running++;
@@ -1709,6 +1755,7 @@ class _Hls extends _Film {
       // Learned from the first segment of the picture offered.
       final learn = piece.list != null && piece.list == slot && piece.variant == slot;
       LaneRequest? request;
+      final account = _take(seg.uri);
       try {
         request = await _laneGet(FastLane._clientFor(seg.uri), seg.uri);
         _asking.add(request);
@@ -1899,6 +1946,7 @@ class _Hls extends _Film {
         // The host went quiet: the request is stopped, so it doesn't hold its connection.
         if (e is TimeoutException) request?.abort(const HttpException('No answer'));
       } finally {
+        _give(account);
         if (request != null) _asking.remove(request);
       }
       if (piece.filled > before) {
@@ -1921,7 +1969,7 @@ class _Hls extends _Film {
     if (piece.filled > 0 && piece.seg.key != null) return false;
     final list = lists[n];
     if (list.make != null) return false;
-    final number = list.segs.entries.where((e) => identical(e.value, piece.seg)).firstOrNull?.key;
+    final number = _numberOf(piece, list);
     if (number == null) return false;
     final ({String text, Uri base})? got;
     try {
@@ -1944,6 +1992,29 @@ class _Hls extends _Film {
 
   // Lists being read again for fresh addresses, by number.
   final _renewing = <int, Future<({String text, Uri base})?>>{};
+
+  // The number [piece]'s segment has in [list], the list its bytes come from. Each reading of a
+  // list (a live one every few seconds, a renewal) makes its segments anew, so it's found by
+  // number: the one the player asked for, when the piece comes from that list; otherwise the
+  // segment at the same address (its path, and its bytes when only some are meant), when only
+  // one is.
+  int? _numberOf(_Piece piece, _List list) {
+    final seg = piece.seg;
+    final mine = piece.number;
+    if (mine != null && piece.variant == piece.list && list.segs.containsKey(mine)) return mine;
+    final same = list.segs.entries.where((e) => identical(e.value, seg)).firstOrNull?.key;
+    if (same != null) return same;
+    final alike = list.segs.entries
+        .where(
+          (e) =>
+              e.value.uri.path == seg.uri.path &&
+              e.value.uri.host == seg.uri.host &&
+              e.value.from == seg.from &&
+              e.value.to == seg.to,
+        )
+        .toList();
+    return alike.length == 1 ? alike.single.key : null;
+  }
 
   // Segment [bytes] of picture [from], made to stand in for a segment of picture [to], the one
   // offered, whose start piece the player has: see _Init.restyle. Null when it can't be.

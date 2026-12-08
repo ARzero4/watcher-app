@@ -66,48 +66,67 @@ void main() {
     expect(s.list, ['b', 'a', 'd', 'c']);
   });
 
-  test('a poster\'s options suit what it is', () {
+  test('a poster\'s options suit what it is, never more than four', () {
     final s = store();
     final router = AppRouter();
-    List<String> labels(Title m, {bool inContinue = false}) => [
-      for (final o in posterOptions(_context, m, router, inContinue: inContinue, given: s)) o.label,
+    List<String> labels(Title m, {bool inContinue = false, bool onHome = false}) => [
+      for (final o in posterOptions(
+        _context,
+        m,
+        router,
+        inContinue: inContinue,
+        onHome: onHome,
+        given: s,
+      ))
+        o.label,
     ];
-    expect(labels(title('heat', trailer: 'x')), [
+    // Out, with a source: Play, My list, Details; Not for me only on Home's shelves.
+    expect(labels(title('heat', trailer: 'x')), ['Play', 'Add to my list', 'Details']);
+    expect(labels(title('heat'), onHome: true), [
       'Play',
       'Add to my list',
-      'Download',
       'Details',
-      'Trailer',
-      'Mark as watched',
-      'Show on my Home',
-      'I like this',
       'Not for me',
     ]);
-    // A series not started is chosen on its page; one started resumes where it was left.
-    expect(labels(title('dark', type: 'series', episodes: 26)).first, 'Add to my list');
+    // A series not started is chosen on its page.
+    expect(labels(title('dark', type: 'series', episodes: 26), onHome: true), [
+      'Details',
+      'Add to my list',
+      'Not for me',
+    ]);
+    // One started resumes where it was left; in Continue watching it can leave it.
     s.saveProgress('dark/2:4', 300, 3600);
+    expect(labels(title('dark', type: 'series', episodes: 26)).first, 'Resume');
     expect(labels(title('dark', type: 'series', episodes: 26), inContinue: true), [
       'Resume',
-      'Add to my list',
       'Details',
-      'Mark as watched',
-      'Show on my Home',
-      'I like this',
-      'Not for me',
       'Remove from Continue watching',
+    ]);
+    // A film in Continue watching can also be marked as watched.
+    s.saveProgress('heat', 1200, 6000);
+    expect(labels(title('heat'), inContinue: true), [
+      'Resume',
+      'Details',
+      'Remove from Continue watching',
+      'Mark as watched',
     ]);
     expect(playHrefOf(title('dark', type: 'series', episodes: 26), s), '/watch/dark?ep=2%3A4');
     // A folder opens, or goes on the list.
     expect(labels(title('franchise:mcu')), ['Open', 'Add to my list']);
     // Nothing changes until an option is picked; My list then changes.
-    final mine = posterOptions(_context, title('heat'), router, given: s);
+    final mine = posterOptions(_context, title('alien'), router, given: s);
     expect(s.list, isEmpty);
     mine.firstWhere((o) => o.label == 'Add to my list').onPick();
-    expect(s.list, ['heat']);
-    expect(
-      posterOptions(_context, title('heat'), router, given: s)[1].label,
-      'Remove from my list',
-    );
+    expect(s.list, ['alien']);
+    final again = posterOptions(_context, title('alien'), router, given: s)[1];
+    expect(again.label, 'Remove from my list');
+    // A switch is read out as what it is, with its state.
+    expect((again.toggle, again.on), ('My list', true));
+    // Not for me takes it off Home.
+    final off = posterOptions(_context, title('alien'), router, onHome: true, given: s).last;
+    expect((off.label, off.removes), ('Not for me', true));
+    off.onPick();
+    expect(s.rating('alien'), -1);
   });
 
   test('rows or posters is kept per place on this device', () {

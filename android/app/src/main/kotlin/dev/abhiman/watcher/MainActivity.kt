@@ -37,6 +37,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Rational
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -59,6 +60,7 @@ private const val PREFS = "watcher"
 // Answers from the folder picker and the storage access question.
 private const val CHOOSE_FOLDER = 51
 private const val ASK_STORAGE = 52
+private const val ASK_NOTIFICATIONS = 41
 
 // What Dart can't reach on its own: the device's ID, picture in picture, screen brightness, the
 // media volume and its buttons, links, the connection type and Data Saver, the downloads
@@ -80,6 +82,8 @@ class MainActivity : FlutterActivity() {
     private var channel: MethodChannel? = null
     private var installs: MethodChannel? = null
     private var media: MediaControls? = null
+    // Game controllers: vibration, and the right stick (Pads.kt).
+    private var pads: Pads? = null
     // Whether Dart has said it's listening for install answers on this engine.
     private var listening = false
     private var autoPip = false
@@ -92,7 +96,8 @@ class MainActivity : FlutterActivity() {
     // Likewise for a title tapped in the TV's Continue watching row: its place in Watcher.
     private var askedPlace = false
     private var placeWaiting: String? = null
-    // Told by the player: whether it's open, and whether its own boost is on.
+    // Told by the player: whether it's open, and whether it takes every press of the volume
+    // buttons ("boosted": the player steps its own volume first, the phone's past its ends).
     private var playerOpen = false
     private var boosted = false
     // The volume button whose press went to the player, so its repeats and release do too.
@@ -113,10 +118,13 @@ class MainActivity : FlutterActivity() {
     // the picker, the settings page or the permission question comes back.
     private var choosing: MethodChannel.Result? = null
     private var asking: MethodChannel.Result? = null
+    // Android's notifications question, answered in onRequestPermissionsResult.
+    private var askingNotes: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         media = MediaControls(this, flutterEngine.dartExecutor.binaryMessenger)
+        pads = Pads(flutterEngine.dartExecutor.binaryMessenger)
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "watcher/android")
         channel = ch
         val install = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, INSTALL_CHANNEL)
@@ -309,15 +317,28 @@ class MainActivity : FlutterActivity() {
                 }
                 "wifi" -> result.success(onWifi())
                 "networkInfo" -> result.success(networkInfo())
+                // Whether Watcher's notifications show ("on"), and whether Android would ask for
+                // them (Android 13 on, not granted yet).
+                "notifications" -> result.success(
+                    mapOf("on" to notificationsOn(), "canAsk" to canAskNotifications()),
+                )
+                // Android's own question, asked only after Watcher has said why (lib/android/
+                // notify_ask.dart): "granted", "denied", or "blocked" when Android won't ask again.
                 "askNotifications" -> {
-                    if (Build.VERSION.SDK_INT >= 33 &&
-                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-                        PackageManager.PERMISSION_GRANTED
-                    ) {
-                        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 41)
+                    if (!canAskNotifications()) {
+                        result.success(if (notificationsOn()) "granted" else "blocked")
+                    } else {
+                        askingNotes?.success(notesAnswer())
+                        askingNotes = result
+                        requestPermissions(
+                            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                            ASK_NOTIFICATIONS,
+                        )
                     }
-                    result.success(null)
                 }
+                // Watcher's page in Android's notification settings (Settings shows the way there
+                // while they're off).
+                "notificationSettings" -> result.success(openNotificationSettings())
                 "downloads" -> {
                     DownloadService.show(
                         this,
@@ -354,6 +375,11 @@ class MainActivity : FlutterActivity() {
                 // background (EpisodeJob), and told here when found.
                 "watchEpisodes" -> {
                     EpisodeJob.schedule(this)
+                    result.success(null)
+                }
+                // Alerts turned off, or signed out: no daily look.
+                "stopEpisodes" -> {
+                    EpisodeJob.cancel(this)
                     result.success(null)
                 }
                 "newEpisodes" -> {
@@ -400,6 +426,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pads?.stop()
         holdWifi(false)
         network?.let {
             try {
@@ -736,15 +763,20 @@ class MainActivity : FlutterActivity() {
     // Also a result of the system's search (its address as the intent's data, SearchProvider),
     // and a search itself, typed or spoken, which opens Watcher's search with those words; and a
     // room's link, watcher://join/<CODE>, which Dart turns into joining the room.
+    // A player asked for by another app (no seal: WatchNext.sealed) opens the title's page
+    // instead, so a film never starts streaming, perhaps on mobile data, without the viewer.
+    // A room's or an invite's link (watcher://join, watcher://invite) goes to Dart as it came.
     private fun openPlace(intent: Intent?) {
         val place = when (intent?.action) {
             WatchNext.OPEN_PLACE ->
-                intent.getStringExtra(WatchNext.PLACE)?.also { intent.removeExtra(WatchNext.PLACE) }
-                    ?: intent.dataString
+                (intent.getStringExtra(WatchNext.PLACE)?.also { intent.removeExtra(WatchNext.PLACE) }
+                    ?: intent.dataString)
+                    ?.let { if (WatchNext.sealed(this, intent)) it else WatchNext.asTitlePage(it) }
+                    ?.takeIf { it.isNotEmpty() }
             Intent.ACTION_SEARCH -> intent.getStringExtra(SearchManager.QUERY)?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { "/all?q=" + Uri.encode(it.take(100)) }
-            // A room's link (the manifest's watcher://join filter), as it came.
+            // A room's or an invite's link (the manifest's watcher:// filter), as it came.
             Intent.ACTION_VIEW -> intent.dataString?.takeIf { intent.data?.scheme == "watcher" }
             else -> null
         } ?: return
@@ -753,11 +785,26 @@ class MainActivity : FlutterActivity() {
         else placeWaiting = place
     }
 
-    // While the player is open, the volume buttons go to it once they'd do nothing more on their
-    // own: up with the media volume already at its top, down while the player's boost is on.
-    // Otherwise they work as always. A held button steps the boost about four times a second,
-    // and on the way down stops at 100%, so a second press is what lowers the volume itself.
+    // A controller's sticks: noted for Pads, then as always (Android turns the left stick into
+    // D-pad keys).
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        pads?.noteMotion(ev)
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    // In the background, a controller doesn't go on vibrating.
+    override fun onPause() {
+        pads?.stop()
+        super.onPause()
+    }
+
+    // While the player is open and asks for them ("boosted"), the volume buttons go to it, which
+    // steps its own volume first and the phone's only past its ends (volume_boost.dart), in the
+    // same order as its keys and swipes. Asked for less (an older player), up goes to it only
+    // with the media volume already at its top. Otherwise they work as always. A held button
+    // steps about four times a second.
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        pads?.noteKey(event)
         val code = event.keyCode
         if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) {
             return super.dispatchKeyEvent(event)
@@ -766,7 +813,7 @@ class MainActivity : FlutterActivity() {
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
                 if (event.repeatCount == 0) {
-                    taken = if (playerOpen && channel != null && (if (up) atTop() else boosted)) code else null
+                    taken = if (playerOpen && channel != null && (boosted || (up && atTop()))) code else null
                 }
                 if (taken == code) {
                     if (event.repeatCount % 5 == 0 && (up || boosted)) channel?.invokeMethod("volumeKey", up)
@@ -1105,6 +1152,56 @@ class MainActivity : FlutterActivity() {
             asking?.success(hasStorage())
             asking = null
         }
+        if (requestCode == ASK_NOTIFICATIONS) {
+            askingNotes?.success(notesAnswer())
+            askingNotes = null
+        }
+    }
+
+    // Notifications show: allowed, and not turned off in Android's settings.
+    private fun notificationsOn(): Boolean =
+        (getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager)
+            .areNotificationsEnabled()
+
+    private fun canAskNotifications(): Boolean = Build.VERSION.SDK_INT >= 33 &&
+        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+        PackageManager.PERMISSION_GRANTED
+
+    // After Android's question: refused with no reason to give any more means Android won't show
+    // it again (after two refusals).
+    private fun notesAnswer(): String = when {
+        Build.VERSION.SDK_INT < 33 -> if (notificationsOn()) "granted" else "blocked"
+        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED -> "granted"
+        shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS) -> "denied"
+        else -> "blocked"
+    }
+
+    // Watcher's own notification settings (Android 8 on), else its app page.
+    private fun openNotificationSettings(): Boolean {
+        val pages = buildList {
+            if (Build.VERSION.SDK_INT >= 26) {
+                add(
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, packageName),
+                )
+            }
+            add(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
+        }
+        for (page in pages) {
+            try {
+                startActivity(page)
+                return true
+            } catch (e: ActivityNotFoundException) {
+                // The next.
+            }
+        }
+        return false
     }
 
     private fun launchSettings(): Map<String, String> {

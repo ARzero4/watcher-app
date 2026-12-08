@@ -35,6 +35,9 @@ class CatalogueFile {
   final String path;
   // The download under way, which a second caller waits for rather than taking as finished.
   Future<String?>? _running;
+
+  // True while a newer catalogue is being fetched, patched or unpacked.
+  bool get updating => _running != null;
   void Function(double)? _onProgress;
 
   File get _db => File(path);
@@ -59,33 +62,41 @@ class CatalogueFile {
   // Puts a finished update in place. Called before the database is opened. A file another
   // program holds (an antivirus scan, a second Watcher) leaves the old copy in use, and the
   // update is tried again at the next start rather than stopping this one.
-  Future<void> adoptUpdate() async {
-    try {
-      if (await _next.exists() && await _nextVersion.exists()) {
-        await _next.rename(path);
-        await _nextVersion.rename(_version.path);
-      }
-    } on FileSystemException {
-      // Next time.
-    }
-  }
+  Future<void> adoptUpdate() async => adoptUpdateSync();
 
   // The same, in one step with nothing else let in between, for a catalogue taken over while
   // the app is open (see App.useNewCatalogue). False when the file couldn't be put in place.
+  // Once the database is renamed it has taken over, whatever happens to the version file: that
+  // is written again from the database's own version, so the two can't disagree.
   bool adoptUpdateSync() {
     try {
-      if (_next.existsSync() && _nextVersion.existsSync()) {
-        _next.renameSync(path);
-        _nextVersion.renameSync(_version.path);
-        return true;
-      }
+      if (!_next.existsSync() || !_nextVersion.existsSync()) return false;
+      _next.renameSync(path);
     } on FileSystemException {
       // Next time.
+      return false;
     }
-    return false;
+    try {
+      final named = versionIn(path) ?? _nextVersion.readAsStringSync();
+      writeSafely(_version, named);
+    } on Object {
+      // The database says which it is (_local), so a version file not written is no matter.
+    }
+    try {
+      _nextVersion.deleteSync();
+    } on FileSystemException {
+      // Left for tidying (tidy.dart).
+    }
+    return true;
   }
 
-  Future<String?> _local() async => await _version.exists() ? _version.readAsString() : null;
+  // The version in use: the database's own (its meta), or with none readable the file beside it.
+  Future<String?> _local() async {
+    if (present) {
+      if (versionIn(path) case final named?) return named;
+    }
+    return await _version.exists() ? _version.readAsString() : null;
+  }
 
   Future<String?> _waiting() async {
     try {
@@ -155,17 +166,16 @@ class CatalogueFile {
       return newerCatalogueNeedsApp;
     }
     // A device on the catalogue just before downloads only what changed (tool/build-patch.mjs),
-    // about a fifth of the whole. Any trouble with it, and the whole file comes instead.
+    // about a fifth of the whole. A patch that's damaged, refused or won't apply brings the whole
+    // file instead; a connection that drops or stalls only stops it, to be tried again later
+    // (the whole file would cost about five times the data on the same poor connection).
     final patch = info.data['patch'];
     if (present &&
         patch is Map &&
         patch['bytes'] is int &&
         patch['from'] is String &&
         patch['from'] == await _local()) {
-      try {
-        await _patched(patch['bytes'] as int, patch['from'] as String, version);
-        return null;
-      } on Object {
+      Future<void> clear() async {
         for (final f in [_patch, _next, _nextVersion]) {
           try {
             if (await f.exists()) await f.delete();
@@ -173,6 +183,24 @@ class CatalogueFile {
             // Overwritten by the whole file.
           }
         }
+      }
+
+      try {
+        await _patched(patch['bytes'] as int, patch['from'] as String, version);
+        return null;
+      } on FileSystemException catch (e) {
+        await clear();
+        return diskFull(e)
+            ? 'This device is out of space. Free up some room and try again.'
+            : 'Watcher couldn’t save the catalogue on this device. Try again.';
+      } on IOException {
+        await clear();
+        return 'The download stopped. Check your connection and try again.';
+      } on TimeoutException {
+        await clear();
+        return 'The download stopped. Check your connection and try again.';
+      } on Object {
+        await clear();
       }
     }
     try {
@@ -254,7 +282,8 @@ class CatalogueFile {
     final response = await api.open('/v1/catalogue/patch$_asking').timeout(_idle);
     if (response.statusCode != 200) {
       await response.drain<void>();
-      throw HttpException('The catalogue patch answered ${response.statusCode}');
+      // Not there (or refused): the whole file comes instead.
+      throw FormatException('The catalogue patch answered ${response.statusCode}');
     }
     var done = 0;
     final sink = _patch.openWrite();
@@ -270,6 +299,9 @@ class CatalogueFile {
     if (done != total) throw const HttpException('The patch download ended early');
     await _unready();
     await _db.copy(_next.path);
+    // A copy keeps the old file's time on Windows and macOS: made new, so tidying (tidy.dart)
+    // never takes it for an hours-old leftover while the patch goes in.
+    await _next.setLastModified(DateTime.now());
     final db = _next.path, patchPath = _patch.path;
     await Isolate.run(() => applyPatch(db, patchPath, from: from, to: version));
     await Isolate.run(() => checkCatalogue(db, version: version));
@@ -335,8 +367,10 @@ Future<void> unpackCatalogue(String from, String to) async {
 // damage, which takes a moment, so it's done for a new file, not at every start. Throws a
 // FormatException when it doesn't pass.
 void checkCatalogue(String path, {String? version, bool whole = true}) {
-  // Busy or locked (another program has it) isn't damage, and is passed on as it is.
-  bool held(SqliteException e) => e.resultCode == 5 || e.resultCode == 6;
+  // Only a file SQLite finds damaged (CORRUPT) or not a database at all (NOTADB) is damage. Any
+  // other error (busy or locked by another program, can't open, a passing read error, out of
+  // memory, no permission) is passed on as it is, and the file is kept.
+  bool held(SqliteException e) => !const {11, 26}.contains(e.resultCode & 0xff);
   final Database db;
   try {
     db = sqlite3.open(path, mode: OpenMode.readOnly);
@@ -386,6 +420,22 @@ void checkCatalogue(String path, {String? version, bool whole = true}) {
   }
 }
 
+// The version a catalogue file names in its meta, or null when it can't be read.
+String? versionIn(String path) {
+  try {
+    final db = sqlite3.open(path, mode: OpenMode.readOnly);
+    try {
+      final named = db.select("SELECT value FROM meta WHERE key = 'version'");
+      final v = named.isEmpty ? null : named.first['value'];
+      return v is String && v.isNotEmpty ? v : null;
+    } finally {
+      db.close();
+    }
+  } on Object {
+    return null;
+  }
+}
+
 // A value as a patch line carries it: packed bytes (format 2's details and episodes) come as
 // {"b": base64}, everything else as itself.
 Object? _cell(Object? v) {
@@ -420,6 +470,12 @@ Future<void> applyPatch(
 }) async {
   final db = sqlite3.open(dbPath);
   try {
+    // The copy it's applied to must be the catalogue it was made from: one taken over in
+    // between (App.useNewCatalogue) would come out mixed, and still name the new version.
+    final base = db.select("SELECT value FROM meta WHERE key = 'version'");
+    if (base.isEmpty || base.first['value'] != from) {
+      throw const FormatException('The patch is for another catalogue');
+    }
     db.execute('BEGIN');
     var lines = 0;
     var ended = false;

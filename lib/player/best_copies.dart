@@ -294,7 +294,7 @@ int? minutesOf(String slug, String? ep) {
 // all at once (two at a time on one host), each reading its share of 24 MB, from 512 KB to 2 MB.
 // On a phone away from Wi-Fi, a share of 6 MB, from 256 KB to 1 MB. Nothing on screen waits on
 // it. [alongside]: a film plays meanwhile ([playing] is its copy), so each speed found is only
-// "at least this fast" (Tester.ahead). An HLS or DASH copy is judged by the picture the lane would
+// "at least this fast" (Tester.ahead). [still]: whether to go on, asked before each test starts. An HLS or DASH copy is judged by the picture the lane would
 // choose for this screen and speed, and the line's speed says which copies were truly slow.
 Future<int> testBeforePlay(
   List<Stream> copies, {
@@ -303,6 +303,7 @@ Future<int> testBeforePlay(
   bool metered = false,
   bool alongside = false,
   String? playing,
+  bool Function()? still,
 }) {
   final w = weighing ?? Weighing(verdictOf: tester.of);
   final ranked = w.sorted([
@@ -323,6 +324,7 @@ Future<int> testBeforePlay(
     viewing: w.viewing,
     alongside: alongside,
     playing: playing,
+    still: still,
   );
 }
 

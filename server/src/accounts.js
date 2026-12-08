@@ -67,7 +67,7 @@ export function gate(most, waitMost = Infinity) {
     async run(work) {
       if (running < most) running++
       else if (waiting.length >= waitMost)
-        throw new AccountError(429, 'TOO_MANY', 'Too many sign-ins at once. Try again in a moment.')
+        throw Object.assign(new AccountError(429, 'TOO_MANY', 'Too many sign-ins at once. Try again in a moment.'), { retryAfter: 5 })
       // A job that ends hands its place straight to the next, so running never goes over.
       else await new Promise((go) => waiting.push(go))
       try {
@@ -250,6 +250,8 @@ export function accounts({ db, secret, clock = Date.now }) {
           : 'This account is linked to another phone. Ask the admin to move it.'
       )
       error.record = () => log('device_refused', user, `${device.platform}: ${device.label}`)
+      // The device holding the slot, so the app can name it (the admin unlinks it).
+      error.extra = { device: held.label ?? null }
       throw error
     }
     if (held) {

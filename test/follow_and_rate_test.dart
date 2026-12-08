@@ -119,13 +119,24 @@ void main() {
     addTearDown(catalogue.close);
     final s = store()..toggleList('followed');
     final fresh = newEpisodesFor(s, catalogue, DateTime(2026, 12, 1), now: now);
-    expect(fresh.map((e) => e.name), ['New', 'Today']);
+    // One aired today counts as out from tomorrow: the broadcaster's day is behind India's.
+    expect(fresh.map((e) => e.name), ['New']);
     expect(fresh.first.ep, '1:2');
+    final tomorrow = DateTime(2026, 12, 8, 0, 5);
+    expect(newEpisodesFor(s, catalogue, DateTime(2026, 12, 1), now: tomorrow).map((e) => e.name), [
+      'New',
+      'Today',
+    ]);
     s.saveProgress('followed/1:2', 2390, 2400);
-    expect(newEpisodesFor(s, catalogue, DateTime(2026, 12, 1), now: now).map((e) => e.name), [
+    expect(newEpisodesFor(s, catalogue, DateTime(2026, 12, 1), now: tomorrow).map((e) => e.name), [
       'Today',
     ], reason: 'one already watched isn\'t new');
-    expect(upcomingFor(s, catalogue, now: now).map((e) => e.name), ['Next week']);
+    expect(upcomingFor(s, catalogue, now: now).map((e) => e.name), ['Today', 'Next week']);
+    expect(upcomingFor(s, catalogue, now: now).last.out, DateTime(2026, 12, 15));
+    // Read once and handed to each.
+    final seasons = followedSeasons(s, catalogue);
+    expect(episodeCounts(s, catalogue, seasons: seasons), {'followed': 5});
+    expect(upcomingFor(s, catalogue, now: now, seasons: seasons), hasLength(2));
     expect(episodeCounts(s, catalogue), {'followed': 5});
   });
 

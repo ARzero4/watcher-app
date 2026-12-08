@@ -55,6 +55,12 @@ Int16List episode(int seconds, int seed, {List<double>? intro, int at = 0, doubl
 }
 
 void main() {
+  test('two silences are not an intro', () {
+    // Digital silence (or a steady hum) prints as 0 at every step: alike only by chance.
+    final a = Int32List(600), b = Int32List(600);
+    expect(sharedStretch(a, b), isNull);
+  });
+
   test('the same intro at different places in two episodes is found in both', () {
     final song = tune(60, 7);
     final a = fingerprintOf(episode(240, 1, intro: song, at: 100), rate);

@@ -67,12 +67,14 @@ class MiniPlayer extends ChangeNotifier {
 }
 
 // The box's size: 360 wide on a computer, a little bigger on a big window (up to half as big
-// again at 2560 by 1440), and about two fifths of a phone's width. Always 16:9.
+// again at 2560 by 1440), and about two fifths of a phone's width. Always 16:9, and never taller
+// than the window has room for, [clear] of the header and bars (a very short window).
 @visibleForTesting
-Size miniSize(Size window, {required bool phone}) {
+Size miniSize(Size window, {required bool phone, EdgeInsets clear = EdgeInsets.zero}) {
   final scale = min(window.width / 1280, window.height / 720).clamp(1.0, 1.5);
   final wanted = phone ? window.width * 0.44 : 360 * scale;
-  final width = max(0.0, min(wanted, window.width - Space.s4 * 2));
+  final tall = window.height - clear.vertical - Space.s4 * 2;
+  final width = max(0.0, min(min(wanted, window.width - Space.s4 * 2), tall * 16 / 9));
   return Size(width, width * 9 / 16);
 }
 
@@ -82,7 +84,7 @@ Offset miniPlace(Alignment corner, Size area, Size box, EdgeInsets clear) {
   const gap = Space.s4;
   final left = corner.x < 0 ? clear.left + gap : area.width - clear.right - gap - box.width;
   final top = corner.y < 0 ? clear.top + gap : area.height - clear.bottom - gap - box.height;
-  return Offset(left, top);
+  return Offset(max(0, left), max(0, top));
 }
 
 // The box in its corner, over the pages. Dragged, it follows the pointer and settles in the
@@ -112,7 +114,7 @@ class _MiniDockState extends State<MiniDock> {
     child: LayoutBuilder(
       builder: (context, area) {
         final full = area.biggest;
-        final box = miniSize(full, phone: widget.phone);
+        final box = miniSize(full, phone: widget.phone, clear: widget.clear);
         final at = dragged ?? miniPlace(MiniPlayer.shared.corner, full, box, widget.clear);
         final still = dragged != null || MediaQuery.disableAnimationsOf(context);
         // Empty space around the box lets clicks and taps through to the page.
@@ -176,7 +178,8 @@ class _MiniDockState extends State<MiniDock> {
 // What the box shows over the film: a thin line for how far it's played, a spinner while it
 // loads, and on hover (or a tap, on a touch screen) Play or Pause, back to the full window, and
 // Close. A click on the picture, or a second tap, goes back to the full window too. Nothing here
-// takes the keyboard from the page.
+// takes the keyboard from the page, but the three buttons are there for the arrows of a
+// keyboard, a remote or a controller to reach, and show while one of them has the focus.
 class MiniFrame extends StatefulWidget {
   const MiniFrame({
     super.key,
@@ -201,7 +204,7 @@ class MiniFrame extends StatefulWidget {
 }
 
 class _MiniFrameState extends State<MiniFrame> {
-  bool over = false, tapped = false;
+  bool over = false, tapped = false, focused = false;
   Timer? hide;
 
   @override
@@ -227,7 +230,12 @@ class _MiniFrameState extends State<MiniFrame> {
   @override
   Widget build(BuildContext context) {
     final touch = touchOf(context);
-    final controls = (over && !touch) || tapped;
+    final controls = (over && !touch) || tapped || focused;
+    // Kept in place while hidden, so the arrows can still reach them; a pointer can't press them.
+    Widget button(Widget b) => IgnorePointer(
+      ignoring: !controls,
+      child: Opacity(opacity: controls ? 1 : 0, child: b),
+    );
     // A click here leaves a search being typed as it is, cursor and all.
     return TextFieldTapRegion(
       child: MouseRegion(
@@ -252,35 +260,50 @@ class _MiniFrameState extends State<MiniFrame> {
                     ),
                   ),
                 ),
-              if (controls) ...[
+              if (controls)
                 const IgnorePointer(child: ColoredBox(color: Color.fromRGBO(0, 0, 0, 0.45))),
-                Positioned(
-                  top: Space.s1,
-                  left: Space.s1,
-                  child: _MiniButton(
-                    icon: Icons.open_in_full,
-                    label: 'Back to the full player',
-                    onTap: () => pressed(widget.onExpand),
-                  ),
+              Focus(
+                canRequestFocus: false,
+                skipTraversal: true,
+                onFocusChange: (on) => setState(() => focused = on),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Positioned(
+                      top: Space.s1,
+                      left: Space.s1,
+                      child: button(
+                        _MiniButton(
+                          icon: Icons.open_in_full,
+                          label: 'Back to the full player',
+                          onTap: () => pressed(widget.onExpand),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: Space.s1,
+                      right: Space.s1,
+                      child: button(
+                        _MiniButton(
+                          icon: Icons.close,
+                          label: 'Close the film',
+                          onTap: () => pressed(widget.onClose),
+                        ),
+                      ),
+                    ),
+                    Center(
+                      child: button(
+                        _MiniButton(
+                          icon: widget.playing ? Icons.pause : Icons.play_arrow,
+                          label: widget.playing ? 'Pause' : 'Play',
+                          big: true,
+                          onTap: () => pressed(widget.onPlay),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-                Positioned(
-                  top: Space.s1,
-                  right: Space.s1,
-                  child: _MiniButton(
-                    icon: Icons.close,
-                    label: 'Close the film',
-                    onTap: () => pressed(widget.onClose),
-                  ),
-                ),
-                Center(
-                  child: _MiniButton(
-                    icon: widget.playing ? Icons.pause : Icons.play_arrow,
-                    label: widget.playing ? 'Pause' : 'Play',
-                    big: true,
-                    onTap: () => pressed(widget.onPlay),
-                  ),
-                ),
-              ],
+              ),
               Positioned(left: 0, right: 0, bottom: 0, height: 3, child: widget.progress),
             ],
           ),

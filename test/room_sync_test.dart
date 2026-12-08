@@ -125,6 +125,52 @@ void main() {
     },
   );
 
+  test('an older state of the same room never replaces a newer one', () {
+    final live = Live.shared;
+    addTearDown(() => live.room.value = null);
+    String room(String code, int version, {bool playing = true}) => jsonEncode({
+      'room': {
+        'code': code,
+        'slug': 'heat',
+        'playing': playing,
+        'position': 10,
+        'at': 0,
+        'version': version,
+      },
+      'now': 1,
+    });
+    live.heard('room', room('ABC234', 5, playing: false));
+    // The answer to an earlier change arrives after the stream said a later one.
+    live.heard('room', room('ABC234', 4));
+    expect((live.room.value!.version, live.room.value!.playing), (5, false));
+    live.take(Room.from(jsonDecode(room('ABC234', 3))['room']));
+    expect(live.room.value!.version, 5);
+    // A newer one is taken, and another room whatever its number.
+    live.heard('room', room('ABC234', 6));
+    expect(live.room.value!.version, 6);
+    live.heard('room', room('ZXY987', 1));
+    expect((live.room.value!.code, live.room.value!.version), ('ZXY987', 1));
+    live.heard('room', jsonEncode({'room': null, 'now': 1}));
+    expect(live.room.value, isNull);
+  });
+
+  test('signing out lets go of the room and who this is, for the next account', () {
+    final live = Live.shared;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    live.heard('hello', jsonEncode({'device': 'pc1', 'name': 'ravi', 'now': now}));
+    live.heard(
+      'room',
+      jsonEncode({
+        'room': {'code': 'ABC234', 'slug': 'heat', 'playing': true, 'version': 2},
+        'now': now,
+      }),
+    );
+    expect(live.room.value, isNotNull);
+    live.end();
+    expect((live.room.value, live.me, live.myName), (null, null, null));
+    expect(live.devices.value, isEmpty);
+  });
+
   test('the stream saying the titles with no source changed fetches the new list', () async {
     final asked = <Map<String, String>>[];
     final hidden = HiddenTitles.shared

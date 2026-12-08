@@ -21,6 +21,10 @@ const TIMES_AGAIN = 180 * DAY
 const TURN = 10
 // How long an app's quick ask waits for IntroDB to be free before giving up: the app is waiting.
 const QUICK_TURN = 3000
+// Series waiting for their turn at most: while IntroDB is slow or says to wait, the queue (each
+// series with its whole list of episodes) can't grow past this. One not queued is looked for again
+// the next time an app asks.
+export const QUEUE_MOST = 500
 const keyOf = (imdb) => `segments:${imdb}`
 const span = (s) =>
   s && Number.isFinite(s.start_sec) && Number.isFinite(s.end_sec) && s.end_sec > s.start_sec
@@ -89,6 +93,10 @@ export function segmentFinder({ store, clock = Date.now, get, gap = 600, log = c
           signal: AbortSignal.timeout(ms),
         })
         if (answer.status === 429 || answer.ok) body = await answer.json().catch(() => null)
+        // Any other answer's body isn't wanted: let go of it, so its connection is freed now.
+        else await Promise.resolve()
+          .then(() => answer.body?.cancel?.())
+          .catch(() => {})
       } catch {
         answer = null
       } finally {
@@ -266,7 +274,7 @@ export function segmentFinder({ store, clock = Date.now, get, gap = 600, log = c
       const age = clock() - (saved?.at ?? 0)
       const again = saved?.has ? KNOWN_AGAIN : airing ? AIRING_NONE_AGAIN : NONE_AGAIN
       const fresh = saved && saved.at > 0 && age < again
-      if (!fresh && !queued.has(imdb) && episodes.length) {
+      if (!fresh && !queued.has(imdb) && episodes.length && queue.length < QUEUE_MOST) {
         queued.add(imdb)
         queue.push({ imdb, episodes, airing })
         work()

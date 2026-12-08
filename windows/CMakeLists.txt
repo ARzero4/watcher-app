@@ -57,6 +57,16 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# The gamepads plugin reads game controllers through GameInput.dll, which Windows 10 and 11 have.
+# It's loaded when first used, and a PC without it gets no controllers rather than no Watcher
+# (runner/gameinput_guard.cpp).
+if(TARGET gamepads_windows_plugin)
+  target_sources(gamepads_windows_plugin PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/runner/gameinput_guard.cpp")
+  target_link_options(gamepads_windows_plugin PRIVATE "/DELAYLOAD:GameInput.dll")
+  target_link_libraries(gamepads_windows_plugin PRIVATE delayimp)
+endif()
+
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can

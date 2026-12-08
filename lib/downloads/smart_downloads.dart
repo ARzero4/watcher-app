@@ -132,12 +132,10 @@ class SmartDownloads {
     return (fetch: fetch, resume: resume, drop: drop);
   }
 
-  // Finished (a place with no length is what's left once an episode is played to its end) longer
-  // ago than [before].
+  // Finished (Store.isFinished: played to its end, or marked watched) longer ago than [before].
+  // One marked "not watched" keeps no time, isn't finished, and stays.
   static bool _finishedBefore(Object? entry, int before) =>
-      entry is Map &&
-      (entry['duration'] as num?) == 0 &&
-      ((entry['updated'] as num?) ?? before) < before;
+      Store.isFinished(entry) && (((entry as Map)['updated'] as num?) ?? before) < before;
 
   // Series with episodes in Downloads, newest saved first, with the latest one as the model for
   // the quality of the next.

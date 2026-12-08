@@ -64,22 +64,25 @@ const ease = Cubic(0.2, 0.7, 0.2, 1);
 double edge(double width) => (width * 0.04).clamp(16, 64);
 double gutter(double width) => max(edge(width), (width - 1600) / 2);
 
-// A shelf's or a section's heading: 30 on a wide window, smaller as it narrows, 22 on a phone,
-// 28 on a TV. Bold and a little tight, the same white as the rest.
+// A shelf's or a section's heading: 30 on a wide window, smaller as it narrows, 20 on a phone,
+// 28 on a TV. Bold (a little less on a phone) and a little tight, the same white as the rest.
 double headingSize(double width) => onTv
     ? 28
     : width <= phoneWidth
-    ? 22
+    ? 20
     : (width * 0.021).clamp(24.0, 30.0);
 
 TextStyle headingStyle(double width) {
   final size = headingSize(width);
-  return textStyle(size: size, weight: 700, height: 1.2).copyWith(letterSpacing: size * -0.015);
+  return textStyle(
+    size: size,
+    weight: width <= phoneWidth && !onTv ? 600 : 700,
+    height: 1.2,
+  ).copyWith(letterSpacing: size * -0.015);
 }
 
-// The site's two header breakpoints.
-const headerWraps =
-    1400.0; // the site wraps at 1240, but the app has Downloads and window buttons too
+// Where a window gets the phone's pages. The computer's header works out for itself where its
+// links need a second row (Header.fitsOneRow).
 const phoneWidth = 720.0;
 
 // Set once at start: a TV gets the computer's pages at a TV's size, and the remote's keys.
@@ -107,3 +110,9 @@ TextStyle textStyle({
   leadingDistribution: TextLeadingDistribution.even,
   decoration: TextDecoration.none,
 );
+
+// WCAG's contrast ratio between two opaque colours: 4.5 is the least for small text, 3 for large.
+double contrastRatio(Color a, Color b) {
+  final x = a.computeLuminance(), y = b.computeLuminance();
+  return (max(x, y) + 0.05) / (min(x, y) + 0.05);
+}

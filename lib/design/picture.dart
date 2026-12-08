@@ -325,12 +325,18 @@ class Picture extends StatefulWidget {
     required this.aspect,
     this.decodeWidth,
     this.eager = false,
+    this.fill = false,
+    this.alignment = Alignment.center,
   });
 
   final String url;
   final double aspect;
   final int? decodeWidth;
   final bool eager;
+  // Covers whatever box it's given, edge to edge, with no frame (Home's hero across a window).
+  final bool fill;
+  // Which part of it stays in view when [fill] crops it.
+  final Alignment alignment;
 
   @override
   State<Picture> createState() => _PictureState();
@@ -365,43 +371,48 @@ class _PictureState extends State<Picture> {
   }
 
   @override
-  Widget build(BuildContext context) => AspectRatio(
-    aspectRatio: widget.aspect,
-    child: ClipRRect(
-      borderRadius: BorderRadius.circular(2),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          const ColoredBox(color: Color.fromRGBO(255, 255, 255, 0.04)),
-          Image(
-            key: ValueKey(attempt),
-            image: ResizeImage.resizeIfNeeded(widget.decodeWidth, null, NetPicture(widget.url)),
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-            errorBuilder: (_, _, _) {
-              failed();
-              return const SizedBox.shrink();
-            },
-            frameBuilder: (_, child, frame, sync) => sync || widget.eager
-                ? child
-                : AnimatedOpacity(
-                    opacity: frame == null ? 0 : 1,
-                    duration: const Duration(milliseconds: 200),
-                    curve: ease,
-                    child: child,
-                  ),
-          ),
-          // A hairline edge so dark frames don't dissolve into the black page.
-          DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(2),
-              border: Border.all(color: const Color.fromRGBO(255, 255, 255, 0.08)),
+  Widget build(BuildContext context) {
+    final image = Image(
+      key: ValueKey(attempt),
+      image: ResizeImage.resizeIfNeeded(widget.decodeWidth, null, NetPicture(widget.url)),
+      fit: BoxFit.cover,
+      alignment: widget.alignment,
+      gaplessPlayback: true,
+      errorBuilder: (_, _, _) {
+        failed();
+        return const SizedBox.shrink();
+      },
+      frameBuilder: (_, child, frame, sync) => sync || widget.eager
+          ? child
+          : AnimatedOpacity(
+              opacity: frame == null ? 0 : 1,
+              duration: const Duration(milliseconds: 200),
+              curve: ease,
+              child: child,
             ),
-          ),
-        ],
+    );
+    if (widget.fill) return SizedBox.expand(child: image);
+    return AspectRatio(
+      aspectRatio: widget.aspect,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(2),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            const ColoredBox(color: Color.fromRGBO(255, 255, 255, 0.04)),
+            image,
+            // A hairline edge so dark frames don't dissolve into the black page.
+            DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(2),
+                border: Border.all(color: const Color.fromRGBO(255, 255, 255, 0.08)),
+              ),
+            ),
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 // CSS saturate().
@@ -421,6 +432,35 @@ ColorFilter saturate(double s) {
     r,
     g,
     b + s,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+  ]);
+}
+
+// Toned down: CSS saturate() at [saturation], then every colour scaled by [brightness], so the
+// brightest it can be is white times [brightness] (a poster's glow behind text).
+ColorFilter dimmed(double saturation, double brightness) {
+  final s = saturation, k = brightness;
+  final r = 0.213 - 0.213 * s, g = 0.715 - 0.715 * s, b = 0.072 - 0.072 * s;
+  return ColorFilter.matrix([
+    (r + s) * k,
+    g * k,
+    b * k,
+    0,
+    0,
+    r * k,
+    (g + s) * k,
+    b * k,
+    0,
+    0,
+    r * k,
+    g * k,
+    (b + s) * k,
     0,
     0,
     0,

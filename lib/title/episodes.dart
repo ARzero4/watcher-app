@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 
+import '../browse/coming_page.dart' show dayLabel;
 import '../browse/dropdown.dart';
 import '../data/catalogue.dart' as data;
 import '../data/filters.dart' show Option;
@@ -11,6 +12,7 @@ import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../downloads/save_best.dart' show SaveButton;
+import 'title_menu.dart' show showChoices;
 
 const _page = 100;
 const _stills = 'https://image.tmdb.org/t/p/w300/';
@@ -78,12 +80,12 @@ class _EpisodesState extends State<Episodes> {
   }
 
   // An episode held: marked watched or not, every one before it in the season, or the whole
-  // season, by hand.
+  // season (those out), by hand.
   Future<void> marks(BuildContext context, data.Season season, int number) async {
     final slug = widget.remember!;
     final numbered = [
       for (final e in season.episodes)
-        if (e.number != null && e.number != 0) e.number!,
+        if (e.number != null && e.number != 0 && data.episodeOut(e)) e.number!,
     ];
     String key(int n) => '$slug/${season.number}:$n';
     final done = app.store.finished(key(number));
@@ -105,55 +107,7 @@ class _EpisodesState extends State<Episodes> {
         () => app.store.setEpisodesWatched([for (final n in numbered) key(n)], true),
       ),
     ];
-    await showDialog<void>(
-      context: context,
-      barrierColor: Tone.veil,
-      builder: (dialog) => Center(
-        child: Container(
-          width: 340,
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            color: Tone.surface2,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: Tone.edgeSide),
-          ),
-          child: Material(
-            type: MaterialType.transparency,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(Space.s5, Space.s4, Space.s5, Space.s2),
-                  child: Text(
-                    'Episode $number',
-                    style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
-                  ),
-                ),
-                for (final (i, (label, act)) in choices.indexed)
-                  Tap(
-                    autofocus: i == 0,
-                    label: label,
-                    ring: 0,
-                    onTap: () {
-                      Navigator.of(dialog).pop();
-                      act();
-                    },
-                    builder: (_, hover) => Container(
-                      height: 48,
-                      color: hover ? Tone.surface3 : null,
-                      padding: const EdgeInsets.symmetric(horizontal: Space.s5),
-                      alignment: Alignment.centerLeft,
-                      child: Text(label, style: textStyle(size: TypeSize.fs15, height: 1.2)),
-                    ),
-                  ),
-                const SizedBox(height: Space.s3),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
+    await showChoices(context, heading: 'Episode $number', choices: choices);
   }
 
   static final _chosen = <String, int>{};
@@ -177,13 +131,20 @@ class _EpisodesState extends State<Episodes> {
     // Images line up in a column, so a season with any keeps the space on every row.
     final pictured = episodes.any((e) => e.still != null);
     final narrow = MediaQuery.sizeOf(context).width <= 600;
-    // Beside the season picker, saying it saves the whole season.
-    final saveSeason = season.number != 0 && widget.onSaveSeason != null
+    // Each episode out yet (catalogue.dart's episodeOut): one still to come can't be played or
+    // saved, and says when it comes.
+    final now = DateTime.now();
+    final out = [for (final e in episodes) data.episodeOut(e, now: now)];
+    // Beside the season picker, saying it saves the whole season (the episodes out).
+    final saveSeason = season.number != 0 && widget.onSaveSeason != null && out.contains(true)
         ? SaveButton(
             key: ValueKey('save-season-${season.number}'),
             label: 'Download season',
             onSave: () => widget.onSaveSeason!(season.number),
-            saves: [for (final e in episodes) ?widget.savedAs(season.number, e.number)],
+            saves: [
+              for (final (i, e) in episodes.indexed)
+                if (out[i]) ?widget.savedAs(season.number, e.number),
+            ],
             onOpen: widget.onOpenDownloads,
           )
         : null;
@@ -200,12 +161,12 @@ class _EpisodesState extends State<Episodes> {
             children: [
               if (!only)
                 SizedBox(
-                  width: narrow ? 150 : 176,
+                  width: dropdownWidth(context, narrow ? 150 : 176),
                   child: Dropdown(
                     label: 'Season',
                     single: true,
                     floating: true,
-                    panelWidth: 176,
+                    panelWidth: dropdownWidth(context, 176),
                     options: [
                       for (final s in seasons)
                         Option('${s.number}', seasonLabel(s.number, only), s.episodes.length),
@@ -250,13 +211,14 @@ class _EpisodesState extends State<Episodes> {
             watched: watchedPart(season.number, e.number),
             finished: finished(season.number, e.number),
             next: widget.upNext == '${season.number}:${e.number}',
-            onHold: season.number != 0 && e.number != null && widget.remember != null
+            notOut: !out[i],
+            onHold: season.number != 0 && e.number != null && widget.remember != null && out[i]
                 ? () => marks(context, season, e.number!)
                 : null,
-            onTap: season.number != 0 && e.number != null
+            onTap: season.number != 0 && e.number != null && out[i]
                 ? () => widget.onPlay(season.number, e.number!)
                 : null,
-            onSave: season.number != 0 && e.number != null && widget.onSave != null
+            onSave: season.number != 0 && e.number != null && widget.onSave != null && out[i]
                 ? () => widget.onSave!(season.number, e.number!)
                 : null,
             savedAs: widget.savedAs(season.number, e.number),
@@ -264,8 +226,12 @@ class _EpisodesState extends State<Episodes> {
           ),
         if (episodes.length > shown) ...[
           const SizedBox(height: Space.s6),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          // Side by side, or one above the other when large text needs the room.
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: Space.s4,
+            runSpacing: Space.s3,
             children: [
               Text(
                 'Showing ${count(shown)} of ${count(episodes.length)}',
@@ -292,6 +258,7 @@ class _Row extends StatelessWidget {
     this.watched,
     this.finished = false,
     this.next = false,
+    this.notOut = false,
     this.onSave,
     this.savedAs,
     this.onOpenDownloads,
@@ -299,6 +266,9 @@ class _Row extends StatelessWidget {
 
   // Played to its end: a tick by its name. The next one to watch says so.
   final bool finished, next;
+  // Not out yet: it says when it will be ("Out 14 Dec", the day after its air date: catalogue.dart's
+  // outDayOf), and can't be played or saved.
+  final bool notOut;
 
   final String? savedAs;
   final VoidCallback? onOpenDownloads;
@@ -319,10 +289,14 @@ class _Row extends StatelessWidget {
         : e.number != null
         ? 'Episode ${e.number}'
         : 'Untitled episode';
+    final aired = e.aired;
     final meta = [
       if (next) 'Up next',
-      if (e.year != null) '${e.year}',
-      if (timed) '${e.runtime} min',
+      if (notOut)
+        aired == null ? 'Not out yet' : 'Out ${dayLabel(data.outDayOf(aired))}'
+      else if (e.year != null)
+        '${e.year}',
+      if (timed && !notOut) '${e.runtime} min',
     ].join(', ');
     final tick = finished
         ? const Padding(

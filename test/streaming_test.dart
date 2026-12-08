@@ -456,6 +456,27 @@ void main() {
   });
 
   group('health', () {
+    test('a copy opened after one that failed counts its wait from its own opening', () {
+      var now = DateTime(2026, 11, 10, 20);
+      final h = PlayHealth(clock: () => now);
+      // Play: the first copy opens and fails after 8 s.
+      now = now.add(const Duration(milliseconds: 200));
+      h.opening();
+      now = now.add(const Duration(seconds: 8));
+      // The next copy opens, and shows a picture 1.5 s later.
+      h.opening();
+      now = now.add(const Duration(milliseconds: 1500));
+      h.pictured();
+      expect(h.firstPicture, const Duration(milliseconds: 1500));
+      // The first copy's wait still counts from Play.
+      final again = PlayHealth(clock: () => now);
+      now = now.add(const Duration(milliseconds: 300));
+      again.opening();
+      now = now.add(const Duration(seconds: 2));
+      again.pictured();
+      expect(again.firstPicture, const Duration(milliseconds: 2300));
+    });
+
     test('first picture, stops and their share, and the light', () {
       var now = DateTime(2026, 11, 10, 20);
       final h = PlayHealth(clock: () => now);

@@ -39,6 +39,18 @@ class Library extends ChangeNotifier {
   Map<String, Title> bySlug = const {};
   // Every title in index order (a title's position is its `at`), for ranking.
   List<Title> _all = const [];
+  // Every title with no source, for asking about them again (filters.dart hiddenOffered).
+  List<Title> get hidden {
+    if (_hiddenFor == version) return _hidden;
+    _hiddenFor = version;
+    return _hidden = [
+      for (final m in _all)
+        if (m.noSource) m,
+    ];
+  }
+
+  List<Title> _hidden = const [];
+  int? _hiddenFor;
   // A title by its slug, only if it's offered (in [rows]).
   Title? shownBySlug(String slug) => switch (bySlug[slug]) {
     final Title m when !m.noSource => m,

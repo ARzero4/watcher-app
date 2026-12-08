@@ -35,6 +35,16 @@ String count(int n) {
   return text.replaceAllMapped(RegExp(r'\B(?=(\d{3})+$)'), (_) => ',');
 }
 
+// How wide a dropdown's field is, for one [base] wide at the usual text size: wider with larger
+// text (up to 1.6 times), so its choice ("Recently added", "Season 1") isn't cut, but never wider
+// than the screen less its margins.
+double dropdownWidth(BuildContext context, double base) {
+  final scale = MediaQuery.textScalerOf(context).scale(10) / 10;
+  final width = MediaQuery.sizeOf(context).width;
+  final room = width - 2 * gutter(width);
+  return (base * scale.clamp(1.0, 1.6)).clamp(0.0, room < base ? base : room);
+}
+
 class Dropdown extends StatefulWidget {
   const Dropdown({
     super.key,
@@ -193,7 +203,8 @@ class _DropdownState extends State<Dropdown> {
     if (!open || e is KeyUpEvent) return KeyEventResult.ignored;
     final options = shown;
     final key = e.logicalKey;
-    if (key == LogicalKeyboardKey.escape) {
+    // Escape, or a controller's B, closes the list.
+    if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.gameButtonB) {
       set(false);
     } else if (key == LogicalKeyboardKey.arrowDown) {
       step(1, options.length);

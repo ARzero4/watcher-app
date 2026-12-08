@@ -20,7 +20,6 @@ import '../title/title_page.dart' show formatClock;
 import 'audio.dart';
 import 'best_copies.dart' show Listed, Weighing, inBitrateOrder, shortList;
 import 'lane_worker.dart';
-import 'decoders.dart';
 import 'menu_parts.dart';
 import 'prefs.dart';
 import 'remote_sheet.dart';
@@ -28,13 +27,12 @@ import 'room_link.dart' show roomShareText;
 import 'stream_info.dart';
 import 'streams.dart';
 import 'together.dart';
-import 'volume_boost.dart' show volumeStep;
 import 'watch_page.dart';
 
+// The menu is "Options", so it isn't taken for the app's own Settings.
 const _titles = {
-  'main': 'Settings',
+  'main': 'Options',
   'speed': 'Speed',
-  'quality': 'Resolution',
   'audio': 'Audio',
   'stream': 'Quality',
   'episodes': 'Episodes',
@@ -47,22 +45,17 @@ const _titles = {
   'timing': 'Subtitle timing',
   'style': 'Subtitle style',
   'picture': 'Picture',
-  'fit': 'Fit',
-  'aspect': 'Aspect ratio',
-  'rotate': 'Rotate',
+  'fit': 'Shape',
   'sound': 'Sound',
   'speakers': 'Speakers',
   'outside': 'Open in another player',
   'together': 'Watch together',
   'chapters': 'Chapters',
   'more': 'More',
-  'skip': 'Skip by',
   'info': 'Stream details',
-  'keys': 'Keyboard shortcuts',
 };
 const menuParent = {
   'speed': 'main',
-  'quality': 'main',
   'audio': 'main',
   'stream': 'main',
   'episodes': 'main',
@@ -77,28 +70,16 @@ const menuParent = {
   'chapters': 'main',
   'versions': 'subtitles',
   'sublang': 'subtitles',
-  'sublang2': 'subtitles',
+  'sublang2': 'style',
   'timing': 'subtitles',
   'style': 'subtitles',
   'fit': 'picture',
-  'aspect': 'picture',
-  'rotate': 'picture',
   'speakers': 'sound',
-  'skip': 'more',
   'info': 'more',
-  'keys': 'more',
-};
-const _fits = {
-  'auto': 'Best for this screen',
-  'contain': 'Whole picture',
-  'cover': 'Crop to fill',
-  'fill': 'Stretch',
 };
 // The speeds offered, in the menu and by the < and > keys.
 const playerSpeeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
-const _skips = [5, 10, 30, 60];
 const _sleeps = [0, WatchPageState.endOfEpisode, 15, 30, 60, 90];
-const aspects = <Object>['', '16:9', '4:3', '21:9', '1:1'];
 // The zoom's range everywhere (the Z key, the menu, a pinch): half size to three times.
 const zoomLeast = 0.5, zoomMost = 3.0;
 const zooms = <Object>[1.0, 1.25, 1.5, 2.0, 3.0];
@@ -109,7 +90,7 @@ const _speakers = {
   Surround.surround71: ('7.1 surround', 'Eight speakers'),
   Surround.receiver: ('Send to my receiver', 'Dolby and DTS pass untouched, including Atmos'),
 };
-// The player's keys, also listed in Settings > Controls.
+// The player's keys, also listed in Settings > About > Controls.
 const playerKeys = [
   ('Space or K', 'Play or pause'),
   ('Enter', 'The button on screen, or play or pause'),
@@ -139,9 +120,9 @@ const playerKeys = [
   ('Shift + P', 'Previous episode'),
   ('T or Info', 'Show the time'),
   ('Media keys', 'Play, pause, skip, next episode'),
-  ('Right click', 'This menu'),
-  ('?', 'This list'),
-  ('Esc', 'Close the menu, leave fullscreen or the small window'),
+  ('Right click', 'Options'),
+  ('?', 'These controls'),
+  ('Esc', 'Close the menu; then pause, and press again to leave the player'),
   ('Backspace', 'Leave the player'),
 ];
 
@@ -203,7 +184,6 @@ class LastInput {
 
 class _PlayerMenuState extends State<PlayerMenu> {
   final search = TextEditingController();
-  final jump = TextEditingController();
   final roomCode = TextEditingController();
   // What starting or joining a room last said, and whether one is under way.
   String roomNote = '';
@@ -257,7 +237,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
   void dispose() {
     scope.dispose();
     search.dispose();
-    jump.dispose();
     roomCode.dispose();
     super.dispose();
   }
@@ -294,14 +273,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
           value: speed == 1 ? 'Normal' : '$speed×',
           onTap: () => open('speed'),
         ),
-        if (videos.length > 1)
-          MenuRow(
-            label: 'Resolution',
-            value: page.player.state.track.video.h == null
-                ? 'Auto'
-                : '${page.player.state.track.video.h}p',
-            onTap: () => open('quality'),
-          ),
         MenuRow(
           label: 'Audio',
           value: current == null ? 'Default' : _audioLabel(current),
@@ -312,7 +283,8 @@ class _PlayerMenuState extends State<PlayerMenu> {
           value: chosen == null ? 'Off' : (chosen.label ?? languageName(chosen.lang)),
           onTap: () => open('subtitles'),
         ),
-        if (page.order.length > 1)
+        // The copies, and a copy's own picture sizes (an HLS stream's), on one page.
+        if (page.order.length > 1 || videos.length > 1)
           MenuRow(
             label: 'Quality',
             value: stream == null ? null : streamQuality(stream),
@@ -328,7 +300,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
         if (page.printable != null) MenuRow(label: 'Skip times', onTap: () => open('marks')),
         const MenuLine(),
         MenuRow(label: 'Picture', onTap: () => open('picture')),
-        MenuRow(label: 'Sound', value: presetName(p.eq), onTap: () => open('sound')),
+        MenuRow(label: 'Sound', value: soundStyles[p.soundStyle], onTap: () => open('sound')),
         MenuRow(label: 'Sleep timer', value: page.sleepLeft, onTap: () => open('sleep')),
         // Another of the person's devices that's on (a TV, the computer) plays it from here, and
         // this one becomes its remote (remote_sheet.dart).
@@ -371,9 +343,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
             value: Live.shared.room.value == null ? null : 'In a room',
             onTap: () => open('together'),
           ),
-        // A phone can't hand a stream to another player by path.
-        if (stream != null && !Platform.isAndroid && !Platform.isIOS)
-          MenuRow(label: 'Open in another player', onTap: () => open('outside')),
         // The whole window made small, with only the film, staying on top of other apps.
         if (!Platform.isAndroid && !Platform.isIOS)
           MenuRow(
@@ -412,21 +381,24 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  Widget get qualityList {
+  // A copy with picture sizes of its own (an HLS stream's): each one, on the Quality page.
+  List<Widget> get pictureSizes {
+    final tracks = page.videoTracks;
+    if (tracks.length < 2) return const [];
     final current = page.player.state.track.video;
-    return Column(
-      children: [
-        for (final t in page.videoTracks)
-          MenuOption(
-            label: t.h == null ? 'Track ${t.id}' : '${t.h}p',
-            chosen: t.id == current.id,
-            onTap: () {
-              page.player.setVideoTrack(t);
-              back();
-            },
-          ),
-      ],
-    );
+    return [
+      const MenuHelp('Picture size of this copy'),
+      for (final t in tracks)
+        MenuOption(
+          label: t.h == null ? 'Track ${t.id}' : '${t.h}p',
+          chosen: t.id == current.id,
+          onTap: () {
+            unawaited(page.player.setVideoTrack(t));
+            close();
+          },
+        ),
+      const MenuLine(),
+    ];
   }
 
   // The rest of the Quality list, folded under "Show N more" until asked for.
@@ -466,23 +438,26 @@ class _PlayerMenuState extends State<PlayerMenu> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          MenuOption(
-            label: 'Auto',
-            detail: 'Moves to the sharpest copy your speed can play without pausing',
-            chosen: auto,
-            onTap: page.chooseAuto,
-          ),
-          const MenuLine(),
-          for (final c in best) option(c, best: c.index == topPick),
-          if (more.isNotEmpty)
-            MenuRow(
-              label: showMore ? 'Show fewer' : 'Show ${more.length} more',
-              opens: false,
-              onTap: () => setState(() => showMore = !showMore),
+          ...pictureSizes,
+          if (page.order.length > 1) ...[
+            MenuOption(
+              label: 'Auto',
+              detail: 'Moves to the sharpest copy your speed can play without pausing',
+              chosen: auto,
+              onTap: page.chooseAuto,
             ),
-          if (showMore)
-            for (final c in more) option(c),
-          if (waiting > 0) MenuHelp('Checking $waiting more…'),
+            const MenuLine(),
+            for (final c in best) option(c, best: c.index == topPick),
+            if (more.isNotEmpty)
+              MenuRow(
+                label: showMore ? 'Show fewer' : 'Show ${more.length} more',
+                opens: false,
+                onTap: () => setState(() => showMore = !showMore),
+              ),
+            if (showMore)
+              for (final c in more) option(c),
+            if (waiting > 0) MenuHelp('Checking $waiting more…'),
+          ],
         ],
       );
     },
@@ -562,9 +537,19 @@ class _PlayerMenuState extends State<PlayerMenu> {
     final chosen = page.chosen;
     final group = groups.where((g) => g.lang == chosen?.lang).firstOrNull;
     final delay = prefs.delayOf(page.delayKey);
+    final sound = playingAudio;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // The sound track, here too: the bar's one button is "Audio & subtitles".
+        if (page.audioTracks.length > 1) ...[
+          MenuRow(
+            label: 'Audio',
+            value: sound == null ? 'Default' : _audioLabel(sound),
+            onTap: () => open('audio'),
+          ),
+          const MenuLine(),
+        ],
         if (shortScreen)
           MenuRow(
             label: 'Language',
@@ -584,19 +569,13 @@ class _PlayerMenuState extends State<PlayerMenu> {
             onTap: () => open('versions'),
           ),
         MenuRow(
-          label: 'Second language',
-          value: prefs.get<String>('subLang2').isEmpty
-              ? 'Off'
-              : languageName(prefs.get<String>('subLang2')),
-          onTap: () => open('sublang2'),
-        ),
-        MenuRow(
           label: 'Timing',
           value: delay != 0 ? '${delay > 0 ? '+' : ''}${delay.toStringAsFixed(1)} s' : 'In sync',
           onTap: () => open('timing'),
         ),
         MenuRow(label: 'Style', onTap: () => open('style')),
-        MenuRow(label: 'Add your own file', opens: false, onTap: addFile),
+        // A TV has no files of its own to pick from, nor a way to pick them.
+        if (!onTv) MenuRow(label: 'Add your own file', opens: false, onTap: addFile),
       ],
     );
   }
@@ -640,7 +619,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
     void choose(String lang) {
       change({'subLang2': lang});
       unawaited(page.showSecondSubtitles());
-      open('subtitles');
+      open('style');
     }
 
     return Column(
@@ -727,9 +706,10 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
+  // Subtitles from an add-on or a file of the viewer's own are synced by ear by themselves
+  // (subtitle_sync.dart); this page asks for it now, undoes it, or moves them by hand.
   Widget get timingList {
     final delay = prefs.delayOf(page.delayKey);
-    final auto = prefs.get<bool>('syncSubtitles');
     return _Pad(
       children: [
         // Synced by ear (subtitle_sync.dart): to when the film's lines are spoken.
@@ -754,14 +734,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
               ? page.syncNote
               : 'Listens to the film and moves the subtitles to when its lines are spoken.',
           style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.45),
-        ),
-        MenuButton(
-          label: auto ? 'Sync by itself: on' : 'Sync by itself: off',
-          on: auto,
-          onTap: () {
-            change({'syncSubtitles': !auto});
-            unawaited(page.engine.applySound().then((_) => page.startListening()));
-          },
         ),
         Row(
           children: [
@@ -789,29 +761,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
             ),
           ],
         ),
-        Text(
-          'Or press one as you hear a line and the other as its subtitle appears.',
-          style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.45),
-        ),
-        Row(
-          children: [
-            Expanded(
-              child: MenuButton(
-                label: 'I heard the line',
-                on: page.heard != null,
-                onTap: () => page.hearSee(line: true),
-              ),
-            ),
-            const SizedBox(width: Space.s2),
-            Expanded(
-              child: MenuButton(
-                label: 'I saw the subtitle',
-                on: page.saw != null,
-                onTap: () => page.hearSee(line: false),
-              ),
-            ),
-          ],
-        ),
         MenuLink(
           label: 'Reset timing',
           onTap: delay == 0 ? null : () => page.moveSubtitles(-delay),
@@ -820,195 +769,156 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  Widget get styleList => _Pad(
+  Widget get styleList => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      MenuSlider(
-        label: 'Size',
-        value: prefs.number('subSize'),
-        min: 60,
-        max: 250,
-        step: 10,
-        onChange: (v) => change({'subSize': v.round()}),
-        show: (v) => '${v.round()}%',
-      ),
-      MenuSlider(
-        label: 'Height on screen',
-        value: prefs.number('subLine'),
-        min: 10,
-        max: 95,
-        step: 1,
-        onChange: (v) => change({'subLine': v.round()}),
-        show: (v) => '${v.round()}%',
-      ),
-      MenuSegments<String>(
-        label: 'Colour',
-        value: prefs.get<String>('subColor'),
-        options: const ['ffffff', 'ffe066', '7fffd4'],
-        onChange: (c) => change({'subColor': c}),
-        show: (c) => const {'ffffff': 'White', 'ffe066': 'Yellow', '7fffd4': 'Aqua'}[c]!,
-      ),
-      MenuSegments<String>(
-        label: 'Background',
-        value: prefs.get<String>('subBack'),
-        options: const ['none', 'soft', 'solid'],
-        onChange: (b) => change({'subBack': b}),
-        show: (b) => const {'none': 'None', 'soft': 'Soft', 'solid': 'Solid'}[b]!,
+      _Pad(children: styleSliders),
+      const MenuLine(),
+      // A second language under the first, smaller.
+      MenuRow(
+        label: 'Second language',
+        value: prefs.get<String>('subLang2').isEmpty
+            ? 'Off'
+            : languageName(prefs.get<String>('subLang2')),
+        onTap: () => open('sublang2'),
       ),
     ],
   );
 
-  Widget get pictureList => Column(
-    children: [
-      MenuRow(label: 'Fit', value: _fits[prefs.get<String>('fit')], onTap: () => open('fit')),
-      MenuRow(
-        label: 'Aspect ratio',
-        value: prefs.get<String>('aspect').isEmpty ? 'Original' : prefs.get<String>('aspect'),
-        onTap: () => open('aspect'),
-      ),
-      MenuRow(label: 'Rotate', value: '${prefs.get<num>('rotate')}°', onTap: () => open('rotate')),
-      MenuRow(
-        label: 'Flip sideways',
-        value: prefs.get<bool>('flipX') ? 'On' : 'Off',
-        opens: false,
-        onTap: () => change({'flipX': !prefs.get<bool>('flipX')}),
-      ),
-      MenuRow(
-        label: 'Flip upside down',
-        value: prefs.get<bool>('flipY') ? 'On' : 'Off',
-        opens: false,
-        onTap: () => change({'flipY': !prefs.get<bool>('flipY')}),
-      ),
-      // Banding smoothed, and low-resolution and anime copies sharpened (engine.dart's
-      // enhanceFor). Off unless chosen, as it works the graphics chip harder: on a phone it's
-      // offered as "High quality", which costs battery. Not on a TV, whose chip is too weak, nor
-      // where the phone's chip draws straight onto the screen, which takes no shaders.
-      if (!onTv && !page.engine.direct)
+  List<Widget> get styleSliders => [
+    MenuSlider(
+      label: 'Size',
+      value: prefs.number('subSize'),
+      min: 60,
+      max: 250,
+      step: 10,
+      onChange: (v) => change({'subSize': v.round()}),
+      show: (v) => '${v.round()}%',
+    ),
+    MenuSlider(
+      label: 'Height on screen',
+      value: prefs.number('subLine'),
+      min: 10,
+      max: 95,
+      step: 1,
+      onChange: (v) => change({'subLine': v.round()}),
+      show: (v) => '${v.round()}%',
+    ),
+    MenuSegments<String>(
+      label: 'Background',
+      value: prefs.get<String>('subBack'),
+      options: const ['none', 'soft', 'solid'],
+      onChange: (b) => change({'subBack': b}),
+      show: (b) => const {'none': 'None', 'soft': 'Soft', 'solid': 'Solid'}[b]!,
+    ),
+  ];
+
+  // The picture's shape (fit and ratio, as one list, as the A key goes through it), its
+  // enhancement, zoom and brightness.
+  Widget get pictureList {
+    final frame = page.frameAt;
+    return Column(
+      children: [
         MenuRow(
-          label: Platform.isAndroid ? 'High quality picture' : 'Enhance picture',
-          value: prefs.get<bool>('enhance') ? 'On' : 'Off',
-          opens: false,
-          onTap: () {
-            final on = !prefs.get<bool>('enhance');
-            change({'enhance': on});
-            unawaited(page.applyEnhance());
-            page.flash(
-              !on
-                  ? 'The picture as it comes'
-                  : Platform.isAndroid
-                  ? 'High quality: smoother and sharper, using more battery'
-                  : 'Smoother, and sharper on low-resolution and anime copies',
-            );
-          },
+          label: 'Shape',
+          value: frame < 0 ? 'Custom' : WatchPageState.frames[frame].$1,
+          onTap: () => open('fit'),
         ),
+        // Banding smoothed, and low-resolution and anime copies sharpened (engine.dart's
+        // enhanceFor). Off unless chosen, as it works the graphics chip harder: on a phone it's
+        // offered as "High quality", which costs battery. Not on a TV, whose chip is too weak,
+        // nor where the phone's chip draws straight onto the screen, which takes no shaders.
+        if (!onTv && !page.engine.direct)
+          MenuRow(
+            label: Platform.isAndroid ? 'High quality picture' : 'Enhance picture',
+            value: prefs.get<bool>('enhance') ? 'On' : 'Off',
+            opens: false,
+            onTap: () {
+              final on = !prefs.get<bool>('enhance');
+              change({'enhance': on});
+              unawaited(page.applyEnhance());
+              page.flash(
+                !on
+                    ? 'The picture as it comes'
+                    : Platform.isAndroid
+                    ? 'High quality: smoother and sharper, using more battery'
+                    : 'Smoother, and sharper on low-resolution and anime copies',
+              );
+            },
+          ),
+        const MenuLine(),
+        _Pad(
+          children: [
+            MenuSlider(
+              label: 'Zoom',
+              value: prefs.number('zoom').clamp(zoomLeast, zoomMost),
+              min: zoomLeast,
+              max: zoomMost,
+              step: 0.05,
+              onChange: (v) => change({'zoom': v}),
+              show: _percent,
+            ),
+            // For a dark film. Nothing to brighten where the phone's chip draws straight onto the
+            // screen.
+            if (!page.engine.direct)
+              MenuSlider(
+                label: 'Brightness',
+                value: prefs.number('brightness'),
+                min: 0.3,
+                max: 2.0,
+                step: 0.05,
+                onChange: (v) => changePicture({'brightness': v}),
+                show: _percent,
+              ),
+            MenuLink(label: 'Reset the picture', onTap: () => changePicture(pictureDefaults)),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget get soundList => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      // One style for the sound, in place of an equaliser: as made, speech lifted, loud parts
+      // pressed down for the night, or fuller for music.
+      const MenuHelp('Sound style'),
+      MenuChoice<String>(
+        value: prefs.soundStyle,
+        options: soundStyles.keys.toList(),
+        onChange: (style) => changeSound({'soundStyle': style}),
+        show: (style) => soundStyles[style]!,
+      ),
       const MenuLine(),
       _Pad(
         children: [
-          MenuSlider(
-            label: 'Zoom',
-            value: prefs.number('zoom').clamp(zoomLeast, zoomMost),
-            min: zoomLeast,
-            max: zoomMost,
-            step: 0.05,
-            onChange: (v) => change({'zoom': v}),
-            show: _percent,
-          ),
-          for (final (label, key, low, high) in const [
-            ('Brightness', 'brightness', 0.3, 2.0),
-            ('Contrast', 'contrast', 0.3, 2.0),
-            ('Colour', 'saturate', 0.0, 2.0),
-            ('Gamma', 'gamma', 0.4, 2.0),
-          ])
-            MenuSlider(
-              label: label,
-              value: prefs.number(key),
-              min: low,
-              max: high,
-              step: 0.05,
-              onChange: (v) => changePicture({key: v}),
-              show: _percent,
+          // A phone fits the sound to itself: it never has 5.1 speakers or a receiver.
+          if (!PlayerPrefs.phoneSpeakers)
+            _SpeakersRow(value: _speakers[prefs.surround]!.$1, onTap: () => open('speakers')),
+          if (BackgroundSound.offered)
+            MenuSegments<bool>(
+              label: 'Keep playing sound with the screen off',
+              value: prefs.get<bool>('keepSound'),
+              options: const [false, true],
+              onChange: (on) {
+                change({'keepSound': on});
+                unawaited(BackgroundSound.allow(on));
+              },
+              show: (on) => on ? 'On' : 'Off',
             ),
-          MenuLink(label: 'Reset the picture', onTap: () => changePicture(pictureDefaults)),
+          MenuSlider(
+            label: 'Sound delay',
+            value: prefs.number('audioDelay'),
+            min: -1,
+            max: 1,
+            step: 0.05,
+            onChange: (v) => changeSound({'audioDelay': (v * 100).round() / 100}),
+            show: (v) => v == 0 ? 'None' : '${v > 0 ? '+' : ''}${v.toStringAsFixed(2)} s',
+          ),
         ],
       ),
     ],
   );
-
-  Widget get soundList {
-    final eq = prefs.eq;
-    return _Pad(
-      children: [
-        _SpeakersRow(value: _speakers[prefs.surround]!.$1, onTap: () => open('speakers')),
-        // The player's own volume, up to 200%, a step at a time, as the keys step it
-        // (volume_boost.dart): only at its ends the device's.
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                'Volume ${(page.engine.volume * 100).round()}%',
-                style: textStyle(size: TypeSize.fs15, height: 1.3),
-              ),
-            ),
-            MenuButton(label: '−', onTap: () => page.nudgeVolume(-volumeStep)),
-            const SizedBox(width: Space.s2),
-            MenuButton(label: '+', onTap: () => page.nudgeVolume(volumeStep)),
-          ],
-        ),
-        MenuSegments<bool>(
-          label: 'Clearer voices',
-          value: prefs.get<bool>('voiceBoost'),
-          options: const [false, true],
-          onChange: (on) => changeSound({'voiceBoost': on}),
-          show: (on) => on ? 'On' : 'Off',
-        ),
-        MenuSegments<bool>(
-          label: 'Night mode',
-          value: prefs.get<bool>('nightMode'),
-          options: const [false, true],
-          onChange: (on) => changeSound({'nightMode': on}),
-          show: (on) => on ? 'On' : 'Off',
-        ),
-        if (BackgroundSound.offered)
-          MenuSegments<bool>(
-            label: 'Keep playing sound with the screen off',
-            value: prefs.get<bool>('keepSound'),
-            options: const [false, true],
-            onChange: (on) {
-              change({'keepSound': on});
-              unawaited(BackgroundSound.allow(on));
-            },
-            show: (on) => on ? 'On' : 'Off',
-          ),
-        MenuSlider(
-          label: 'Sound delay',
-          value: prefs.number('audioDelay'),
-          min: -1,
-          max: 1,
-          step: 0.05,
-          onChange: (v) => changeSound({'audioDelay': (v * 100).round() / 100}),
-          show: (v) => v == 0 ? 'None' : '${v > 0 ? '+' : ''}${v.toStringAsFixed(2)} s',
-        ),
-        MenuSegments<String>(
-          label: 'Equaliser',
-          value: presetName(eq),
-          options: eqPresets.keys.toList(),
-          onChange: (name) => changeSound({'eq': eqPresets[name]}),
-          show: (name) => name,
-        ),
-        for (final (i, (_, name)) in bands.indexed)
-          MenuSlider(
-            label: name,
-            value: eq[i],
-            min: -12,
-            max: 12,
-            step: 1,
-            onChange: (gain) => changeSound({
-              'eq': [for (final (n, old) in eq.indexed) n == i ? gain : old],
-            }),
-            show: (db) => '${db > 0 ? '+' : ''}${db.round()} dB',
-          ),
-      ],
-    );
-  }
 
   Widget get speakerList => Column(
     children: [
@@ -1063,8 +973,8 @@ class _PlayerMenuState extends State<PlayerMenu> {
             children: [
               Text(room.code, style: textStyle(size: TypeSize.fs28, weight: 700, height: 1.1)),
               Text(
-                'Send this link to friends: it opens Watcher and joins the room. They can also '
-                'type the code in Settings, Watch together.',
+                'Send this link to friends: it opens Watcher and joins the room. Or they open '
+                'any film, then Options, Watch together, and type the code.',
                 style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.45),
               ),
             ],
@@ -1172,110 +1082,25 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
+  // Three rows: another player (on a computer), what's playing in detail, and the keys. Device
+  // settings (fullscreen, intros, Direct to screen) are in the app's Settings.
   Widget get moreList {
-    final a = page.loopA, b = page.loopB;
     final touch = touchOf(context);
+    final stream = page.stream;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        MenuRow(label: 'Skip by', value: '${prefs.get<num>('skip')} s', onTap: () => open('skip')),
-        // A computer: each film opens filling the screen.
-        if (!Platform.isAndroid && !Platform.isIOS)
-          MenuRow(
-            label: 'Open films in fullscreen',
-            value: prefs.get<bool>('openFullscreen') ? 'On' : 'Off',
-            opens: false,
-            onTap: () => change({'openFullscreen': !prefs.get<bool>('openFullscreen')}),
-          ),
-        MenuRow(
-          label: 'Skip intro and next episode',
-          value: prefs.get<bool>('skipButtons') ? 'On' : 'Off',
-          opens: false,
-          onTap: () => change({'skipButtons': !prefs.get<bool>('skipButtons')}),
-        ),
-        // Intros and recaps skipped without a press, where their times are known; a moment to
-        // undo each.
-        MenuRow(
-          label: 'Skip intros by themselves',
-          value: prefs.get<bool>('autoSkip') ? 'On' : 'Off',
-          opens: false,
-          onTap: () => change({'autoSkip': !prefs.get<bool>('autoSkip')}),
-        ),
-        // Copies this phone dropped frames on are left out for a few days; this tries them again
-        // at once, after a phone that was hot or busy has cooled down.
-        if (Platform.isAndroid)
-          MenuRow(
-            label: 'Forget copies that stuttered',
-            opens: false,
-            onTap: () {
-              Decoders.forget(prefs);
-              page.flash('They’ll be tried again');
-            },
-          ),
-        if (Platform.isAndroid)
-          MenuRow(
-            label: 'Direct to screen (weak phones)',
-            value: prefs.get<bool>('directToScreen') ? 'On' : 'Off',
-            opens: false,
-            onTap: () {
-              final on = !prefs.get<bool>('directToScreen');
-              change({'directToScreen': on});
-              page.flash(
-                on
-                    ? 'From the next film. Brightness and contrast won’t apply'
-                    : 'From the next film',
-              );
-            },
-          ),
-        Padding(
-          padding: const EdgeInsets.only(left: Space.s4),
-          child: Row(
-            children: [
-              Text('Go to', style: textStyle(size: TypeSize.fs15, height: 1.3)),
-              const Spacer(),
-              SizedBox(
-                width: 150,
-                child: _Field(
-                  controller: jump,
-                  hint: '1:02:03',
-                  onSubmit: (text) {
-                    final time = parseTime(text);
-                    if (time == null) return page.flash('Use a time like 1:02:03');
-                    page.seekTo(Duration(seconds: time));
-                    jump.clear();
-                  },
-                ),
-              ),
-            ],
-          ),
-        ),
-        MenuRow(
-          label: 'Loop a section',
-          opens: false,
-          value: a == null
-              ? 'Set start'
-              : b == null
-              ? 'From ${formatClock(a.inSeconds)}, set end'
-              : '${formatClock(a.inSeconds)} to ${formatClock(b.inSeconds)}, clear',
-          onTap: page.markLoop,
-        ),
-        MenuRow(
-          label: 'Previous frame',
-          opens: false,
-          value: touch ? null : 'W',
-          onTap: () => page.engine.stepFrame(-1),
-        ),
-        MenuRow(
-          label: 'Next frame',
-          opens: false,
-          value: touch ? null : 'E',
-          onTap: () => page.engine.stepFrame(1),
-        ),
-        MenuRow(label: 'Save a screenshot', opens: false, onTap: page.screenshot),
-        const MenuLine(),
+        // A phone can't hand a stream to another player by path.
+        if (stream != null && !Platform.isAndroid && !Platform.isIOS)
+          MenuRow(label: 'Open in another player', onTap: () => open('outside')),
         MenuRow(label: 'Stream details', onTap: () => open('info')),
-        // Keys mean nothing to a finger.
-        if (!touch) MenuRow(label: 'Keyboard shortcuts', onTap: () => open('keys')),
+        // Keys mean nothing to a finger. The Controls page, over the film.
+        if (!touch)
+          MenuRow(
+            label: 'Keyboard shortcuts',
+            opens: false,
+            onTap: () => unawaited(page.showControls()),
+          ),
       ],
     );
   }
@@ -1323,8 +1148,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  Widget get keysList => MenuFacts(facts: [for (final (key, what) in playerKeys) (what, key)]);
-
   Widget get body => switch (page.tab) {
     'main' => mainList,
     'speed' => MenuChoice<double>(
@@ -1336,7 +1159,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
       },
       show: (v) => v == 1 ? 'Normal' : '$v×',
     ),
-    'quality' => qualityList,
     'audio' => audioList,
     'stream' => streamList,
     'episodes' => episodeList,
@@ -1367,32 +1189,15 @@ class _PlayerMenuState extends State<PlayerMenu> {
     'timing' => timingList,
     'style' => styleList,
     'picture' => pictureList,
-    'fit' => MenuChoice<String>(
-      value: prefs.get<String>('fit'),
-      options: _fits.keys.toList(),
-      onChange: (fit) {
-        change({'fit': fit});
+    'fit' => MenuChoice<int>(
+      value: page.frameAt,
+      options: [for (var i = 0; i < WatchPageState.frames.length; i++) i],
+      onChange: (i) {
+        final (_, fit, aspect) = WatchPageState.frames[i];
+        change({'fit': fit, 'aspect': aspect});
         back();
       },
-      show: (f) => _fits[f]!,
-    ),
-    'aspect' => MenuChoice<String>(
-      value: prefs.get<String>('aspect'),
-      options: aspects.cast<String>(),
-      onChange: (aspect) {
-        change({'aspect': aspect});
-        back();
-      },
-      show: (a) => a.isEmpty ? 'Original' : a,
-    ),
-    'rotate' => MenuChoice<int>(
-      value: prefs.get<num>('rotate').toInt(),
-      options: const [0, 90, 180, 270],
-      onChange: (rotate) {
-        change({'rotate': rotate});
-        back();
-      },
-      show: (r) => '$r°',
+      show: (i) => WatchPageState.frames[i].$1,
     ),
     'sound' => soundList,
     'speakers' => speakerList,
@@ -1400,24 +1205,16 @@ class _PlayerMenuState extends State<PlayerMenu> {
     'together' => togetherList,
     'chapters' => chapterList,
     'more' => moreList,
-    'skip' => MenuChoice<int>(
-      value: prefs.get<num>('skip').toInt(),
-      options: _skips,
-      onChange: (skip) {
-        change({'skip': skip});
-        back();
-      },
-      show: (s) => '$s seconds',
-    ),
     'info' => infoList,
-    'keys' => keysList,
     _ => const SizedBox.shrink(),
   };
 
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    final phone = phoneLayout(size);
+    // A window too short for the panel at the right (under about 300 high) has the phone's,
+    // rising from the bottom, which takes the height there is.
+    final phone = menuFromBottom(size);
     // A phone's menu rises from the bottom at the right edge, only as wide as its rows need: the
     // whole width only on a screen narrower than that. Narrower than the screen, it can stand
     // taller, as a phone held sideways has little height.
@@ -1487,6 +1284,10 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 }
+
+// Whether the menu rises from the bottom, as on a phone: also in a window under 300 high, too
+// short for the panel at the right. The player's bottom bar makes way for it then.
+bool menuFromBottom(Size size) => phoneLayout(size) || size.height < 300;
 
 // Where the menu sits off a phone: this wide, this far in from the right and up from the bottom.
 // Skip intro and Next episode sit just left of it while it's open (watch_page.dart's _SkipCorner).

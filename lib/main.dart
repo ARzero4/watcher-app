@@ -9,6 +9,8 @@ import 'package:media_kit/media_kit.dart';
 
 import 'access/access_client.dart' show Answer;
 import 'access/access_screen.dart';
+import 'access/invite_link.dart';
+import 'access/last_username.dart';
 import 'android/back.dart';
 import 'android/host.dart';
 import 'app.dart';
@@ -25,10 +27,13 @@ import 'design/tokens.dart';
 import 'downloads/downloads_page.dart';
 import 'home/continue_shelf.dart' show ContinuePage;
 import 'home/home_page.dart';
+import 'input/controller.dart';
+import 'input/moves.dart';
 import 'player/decoders.dart';
 import 'player/engine.dart' show Engine;
 import 'player/mini_player.dart';
 import 'player/opened_file.dart';
+import 'player/player_menu.dart' show LastInput;
 import 'player/room_link.dart';
 import 'player/screen_hdr.dart';
 import 'player/together.dart' show Live;
@@ -83,6 +88,9 @@ Future<void> main(List<String> args) async {
   // What a phone's chip decodes, so copies tested before the first Play are ones it plays well.
   unawaited(Decoders.load());
   app = started;
+  // Game controllers: read here on a computer and turned into the keys the app answers; on
+  // Android, Android does that, and this hears them for vibration (input/controller.dart).
+  Controllers.shared.start(memory: app.memory);
   // How big everything is drawn: the recommended size for this screen, or the one chosen in
   // Settings, kept beside the app's other files on this device.
   displaySize.phone = _phone && !onTv;
@@ -107,6 +115,8 @@ Future<void> main(List<String> args) async {
   await saveBeforeClosing(_closingSave);
   // A room's link Watcher was started with, and those it's handed while open (room_link.dart).
   await RoomLinks.start(args);
+  // And an invite's link (watcher://invite/<CODE>): Join, with its code filled in.
+  InviteLinks.start(args);
   runApp(const Watcher());
   // What's no longer needed on this device goes, a minute on (data/tidy.dart).
   unawaited(app.tidySoon());
@@ -197,7 +207,11 @@ class Watcher extends StatelessWidget {
             child: AboveDialogs(
               child: MediaQuery.withClampedTextScaling(
                 maxScaleFactor: handheld ? pageTextMost : barTextMost,
-                child: child!,
+                // The arrows' moves anywhere, and a controller's B as Escape (input/moves.dart).
+                child: Actions(
+                  actions: {DismissIntent: _LeaveFullscreen()},
+                  child: MovesScope(child: child!),
+                ),
               ),
             ),
           ),
@@ -208,6 +222,24 @@ class Watcher extends StatelessWidget {
     navigatorObservers: [dialogWatch],
     home: const Gate(),
   );
+}
+
+// Whether Escape, unclaimed by whatever has the focus, leaves the pages' fullscreen: set by the
+// shell while it's up.
+bool Function() escapeLeavesFullscreen = () => false;
+
+// Escape (the app's DismissIntent) leaves the pages' fullscreen on a computer. It sits above the
+// pages and dialogs, so an open list, menu or dialog, which closes on Escape itself, is asked
+// first, and the same press never also leaves fullscreen.
+class _LeaveFullscreen extends Action<DismissIntent> {
+  @override
+  bool isEnabled(DismissIntent intent) => escapeLeavesFullscreen();
+
+  @override
+  Object? invoke(DismissIntent intent) {
+    unawaited(setFullscreen(false));
+    return null;
+  }
 }
 
 // No visible scrollbars anywhere, as on the site.
@@ -437,6 +469,7 @@ class _GateState extends State<Gate> {
       pointer: pointer,
       notice: notice ?? linkNotice,
       onSignedIn: afterSignIn,
+      remembered: LastUsername.at(app.store.file.parent),
     ),
     // A catalogue only a newer Watcher reads: once the update is found, it's offered here, as
     // the pages that would show it can't open yet.
@@ -594,6 +627,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // closes, keeping its place. The same film opened again is the box's player back in full.
     if (watching) MiniPlayer.shared.close();
     setState(() => raised = false);
+    // Titles hidden while they were on screen go now, as the page, or its results for a changed
+    // search or filter, are built afresh (data/hidden.dart).
+    HiddenTitles.shared.settle();
     // New results and new filters start at the top.
     if (router.refined) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -618,6 +654,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     super.initState();
     router.addListener(onRoute);
     MiniPlayer.shared.addListener(onDock);
+    // Whether a click or a key came last, so a page opened with a key or a remote starts with the
+    // focus on its first row, and one opened with a click doesn't (Settings).
+    LastInput.watch();
     // Back on Home, scrolled down, first goes to the top; the next Back leaves.
     BackSteps.add(homeToTop);
     _keepPlace = keepPlace;
@@ -652,6 +691,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     }
     // A room's link: the room is joined, also when the link opened Watcher or came while the
     // sign-in page was up.
+    // An invite's link while signed in: nothing to join with it here.
+    InviteLinks.waiting.addListener(sayInvite);
+    if (InviteLinks.waiting.value != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => sayInvite());
+    }
+    // Escape leaves the pages' fullscreen once what has the focus has had it (_LeaveFullscreen).
+    escapeLeavesFullscreen = () =>
+        mounted && !watching && !handheld && !onTv && fullscreen.value && !typingInBox();
     RoomLinks.waiting.addListener(toRoomLink);
     if (RoomLinks.waiting.value != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) => toRoomLink());
@@ -671,6 +718,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       if (now != raised) setState(() => raised = now);
     });
     FocusManager.instance.addListener(onFocus);
+    // Up or Down with nothing that way scrolls the page; the right stick scrolls it too.
+    scrollInstead = stepPage;
+    Controllers.shared.rightStick.addListener(onStick);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) checkFollowing(start: true);
     });
@@ -769,9 +819,17 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         playerOpen: () => Live.shared.player != null,
         // Over a film playing here (one that can't be in a room: a file), in its place.
         open: (href) => router.go(href, replace: router.path.startsWith('/watch/')),
+        // Asked first: any web page or program can hand Watcher a room's link.
+        confirm: (code) async => mounted && await askJoinRoom(context, code),
       );
       if (mounted) showNote(context, said);
     }());
+  }
+
+  void sayInvite() {
+    if (!mounted || InviteLinks.waiting.value == null) return;
+    InviteLinks.waiting.value = null;
+    showNote(context, 'You’re signed in already. An invite is for someone new to Watcher.');
   }
 
   void toOpenedFile() {
@@ -840,10 +898,22 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
   String rewrittenOf(Uri place) => (router.rewrite?.call(place) ?? place).toString();
 
-  // Escape or Backspace on a computer's page, when nothing on it took the key: Back.
+  // Escape or Backspace on a computer's page, when nothing on it took the key: Back. A
+  // controller's B is Back on every device, as Android's Back is (Android hands it no Back of
+  // its own); so is a keyboard's Escape on Android.
   KeyEventResult onPageKey(FocusNode _, KeyEvent e) {
-    if (e is! KeyDownEvent || handheld || onTv || typingInBox()) return KeyEventResult.ignored;
+    if (e is! KeyDownEvent) return KeyEventResult.ignored;
     final key = e.logicalKey;
+    if (key == LogicalKeyboardKey.gameButtonB ||
+        (Platform.isAndroid && key == LogicalKeyboardKey.escape && !typingInBox())) {
+      // On a phone or TV, Home leaves the app as Back does; a computer stays on Home.
+      if (BackSteps.back(router, leave: handheld || onTv ? leaveApp : null)) {
+        return KeyEventResult.handled;
+      }
+      Controllers.shared.moved(false);
+      return KeyEventResult.ignored;
+    }
+    if (handheld || onTv || typingInBox()) return KeyEventResult.ignored;
     if (key != LogicalKeyboardKey.escape && key != LogicalKeyboardKey.backspace) {
       return KeyEventResult.ignored;
     }
@@ -863,11 +933,16 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   void dispose() {
     HardwareKeyboard.instance.removeHandler(onKey);
     FocusManager.instance.removeListener(onFocus);
+    if (scrollInstead == stepPage) scrollInstead = null;
+    Controllers.shared.rightStick.removeListener(onStick);
+    gliding?.cancel();
     early?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     AndroidHost.openDownloads.removeListener(toDownloads);
     AndroidHost.openPlace.removeListener(toPlace);
     RoomLinks.waiting.removeListener(toRoomLink);
+    InviteLinks.waiting.removeListener(sayInvite);
+    escapeLeavesFullscreen = () => false;
     OpenedFiles.waiting.removeListener(toOpenedFile);
     OpenedFiles.refused.removeListener(sayRefused);
     router.removeListener(onRoute);
@@ -936,6 +1011,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       final fold = Uri.decodeComponent(parts[2]);
       return PersonPage(key: ValueKey(router.path), fold: fold, router: router);
     }
+    // Settings' own pages: Watching, Downloads & data and the rest.
+    if (SettingsSection.at(router.path) case final section?) {
+      return box(SettingsSectionPage(key: ValueKey(router.path), section: section, router: router));
+    }
     if (parts.length == 3 && parts[1] == 'title') {
       return box(TitlePage(key: ValueKey(router.path), slug: parts[2], router: router, top: top));
     }
@@ -969,10 +1048,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   // router forgets the way to Movies, Series, My list, Settings and the like, so Back from one
   // goes Home, as streaming apps do. Leaving puts Watcher in the background, as Home does, so
   // its downloads carry on; closing it would end them.
-  void onBack() => BackSteps.press(
-    router,
-    leave: () => unawaited(Platform.isAndroid ? AndroidHost.toBack() : SystemNavigator.pop()),
-  );
+  void onBack() => BackSteps.press(router, leave: leaveApp);
+
+  void leaveApp() => unawaited(Platform.isAndroid ? AndroidHost.toBack() : SystemNavigator.pop());
 
   // A film's player, for a film the catalogue has. One that's gone since its link was made gets
   // the "not found" page with the header, so there's a way back and the window's buttons.
@@ -1008,20 +1086,18 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     if (Navigator.maybeOf(context)?.canPop() ?? false) return false;
     final keys = HardwareKeyboard.instance;
     final key = e.logicalKey;
-    // On a computer, F11 fills the screen with the pages too, and Escape leaves it, as in a
-    // browser. Ctrl+F (⌘F on a Mac) opens the filters, from the search page when the page has
-    // no list. Both work while typing in the search box too.
+    // On a computer, F11 fills the screen with the pages too, also while typing, and Escape
+    // leaves it, as in a browser: Escape through _LeaveFullscreen, after whatever has the focus
+    // (an open list, a menu) has taken it for itself. Ctrl+F (⌘F on a Mac) opens the filters,
+    // from the search page when the page has no list; not while typing in a box, where it's
+    // the box's own.
     if (!handheld && !onTv) {
       if (key == LogicalKeyboardKey.f11) {
         unawaited(setFullscreen(!fullscreen.value));
         return true;
       }
-      if (key == LogicalKeyboardKey.escape && fullscreen.value && !typingInBox()) {
-        unawaited(setFullscreen(false));
-        return true;
-      }
       final command = Platform.isMacOS ? keys.isMetaPressed : keys.isControlPressed;
-      if (command && key == LogicalKeyboardKey.keyF && !keys.isAltPressed) {
+      if (command && key == LogicalKeyboardKey.keyF && !keys.isAltPressed && !typingInBox()) {
         if (!browsePaths.contains(router.path)) router.go('/all');
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) openFiltersFor(context, router);
@@ -1029,7 +1105,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         return true;
       }
     }
+    if (padKey(key)) return true;
     if (typingInBox()) return false;
+    if (key == LogicalKeyboardKey.browserBack) router.back();
+    if (key == LogicalKeyboardKey.browserForward) router.forward();
     final back =
         (keys.isAltPressed && key == LogicalKeyboardKey.arrowLeft) ||
         (keys.isMetaPressed && key == LogicalKeyboardKey.bracketLeft);
@@ -1050,6 +1129,135 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       return true;
     }
     return false;
+  }
+
+  // A controller's buttons on the pages (the player has its own): the shoulder buttons step
+  // between the sections, the triggers a screen up or down, Start opens the filters, View the
+  // search, and pressing the right stick goes back to the top. Its X plays or pauses the mini
+  // player (watch_page.dart's onMiniKey).
+  bool padKey(LogicalKeyboardKey key) {
+    if (key == LogicalKeyboardKey.gameButtonLeft1 || key == LogicalKeyboardKey.gameButtonRight1) {
+      Controllers.shared.moved(stepSection(key == LogicalKeyboardKey.gameButtonRight1 ? 1 : -1));
+    } else if (key == LogicalKeyboardKey.gameButtonLeft2 ||
+        key == LogicalKeyboardKey.gameButtonRight2) {
+      Controllers.shared.moved(screenful(key == LogicalKeyboardKey.gameButtonRight2 ? 1 : -1));
+    } else if (key == LogicalKeyboardKey.gameButtonStart) {
+      if (!browsePaths.contains(router.path)) return false;
+      openFiltersFor(context, router);
+    } else if (key == LogicalKeyboardKey.gameButtonSelect) {
+      focusSearch(router);
+    } else if (key == LogicalKeyboardKey.gameButtonThumbRight) {
+      backToTop();
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  // The sections in the order the header (or a phone's bar) shows them.
+  List<String> get sectionOrder => narrow
+      ? const ['/list', '/all', '/', '/settings', '/downloads']
+      : [for (final (href, _) in links) href];
+
+  bool stepSection(int by) {
+    final order = sectionOrder;
+    final at = order.indexOf(router.place);
+    final to = (at < 0 ? 0 : at + by);
+    if (to < 0 || to >= order.length) return false;
+    router.go(order[to]);
+    return true;
+  }
+
+  // The window's part the page shows in, clear of the bars, in the window's own coordinates.
+  Rect? get shownArea {
+    final page = frame.currentContext?.findRenderObject();
+    if (page is! RenderBox || !page.hasSize) return null;
+    return MatrixUtils.transformRect(page.getTransformTo(null), clearArea(page.size));
+  }
+
+  // After the page jumped: the focus to what's now on screen nearest where it was, so the next
+  // press carries on from there rather than scrolling back. Not into the header or the bars.
+  void focusShown({Offset? near}) {
+    final area = shownArea;
+    final focused = FocusManager.instance.primaryFocus;
+    final scope = focused?.nearestScope;
+    if (area == null || scope == null) return;
+    final at = near ?? (focused != null && !holdsChoices(focused) ? focused.rect.center : null);
+    nearestIn(
+      scope,
+      area,
+      at ?? area.topLeft,
+      skip: (n) {
+        final c = n.context!;
+        return c.findAncestorWidgetOfExactType<Header>() != null ||
+            c.findAncestorWidgetOfExactType<PhoneNav>() != null;
+      },
+    )?.requestFocus();
+  }
+
+  // A screen down (1) or up (-1), the focus coming along.
+  bool screenful(int way) {
+    if (!scroll.hasClients) return false;
+    final p = scroll.position;
+    final to = (p.pixels + way * p.viewportDimension * 0.8).clamp(
+      p.minScrollExtent,
+      p.maxScrollExtent,
+    );
+    if (to == p.pixels) return false;
+    final focused = FocusManager.instance.primaryFocus;
+    final near = focused == null || holdsChoices(focused) ? null : focused.rect.center;
+    unawaited(
+      scroll.animateTo(to, duration: const Duration(milliseconds: 220), curve: ease).then((_) {
+        if (mounted) focusShown(near: near);
+      }),
+    );
+    return true;
+  }
+
+  void backToTop() {
+    if (!scroll.hasClients) return;
+    unawaited(
+      scroll.animateTo(0, duration: _toTop, curve: ease).then((_) {
+        if (mounted) focusShown(near: shownArea?.topLeft);
+      }),
+    );
+  }
+
+  // Up or Down with nothing to move to that way (input/moves.dart): the page a step on.
+  bool stepPage(TraversalDirection way) {
+    if (!mounted || watching || !scroll.hasClients) return false;
+    if (Navigator.maybeOf(context)?.canPop() ?? false) return false;
+    final p = scroll.position;
+    final by = p.viewportDimension * 0.4 * (way == TraversalDirection.down ? 1 : -1);
+    final to = (p.pixels + by).clamp(p.minScrollExtent, p.maxScrollExtent);
+    if (to == p.pixels) return false;
+    unawaited(scroll.animateTo(to, duration: const Duration(milliseconds: 160), curve: ease));
+    return true;
+  }
+
+  // The right stick scrolls the page smoothly, faster the further it's pushed; let go, the focus
+  // comes to what's on screen if it was left behind.
+  Timer? gliding;
+
+  void onStick() {
+    final at = Controllers.shared.rightStick.value;
+    if (at.dy.abs() < 0.01) {
+      if (gliding == null) return;
+      gliding?.cancel();
+      gliding = null;
+      final focused = FocusManager.instance.primaryFocus;
+      final area = shownArea;
+      if (focused != null && area != null && !area.contains(focused.rect.center)) focusShown();
+      return;
+    }
+    gliding ??= Timer.periodic(const Duration(milliseconds: 16), (_) {
+      final dy = Controllers.shared.rightStick.value.dy;
+      if (!mounted || watching || !scroll.hasClients) return;
+      if (Navigator.maybeOf(context)?.canPop() ?? false) return;
+      final p = scroll.position;
+      final to = (p.pixels + dy * dy.abs() * 28).clamp(p.minScrollExtent, p.maxScrollExtent);
+      if (to != p.pixels) scroll.jumpTo(to);
+    });
   }
 
   bool get narrow => phoneLayout(MediaQuery.sizeOf(context));

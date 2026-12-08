@@ -1,6 +1,10 @@
 // Continue watching: a still row, in the order things were left, as a list of what to resume.
-// A card plays straight on from where it was left (its options keep Details), says where
-// ("S2 E4 · 18 min left") and has an × to take it out, with Undo. See all lists every one.
+// A card plays straight on from where it was left (its options keep Details, Remove and, for a
+// film, Mark as watched), says where ("S2 E4 · 18 min left"), and on a computer has an × to take
+// it out, with Undo. A phone or a TV leaves the poster clear: there Remove is in its options, held
+// down. See all lists every one.
+import 'dart:math';
+
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -13,7 +17,7 @@ import '../design/tokens.dart';
 import '../player/streams.dart' show watchHref;
 import '../shell/note.dart';
 import '../shell/router.dart';
-import '../title/title_page.dart' show episodeName, upNext;
+import '../title/title_page.dart' show episodeIsOut, episodeName, upNext;
 import 'widgets.dart';
 
 const _shown = 7;
@@ -51,6 +55,18 @@ void removeFromContinue(BuildContext context, data.Title m) {
   );
 }
 
+// False for the next episode of a series waiting at its start when that episode isn't out yet:
+// there's nothing to carry on with until it is.
+bool waitingOut(Map<String, dynamic> place, data.Title m) {
+  final ep = place['ep'] as String?;
+  if (ep == null || !upNext(place)) return true;
+  try {
+    return episodeIsOut(app.catalogue.seasons(m.slug), ep);
+  } on Object {
+    return true;
+  }
+}
+
 // The titles of these places, looked up once each while Watcher runs.
 final _titles = <String, data.Title?>{};
 Object? _titlesFrom;
@@ -84,25 +100,27 @@ class ContinueShelf extends StatelessWidget {
         width: w,
         progress: placePart(place),
         caption: placeLine(place),
+        inContinue: true,
         onTap: () => router.go(placeHref(place)),
       ),
-      Positioned(
-        top: Space.s1,
-        right: Space.s1,
-        child: Tap(
-          label: 'Remove ${m.title} from Continue watching',
-          onTap: () => removeFromContinue(context, m),
-          builder: (_, hover) => Container(
-            width: 28,
-            height: 28,
-            decoration: BoxDecoration(
-              color: hover ? Tone.surface3 : const Color(0xB3000000),
-              shape: BoxShape.circle,
+      if (!onTv && !phoneLayout(MediaQuery.sizeOf(context)))
+        Positioned(
+          top: Space.s1,
+          right: Space.s1,
+          child: Tap(
+            label: 'Remove ${m.title} from Continue watching',
+            onTap: () => removeFromContinue(context, m),
+            builder: (_, hover) => Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                color: hover ? Tone.surface3 : const Color(0xB3000000),
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(Icons.close, size: 16, color: Tone.print),
             ),
-            child: const Icon(Icons.close, size: 16, color: Tone.print),
           ),
         ),
-      ),
     ],
   );
 
@@ -110,10 +128,13 @@ class ContinueShelf extends StatelessWidget {
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
     final g = gutter(width);
-    final shown = [
-      for (final p in places.take(_shown))
-        if (titleOfPlace(p) case final m?) (p, m),
+    // Titles no longer in the catalogue are left out before counting, so the row still has
+    // seven where there are seven.
+    final known = [
+      for (final p in places)
+        if (titleOfPlace(p) case final m? when waitingOut(p, m)) (p, m),
     ];
+    final shown = known.take(_shown).toList();
     if (shown.isEmpty) return const SizedBox.shrink();
     final wide = width > 1100;
     final w = wide
@@ -127,15 +148,27 @@ class ContinueShelf extends StatelessWidget {
         SizedBox(width: w, child: card(context, p, m, w)),
       ],
     ];
+    // See all's target is taller than the heading's line on a touch screen: the gap under it is
+    // that much less, so the cards sit as far under the words as on every other shelf.
+    final over = known.length > _shown && bigTargets
+        ? max(
+            0.0,
+            touchTarget - headingSize(width) * 1.2 * MediaQuery.textScalerOf(context).scale(1),
+          )
+        : 0.0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: EdgeInsets.only(left: g, right: g, bottom: shelfHeadGap(width)),
+          padding: EdgeInsets.only(
+            left: g,
+            right: g,
+            bottom: max(0.0, shelfHeadGap(width) - over / 2),
+          ),
           child: Row(
             children: [
               const Expanded(child: ShelfHeading(title: 'Continue watching')),
-              if (places.length > _shown)
+              if (known.length > _shown)
                 LinkButton(label: 'See all', onTap: () => router.go('/continue')),
             ],
           ),

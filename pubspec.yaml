@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.19+20
+version: 1.0.20+21
 
 environment:
   sdk: ^3.14.2
@@ -53,6 +53,11 @@ dependencies:
   package_info_plus: ^10.2.2
   # Flutter's Material widgets, which Flutter 3.50 moved out of the SDK into this package.
   material_ui: ^1.13.0
+  # Game controllers on Windows, Linux and macOS (lib/input/controller.dart), which Flutter's
+  # embedders don't read; Android's own controller keys are used there. Its platform interface
+  # for vibration by controller.
+  gamepads: ^0.1.15
+  gamepads_platform_interface: ^0.1.4
 
 # media_kit's main branch at a pinned commit, for fixes merged there but not yet released:
 # Linux frames stalling (#1440), memory leaks (#1446), and media_kit_video's Android plugin in

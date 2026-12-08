@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:watcher/player/fast_lane.dart' show forgetLandings, noteLanding;
 import 'package:watcher/player/net_speed.dart';
 import 'package:watcher/player/prefs.dart';
 import 'package:watcher/player/streams.dart';
@@ -76,6 +77,65 @@ void main() {
     ]);
     expect(most, greaterThan(1));
     expect(speed.value!, greaterThan(2.5e6), reason: 'more than one capped connection could give');
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('a test of a debrid copy opens only what the lane has spare on its account', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    final piece = Uint8List(64 * 1024);
+    var open = 0, most = 0, asked = 0;
+    server.listen((request) async {
+      asked++;
+      open++;
+      most = open > most ? open : most;
+      request.response.statusCode = 206;
+      try {
+        for (var i = 0; i < 64; i++) {
+          request.response.add(piece);
+          await request.response.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        await request.response.close();
+      } on Object {
+        // Let go.
+      } finally {
+        open--;
+      }
+    });
+    final url = 'http://127.0.0.1:${server.port}/film.mkv';
+    // Its links land on a debrid host.
+    noteLanding(Uri.parse(url), Uri.parse('https://dl.real-debrid.test/film.mkv'));
+    addTearDown(forgetLandings);
+    final lent = <(String, int)>[], back = <(String, int)>[];
+    var spare = 0;
+    final borrow = NetSpeed.borrow, giveBack = NetSpeed.giveBack;
+    NetSpeed.borrow = (account, want) async {
+      lent.add((account, want));
+      return spare;
+    };
+    NetSpeed.giveBack = (account, n) => back.add((account, n));
+    addTearDown(() {
+      NetSpeed.borrow = borrow;
+      NetSpeed.giveBack = giveBack;
+    });
+    final dir = Directory.systemTemp.createTempSync('watcher-debrid');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final copies = [
+      Stream({'url': url}),
+    ];
+    // The lane has the account full: nothing is asked of the host.
+    await NetSpeed(PlayerPrefs(File('${dir.path}/a.json'))).test(copies);
+    expect(lent, [('realdebrid', 3)]);
+    expect(asked, 0);
+    expect(back, isEmpty);
+    // One spare: one connection, given back after.
+    spare = 1;
+    final speed = NetSpeed(PlayerPrefs(File('${dir.path}/b.json')));
+    await speed.test(copies);
+    expect(asked, 1);
+    expect(most, 1);
+    expect(back, [('realdebrid', 1)]);
+    expect(speed.value, isNotNull);
   }, timeout: const Timeout(Duration(seconds: 30)));
 
   test('a speed test takes a few megabytes in all, not that much on every connection', () async {

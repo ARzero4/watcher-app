@@ -13,8 +13,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:path_provider/path_provider.dart';
 
+import '../access/invite_link.dart';
 import '../data/catalogue.dart' as data;
-import '../data/coming.dart' show followedTitles;
 import '../data/people_follow.dart';
 import '../data/series_alerts.dart';
 import '../data/store.dart';
@@ -25,6 +25,7 @@ import '../player/opened_file.dart';
 import '../player/streams.dart' show watchHref;
 import 'new_episodes.dart';
 import 'new_people.dart';
+import 'notify_ask.dart';
 import 'watch_next.dart';
 
 const _channel = MethodChannel('watcher/android');
@@ -49,6 +50,14 @@ abstract final class AndroidHost {
   // row, checked to be one of Watcher's own (watch_next.dart). Whoever goes there sets it back
   // to null; one that started the app is set as soon as start() runs.
   static final openPlace = ValueNotifier<String?>(null);
+
+  // An invite's link waits for the sign-in page (invite_link.dart); any other place for the shell.
+  static void _place(String? place) {
+    if (place == null) return;
+    if (place.startsWith('/invite/')) return InviteLinks.heard(place);
+    openPlace.value = place;
+  }
+
   // The player open now, given the phone's volume buttons when they'd do nothing more on their
   // own (true for up, false for down).
   static void Function(bool up)? onVolumeKey;
@@ -85,7 +94,7 @@ abstract final class AndroidHost {
         case 'openDownloads':
           openDownloads.value++;
         case 'openPlace':
-          if (placeFrom(call.arguments) case final place?) openPlace.value = place;
+          _place(placeFrom(call.arguments));
         case 'openFile':
           OpenedFiles.heard(call.arguments);
         case 'checkEpisodes':
@@ -98,7 +107,7 @@ abstract final class AndroidHost {
     // A tap on the downloads notification that started the app waited for this.
     if (await _call<bool>('downloadsAsked') ?? false) openDownloads.value++;
     // So did a title tapped in the TV's Continue watching row.
-    if (placeFrom(await _call<String>('placeAsked')) case final place?) openPlace.value = place;
+    _place(placeFrom(await _call<String>('placeAsked')));
     // So did a video file another app opened Watcher with; the shell plays it once it's up.
     OpenedFiles.closer = (id) => unawaited(_call<void>('closeFile', {'id': id}));
     OpenedFiles.heard(await _call<Object?>('openedFile'));
@@ -121,6 +130,8 @@ abstract final class AndroidHost {
     _smallestWidth = await _call<int>('smallestWidth');
     await measure();
     onTv = await _call<bool>('isTv') ?? false;
+    // Whether notifications are on, for Settings' line; nothing is asked here.
+    NotifyAsk.shared.watch();
     linksOpen = await _call<bool>('linksOpen') ?? true;
     await SystemChrome.setPreferredOrientations(restingOrientations);
   }
@@ -199,6 +210,21 @@ abstract final class AndroidHost {
   // files access" from Android 11): true once it's held.
   static Future<bool> askStorage() async => await _call<bool>('askStorage') ?? false;
 
+  // Whether Watcher's notifications show, and whether Android would ask for them (13 on, not
+  // granted yet). Null off Android.
+  static Future<({bool on, bool canAsk})?> notifications() async {
+    final said = await _call<Map<Object?, Object?>>('notifications');
+    if (said == null) return null;
+    return (on: said['on'] == true, canAsk: said['canAsk'] == true);
+  }
+
+  // Android's own question: 'granted', 'denied', or 'blocked' when Android won't ask any more.
+  static Future<String?> askNotifications() => _call<String>('askNotifications');
+
+  // Watcher's page in Android's notification settings: false when none opened.
+  static Future<bool> notificationSettings() async =>
+      await _call<bool>('notificationSettings') ?? false;
+
   // Lets gallery and file apps see a finished download.
   static void scanFile(String path) => unawaited(_call<void>('scanFile', {'path': path}));
 
@@ -247,9 +273,10 @@ abstract final class AndroidHost {
   static Future<void> keepScreenOn(bool on, {bool network = true}) =>
       _call<void>('keepScreenOn', {'on': on, 'network': network});
 
-  // While the player is open, the phone's volume-up button raises the player's boost once the
-  // phone's own volume is at its top, and volume-down lowers it while it's on. Otherwise the
-  // buttons work as they always do.
+  // While the player is open and [boosted] (the player's own volume is in use), the phone's
+  // volume buttons step the player's own volume first (volume_boost.dart), and the phone's only
+  // past its ends; without it, volume-up goes to the player once the phone's own volume is at
+  // its top. With the player closed the buttons work as they always do.
   static Future<void> volumeKeys({required bool open, bool boosted = false}) =>
       _call<void>('volumeKeys', {'open': open, 'boosted': boosted});
 
@@ -353,19 +380,25 @@ abstract final class AndroidHost {
   // (new_episodes.dart), looked for when a newer catalogue takes over and once a day by Android's
   // job while Watcher runs in the background, never while it's on screen. [refresh] fetches a
   // newer catalogue and puts it in place if it can. Called once signed in; again does nothing.
+  // Android's daily job runs only while the alerts are on and someone is signed in.
   static void watchNewEpisodes(
     Store store,
     data.Catalogue Function() catalogue,
     Listenable catalogueChanged, {
     required Future<void> Function() refresh,
+    Listenable? signOuts,
   }) {
-    if (!Platform.isAndroid || onTv || _watchingEpisodes) return;
+    if (!Platform.isAndroid || onTv) return;
+    // Signed in (again): the job is wanted if the alerts are on.
+    _episodeJob(SeriesAlerts.shared.on);
+    if (_watchingEpisodes) return;
     _watchingEpisodes = true;
+    SeriesAlerts.shared.addListener(() => _episodeJob(SeriesAlerts.shared.on));
+    signOuts?.addListener(() => _episodeJob(false));
     final alerts = NewEpisodeAlerts(File('${store.file.parent.path}/episode-alerts.json'));
     // New titles of the people followed (new_people.dart), told when no episode is.
     final followed = FollowedPeople.at(store.file.parent);
     final fromPeople = NewPeopleAlerts(followed);
-    var asked = false;
     void look() {
       if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) return;
       final EpisodeNote? note;
@@ -395,12 +428,8 @@ abstract final class AndroidHost {
       look();
     };
     // The first look notes the time, so only episodes from then on are told. Notifications are
-    // asked for once something is followed, as they are once a download starts.
+    // never asked for here: only right after a bell or a download (notify_ask.dart).
     void start() {
-      if (!asked && (followedTitles(store).isNotEmpty || followed.any)) {
-        asked = true;
-        unawaited(_call<void>('askNotifications'));
-      }
       if (alerts.since == null) {
         try {
           alerts.look(store, catalogue());
@@ -413,7 +442,14 @@ abstract final class AndroidHost {
     store.addListener(start);
     followed.addListener(start);
     start();
-    unawaited(_call<void>('watchEpisodes'));
+  }
+
+  static bool? _jobOn;
+
+  static void _episodeJob(bool on) {
+    if (_jobOn == on) return;
+    _jobOn = on;
+    unawaited(_call<void>(on ? 'watchEpisodes' : 'stopEpisodes'));
   }
 
   // A change to the downloads notification's speed alone is said at most this often; the same
@@ -440,7 +476,6 @@ abstract final class AndroidHost {
   static void watchDownloads(Downloads downloads) {
     if (!Platform.isAndroid) return;
     Timer? soon;
-    var asked = false;
     var shown = false;
     // What the notification was last told, that without its speed, and when.
     Map<String, Object?>? sent;
@@ -549,10 +584,6 @@ abstract final class AndroidHost {
       }
       pausedThere = false;
       pausedNote = null;
-      if (!asked) {
-        asked = true;
-        unawaited(_call<void>('askNotifications'));
-      }
       shown = true;
       if (active.isEmpty) {
         final now = <String, Object?>{
