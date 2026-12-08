@@ -123,6 +123,58 @@ export const MIGRATIONS = [
   // when the device it was copied from turns up with the token it was given.
   `ALTER TABLE devices ADD COLUMN renewal_dropped TEXT;
    CREATE INDEX IF NOT EXISTS devices_renewal_dropped ON devices (renewal_dropped);`,
+  // Skip times the apps found or a viewer marked (src/segments.js), kept apart from IntroDB's:
+  // one per person for each part of an episode, a newer one replacing it.
+  `CREATE TABLE IF NOT EXISTS segment_reports (
+     imdb TEXT NOT NULL,
+     season INTEGER NOT NULL,
+     episode INTEGER NOT NULL,
+     part TEXT NOT NULL,
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     start_sec REAL NOT NULL,
+     end_sec REAL,
+     method TEXT NOT NULL,
+     confidence REAL,
+     at INTEGER NOT NULL,
+     PRIMARY KEY (imdb, season, episode, part, user_id)
+   ) WITHOUT ROWID;
+   CREATE INDEX IF NOT EXISTS segment_reports_user ON segment_reports (user_id);`,
+  // Titles people ask for (src/requests.js): one row a title (or a series' season), by its key,
+  // and everyone who asked, with their note and when their app told them it was added.
+  `CREATE TABLE IF NOT EXISTS requests (
+     id TEXT PRIMARY KEY,
+     key TEXT NOT NULL UNIQUE,
+     kind TEXT NOT NULL,
+     imdb TEXT,
+     name TEXT,
+     year INTEGER,
+     season INTEGER,
+     status TEXT NOT NULL DEFAULT 'asked',
+     reply TEXT,
+     asked_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL,
+     added_at INTEGER
+   );
+   CREATE INDEX IF NOT EXISTS requests_status ON requests (status);
+   CREATE TABLE IF NOT EXISTS request_askers (
+     request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     note TEXT,
+     asked_at INTEGER NOT NULL,
+     told_at INTEGER,
+     PRIMARY KEY (request_id, user_id)
+   ) WITHOUT ROWID;
+   CREATE INDEX IF NOT EXISTS request_askers_user ON request_askers (user_id, asked_at);`,
+  // Names linked by hand to a title (src/requests.js), from requests for a name search didn't
+  // find ("Arya Ek Deewana" is Arya 2): the title by its IMDb id or its slug. The daily build
+  // reads them from hand-names.json, which the service writes beside its database.
+  `CREATE TABLE IF NOT EXISTS hand_names (
+     name TEXT NOT NULL,
+     target TEXT NOT NULL,
+     request_id TEXT REFERENCES requests(id) ON DELETE SET NULL,
+     added_at INTEGER NOT NULL,
+     PRIMARY KEY (name, target)
+   ) WITHOUT ROWID;`,
 ]
 
 // Brings a database up to the newest version, one migration at a time, each with its version.
@@ -149,6 +201,16 @@ export function openDb(path, clock = Date.now) {
   migrate(db)
   return { db, store: sqliteStore(db, clock) }
 }
+
+const DAY = 24 * 60 * 60 * 1000
+// What the hourly tidy-up keeps of the tables that only grow. The admin's activity: a year, and
+// the newest 100,000 entries at most.
+export const KEEP_ACTIVITY = { days: 365, most: 100_000 }
+// Torrents still waiting for the admin: those no add-on has offered for 90 days go (offered
+// again, they're back as new), and at most 20,000 wait. Decided ones always stay.
+export const KEEP_PENDING_TORRENTS = { days: 90, most: 20_000 }
+// Skip times the apps reported: each person's newest 20,000 parts, and 500,000 in all.
+export const KEEP_REPORTS = { perPerson: 20_000, most: 500_000 }
 
 function sqliteStore(db, clock) {
   const get = db.prepare('SELECT value, expires_at FROM kv WHERE key = ?')
@@ -208,6 +270,30 @@ function sqliteStore(db, clock) {
       db.prepare('DELETE FROM renewals WHERE expires_at <= ?').run(now)
       db.prepare('DELETE FROM resets WHERE expires_at <= ?').run(now)
       db.prepare('DELETE FROM idempotency WHERE expires_at <= ?').run(now)
+      db.prepare('DELETE FROM activity WHERE at < ?').run(now - KEEP_ACTIVITY.days * DAY)
+      db.prepare(
+        'DELETE FROM activity WHERE id IN (SELECT id FROM activity ORDER BY id DESC LIMIT -1 OFFSET ?)'
+      ).run(KEEP_ACTIVITY.most)
+      db.prepare('DELETE FROM torrents WHERE decision IS NULL AND last_at < ?').run(
+        now - KEEP_PENDING_TORRENTS.days * DAY
+      )
+      db.prepare(
+        `DELETE FROM torrents WHERE hash IN (SELECT hash FROM torrents WHERE decision IS NULL
+           ORDER BY last_at DESC LIMIT -1 OFFSET ?)`
+      ).run(KEEP_PENDING_TORRENTS.most)
+      db.prepare(
+        `DELETE FROM segment_reports WHERE (imdb, season, episode, part, user_id) IN (
+           SELECT imdb, season, episode, part, user_id FROM (
+             SELECT imdb, season, episode, part, user_id,
+               row_number() OVER (PARTITION BY user_id ORDER BY at DESC) n
+             FROM segment_reports)
+           WHERE n > ?)`
+      ).run(KEEP_REPORTS.perPerson)
+      db.prepare(
+        `DELETE FROM segment_reports WHERE (imdb, season, episode, part, user_id) IN (
+           SELECT imdb, season, episode, part, user_id FROM segment_reports
+           ORDER BY at DESC LIMIT -1 OFFSET ?)`
+      ).run(KEEP_REPORTS.most)
     },
   }
 }

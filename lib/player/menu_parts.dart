@@ -1,6 +1,6 @@
 // The parts of the player's settings menu, as src/components/PlayerMenu.jsx: rows that open
 // another list, lists that show what's chosen with a check, and sliders.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../design/tap.dart';
 import '../design/tokens.dart';

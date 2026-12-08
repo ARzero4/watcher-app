@@ -1,4 +1,6 @@
 FROM node:24.22.3-alpine
+# How deploy/tidy.sh tells Watcher's old images from other projects' on the VPS.
+LABEL dev.abhiman.app=watcher
 # A user of its own, which owns the data folder on the VPS. deploy.sh checks no account there
 # has this uid.
 RUN addgroup -S -g 10001 watcher && adduser -S -D -H -u 10001 -G watcher watcher

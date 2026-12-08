@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libsecret-1-dev libepoxy-dev libfontconfig-dev libpulse-dev libasound2-dev libgnutls28-dev \
     && rm -rf /var/lib/apt/lists/*
 
-ARG FLUTTER_VERSION=3.47.9
+ARG FLUTTER_VERSION=3.50.2
 RUN curl -fsSL "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz" \
     | tar -xJ -C /opt \
     && git config --global --add safe.directory /opt/flutter

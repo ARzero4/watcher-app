@@ -14,6 +14,9 @@ PROXY_CONF=/etc/nginx/watcher-proxy.conf
 HOOK=/etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 TUNNEL_USER=watcher-tunnel
 NODE_UID=10001
+# The VPS's daily catalogue build (MoviePedia scripts/daily-vps), when it's there: its publish
+# and a catalogue sent with a deploy take turns on its publish.lock.
+DAILY_ROOT=/opt/moviepedia-collect/daily
 
 drop_site() {
   rm -f "$LINK" "$SITE"
@@ -80,14 +83,31 @@ else
   echo 'posters unchanged'
 fi
 if [ -f "$UPLOAD/watcher.db.json" ]; then
-  # The patch first and the note naming it last, so a device never reads of a patch not there yet.
-  if [ -f "$UPLOAD/watcher.db.patch.gz" ]; then
-    cp "$UPLOAD/watcher.db.patch.gz" "$HOME_DIR/data/catalogue/"
-  else
-    rm -f "$HOME_DIR/data/catalogue/watcher.db.patch.gz"
+  # Swapped in as the VPS's daily publish does it (WatcherApp/tool/vps-catalogue.sh), under the
+  # same lock so the two never overlap: each file in by a rename, the patch first and the note
+  # naming them last, so a device never reads of a version or a patch not there yet, and never
+  # downloads half a file. The catalogue replaced is kept as .previous.
+  CAT="$HOME_DIR/data/catalogue"
+  if [ -d "$DAILY_ROOT" ]; then
+    exec 8>"$DAILY_ROOT/publish.lock"
+    flock -w 3600 8 || { echo 'the daily publish held the catalogue for an hour, so the deploy stopped after the code was unpacked'; exit 1; }
   fi
-  cp "$UPLOAD/watcher.db.gz" "$UPLOAD/watcher.db.json" "$HOME_DIR/data/catalogue/"
-  echo 'catalogue updated'
+  gzip -t "$UPLOAD/watcher.db.gz"
+  cp -p "$CAT/watcher.db.gz" "$CAT/watcher.db.gz.previous" 2>/dev/null || true
+  cp -p "$CAT/watcher.db.json" "$CAT/watcher.db.json.previous" 2>/dev/null || true
+  if [ -f "$UPLOAD/watcher.db.patch.gz" ]; then
+    gzip -t "$UPLOAD/watcher.db.patch.gz"
+    install -m 644 "$UPLOAD/watcher.db.patch.gz" "$CAT/watcher.db.patch.gz.next"
+    mv -f "$CAT/watcher.db.patch.gz.next" "$CAT/watcher.db.patch.gz"
+  fi
+  install -m 644 "$UPLOAD/watcher.db.gz" "$CAT/watcher.db.gz.next"
+  install -m 644 "$UPLOAD/watcher.db.json" "$CAT/watcher.db.json.next"
+  mv -f "$CAT/watcher.db.gz.next" "$CAT/watcher.db.gz"
+  mv -f "$CAT/watcher.db.json.next" "$CAT/watcher.db.json"
+  [ -f "$UPLOAD/watcher.db.patch.gz" ] || rm -f "$CAT/watcher.db.patch.gz"
+  # The lock goes at once: nothing after this touches the catalogue.
+  exec 8>&-
+  echo "catalogue updated: $(cat "$CAT/watcher.db.json")"
 else
   echo 'catalogue unchanged'
 fi
@@ -121,6 +141,12 @@ fi
 if ! grep -q '^WATCHER_PROXY_SECRET=' "$HOME_DIR/api.env"; then
   echo "WATCHER_PROXY_SECRET=$(openssl rand -hex 32)" >> "$HOME_DIR/api.env"
   echo 'added the proxy secret'
+fi
+# Whose hand-marked skip times, and sure matches, are served at once (src/segments.js): the
+# owner's. Anyone else's wait for a second person to agree. Added once; an edit there stays.
+if ! grep -q '^WATCHER_SKIP_MARKERS=' "$HOME_DIR/api.env"; then
+  echo 'WATCHER_SKIP_MARKERS=arzero4' >> "$HOME_DIR/api.env"
+  echo 'added the skip-time marker'
 fi
 PROXY_SECRET=$(sed -n 's/^WATCHER_PROXY_SECRET=//p' "$HOME_DIR/api.env")
 printf 'proxy_set_header X-Watcher-Proxy "%s";\n' "$PROXY_SECRET" > "$PROXY_CONF.new"

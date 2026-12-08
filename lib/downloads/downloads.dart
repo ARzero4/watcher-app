@@ -16,6 +16,7 @@ import '../player/hosts.dart' show Hosts;
 import '../player/probe.dart';
 import '../player/streams.dart' as s;
 import '../player/torrents.dart';
+import 'free_space.dart' as room;
 import 'playlists.dart';
 import 'saved_subtitles.dart';
 
@@ -65,10 +66,18 @@ class Download {
     this.fileIdx,
   });
 
-  final String id, slug, title, label, url, kind;
+  final String id, slug, title;
+  // What it's a copy of, and where from. An episode queued with its series or season has none
+  // yet ('' address): its copy is looked up when it's next to start, in the quality of [like].
+  String label, url, kind;
   final String? ep;
-  final int? fileIdx;
-  final Map<String, String> headers;
+  int? fileIdx;
+  Map<String, String> headers;
+  // The copy whose quality a queued episode's own copy is to match (a stream as an add-on gave
+  // it), kept so it's found again after a restart.
+  Map<String, dynamic>? like;
+  // Its copy being looked up now. Not saved.
+  bool finding = false;
   final int addedAt;
   String file;
   // A stream whose sound comes apart from its picture is saved as two files.
@@ -100,7 +109,8 @@ class Download {
   // whole from one of them, the same size and changed at the same time, is the same film.
   String? stamp;
   // Why it failed, for what's tried again by itself: 'link' (it stopped working), 'refused',
-  // 'disk', 'changed', or '' when the host stopped answering or was busy.
+  // 'disk', 'changed', 'none' (no copy of a queued episode answered), or '' when the host
+  // stopped answering or was busy.
   String cause = '';
   // How many times it has been tried again by itself since it last moved on, and when it's
   // next tried (milliseconds since 1970), for one waiting to be. Both saved, so a restart
@@ -122,6 +132,9 @@ class Download {
   final _growing = <_Span>[];
   // Seconds in a row the download has hardly moved.
   int _slow = 0;
+  // When it last failed (milliseconds since 1970), so one that failed as the connection went
+  // gets that try back. Not saved.
+  int _failedAt = 0;
 
   @visibleForTesting
   set stillFor(int seconds) => _slow = seconds;
@@ -167,6 +180,7 @@ class Download {
     'ep': ep,
     'fileIdx': fileIdx,
     'headers': headers,
+    'like': ?like,
     'addedAt': addedAt,
     'total': total,
     'received': received,
@@ -199,6 +213,7 @@ class Download {
           addedAt: j['addedAt'] as int? ?? 0,
         )
         ..audio = j['audio'] as String?
+        ..like = (j['like'] as Map?)?.cast<String, dynamic>()
         ..subtitles = [
           for (final x in (j['subtitles'] as List? ?? const [])) ?SavedSubtitle.fromJson(x),
         ]
@@ -280,7 +295,17 @@ String safeName(String text) {
 
 class _Stopped implements Exception {}
 
+// The drive hasn't room for the film.
+class _NoRoom implements Exception {
+  const _NoRoom(this.needed, this.free);
+
+  final int needed, free;
+}
+
 class _Gone implements Exception {}
+
+// No copy of a queued episode in the quality chosen answered.
+class _NoCopy implements Exception {}
 
 class _Refused implements Exception {
   const _Refused(this.message);
@@ -860,6 +885,9 @@ class Downloads extends ChangeNotifier {
   // Why everything was paused when it wasn't the viewer's doing (Android ended the downloads' time
   // in the background), shown on the Downloads page until they're resumed.
   String held = '';
+  // The network Android says the device is on, 'none' when there's none (setConnection); never
+  // said anywhere else.
+  String _connection = '';
 
   // How long a failed download waits before it's tried again by itself, the first, second and
   // third time. A link that stopped working, a refusal, a full disk or a changed film isn't.
@@ -879,6 +907,10 @@ class Downloads extends ChangeNotifier {
   // claims what is, so a film cut off by a crash or a flat battery never has zeros inside it.
   @visibleForTesting
   static Duration syncEvery = const Duration(seconds: 10);
+
+  // The bytes free on the drive of a folder; null when that can't be told.
+  @visibleForTesting
+  static Future<int?> Function(String folder) freeSpace = room.freeSpace;
 
   // A torrent no one has sent anything for this long gives its place to what's waiting.
   @visibleForTesting
@@ -977,6 +1009,22 @@ class Downloads extends ChangeNotifier {
 
   bool get mayDownload => !wifiOnly || onWifi;
 
+  // False while the device has no connection at all: nothing starts, and nothing uses up a try.
+  bool get online => _connection != 'none';
+
+  // True while a VPN that says it's metered hides whether Wi-Fi is under it (Android says), so
+  // "Only on Wi-Fi" can't tell it's on Wi-Fi and says the VPN is why it waits.
+  bool vpnMetered = false;
+
+  void setVpnMetered(bool on) {
+    if (on == vpnMetered) return;
+    vpnMetered = on;
+    notifyListeners();
+  }
+
+  // A download that failed this soon before the connection went is taken to have failed for that.
+  static const _droppedWithin = Duration(minutes: 1);
+
   // A full disk or a locked file leaves the list in memory: downloads carry on regardless.
   void save() => _saved.now(_listText());
 
@@ -1022,6 +1070,38 @@ class Downloads extends ChangeNotifier {
     onWifi = wifi;
     _hold();
     save();
+    pump();
+  }
+
+  // The device's network changed ('none' when there's none). Without one, what was downloading
+  // goes back to waiting, and so do those waiting to be tried again by themselves and any that
+  // failed as the connection went, which get that try back: tries aren't used up while there's
+  // nothing to try with. They all start as soon as there's a connection again.
+  void setConnection(String key) {
+    final was = online;
+    _connection = key;
+    if (online == was) return;
+    if (!online) {
+      final lately = DateTime.now().millisecondsSinceEpoch - _droppedWithin.inMilliseconds;
+      for (final d in items) {
+        if (d.state == DownloadState.downloading) {
+          _pauseTorrent(d);
+          _jobs.remove(d.id)?.stop();
+        } else if (d.state != DownloadState.failed || d.cause.isNotEmpty || held.isNotEmpty) {
+          continue;
+        } else if (d._failedAt >= lately) {
+          d._again = max(0, d._again - 1);
+        } else if (!_retries.containsKey(d.id)) {
+          continue;
+        }
+        _noRetry(d);
+        d
+          ..state = DownloadState.queued
+          ..speed = 0
+          ..error = '';
+      }
+      save();
+    }
     pump();
   }
 
@@ -1153,13 +1233,180 @@ class Downloads extends ChangeNotifier {
     return true;
   }
 
+  // Looks up the copy of a queued episode as it comes to start: one in the same quality as the
+  // one chosen for its series or season, that answers (save_best.dart's findCopyLike, set in
+  // app.dart). Null when there's none.
+  Future<s.Stream?> Function(Download d, s.Stream like)? copyFinder;
+
+  // How many times each series' episodes were removed together, so episodes being queued for it
+  // at that moment don't come after all.
+  final _removals = <String, int>{};
+
+  // A season or a whole series, every episode in the list at once as waiting, with nothing asked
+  // of the network: each one's copy is looked up only when it's next to start (copyFinder), in
+  // the quality of [like]. With [first], the first episode takes that copy as it is (the one
+  // chosen). Episodes already here or on their way are left as they are; a failed one makes
+  // way. Says how many were added.
+  Future<int> addEpisodes({
+    required String slug,
+    required String title,
+    required s.Stream like,
+    required List<String> eps,
+    s.Stream? first,
+    int? year,
+    int? seasons,
+  }) async {
+    final removedBefore = _removals[slug] ?? 0;
+    final String root;
+    try {
+      root = await place;
+    } on Object catch (e) {
+      throw DownloadProblem(_cantWrite(e));
+    }
+    // Removed while this was starting: nothing comes.
+    if ((_removals[slug] ?? 0) != removedBefore) return 0;
+    final sep = Platform.pathSeparator;
+    final likeRaw = Map<String, dynamic>.of(like.raw);
+    var added = 0;
+    for (final (i, ep) in eps.indexed) {
+      final saveAs = '$slug/$ep';
+      if (_adding.contains(saveAs) || entryFor(saveAs) != null) continue;
+      for (final old in items.where((d) => d.saveAs == saveAs).toList()) {
+        unawaited(remove(old));
+      }
+      final own = i == 0 ? first : null;
+      var into = '$root$sep${safeName(title)}';
+      if ((seasons ?? 1) > 1) into = '$into${sep}Season ${ep.split(':').first}';
+      final base = safeName('$title ${_episodeTag(ep)}');
+      final type = _typeOf(own ?? like);
+      var path = '$into$sep$base.$type';
+      for (var n = 2; _taken(path); n++) {
+        path = '$into$sep$base ($n).$type';
+      }
+      _lastId = max(_lastId + 1, DateTime.now().microsecondsSinceEpoch);
+      items.add(
+        Download(
+          id: '$_lastId',
+          slug: slug,
+          title: title,
+          label: [s.episodeLabel(ep), (own ?? like).name].join(', '),
+          url: own?.url ?? '',
+          kind: own?.kind ?? like.kind,
+          file: path,
+          ep: ep,
+          headers: own?.headers ?? const {},
+          fileIdx: own?.fileIdx,
+          addedAt: DateTime.now().millisecondsSinceEpoch,
+        )..like = likeRaw,
+      );
+      added++;
+    }
+    if (added > 0) {
+      save();
+      notifyListeners();
+      pump();
+    }
+    return added;
+  }
+
+  static String _episodeTag(String ep) {
+    final [season, episode] = ep.split(':');
+    return 'S${season.padLeft(2, '0')}E${episode.padLeft(2, '0')}';
+  }
+
+  // The file ending a copy is saved with: its own, when it says one, else .mkv.
+  static String _typeOf(s.Stream stream) {
+    final hint = (stream.filename ?? Uri.tryParse(stream.url)?.path ?? '').toLowerCase();
+    final found = RegExp(r'\.([a-z0-9]{2,4})$').firstMatch(hint)?[1];
+    return found != null && _videoTypes.contains(found) ? found : 'mkv';
+  }
+
+  // A queued episode's copy, found: it's downloaded from there, under its name with the copy's
+  // own ending (nothing of it is written yet).
+  void _found(Download d, s.Stream copy) {
+    d
+      ..url = copy.url
+      ..kind = copy.kind
+      ..headers = copy.headers
+      ..fileIdx = copy.fileIdx
+      ..label = [if (d.ep != null) s.episodeLabel(d.ep!), copy.name].join(', ');
+    final type = _typeOf(copy);
+    final named = d.file.replaceFirst(RegExp(r'\.[a-z0-9]+$'), '.$type');
+    if (named != d.file && !_taken(named, d)) d.file = named;
+    save();
+  }
+
+  // A series' episodes (or any downloads) removed at once: one save and one redraw, not one for
+  // each, and none of them looked up or started after. [deleteFile] says, for each, whether its
+  // files go (all by default).
+  Future<void> removeAll(List<Download> going, {bool Function(Download d)? deleteFile}) async {
+    final running = <_Job>[];
+    for (final d in going) {
+      _jobs.remove(d.id)?.stop();
+      _noRetry(d);
+      if (_unsettled[d.id] case final job?) running.add(job..stop());
+      _letGo(d);
+      items.remove(d);
+      if (d.ep != null) _removals[d.slug] = (_removals[d.slug] ?? 0) + 1;
+    }
+    save();
+    notifyListeners();
+    pump();
+    await Future.wait([
+      for (final job in running)
+        job.settled.future.timeout(const Duration(seconds: 10), onTimeout: () {}),
+    ]);
+    for (final d in going) {
+      if (deleteFile?.call(d) ?? true) await deleteFiles(d);
+    }
+  }
+
+  // Puts a finished film in place under its name, with its sound beside it when that's apart.
+  // A name can be held by a file Watcher can't see, so it looked free: one Watcher saved in a
+  // shared folder (Download/) before it was installed again, which Android then keeps from it.
+  // Then the next free "(2)" name is taken, for both, and the download follows it.
+  Future<void> _putInPlace(Download d, File film, [File? sound]) async {
+    final base = d.file.replaceFirst(RegExp(r'\.[a-z0-9]+$'), '');
+    final filmEnd = d.file.substring(base.length);
+    final audio = d.audio;
+    final soundEnd = audio != null && audio.startsWith(base) ? audio.substring(base.length) : null;
+    // "Film (2)" goes on as "Film (3)"; a year in brackets is part of the name.
+    final plain = base.replaceFirst(RegExp(r' \(\d{1,3}\)$'), '');
+    var at = film;
+    FileSystemException? first;
+    for (var n = 1; n <= 20; n++) {
+      final to = n == 1 ? base : '$plain ($n)';
+      if (n > 1 &&
+          (to == base ||
+              _taken('$to$filmEnd', d) ||
+              soundEnd != null && _taken('$to$soundEnd', d))) {
+        continue;
+      }
+      try {
+        if (at.path != '$to$filmEnd') at = await at.rename('$to$filmEnd');
+        d.file = at.path;
+        if (sound != null) {
+          final into = soundEnd == null ? audio! : '$to$soundEnd';
+          await sound.rename(into);
+          d.audio = into;
+        }
+        return;
+      } on FileSystemException catch (e) {
+        first ??= e;
+        // Without a name of its own for the sound, there's nothing else to try.
+        if (sound != null && soundEnd == null && at.path == d.file) break;
+      }
+    }
+    throw first ?? const FileSystemException('The film couldn’t be put in place');
+  }
+
   // A name another download will write, or a file already there (one kept after its download
   // was removed, or anyone else's).
   bool _taken(String path, [Download? mine]) =>
       items.any((d) => d != mine && (d.file == path || d.audio == path)) || File(path).existsSync();
 
   void pump() {
-    if (!mayDownload) {
+    if (!mayDownload || !online) {
       notifyListeners();
       return;
     }
@@ -1276,6 +1523,122 @@ class Downloads extends ChangeNotifier {
     await deleteFiles(d);
   }
 
+  // Nothing of it is here yet: removing it loses nothing, so it's asked about by Undo, not first.
+  static bool nothingSaved(Download d) =>
+      d.state != DownloadState.done && d.received == 0 && d.piecesDone == 0;
+
+  // Undo of a removal (once [remove] has finished): back in the list where it was, to start
+  // again from the beginning.
+  void putBack(Download d, int at) => putBackAll({d: at});
+
+  // The same for several at once ([at] says where each was), with one save and one redraw.
+  void putBackAll(Map<Download, int> at) {
+    final back = at.entries.where((e) => !items.contains(e.key)).toList()
+      ..sort((a, b) => a.value.compareTo(b.value));
+    if (back.isEmpty) return;
+    for (final MapEntry(key: d, value: place) in back) {
+      d
+        ..parts = []
+        ..received = 0
+        ..piecesDone = 0
+        ..speed = 0;
+      if (d.state == DownloadState.downloading) d.state = DownloadState.queued;
+      items.insert(place.clamp(0, items.length), d);
+    }
+    save();
+    notifyListeners();
+    pump();
+  }
+
+  // Finished downloads of what's been watched to its end ([finished] says, by the title's or
+  // episode's key), for "Delete watched downloads".
+  List<Download> watched(bool Function(String saveAs) finished) => [
+    for (final d in items)
+      if (d.state == DownloadState.done && finished(d.saveAs)) d,
+  ];
+
+  // The finished downloads saved under [from] move to the same place under [to] (the download
+  // folder changed), with their sound and subtitles. A move between drives copies, then deletes.
+  // Those that can't move (a file in use, no room) stay where they are. Says how many moved.
+  Future<int> moveAll(String from, String to) async {
+    final sep = Platform.pathSeparator;
+    final root = from.endsWith(sep) ? from : '$from$sep';
+    if (from == to || to.startsWith(root)) return 0;
+    var moved = 0;
+    for (final d in items.toList()) {
+      if (d.state != DownloadState.done || !d.file.startsWith(root)) continue;
+      String there(String path) => '$to$sep${path.substring(root.length)}';
+      final files = [
+        d.file,
+        ?d.audio,
+        for (final x in d.subtitles) x.path,
+      ].where((p) => p.startsWith(root) && File(p).existsSync()).toList();
+      final done = <String, String>{};
+      try {
+        for (final p in files) {
+          final target = there(p);
+          if (File(target).existsSync()) throw FileSystemException('Taken', target);
+          await File(target).parent.create(recursive: true);
+          try {
+            await _moveFile(File(p), target);
+          } on Object {
+            // A copy cut short leaves no half file behind.
+            if (File(p).existsSync()) await _deleteQuietly(target);
+            rethrow;
+          }
+          done[p] = target;
+        }
+      } on Object {
+        // Put back what moved: the download stays whole where it was.
+        for (final MapEntry(key: p, value: target) in done.entries) {
+          try {
+            await _moveFile(File(target), p);
+          } on Object {
+            // Left where it got to.
+          }
+        }
+        continue;
+      }
+      if (!items.contains(d)) continue;
+      String follow(String p) => done[p] ?? p;
+      d
+        ..file = follow(d.file)
+        ..audio = d.audio == null ? null : follow(d.audio!)
+        ..subtitles = [
+          for (final x in d.subtitles)
+            SavedSubtitle(lang: x.lang, path: follow(x.path), label: x.label),
+        ];
+      moved++;
+      // The show and season folders it leaves, when empty.
+      if (d.ep != null) {
+        var folder = Directory(files.first.substring(0, files.first.lastIndexOf(sep)));
+        for (var up = 0; up < 2 && folder.path.startsWith(root); up++) {
+          try {
+            await folder.delete();
+          } on FileSystemException {
+            break;
+          }
+          folder = folder.parent;
+        }
+      }
+    }
+    if (moved > 0) {
+      save();
+      notifyListeners();
+    }
+    return moved;
+  }
+
+  static Future<void> _moveFile(File file, String to) async {
+    try {
+      await file.rename(to);
+    } on FileSystemException {
+      // Another drive: copied, then the old one deleted.
+      await file.copy(to);
+      await file.delete();
+    }
+  }
+
   // Tells the torrent helper a download no longer needs its film, so it can delete it.
   void _letGo(Download d) {
     final at = _kept.remove(d.id);
@@ -1378,6 +1741,23 @@ class Downloads extends ChangeNotifier {
     _unsettled[d.id] = job;
     final had = d.received;
     try {
+      // An episode queued with its season or series: its copy is looked up now.
+      if (d.url.isEmpty) {
+        final finder = copyFinder, like = d.like;
+        if (finder == null || like == null) throw _NoCopy();
+        d.finding = true;
+        notifyListeners();
+        final s.Stream? copy;
+        try {
+          copy = await finder(d, s.Stream(like));
+        } finally {
+          d.finding = false;
+        }
+        if (job.stopped || !items.contains(d)) throw _Stopped();
+        // None answered with no connection: it waits for one, as any other download does.
+        if (copy == null) throw online ? _NoCopy() : const SocketException('No connection');
+        _found(d, copy);
+      }
       var address = d.url;
       if (d.kind == 'torrent') {
         // Kept by the helper through any film played meanwhile, until the download lets go.
@@ -1434,7 +1814,7 @@ class Downloads extends ChangeNotifier {
       // Every part whole before the film is put in place.
       if (!span.whole) throw const HttpException('A part is missing');
       await _sync(part);
-      await part.rename(d.file);
+      await _putInPlace(d, part);
       d
         ..state = DownloadState.done
         ..received = d.total = max(d.total, d.received)
@@ -1446,6 +1826,8 @@ class Downloads extends ChangeNotifier {
       d.cause = switch (e) {
         _Gone() => 'link',
         _Refused() => 'refused',
+        _NoRoom() => 'disk',
+        _NoCopy() => 'none',
         FileSystemException() => 'disk',
         _Changed() => 'changed',
         _ => '',
@@ -1453,6 +1835,9 @@ class Downloads extends ChangeNotifier {
       d.error = switch (e) {
         _Gone() => 'The link stopped working. Remove this and choose the stream again.',
         _Refused(:final message) => message,
+        _NoCopy() => 'No copy in the quality chosen answered. Try again later, or remove it.',
+        _NoRoom(:final needed, :final free) =>
+          'Needs about ${bytes(needed)}, ${bytes(free)} free. Free up some room, then try again.',
         // A full disk or a folder that went (a drive taken out) isn't the host's doing, and
         // trying again wouldn't help.
         FileSystemException() => _cantWrite(e),
@@ -1467,9 +1852,17 @@ class Downloads extends ChangeNotifier {
           ..parts = []
           ..received = 0;
       }
+      d._failedAt = DateTime.now().millisecondsSinceEpoch;
       // One that moved on before failing has its tries again from the start.
       if (d.received - had >= _gather) d._again = 0;
-      if (d.cause.isEmpty) _tryLater(d);
+      if (d.cause.isEmpty && !online) {
+        // The connection went: it waits for one, using up no try.
+        d
+          ..state = DownloadState.queued
+          ..error = '';
+      } else if (d.cause.isEmpty) {
+        _tryLater(d);
+      }
     } finally {
       // A paused torrent stays with the helper, to carry on; a finished or failed one goes.
       // (One removed while the helper was opening it goes too.)
@@ -1520,13 +1913,28 @@ class Downloads extends ChangeNotifier {
           continue;
         }
         bool ours(String p) => d.subtitles.any((o) => o.path == p);
-        final path = subtitlePath(
-          d.file,
-          x.lang,
-          kind,
-          (p) => written.contains(p) || !ours(p) && File(p).existsSync(),
-        );
-        await File(path).writeAsString(text!);
+        // A name held by a file Watcher can't see (one it saved before it was installed again)
+        // looks free but can't be written: the next name is tried.
+        final refused = <String>{};
+        String? path;
+        while (path == null && refused.length < 5) {
+          final p = subtitlePath(
+            d.file,
+            x.lang,
+            kind,
+            (p) => refused.contains(p) || written.contains(p) || !ours(p) && File(p).existsSync(),
+          );
+          try {
+            await File(p).writeAsString(text!);
+            path = p;
+          } on FileSystemException {
+            refused.add(p);
+          }
+        }
+        if (path == null) {
+          missed = true;
+          continue;
+        }
         written.add(path);
         saved.add(SavedSubtitle(lang: x.lang, path: path, label: x.label));
       }
@@ -1953,6 +2361,11 @@ class Downloads extends ChangeNotifier {
     final total = a.total ?? -1;
     final ranges = ranged && total > 0;
     final size = ranges ? _partSize(total, boost) : 0;
+    // A film that clearly won't fit isn't started, rather than fill the drive and fail part way.
+    if (total > 0) {
+      final free = await freeSpace(into.parent.path);
+      if (free != null && free < total) throw _NoRoom(total, free);
+    }
     final raf = await into.open(mode: FileMode.write);
     if (ranges) await raf.truncate(total);
     await raf.close();
@@ -2415,12 +2828,10 @@ class Downloads extends ChangeNotifier {
       // On disk before it's put in place.
       await joins.flush();
       await joins.close();
-      for (final (tag, _) in tracks) {
-        final from = trackOf.containsKey(tag)
-            ? _Joins.fileOf(folder.path, tag)
-            : File('${folder.path}/${names[tag]!.single}');
-        await from.rename(tag == 'v' ? d.file : d.audio!);
-      }
+      File fileOf(String tag) => trackOf.containsKey(tag)
+          ? _Joins.fileOf(folder.path, tag)
+          : File('${folder.path}/${names[tag]!.single}');
+      await _putInPlace(d, fileOf('v'), plan.audio == null ? null : fileOf('a'));
       finished = true;
     } finally {
       await joining;

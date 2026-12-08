@@ -1,10 +1,40 @@
 // Android TV's Continue watching row on the TV's home screen: what Watcher's own Continue
 // watching holds, as the TV's list takes it (WatchNext.kt), and the places a tap on one may open.
 import '../data/catalogue.dart' as data;
+import '../player/room_link.dart' show roomCodeFrom;
 import '../player/streams.dart' show watchHref;
 
 // The most titles Watcher puts in the TV's row, the latest watched first.
 const watchNextMost = 10;
+
+// Watcher's own row on the TV's home screen (TvChannel.kt): My list in its order (the latest
+// added first, or as arranged), each
+// title the catalogue knows, with its poster. A tap opens its page.
+List<Map<String, Object?>> myListEntries(
+  List<String> list,
+  data.Title? Function(String slug) titleOf, {
+  int most = 30,
+}) {
+  final entries = <Map<String, Object?>>[];
+  for (final slug in list) {
+    if (entries.length >= most) break;
+    if (slug.startsWith(data.folderPrefix)) continue;
+    final m = titleOf(slug);
+    if (m == null) continue;
+    final poster = m.poster;
+    entries.add({
+      'key': slug,
+      'title': m.title,
+      'series': m.series,
+      'year': ?m.year,
+      'overview': ?m.overview,
+      if (poster != null && poster.isNotEmpty && !poster.startsWith('/'))
+        'picture': data.posterUrl(poster, 342),
+      'place': '/title/$slug',
+    });
+  }
+  return entries;
+}
 
 // The row's entries from Continue watching (Store.continueWatching), the latest first: each title
 // the catalogue knows, with where it was left. An episode waiting at its very start (the next
@@ -50,11 +80,21 @@ List<Map<String, Object?>> watchNextEntries(
 }
 
 // A place in Watcher a tap on the TV's row asked to open: a film's or an episode's player, or a
-// title's page. Anything else is refused, as any app on the TV could ask.
+// title's page; or a search, from the system's search ("/all?q=..."); or Coming soon, from a
+// notification about new episodes of several series; or a room to join, from a room's link
+// (watcher://join/<CODE>, room_link.dart), as "/join/<CODE>". Anything else is refused, as any
+// app on the TV could ask.
 String? placeFrom(Object? said) {
   if (said is! String || said.length > 300) return null;
+  if (roomCodeFrom(said) case final code?) return '/join/$code';
   final uri = Uri.tryParse(said);
   if (uri == null || uri.hasScheme || uri.hasAuthority || uri.hasFragment) return null;
+  if (uri.path == '/coming') return uri.hasQuery ? null : '/coming';
+  if (uri.path == '/all') {
+    final q = uri.queryParameters['q']?.trim() ?? '';
+    if (uri.queryParameters.length != 1 || q.isEmpty || q.length > 100) return null;
+    return Uri(path: '/all', queryParameters: {'q': q}).toString();
+  }
   final match = RegExp(r'^/(watch|title)/([a-z0-9][a-z0-9-]*)$').firstMatch(uri.path);
   if (match == null) return null;
   final query = uri.queryParameters;

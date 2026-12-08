@@ -4,7 +4,7 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart'
+import 'package:material_ui/material_ui.dart'
     show InputBorder, InputDecoration, Material, MaterialType, TextField;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -14,11 +14,16 @@ import '../data/catalogue.dart' as data show Title;
 import '../data/filter_memory.dart';
 import '../data/filters.dart';
 import '../data/library.dart';
+import '../data/people.dart' show people;
 import '../data/store.dart';
+import '../design/smooth_wheel.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
+import '../main.dart' show tvOverscan;
 import '../shell/router.dart';
+import '../shell/window_bar.dart' show buttonsHeight, buttonsWidth, fullscreen;
 import 'dropdown.dart';
+import 'person_page.dart' show PeopleBox;
 
 // On Movies, Series or Anime, search and filters work on that kind; anywhere else they open All.
 class ListPlace {
@@ -54,6 +59,18 @@ void keepFilters(AppRouter router) {
   });
 }
 
+// The address a page's filters from last time were brought back to, for the note above its
+// results that says so.
+Uri? rememberedAt;
+
+// A kind's page opened with no filters of its own takes the ones chosen there last.
+void bringBackFilters(AppRouter router) {
+  keepFilters(router);
+  final before = router.here;
+  _bringBack(router);
+  if (router.here != before) rememberedAt = router.here;
+}
+
 // A kind's page with no filters of its own opens the panel with the ones chosen there last.
 void _bringBack(AppRouter router) {
   final place = ListPlace(router);
@@ -73,11 +90,11 @@ Future<void> showFilters(BuildContext context, AppRouter router) {
     barrierColor: const Color(0x00000000),
     transitionDuration: const Duration(milliseconds: 220),
     // A phone keeps the sheet clear of the status bar and the gesture bar, and of the keyboard
-    // while a box in the panel has it.
+    // while a box in the panel has it. A TV keeps it clear of the edges it may crop, as the pages.
     pageBuilder: (context, _, _) {
       final keyboard = MediaQuery.viewInsetsOf(context).bottom;
       return Padding(
-        padding: EdgeInsets.only(bottom: keyboard),
+        padding: EdgeInsets.only(bottom: keyboard) + (onTv ? tvOverscan : EdgeInsets.zero),
         child: SafeArea(
           left: bigTargets,
           top: bigTargets,
@@ -212,6 +229,20 @@ class FilterPanel extends StatelessWidget {
             onToggle: (value) => change(state, value),
           ),
         ),
+      // People, from the catalogue's people table (person_page.dart).
+      if (found != null && people != null)
+        _Group(
+          label: 'People',
+          child: PeopleBox(
+            chosen: state['people'] ?? const [],
+            any: (state['peoplemode'] ?? const []).contains('any'),
+            onChange: (chosen, any) => change({
+              ...state,
+              'people': chosen,
+              'peoplemode': [if (any && chosen.length > 1) 'any'],
+            }, sort),
+          ),
+        ),
       for (final f in facetList)
         if (f.group.key == 'decade')
           _Group(
@@ -244,7 +275,14 @@ class FilterPanel extends StatelessWidget {
         children: [
           Container(
             color: Tone.surface3,
-            padding: const EdgeInsets.symmetric(horizontal: Space.s6, vertical: Space.s4),
+            // On Windows and Linux the window's own buttons are drawn over dialogs, at the top
+            // right where Close is: the header starts below them.
+            padding: EdgeInsets.fromLTRB(
+              Space.s6,
+              Space.s4 + (!phone && buttonsWidth > 0 && !fullscreen.value ? buttonsHeight : 0),
+              Space.s6,
+              Space.s4,
+            ),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -271,7 +309,7 @@ class FilterPanel extends StatelessWidget {
                 stops: [0, 20 / r.height, 1 - 20 / r.height, 1],
               ).createShader(r),
               blendMode: BlendMode.dstIn,
-              child: SingleChildScrollView(
+              child: _Scrolled(
                 padding: const EdgeInsets.fromLTRB(Space.s6, 0, Space.s6, Space.s6),
                 child: _OpensFocused(
                   child: Column(
@@ -281,7 +319,9 @@ class FilterPanel extends StatelessWidget {
                         Padding(
                           padding: const EdgeInsets.only(top: Space.s4),
                           child: Text(
-                            'Pick an option twice, or hold it, to leave it out.',
+                            handheld || onTv
+                                ? 'Hold an option to leave it out.'
+                                : 'Hold an option, or right-click it, to leave it out.',
                             style: textStyle(size: TypeSize.fs13, color: Tone.silver),
                           ),
                         ),
@@ -335,6 +375,31 @@ class FilterPanel extends StatelessWidget {
       ),
     );
   }
+}
+
+// The panel's choices, scrolled as a page is: a wheel's notches glide (smooth_wheel.dart).
+class _Scrolled extends StatefulWidget {
+  const _Scrolled({required this.padding, required this.child});
+
+  final EdgeInsets padding;
+  final Widget child;
+
+  @override
+  State<_Scrolled> createState() => _ScrolledState();
+}
+
+class _ScrolledState extends State<_Scrolled> {
+  final scroll = SmoothWheelController();
+
+  @override
+  void dispose() {
+    scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      SingleChildScrollView(controller: scroll, padding: widget.padding, child: widget.child);
 }
 
 // Opened with a keyboard or a remote, the panel starts on its first group, so the arrows move
@@ -743,69 +808,73 @@ class _Chip extends StatelessWidget {
   // A phone's are a finger's height.
   static bool _tall(BuildContext context) => phoneLayout(MediaQuery.sizeOf(context));
 
+  // Checked for a screen reader, outside the tap, whose label stands for what's inside it.
   @override
-  Widget build(BuildContext context) => Tap(
-    onTap: onTap,
-    onHold: onHold,
-    label: left ? 'Not $label' : null,
-    builder: (context, hover) => Semantics(
-      selected: on || left,
-      child: Opacity(
-        opacity: dim && !on && !left ? 0.4 : 1,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          curve: ease,
-          constraints: BoxConstraints(minHeight: _tall(context) ? touchTarget : 36),
-          transform: Matrix4.translationValues(0, hover && !on && !left ? -1 : 0, 0),
-          padding: EdgeInsets.symmetric(horizontal: Space.s3, vertical: _tall(context) ? 13 : 7),
-          decoration: BoxDecoration(
-            color: on
-                ? Tone.print
-                : quiet || left
-                ? const Color(0x00000000)
-                : hover
-                ? Tone.controlHover
-                : Tone.control,
-            borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: on || left ? Tone.print : Tone.controlEdge),
-            boxShadow: on || quiet || left
-                ? const []
-                : const [
-                    BoxShadow(
-                      color: Color.fromRGBO(0, 0, 0, 0.45),
-                      offset: Offset(0, 3),
-                      blurRadius: 8,
-                    ),
-                  ],
-          ),
-          child: Text.rich(
-            TextSpan(
-              text: label,
-              style:
-                  textStyle(
-                    size: TypeSize.fs15,
-                    weight: 500,
-                    height: 1.3,
-                    color: on
-                        ? Tone.onSelected
-                        : quiet
-                        ? Tone.silver
-                        : Tone.print,
-                  ).copyWith(
-                    decoration: left ? TextDecoration.lineThrough : TextDecoration.none,
-                    decorationColor: Tone.print,
-                  ),
-              children: [
-                if (number != null)
-                  TextSpan(
-                    text: '  ${count(number!)}',
-                    style: textStyle(
-                      size: TypeSize.fs13,
+  Widget build(BuildContext context) => Semantics(
+    checked: on || left,
+    child: Tap(
+      onTap: onTap,
+      onHold: onHold,
+      label: left ? 'Not $label' : null,
+      builder: (context, hover) => Semantics(
+        selected: on || left,
+        child: Opacity(
+          opacity: dim && !on && !left ? 0.4 : 1,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            curve: ease,
+            constraints: BoxConstraints(minHeight: _tall(context) ? touchTarget : 36),
+            transform: Matrix4.translationValues(0, hover && !on && !left ? -1 : 0, 0),
+            padding: EdgeInsets.symmetric(horizontal: Space.s3, vertical: _tall(context) ? 13 : 7),
+            decoration: BoxDecoration(
+              color: on
+                  ? Tone.print
+                  : quiet || left
+                  ? const Color(0x00000000)
+                  : hover
+                  ? Tone.controlHover
+                  : Tone.control,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: on || left ? Tone.print : Tone.controlEdge),
+              boxShadow: on || quiet || left
+                  ? const []
+                  : const [
+                      BoxShadow(
+                        color: Color.fromRGBO(0, 0, 0, 0.45),
+                        offset: Offset(0, 3),
+                        blurRadius: 8,
+                      ),
+                    ],
+            ),
+            child: Text.rich(
+              TextSpan(
+                text: label,
+                style:
+                    textStyle(
+                      size: TypeSize.fs15,
+                      weight: 500,
                       height: 1.3,
-                      color: on ? Tone.onSelectedQuiet : Tone.silver,
+                      color: on
+                          ? Tone.onSelected
+                          : quiet
+                          ? Tone.silver
+                          : Tone.print,
+                    ).copyWith(
+                      decoration: left ? TextDecoration.lineThrough : TextDecoration.none,
+                      decorationColor: Tone.print,
                     ),
-                  ),
-              ],
+                children: [
+                  if (number != null)
+                    TextSpan(
+                      text: '  ${count(number!)}',
+                      style: textStyle(
+                        size: TypeSize.fs13,
+                        height: 1.3,
+                        color: on ? Tone.onSelectedQuiet : Tone.silver,
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),

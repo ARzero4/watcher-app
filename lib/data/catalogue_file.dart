@@ -7,6 +7,8 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart'
+    show InputFileStream, OutputFileStream, ZstdDecoder, zstdCodec;
 import 'package:sqlite3/sqlite3.dart';
 
 import '../access/access_client.dart';
@@ -17,8 +19,14 @@ const _idle = Duration(seconds: 30);
 
 // The shape of catalogue this app reads (tool/build-db.mjs writes it as `format`). A file in a
 // newer shape isn't downloaded until the app is updated. 2 packs each title's details and
-// episodes and gives the filters' facts columns of their own; this app reads 1 as well.
-const catalogueFormat = 2;
+// episodes and gives the filters' facts columns of their own; 3 keeps each person once
+// (people.dart) and comes zstd-compressed. This app reads 1 and 2 as well (without people), and
+// asks for 3 by name (?format=3): the service sends older apps format 2 while it builds both.
+const catalogueFormat = 3;
+const _asking = '?format=$catalogueFormat';
+
+// Said when the catalogue on offer is in a newer shape: the start screen then offers the update.
+const newerCatalogueNeedsApp = 'A newer catalogue needs the latest Watcher.';
 
 class CatalogueFile {
   CatalogueFile(this.api, this.path);
@@ -31,6 +39,8 @@ class CatalogueFile {
 
   File get _db => File(path);
   File get _next => File('$path.next');
+  // gzip or zstd, whichever the service sent (unpackCatalogue tells them apart); the names are
+  // older than zstd.
   File get _part => File('$path.gz.part');
   // Which version the part is of, so a newer one never carries on from an older one's bytes.
   File get _partVersion => File('$path.gz.part.version');
@@ -61,19 +71,35 @@ class CatalogueFile {
   }
 
   // The same, in one step with nothing else let in between, for a catalogue taken over while
-  // the app is open (see App.useNewCatalogue).
-  void adoptUpdateSync() {
+  // the app is open (see App.useNewCatalogue). False when the file couldn't be put in place.
+  bool adoptUpdateSync() {
     try {
       if (_next.existsSync() && _nextVersion.existsSync()) {
         _next.renameSync(path);
         _nextVersion.renameSync(_version.path);
+        return true;
       }
     } on FileSystemException {
       // Next time.
     }
+    return false;
   }
 
   Future<String?> _local() async => await _version.exists() ? _version.readAsString() : null;
+
+  Future<String?> _waiting() async {
+    try {
+      return await _nextVersion.readAsString();
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  // Before anything is written to the waiting file it stops counting as ready, so it can't be
+  // taken over half written.
+  Future<void> _unready() async {
+    if (await _nextVersion.exists()) await _nextVersion.delete();
+  }
 
   // Called at start, after adoptUpdate and before the catalogue is opened: one in use that won't
   // open, or lacks what every page reads, would leave every page broken with no way back, so
@@ -100,22 +126,33 @@ class CatalogueFile {
     }
   }
 
-  // Returns null once this device is current, or a message saying what went wrong.
+  // Returns null once this device is current, or a message saying what went wrong. Progress is
+  // told to [onProgress] for this download only, not to later ones.
   Future<String?> update({void Function(double)? onProgress}) {
     if (onProgress != null) _onProgress = onProgress;
-    return _running ??= _update().whenComplete(() => _running = null);
+    return _running ??= _update()
+        // Anything unforeseen (an answer not shaped as expected, a file held by another
+        // program) still ends with a message, so the start screen offers Try again.
+        .catchError((Object _) => 'Watcher couldn’t get the catalogue ready. Try again.')
+        .whenComplete(() {
+          _running = null;
+          _onProgress = null;
+        });
   }
 
   Future<String?> _update() async {
-    final info = await api.send('GET', '/v1/catalogue');
+    final info = await api.send('GET', '/v1/catalogue$_asking');
     if (!info.ok) return info.message;
     final version = info.data['version'] as String;
     if (version == await _local()) return null;
+    // One downloaded and waiting to take over is this version: nothing to fetch. Fetching it
+    // again would write over the waiting file while it could be taken over half written.
+    if (ready && await _waiting() == version) return null;
     // A catalogue in a shape this app can't read yet waits for an app that can; the one in use
     // stays. Files from before the shape was numbered are the first shape.
     final format = info.data['format'];
     if (format is int && format > catalogueFormat) {
-      return 'A newer catalogue needs the latest Watcher.';
+      return newerCatalogueNeedsApp;
     }
     // A device on the catalogue just before downloads only what changed (tool/build-patch.mjs),
     // about a fifth of the whole. Any trouble with it, and the whole file comes instead.
@@ -188,7 +225,7 @@ class CatalogueFile {
     if (have == 0) await _partVersion.writeAsString(version);
     final response = await api
         .open(
-          '/v1/catalogue/file',
+          '/v1/catalogue/file$_asking',
           headers: {if (have > 0) HttpHeaders.rangeHeader: 'bytes=$have-'},
         )
         .timeout(_idle);
@@ -214,7 +251,7 @@ class CatalogueFile {
   // The patch, applied to a copy of the catalogue in use, away from the screen's thread. The
   // copy waits to take over like a whole download.
   Future<void> _patched(int total, String from, String version) async {
-    final response = await api.open('/v1/catalogue/patch').timeout(_idle);
+    final response = await api.open('/v1/catalogue/patch$_asking').timeout(_idle);
     if (response.statusCode != 200) {
       await response.drain<void>();
       throw HttpException('The catalogue patch answered ${response.statusCode}');
@@ -231,6 +268,7 @@ class CatalogueFile {
       await sink.close();
     }
     if (done != total) throw const HttpException('The patch download ended early');
+    await _unready();
     await _db.copy(_next.path);
     final db = _next.path, patchPath = _patch.path;
     await Isolate.run(() => applyPatch(db, patchPath, from: from, to: version));
@@ -239,15 +277,56 @@ class CatalogueFile {
     await _patch.delete();
   }
 
-  // Unpacked, then checked before it's let take over: one that doesn't pass goes, with the
-  // download, and the next try fetches it afresh.
+  // Unpacked away from the screen's thread, then checked before it's let take over: one that
+  // doesn't pass goes, with the download, and the next try fetches it afresh.
   Future<void> _unpack(String version) async {
-    await _part.openRead().transform(gzip.decoder).pipe(_next.openWrite());
-    final db = _next.path;
+    await _unready();
+    final part = _part.path, db = _next.path;
+    await Isolate.run(() => unpackCatalogue(part, db));
     await Isolate.run(() => checkCatalogue(db, version: version));
     await _nextVersion.writeAsString(version);
     await _part.delete();
     if (await _partVersion.exists()) await _partVersion.delete();
+  }
+}
+
+// What a download is, by its first bytes: gzip (format 1 and 2, and what an older service
+// sends) or zstd (format 3).
+enum _Packing { gzip, zstd }
+
+Future<_Packing> _packingOf(String path) async {
+  final file = await File(path).open();
+  try {
+    final head = await file.read(4);
+    if (head.length >= 2 && head[0] == 0x1f && head[1] == 0x8b) return _Packing.gzip;
+    if (head.length == 4 &&
+        head[0] == 0x28 &&
+        head[1] == 0xb5 &&
+        head[2] == 0x2f &&
+        head[3] == 0xfd) {
+      return _Packing.zstd;
+    }
+    throw const FormatException('The download is neither gzip nor zstd');
+  } finally {
+    await file.close();
+  }
+}
+
+// The downloaded catalogue at [from], unpacked to [to]. zstd is read by archive's decoder, in
+// Dart: about 0.8 s for 190 MB on a desktop, a few seconds on a phone, with its checksum checked.
+// Damage throws a FormatException.
+Future<void> unpackCatalogue(String from, String to) async {
+  if (await _packingOf(from) == _Packing.gzip) {
+    await File(from).openRead().transform(gzip.decoder).pipe(File(to).openWrite());
+    return;
+  }
+  final input = InputFileStream(from);
+  final output = OutputFileStream(to);
+  try {
+    ZstdDecoder().decodeStream(input, output, verify: true);
+  } finally {
+    await input.close();
+    await output.close();
   }
 }
 
@@ -317,7 +396,18 @@ Object? _cell(Object? v) {
 }
 
 // The tables a patch may touch, and the shape of a column name; anything else is refused.
-const _patchTables = {'meta', 'titles', 'details', 'episodes', 'ranks', 'pages', 'segments'};
+const _patchTables = {
+  'meta',
+  'titles',
+  'details',
+  'episodes',
+  'ranks',
+  'pages',
+  'segments',
+  'people',
+  'persons',
+  'credits',
+};
 final _columnName = RegExp(r'^[a-z_]+$');
 
 // Applies a patch (see tool/build-patch.mjs) to the catalogue at [dbPath], all of it or none:
@@ -333,9 +423,11 @@ Future<void> applyPatch(
     db.execute('BEGIN');
     var lines = 0;
     var ended = false;
+    // gzip for format 2, zstd for 3.
+    final packing = await _packingOf(patchPath);
     final lineStream = File(patchPath)
         .openRead()
-        .transform(gzip.decoder)
+        .transform(packing == _Packing.gzip ? gzip.decoder : zstdCodec.decoder)
         .transform(utf8.decoder)
         .transform(const LineSplitter());
     await for (final text in lineStream) {

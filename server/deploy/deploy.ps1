@@ -1,5 +1,13 @@
 # Deploys watcher-api to the VPS from this PC. Run it in PowerShell:
 #   powershell -ExecutionPolicy Bypass -File server\deploy\deploy.ps1
+#   ... -Catalogue   also send this PC's catalogue (dist\watcher.db.*) when it differs from the
+#                    served one, even though the VPS's daily build publishes the catalogue
+#
+# Once the VPS's daily build is installed (MoviePedia's scripts/daily-vps, daily.sh --status),
+# the VPS publishes a newer catalogue every day than this PC has, so a deploy leaves the
+# catalogue alone unless -Catalogue is given. Without that build, the catalogue goes when it
+# differs, as before. Either way deploy.sh swaps it in under the VPS's publish.lock.
+param([switch]$Catalogue)
 $ErrorActionPreference = 'Stop'
 
 $Host_ = 'root@72.60.205.15'
@@ -12,9 +20,10 @@ $Work = Join-Path $env:TEMP "watcher-deploy-$(Get-Random)"
 # Keep-alives carry the connection through quiet steps, such as certbot's dry run.
 $Ssh = @('-i', $Key, '-o', 'IdentitiesOnly=yes', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=10')
 
-foreach ($needed in @($Key, "$App\dist\watcher.db.gz", "$App\dist\watcher.db.json", $Art)) {
+foreach ($needed in @($Key, $Art)) {
   if (-not (Test-Path $needed)) { throw "Missing: $needed" }
 }
+$Daily = '/opt/moviepedia-collect/daily/MoviePedia/scripts/daily-vps/daily.sh'
 
 New-Item -ItemType Directory -Path $Work | Out-Null
 try {
@@ -29,17 +38,27 @@ try {
   # The site's posters (about 95 MB) and the catalogue (about 55 MB) go only when they differ
   # from what the service has, so a code-only deploy uploads well under 1 MB. The posters are
   # compared by every file's name and size, here and on the VPS; the catalogue by its
-  # watcher.db.json.
+  # watcher.db.json, and only when the VPS doesn't publish it itself (or with -Catalogue).
   $Names = [string[]](Get-ChildItem $Art -Recurse -File |
     ForEach-Object { '{0}|{1}' -f $_.FullName.Substring($Art.Length + 1).Replace('\', '/'), $_.Length })
   [Array]::Sort($Names, [StringComparer]::Ordinal)
   $ArtSha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash(
     [Text.Encoding]::UTF8.GetBytes((($Names -join "`n") + "`n")))).Replace('-', '').ToLower()
-  $Catalogue = (Get-Content -Raw "$App\dist\watcher.db.json").Trim()
-  # One look at the service, which also empties anything a stopped deploy left in the upload folder.
-  $There = & ssh @Ssh $Host_ "rm -rf /root/watcher-upload && mkdir -p /root/watcher-upload && cd /opt/watcher/data && { find art -type f -printf '%P|%s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -c1-64; echo ===; cat catalogue/watcher.db.json 2>/dev/null; }"
+  # One look at the service, which also empties anything a stopped deploy left in the upload
+  # folder: the posters' fingerprint, the served catalogue's note, and whether the VPS's daily
+  # build publishes the catalogue ("none" when it isn't there at all).
+  $There = & ssh @Ssh $Host_ "rm -rf /root/watcher-upload && mkdir -p /root/watcher-upload && cd /opt/watcher/data && { find art -type f -printf '%P|%s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -c1-64; echo ===; cat catalogue/watcher.db.json 2>/dev/null; echo; echo ===; if [ -x $Daily ]; then $Daily --status; else echo none; fi; }"
   if ($LASTEXITCODE) { throw 'Could not reach the service' }
-  $Split = ($There -join "`n") -split "`n===`n?", 2
+  $Split = ($There -join "`n") -split "`n?===`n?", 3
+  if ($Split.Count -lt 3) { throw 'The service gave an answer this script does not understand; nothing was sent.' }
+  # An answer that can't be read counts as the VPS publishing, so an older catalogue never goes
+  # over a newer one by mistake.
+  $VpsPublishes = $true
+  if ($Split[2].Trim() -eq 'none') {
+    $VpsPublishes = $false
+  } else {
+    try { $VpsPublishes = [bool]($Split[2].Trim() | ConvertFrom-Json).installed } catch { Write-Host 'Could not read whether the VPS publishes the catalogue; taken as yes.' }
+  }
   if ($Split[0].Trim() -ne $ArtSha) {
     tar -czf "$Work\art.tgz" -C (Split-Path -Parent $Art) art
     $Send += @("$Work\art.tgz")
@@ -47,7 +66,14 @@ try {
   } else {
     Write-Host 'Posters unchanged.'
   }
-  if ($Split.Count -lt 2 -or $Split[1].Trim() -ne $Catalogue) {
+  $SentCatalogue = $false
+  if ($VpsPublishes -and -not $Catalogue) {
+    Write-Host 'Catalogue not sent: the VPS publishes it every day, so its own is newer (-Catalogue sends this one anyway).'
+  } elseif (-not ((Test-Path "$App\dist\watcher.db.gz") -and (Test-Path "$App\dist\watcher.db.json"))) {
+    if ($Catalogue) { throw "Missing: $App\dist\watcher.db.gz or watcher.db.json" }
+    Write-Host 'Catalogue not sent: there is none in dist.'
+  } elseif ($Split[1].Trim() -ne (Get-Content -Raw "$App\dist\watcher.db.json").Trim()) {
+    $SentCatalogue = $true
     Copy-Item "$App\dist\watcher.db.gz", "$App\dist\watcher.db.json" $Work
     $Send += @("$Work\watcher.db.gz", "$Work\watcher.db.json")
     # The change from the catalogue before, when watcher.db.json names one (tool/build-patch.mjs).
@@ -67,7 +93,9 @@ try {
   & ssh @Ssh $Host_ "tar -xzOf /root/watcher-upload/service.tgz ./deploy/deploy.sh | tr -d '\r' | bash -s"
   if ($LASTEXITCODE) { throw 'Deployment stopped. Everything printed above did happen; nothing after the last line ran.' }
   # The catalogue devices have from now on, for tool/update-catalogue.ps1's next patch.
-  Copy-Item "$App\dist\watcher.db" "$App\dist\watcher.db.published" -Force -ErrorAction SilentlyContinue
+  if ($SentCatalogue) {
+    Copy-Item "$App\dist\watcher.db" "$App\dist\watcher.db.published" -Force -ErrorAction SilentlyContinue
+  }
 
   # The dashboard reads the service token from its own .env. Only when that doesn't hold the
   # current one are its settings written to a private file, so the token never appears on screen.

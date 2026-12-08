@@ -2,14 +2,17 @@
 // has episodes in Downloads, the one being watched and the two after it come by themselves, in
 // the quality of the last one saved; and episodes before the one being watched, finished more
 // than a week ago, are let go. Only where downloads may run (on Wi-Fi, by the phone's setting),
-// and never while Android's Data Saver is on for Watcher or the downloads are held.
+// and never while Android's Data Saver is on for Watcher or the downloads are held. On a phone,
+// only with Watcher open or downloads already under way: from the background Android won't
+// start what keeps them going.
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 
 import '../data/catalogue.dart' as data;
 import '../data/store.dart';
-import '../player/stream_info.dart' show sameQuality;
 import '../player/streams.dart';
 import 'downloads.dart';
 
@@ -19,10 +22,11 @@ class SmartDownloads {
     required this.store,
     required this.titleOf,
     required this.seasonsOf,
-    required this.copiesOf,
     this.saver,
     DateTime Function()? clock,
-  }) : now = clock ?? DateTime.now;
+    bool Function()? inFront,
+  }) : now = clock ?? DateTime.now,
+       inFront = inFront ?? _inFront;
 
   final Downloads downloads;
   // True while Android's Data Saver is on for Watcher: nothing starts by itself then. Looked at
@@ -31,9 +35,11 @@ class SmartDownloads {
   final Store store;
   final data.Title? Function(String slug) titleOf;
   final List<data.Season> Function(String slug) seasonsOf;
-  // A title's copies of an episode, as the player finds them; null when they couldn't be found.
-  final Future<List<Stream>?> Function(data.Title movie, String ep) copiesOf;
   final DateTime Function() now;
+  // Whether Watcher is open on screen.
+  final bool Function() inFront;
+
+  static bool _inFront() => WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
 
   static const ahead = 2;
   static const keepWatched = Duration(days: 7);
@@ -42,6 +48,7 @@ class SmartDownloads {
   static const tryAgainAfter = Duration(minutes: 30);
 
   Timer? _soon;
+  AppLifecycleListener? _opened;
   bool _running = false;
   // When each episode ("slug/season:episode") was last looked for, or resumed.
   final _tried = <String, DateTime>{};
@@ -53,8 +60,21 @@ class SmartDownloads {
     store.addListener(_later);
     downloads.addListener(_later);
     saver?.addListener(_later);
+    // What was put off while Watcher was in the background is looked at once it's open again.
+    if (Platform.isAndroid) _opened = AppLifecycleListener(onResume: _later);
     _later();
   }
+
+  // On a phone, Android lets the downloads carry on in the background only once they've been
+  // started with Watcher open (DownloadJob, DownloadService): one added from the background
+  // would start in Dart and then freeze with the app. So nothing is added or resumed from there,
+  // unless the queue is already under way, whose job or service keeps it going.
+  bool get _mayStart =>
+      !Platform.isAndroid ||
+      inFront() ||
+      downloads.active.isNotEmpty ||
+      downloads.waiting.isNotEmpty ||
+      downloads.retrying.isNotEmpty;
 
   // Data Saver is on, or Android ended the downloads' time in the background and everything waits
   // for the viewer to resume it (Downloads.holdFor): resuming or adding one here would undo that.
@@ -132,7 +152,7 @@ class SmartDownloads {
   }
 
   Future<void> run() async {
-    if (_running || !downloads.smart || !downloads.mayDownload || _held) return;
+    if (_running || !downloads.smart || !downloads.mayDownload || _held || !_mayStart) return;
     _running = true;
     try {
       for (final MapEntry(key: slug, value: model) in _models.entries) {
@@ -147,33 +167,29 @@ class SmartDownloads {
           _tried[d.saveAs] = now();
           downloads.resume(d);
         }
-        final like = Stream({
-          'url': model.url,
-          'kind': model.kind,
-          'name': model.label,
-          'title': model.label,
-        });
-        for (final ep in plan.fetch) {
-          if (!downloads.smart || !downloads.mayDownload || _held) return;
-          if (_triedLately('$slug/$ep')) continue;
+        // In the quality of the latest one saved: the copy it was asked to match, or its own.
+        final like = Stream(
+          model.like ??
+              {'url': model.url, 'kind': model.kind, 'name': model.label, 'title': model.label},
+        );
+        // Queued at once, as a season is: each one's copy is looked up as it comes to start.
+        final fetch = [
+          for (final ep in plan.fetch)
+            if (!_triedLately('$slug/$ep')) ep,
+        ];
+        if (fetch.isEmpty) continue;
+        if (!downloads.smart || !downloads.mayDownload || _held || !_mayStart) return;
+        for (final ep in fetch) {
           _tried['$slug/$ep'] = now();
-          final copies = await copiesOf(movie, ep);
-          if (copies == null) continue;
-          final saveable = copies.where(Downloads.canSave).toList();
-          for (final s in sameQuality(like, saveable).take(3)) {
-            if (downloads.entryFor('$slug/$ep') != null) break;
-            if (await checkStream(s) == false) continue;
-            await downloads.add(
-              slug: slug,
-              title: movie.title,
-              stream: s,
-              ep: ep,
-              year: movie.year,
-              seasons: movie.seasons,
-            );
-            break;
-          }
         }
+        await downloads.addEpisodes(
+          slug: slug,
+          title: movie.title,
+          like: like,
+          eps: fetch,
+          year: movie.year,
+          seasons: movie.seasons,
+        );
       }
     } on Object {
       // A full disk or no connection: tried again at the next change.
@@ -184,6 +200,7 @@ class SmartDownloads {
 
   void dispose() {
     _soon?.cancel();
+    _opened?.dispose();
     store.removeListener(_later);
     downloads.removeListener(_later);
     saver?.removeListener(_later);

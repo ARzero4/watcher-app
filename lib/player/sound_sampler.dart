@@ -7,6 +7,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
@@ -17,19 +18,25 @@ const _rate = 16000;
 
 // Hears [each] seconds of [url] from each of [starts] (seconds into the film) into [into]. Gives
 // how many stretches were heard; a stretch that fails or takes over [limit] is passed over.
+// [audio]: the copy's sound when it's a file of its own (a saved HLS or DASH stream). [still]:
+// whether it's still wanted (the same copy playing, the player open); once it isn't, the hidden
+// player stops within half a second and nothing more is added to [into].
 Future<int> sampleAhead(
   Heard into,
   String url,
   Map<String, String> headers,
   List<double> starts, {
+  String? audio,
+  bool Function()? still,
   double each = 60,
   Duration limit = const Duration(seconds: 60),
 }) async {
   final folder = await getTemporaryDirectory();
   var heard = 0;
   for (final (i, start) in starts.indexed) {
+    if (still != null && !still()) break;
     final file = File('${folder.path}/watcher-listen-$i.wav');
-    if (await _decode(url, headers, start, each, file, limit)) {
+    if (await _decode(url, headers, start, each, file, limit, audio: audio, still: still)) {
       final bytes = await file.readAsBytes();
       final readings = await Isolate.run(() {
         final samples = wavSamples(bytes);
@@ -37,7 +44,8 @@ Future<int> sampleAhead(
         if (samples != null) hearSamples(h, samples, _rate, start);
         return h;
       });
-      if (readings.readings > 0) {
+      // Heard of a copy no longer playing: another may be another cut.
+      if (readings.readings > 0 && (still == null || still())) {
         into.addAll(readings);
         heard++;
       }
@@ -57,14 +65,26 @@ Future<bool> _decode(
   double start,
   double each,
   File file,
-  Duration limit,
-) async {
+  Duration limit, {
+  String? audio,
+  bool Function()? still,
+}) async {
+  if (still != null && !still()) return false;
   final player = Player(
     configuration: const PlayerConfiguration(title: 'Watcher listening', muted: false),
   );
+  // Looked at twice a second: no longer wanted, the hidden player stops reading at once.
+  final gone = Completer<void>();
+  final watch = still == null
+      ? null
+      : Timer.periodic(const Duration(milliseconds: 500), (_) {
+          if (!still() && !gone.isCompleted) gone.complete();
+        });
   try {
     final native = player.platform;
     if (native is! NativePlayer) return false;
+    // A copy whose sound is a file of its own is heard from that file.
+    if (audio != null) await native.setProperty('audio-files', audio);
     for (final (name, value) in [
       ('vid', 'no'),
       ('sid', 'no'),
@@ -89,11 +109,47 @@ Future<bool> _decode(
         end: Duration(milliseconds: ((start + each) * 1000).round()),
       ),
     );
-    await done.timeout(limit);
-    return true;
+    await Future.any([done, gone.future]).timeout(limit);
+    return !gone.isCompleted;
   } on Object {
     return false;
   } finally {
+    watch?.cancel();
     await player.dispose();
+  }
+}
+
+// The sound of [seconds] of [url] from [start], as 16-bit samples at [soundRate] a second, one
+// channel; null when it couldn't be decoded in [limit], or was no longer wanted ([still]). For
+// fingerprinting an episode's opening or end (intro_finder.dart), from what the fast lane or the
+// file already holds (FastLane.stills: a stretch the lane no longer has ends the sound there).
+// [audio]: the copy's sound when it's a file of its own.
+const soundRate = _rate;
+
+Future<Int16List?> decodeSound(
+  String url,
+  Map<String, String> headers,
+  double start,
+  double seconds, {
+  String? audio,
+  bool Function()? still,
+  Duration limit = const Duration(seconds: 90),
+}) async {
+  final folder = await getTemporaryDirectory();
+  final file = File('${folder.path}/watcher-print-${start.round()}.wav');
+  try {
+    if (!await _decode(url, headers, start, seconds, file, limit, audio: audio, still: still)) {
+      return null;
+    }
+    final bytes = await file.readAsBytes();
+    return wavSamples(bytes);
+  } on Object {
+    return null;
+  } finally {
+    try {
+      await file.delete();
+    } on FileSystemException {
+      // Left for the system to clear.
+    }
   }
 }

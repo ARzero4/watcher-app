@@ -748,6 +748,53 @@ async function ask(addon, resource, type, id, cached, deps) {
   return value
 }
 
+// A stream answer a viewer's look left in the cache, for the daily source check (availability.js),
+// which reads it rather than asking again. A failure kept there counts as nothing kept.
+export async function cachedStreams(store, addon, type, id) {
+  const kept = await store.read(answerKey(addon, 'stream', type, id))
+  return kept && !kept.failed && Array.isArray(kept.value) ? kept.value : null
+}
+
+// The seconds a Retry-After header asks for (a number, or a date), or null.
+export function retryAfterSeconds(value, now = Date.now()) {
+  if (!isText(value)) return null
+  const text = value.trim()
+  if (/^\d+$/.test(text)) return Number(text)
+  const at = Date.parse(text)
+  return Number.isFinite(at) ? Math.max(0, Math.round((at - now) / 1000)) : null
+}
+
+// One add-on's streams for an id, for the daily source check (availability.js): fetched as a
+// viewer's look is (the same host checks, size limit and time limit), but nothing is cached and
+// the status is kept, so the check can tell an add-on with nothing from one that's busy or down.
+//   { streams: [...] }                          an answer, possibly empty
+//   { busy: true, retryAfter: seconds | null }  429 or 503: ask again later
+//   { error: 'why' }                             anything else: never "nothing to play"
+export async function askStreams(addon, type, id, net, now = Date.now) {
+  let res
+  try {
+    res = await follow(resourceAddress(addon, 'stream', type, id), { ms: ANSWER_MS, net })
+  } catch (error) {
+    return { error: error instanceof AddonError ? error.message : 'no answer' }
+  }
+  if (res.status === 429 || res.status === 503) {
+    await drop(res)
+    return { busy: true, retryAfter: retryAfterSeconds(res.headers.get('retry-after'), now()) }
+  }
+  if (!res.ok) {
+    await drop(res)
+    return { error: `answered ${res.status}` }
+  }
+  try {
+    const answer = JSON.parse((await readBytes(res, ANSWER_BYTES)).toString('utf8').replace(/^﻿/, ''))
+    const list = answer?.streams
+    if (!Array.isArray(list)) return { error: 'an answer that made no sense' }
+    return { streams: list.slice(0, MAX_STREAMS * 4) }
+  } catch (error) {
+    return { error: error instanceof AddonError ? error.message : 'an unreadable answer' }
+  }
+}
+
 const seekKey = (address) => `watcher:seek:${keyOf(address)}`
 // Files being checked now, so lookups at the same time don't each ask the same host.
 const seeking = new Set()
@@ -825,7 +872,8 @@ function settleStreams(asking, grace, plays = () => true) {
 // Whether an add-on's answer holds something the apps play: a web copy, or a torrent the admin
 // approved or trusts this add-on for. Links to open elsewhere and torrents still waiting for
 // review don't count, so an add-on answering only those at once doesn't cut the others short.
-function playableIn(value, addon, deps) {
+// The daily source check (availability.js) counts a title playable by the same rule.
+export function playableIn(value, addon, deps) {
   if (!Array.isArray(value)) return false
   return value.some((s) => {
     if (isHash(s?.infoHash) && !s.url) {

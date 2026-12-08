@@ -4,9 +4,17 @@
 #   powershell -ExecutionPolicy Bypass -File tool\update-catalogue.ps1
 #   ... -SkipData        keep the site's title data as it is
 #   ... -NoUpload        build only; dist\watcher.db.gz is left for a look first
-#   ... -Format 2        the smaller catalogue (tool/build-db.mjs), which only apps after 1.0.17
-#                        read: older ones keep the catalogue they have until they update. Use it
-#                        once that release is out; every device then downloads it whole once.
+#   ... -Format 1        the older, larger catalogue (format 2, the default since 1.0.18 went out,
+#                        is read only by 1.0.18 and later; older apps keep the catalogue they
+#                        have until they update). The daily run (MoviePedia's daily.ps1) uses
+#                        the default: switching formats makes every device download it whole.
+#   ... -Force           send it even though the VPS's daily build publishes the catalogue
+#
+# Once the VPS's daily build is installed (MoviePedia's scripts/daily-vps, docs/vps-daily.md), the
+# VPS builds and publishes the catalogue every day and this sends nothing unless -Force is given:
+# MoviePedia's daily.ps1 no longer runs it then. With -Force, the swap waits for the VPS's
+# (they share /opt/moviepedia-collect/daily/publish.lock), and the VPS makes its next patch from
+# whatever is being served, so the two never leave a wrong patch.
 #
 # Skip times aren't fetched here any more: the service finds them per series, the first time
 # someone plays one (server/src/segments.js). Those fetched before stay in the catalogue.
@@ -16,7 +24,8 @@
 param(
   [switch]$SkipData,
   [switch]$NoUpload,
-  [ValidateSet(1, 2)][int]$Format = 1
+  [ValidateSet(1, 2)][int]$Format = 2,
+  [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
 
@@ -66,6 +75,18 @@ if ($NoUpload) {
   exit 0
 }
 
+# The VPS publishes the catalogue itself once its daily build is installed.
+if (-not $Force) {
+  $daily = '/opt/moviepedia-collect/daily/MoviePedia/scripts/daily-vps/daily.sh'
+  $answer = & ssh @Ssh $Host_ "if [ -x $daily ]; then $daily --status; else echo none; fi"
+  if ($LASTEXITCODE) { throw 'The VPS could not be asked whether it publishes the catalogue itself; nothing was sent.' }
+  if (($answer -join '') -ne 'none' -and (($answer -join '') | ConvertFrom-Json).installed) {
+    Write-Host 'The VPS builds and publishes the catalogue every day (MoviePedia docs/vps-daily.md), so this one was not sent.'
+    Write-Host 'Built only, in dist. -Force sends it anyway; on the VPS, daily.sh with FORCE=1 rebuilds there.'
+    exit 0
+  }
+}
+
 Write-Host '=== upload'
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 & ssh @Ssh $Host_ "mkdir -p /root/watcher-upload/catalogue-$Stamp"
@@ -78,6 +99,8 @@ $swap = @"
 set -e
 up=/root/watcher-upload/catalogue-$Stamp
 dir=/opt/watcher/data/catalogue
+# Never at the same time as the VPS's own daily publish.
+if [ -d /opt/moviepedia-collect/daily ]; then exec 8>/opt/moviepedia-collect/daily/publish.lock; flock -w 3600 8; fi
 gzip -t "`$up/watcher.db.gz"
 cp -p "`$dir/watcher.db.gz" "`$dir/watcher.db.gz.previous" 2>/dev/null || true
 cp -p "`$dir/watcher.db.json" "`$dir/watcher.db.json.previous" 2>/dev/null || true

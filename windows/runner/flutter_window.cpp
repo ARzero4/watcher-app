@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "utils.h"
 
 namespace {
 
@@ -287,6 +289,9 @@ bool FlutterWindow::OnCreate() {
   volume_channel_->SetMethodCallHandler(HandleVolume);
   media_ = std::make_unique<MediaControls>(GetHandle(),
                                            flutter_controller_->engine()->messenger());
+  link_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "watcher/link",
+      &flutter::StandardMethodCodec::GetInstance());
   // "monitor" answers the edges of the monitor the window is on, in pixels, taskbar and all,
   // with its DPI; fullscreen covers exactly that, whatever the screen's size, scaling or place.
   // "frame" answers the window's own edges in the same pixels, and "place" puts it back there,
@@ -368,6 +373,7 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   volume_channel_ = nullptr;
   screen_channel_ = nullptr;
+  link_channel_ = nullptr;
   media_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -382,6 +388,20 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               LPARAM const lparam) noexcept {
   if (media_ && media_->HandleMessage(message, wparam, lparam)) {
     return 0;
+  }
+  // A room's link, from a Watcher opened with it (main.cpp): to Dart, which checks it.
+  if (message == WM_COPYDATA) {
+    const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+    if (data != nullptr && data->dwData == kOpenLink) {
+      if (link_channel_ && data->lpData != nullptr && data->cbData > 0 && data->cbData <= 512 &&
+          data->cbData % sizeof(wchar_t) == 0) {
+        const std::wstring link(static_cast<const wchar_t*>(data->lpData),
+                                data->cbData / sizeof(wchar_t));
+        link_channel_->InvokeMethod(
+            "open", std::make_unique<flutter::EncodableValue>(Utf8FromUtf16(link.c_str())));
+      }
+      return TRUE;
+    }
   }
   // Every move and change of size, a snap with Win and an arrow included, reaches Dart once the
   // window has been still a moment, to be remembered. Not fullscreen or the small window.

@@ -1,6 +1,6 @@
 // Anyone's own add-ons, as src/pages/MyAddons.jsx. They need only a manifest address, and work
 // for that account alone.
-import 'package:flutter/material.dart'
+import 'package:material_ui/material_ui.dart'
     show InputBorder, InputDecoration, Material, MaterialType, TextField;
 import 'package:flutter/widgets.dart';
 
@@ -247,21 +247,29 @@ class _PasteState extends State<_Paste> {
     ),
     child: Material(
       type: MaterialType.transparency,
-      child: ArrowsLeave(
-        child: TextField(
-          controller: widget.controller,
-          focusNode: focus,
-          autocorrect: false,
-          enableSuggestions: false,
-          onSubmitted: (_) => widget.onSubmit(),
-          cursorColor: Tone.print,
-          cursorWidth: 1,
-          style: textStyle(height: 1.3),
-          decoration: InputDecoration(
-            isCollapsed: true,
-            border: InputBorder.none,
-            hintText: 'https://…/manifest.json',
-            hintStyle: textStyle(height: 1.3, color: Tone.silver),
+      // Measured at least 48 tall beside the Add button, as the SDK's Material measured a
+      // collapsed text box; material_ui measures only the line of text.
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 48),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: ArrowsLeave(
+            child: TextField(
+              controller: widget.controller,
+              focusNode: focus,
+              autocorrect: false,
+              enableSuggestions: false,
+              onSubmitted: (_) => widget.onSubmit(),
+              cursorColor: Tone.print,
+              cursorWidth: 1,
+              style: textStyle(height: 1.3),
+              decoration: InputDecoration(
+                isCollapsed: true,
+                border: InputBorder.none,
+                hintText: 'https://…/manifest.json',
+                hintStyle: textStyle(height: 1.3, color: Tone.silver),
+              ),
+            ),
           ),
         ),
       ),

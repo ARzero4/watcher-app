@@ -10,14 +10,21 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:path_provider/path_provider.dart';
 
 import '../data/catalogue.dart' as data;
+import '../data/coming.dart' show followedTitles;
+import '../data/people_follow.dart';
+import '../data/series_alerts.dart';
 import '../data/store.dart';
 import '../design/tokens.dart' show onTv;
 import '../downloads/downloads.dart';
 import '../player/net_speed.dart' show NetworkNow, network;
 import '../player/opened_file.dart';
+import '../player/streams.dart' show watchHref;
+import 'new_episodes.dart';
+import 'new_people.dart';
 import 'watch_next.dart';
 
 const _channel = MethodChannel('watcher/android');
@@ -27,6 +34,13 @@ abstract final class AndroidHost {
   // True while the film shows in Android's own small window.
   static final pip = ValueNotifier<bool>(false);
   static void Function(bool wifi)? _onNetwork;
+  // A press of the downloads notification's Pause all ('pause') or Resume ('resume').
+  static void Function(String what)? _onDownloadsButton;
+  // Android's daily job asks for a look for new episodes (watchNewEpisodes).
+  static Future<void> Function()? _onCheckEpisodes;
+  // True while a VPN that says it's metered hides which network is under it: downloads waiting
+  // for Wi-Fi say the VPN is why.
+  static final vpnMetered = ValueNotifier<bool>(false);
   // Counts each time the downloads notification is tapped; the app opens Downloads when it
   // changes. A tap that started the app is counted as soon as start() runs, so whoever listens
   // later should go there at once if it's already above 0.
@@ -38,6 +52,9 @@ abstract final class AndroidHost {
   // The player open now, given the phone's volume buttons when they'd do nothing more on their
   // own (true for up, false for down).
   static void Function(bool up)? onVolumeKey;
+  // Whether something here opens a web link (a trailer): false on a TV with no browser or
+  // YouTube app, where trailer buttons are left out. Known from start().
+  static bool linksOpen = true;
   // The WATCHER_ settings a self-test build was launched with (adb shell am start --es ...).
   static Map<String, String> launchSettings = const {};
 
@@ -71,6 +88,10 @@ abstract final class AndroidHost {
           if (placeFrom(call.arguments) case final place?) openPlace.value = place;
         case 'openFile':
           OpenedFiles.heard(call.arguments);
+        case 'checkEpisodes':
+          await _onCheckEpisodes?.call();
+        case 'downloadsButton':
+          if (call.arguments case final String what) _onDownloadsButton?.call(what);
       }
       return null;
     });
@@ -100,6 +121,7 @@ abstract final class AndroidHost {
     _smallestWidth = await _call<int>('smallestWidth');
     await measure();
     onTv = await _call<bool>('isTv') ?? false;
+    linksOpen = await _call<bool>('linksOpen') ?? true;
     await SystemChrome.setPreferredOrientations(restingOrientations);
   }
 
@@ -252,23 +274,47 @@ abstract final class AndroidHost {
       known: true,
       dataSaver: info['dataSaver'] == true,
     );
+    vpnMetered.value = info['vpnMetered'] == true;
   }
 
   static bool _watchingContinue = false;
+  static void Function()? _pushContinue;
 
   // On a TV, the TV's own Continue watching row on its home screen keeps in step with Watcher's:
   // a title is added or moved on as its place is saved, and goes once it's finished or cleared.
   // A film playing saves its place every few seconds, which reaches the TV at most every half
-  // minute; anything else that changes the list, a moment after. Called once signed in; again
-  // does nothing.
-  static void watchContinue(Store store, data.Title? Function(String slug) titleOf) {
-    if (!Platform.isAndroid || !onTv || _watchingContinue) return;
+  // minute; anything else that changes the list, a moment after. Watcher's own row there, My
+  // list, follows My list the same way, and a newer catalogue ([catalogueChanged]). Signing out
+  // empties both, as a TV is often shared, and they stay empty until someone signs in again
+  // ([signedIn] says). Called once signed in; again, it only looks at the lists again.
+  static void watchContinue(
+    Store store,
+    data.Title? Function(String slug) titleOf, {
+    Listenable? signOuts,
+    bool Function()? signedIn,
+    Listenable? catalogueChanged,
+  }) {
+    if (!Platform.isAndroid || !onTv) return;
+    if (_watchingContinue) {
+      _pushContinue?.call();
+      return;
+    }
     _watchingContinue = true;
     Timer? soon;
-    String? sent;
+    String? sent, sentList;
     void push() {
       soon = null;
-      final watching = store.continueWatching;
+      final out = signedIn != null && !signedIn();
+      // Watcher's own row, My list, follows the same way, and is emptied on sign-out too.
+      final listed = myListEntries(out ? const [] : store.list, titleOf);
+      if (listed.isNotEmpty || out || store.list.isEmpty) {
+        final now = jsonEncode(listed);
+        if (now != sentList) {
+          sentList = now;
+          unawaited(_call<void>('tvChannel', {'entries': listed}));
+        }
+      }
+      final watching = out ? const <Map<String, dynamic>>[] : store.continueWatching;
       final entries = watchNextEntries(watching, titleOf);
       // None known while there's something to continue: the catalogue can't be read just now,
       // and the TV's row is left as it was rather than emptied.
@@ -284,6 +330,7 @@ abstract final class AndroidHost {
       soon = Timer(wait, push);
     }
 
+    _pushContinue = push;
     store.addListener(() {
       // A change to the list itself goes soon, even when a playing film's wait is under way.
       soon?.cancel();
@@ -291,7 +338,82 @@ abstract final class AndroidHost {
       after(const Duration(seconds: 2));
     });
     store.progressTicks.addListener(() => after(const Duration(seconds: 30)));
+    catalogueChanged?.addListener(() => after(const Duration(seconds: 2)));
+    // Signed out: the rows empty at once.
+    signOuts?.addListener(() {
+      soon?.cancel();
+      push();
+    });
     push();
+  }
+
+  static bool _watchingEpisodes = false;
+
+  // On a phone or tablet, a notification for new episodes of the series followed
+  // (new_episodes.dart), looked for when a newer catalogue takes over and once a day by Android's
+  // job while Watcher runs in the background, never while it's on screen. [refresh] fetches a
+  // newer catalogue and puts it in place if it can. Called once signed in; again does nothing.
+  static void watchNewEpisodes(
+    Store store,
+    data.Catalogue Function() catalogue,
+    Listenable catalogueChanged, {
+    required Future<void> Function() refresh,
+  }) {
+    if (!Platform.isAndroid || onTv || _watchingEpisodes) return;
+    _watchingEpisodes = true;
+    final alerts = NewEpisodeAlerts(File('${store.file.parent.path}/episode-alerts.json'));
+    // New titles of the people followed (new_people.dart), told when no episode is.
+    final followed = FollowedPeople.at(store.file.parent);
+    final fromPeople = NewPeopleAlerts(followed);
+    var asked = false;
+    void look() {
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) return;
+      final EpisodeNote? note;
+      try {
+        note = alerts.look(store, catalogue()) ?? fromPeople.look(catalogue());
+      } on Object {
+        // The catalogue can't be read just now: looked at next time.
+        return;
+      }
+      // Turned off in Settings: what came is counted as told all the same, so turning it on
+      // again doesn't bring a backlog.
+      if (note == null || !SeriesAlerts.shared.on) return;
+      unawaited(
+        _call<void>('newEpisodes', {'title': note.title, 'text': note.text, 'place': note.place}),
+      );
+    }
+
+    catalogueChanged.addListener(look);
+    _onCheckEpisodes = () async {
+      try {
+        await refresh().timeout(const Duration(minutes: 2));
+      } on Object {
+        // No newer catalogue: the one here is looked at.
+      }
+      // A newer one takes over a moment after it's here, and is looked at then too.
+      await Future<void>.delayed(const Duration(seconds: 5));
+      look();
+    };
+    // The first look notes the time, so only episodes from then on are told. Notifications are
+    // asked for once something is followed, as they are once a download starts.
+    void start() {
+      if (!asked && (followedTitles(store).isNotEmpty || followed.any)) {
+        asked = true;
+        unawaited(_call<void>('askNotifications'));
+      }
+      if (alerts.since == null) {
+        try {
+          alerts.look(store, catalogue());
+        } on Object {
+          // Noted next time.
+        }
+      }
+    }
+
+    store.addListener(start);
+    followed.addListener(start);
+    start();
+    unawaited(_call<void>('watchEpisodes'));
   }
 
   // A change to the downloads notification's speed alone is said at most this often; the same
@@ -324,6 +446,24 @@ abstract final class AndroidHost {
     Map<String, Object?>? sent;
     String? sentRest;
     final since = Stopwatch();
+    // Everything was paused from the notification's Pause all: it stays, with Resume, until
+    // something moves again.
+    var pausedThere = false;
+    Map<String, Object?>? pausedNote;
+    _onDownloadsButton = (what) {
+      if (what == 'pause') {
+        pausedThere = true;
+        downloads.pauseAll();
+      } else if (what == 'resume') {
+        pausedThere = false;
+        downloads.resumeAll();
+      }
+    };
+    // Downloads finished before now, so only one that finishes from here on is told.
+    final told = {
+      for (final d in downloads.items)
+        if (d.state == DownloadState.done) d.id,
+    };
     // [rest] is what it says leaving out the speed. When only the speed changed, that's said
     // every few seconds; anything else that changed is said at once. The same is told again after
     // a minute all the same, which also has Android take its locks again should they have lapsed.
@@ -359,6 +499,19 @@ abstract final class AndroidHost {
       }, onError: (Object _) {}),
     );
     void push() {
+      // A film that finished while Watcher was away from the screen is told in a notification
+      // that opens it. On screen, the Downloads page says so.
+      for (final d in downloads.items) {
+        if (d.state != DownloadState.done || !told.add(d.id)) continue;
+        if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) continue;
+        unawaited(
+          _call<void>('downloadDone', {
+            'key': d.id,
+            'title': d.ep == null ? d.title : '${d.title}, ${d.label.split(', ').first}',
+            'place': watchHref(d.slug, d.ep),
+          }),
+        );
+      }
       if (timedOut case final note? when note.existsSync()) {
         var said = '';
         try {
@@ -372,12 +525,30 @@ abstract final class AndroidHost {
       final active = downloads.active.toList();
       final queued = downloads.waiting.length;
       final waiting = queued + downloads.retrying.length;
+      // Nothing can move until Wi-Fi, or any connection, is back. Android starts the downloads'
+      // job again by itself once its network is there (Android 14 on).
+      final stuck = !downloads.mayDownload || !downloads.online;
       if (active.isEmpty && waiting == 0) {
-        if (shown) unawaited(_call<void>('downloads', {'active': false}));
+        final paused = downloads.items.where((d) => d.state == DownloadState.paused).length;
+        if (pausedThere && paused > 0) {
+          final now = <String, Object?>{
+            'active': false,
+            'paused': true,
+            'title': paused == 1 ? '1 download paused' : '$paused downloads paused',
+            'text': 'Resume carries on where they stopped',
+          };
+          if (!mapEquals(now, pausedNote)) unawaited(_call<void>('downloads', now));
+          pausedNote = now;
+        } else if (shown || pausedNote != null) {
+          unawaited(_call<void>('downloads', {'active': false}));
+          pausedNote = null;
+        }
         shown = false;
         sent = null;
         return;
       }
+      pausedThere = false;
+      pausedNote = null;
       if (!asked) {
         asked = true;
         unawaited(_call<void>('askNotifications'));
@@ -389,15 +560,19 @@ abstract final class AndroidHost {
           'busy': false,
           'title': waiting == 1 ? '1 film waiting' : '$waiting films waiting',
           'text': !downloads.mayDownload
-              ? 'Waiting for Wi-Fi'
+              ? (downloads.vpnMetered
+                    ? 'Waiting for Wi-Fi (VPN counted as mobile data)'
+                    : 'Waiting for Wi-Fi')
+              : !downloads.online
+              ? 'Waiting for a connection'
               : queued > 0
               ? 'Starting soon'
               : 'Trying again soon',
           // No bar: nothing is moving.
           'progress': -2,
-          // Nothing can move until Wi-Fi is back.
-          'idle': !downloads.mayDownload,
+          'idle': stuck,
           'wifiOnly': downloads.wifiOnly,
+          'pause': queued > 0,
         };
         send(now, rest: '$now');
         return;
@@ -416,6 +591,7 @@ abstract final class AndroidHost {
         'text': text(speed: true),
         'progress': known ? (share * 100).round() : -1,
         'wifiOnly': downloads.wifiOnly,
+        'pause': true,
       };
       send(now, rest: '${{...now, 'text': text(speed: false)}}');
     }
@@ -424,6 +600,17 @@ abstract final class AndroidHost {
       if (soon?.isActive ?? false) return;
       soon = Timer(const Duration(seconds: 1), push);
     });
+    // Whether there's a connection at all, as Android says (watchNetwork): downloads wait for one
+    // rather than use up their tries, and go again as soon as it's back.
+    void connection() {
+      if (network.value.known) downloads.setConnection(network.value.key);
+    }
+
+    network.addListener(connection);
+    connection();
+    void vpn() => downloads.setVpnMetered(vpnMetered.value);
+    vpnMetered.addListener(vpn);
+    vpn();
     push();
   }
 }

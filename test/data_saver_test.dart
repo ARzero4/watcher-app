@@ -126,14 +126,14 @@ void main() {
         );
       final downloads = Downloads(list)
         ..smart = true
-        ..wifiOnly = false;
+        ..wifiOnly = false
+        ..folder = folder.path;
       addTearDown(downloads.dispose);
       final store = Store(File('${folder.path}/w.json'));
       store.progress = {
         'dark/1:1': {'time': 300, 'duration': 3000, 'updated': 1},
       };
       final saver = ValueNotifier(true);
-      var asked = 0;
       final smart = SmartDownloads(
         downloads: downloads,
         store: store,
@@ -152,17 +152,13 @@ void main() {
         seasonsOf: (_) => [
           data.Season(1, [for (var n = 1; n <= 3; n++) data.Episode(n, null, null, null, null)]),
         ],
-        copiesOf: (_, _) async {
-          asked++;
-          return null;
-        },
         saver: saver,
       );
       await smart.run();
-      expect(asked, 0);
+      expect(downloads.items, hasLength(1), reason: 'nothing queued under Data Saver');
       saver.value = false;
       await smart.run();
-      expect(asked, greaterThan(0));
+      expect(downloads.items.length, greaterThan(1));
     });
   });
 

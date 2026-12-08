@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:watcher/player/fast_lane.dart' show forgetLandings, noteLanding;
 import 'package:watcher/player/hosts.dart';
 import 'package:watcher/player/probe.dart';
 import 'package:watcher/player/stream_info.dart';
@@ -63,15 +64,36 @@ void main() {
       expect(r.samples, isEmpty);
     });
 
-    test('an HLS picture list: two segments from the middle, with their byte ranges', () {
+    test('judged by the picture the lane would choose for this screen and speed', () async {
+      const main = 'https://cdn.example/film/main.m3u8';
+      // A 720p screen: the 1080p picture isn't what plays.
+      final small = readHls(_master, main, height: 720);
+      expect(small.variant, 'https://cdn.example/film/720/list.m3u8');
+      expect(small.need, 1600000 / 8);
+      // A line of 3 Mbps carries 720p with room, not 1080p.
+      expect(readHls(_master, main, bits: 3000000).need, 1600000 / 8);
+      // A fast line on a big screen: the sharpest, as before.
+      expect(readHls(_master, main, height: 2160, bits: 50000000).need, 3200000 / 8);
+      // Too slow even for the softest: the softest.
+      expect(readHls(_master, main, bits: 500000).need, 1600000 / 8);
+      // DASH starts with half the speed to spare: 4 Mbps takes the 1 Mbps picture, not the 3.
+      final dash = await readDash(_mpd, 'https://cdn.example/film/manifest.mpd', bits: 4000000);
+      expect(dash.need, (1000000 + 128000) / 8);
+    });
+
+    test('an HLS picture list: three segments from the middle, with their byte ranges', () {
       final r = readHls(_media(9), 'https://cdn.example/film/1080/list.m3u8');
       expect(r.samples.map((x) => x.url), [
         'https://cdn.example/film/1080/seg4.ts',
         'https://cdn.example/film/1080/seg5.ts',
+        'https://cdn.example/film/1080/seg6.ts',
       ]);
       expect(r.samples.first.seconds, 4.0);
-      final ranged = readHls(_media(4, ranges: true), 'https://cdn.example/a/list.m3u8');
-      expect([for (final x in ranged.samples) (x.from, x.to)], [(2000, 2999), (3000, 3999)]);
+      final ranged = readHls(_media(5, ranges: true), 'https://cdn.example/a/list.m3u8');
+      expect(
+        [for (final x in ranged.samples) (x.from, x.to)],
+        [(2000, 2999), (3000, 3999), (4000, 4999)],
+      );
       expect(readHls(_media(1), 'https://cdn.example/a/list.m3u8').samples, hasLength(1));
     });
 
@@ -82,9 +104,48 @@ void main() {
       expect(r.samples.map((x) => x.url), [
         'https://cdn.example/film/v-6.m4s',
         'https://cdn.example/film/v-7.m4s',
+        'https://cdn.example/film/v-8.m4s',
       ]);
       // Not a list at all: nothing learnt, nothing thrown.
       expect((await readDash('<html>', 'https://x.example/a.mpd')).samples, isEmpty);
+    });
+
+    test('checks before Play go one at a time on a debrid account', () {
+      final waiting = [
+        'https://a.real-debrid.com/d/1',
+        'https://b.real-debrid.com/d/2',
+        'https://cdn.example/3',
+        'https://x.torbox.app/4',
+      ];
+      // Nothing under way: the first.
+      expect(nextCheck(waiting, {}), 0);
+      // One under way on the account: the next on another, of any kind.
+      expect(nextCheck(waiting, {'realdebrid': 1}), 2);
+      expect(nextCheck(waiting.sublist(0, 2), {'realdebrid': 1}), isNull);
+      expect(nextCheck(waiting, {'realdebrid': 0}), 0);
+    });
+
+    test('a resolver’s links are checked one at a time until it’s known where they land', () {
+      addTearDown(forgetLandings);
+      forgetLandings();
+      final waiting = [
+        'https://resolver.example/r/1',
+        'https://resolver.example/r/2',
+        'https://cdn.example/3',
+      ];
+      expect(checkKey(waiting.first), '?https://resolver.example:443');
+      // The first from the address goes alone; another address needn't wait for it.
+      expect(nextCheck(waiting, {}), 0);
+      expect(nextCheck(waiting.sublist(1), {'?https://resolver.example:443': 1}), 1);
+      // Once its links are seen to land on a debrid host, they count for that account.
+      noteLanding(Uri.parse(waiting.first), Uri.parse('https://x.download.real-debrid.com/d/1'));
+      expect(checkKey(waiting[1]), 'realdebrid');
+      expect(nextCheck(waiting.sublist(1), {'realdebrid': 1}), 1);
+      // Seen to land nowhere special, they wait for nothing.
+      noteLanding(Uri.parse('https://cdn.example/3'), Uri.parse('https://cdn.example/3'));
+      expect(checkKey('https://cdn.example/4'), isNull);
+      // Not a web link: nothing to count.
+      expect(checkKey('magnet:?xt=urn:btih:abc'), isNull);
     });
 
     test('language codes as StreamInfo writes them', () {
@@ -232,37 +293,31 @@ void main() {
       expect((await testCopy(TestOrder('http://127.0.0.1:$port/x.mkv', 'file'))).dead, isTrue);
     });
 
-    test(
-      'HLS: the list, the sharpest picture\'s list, and two slow segments from the middle',
-      () async {
-        hits.clear();
-        final v = await testCopy(
-          TestOrder(
-            '$base/hls/main.m3u8',
-            'hls',
-            cap: 1536 * 1024,
-            window: const Duration(seconds: 4),
-          ),
-        );
-        expect(v.alive, isTrue);
-        expect(v.languages, {'hin', 'eng'});
-        expect(v.need, 3200000 / 8);
-        expect(v.speed, inInclusiveRange(3e5, 1.5e6));
-        expect(v.firstByte, isNotNull);
-        expect(hits, [
-          '/hls/main.m3u8',
-          '/hls/1080/list.m3u8',
-          '/hls/1080/seg5.ts',
-          '/hls/1080/seg6.ts',
-        ]);
-        // The cap holds, the lists aside.
-        expect(v.read, lessThanOrEqualTo(1536 * 1024 + 64 * 1024 + 4096));
-        // At about 650 kB a second, a picture that needs 400 kB a second plays; one that needs a
-        // megabyte a second wouldn't.
-        expect(v.rate(), isIn([Rating.good, Rating.tight]));
-        expect(v.rate(1e6), Rating.slow);
-      },
-    );
+    test('HLS: the list, the sharpest picture\'s list, and three slow segments at once', () async {
+      hits.clear();
+      final v = await testCopy(
+        TestOrder(
+          '$base/hls/main.m3u8',
+          'hls',
+          cap: 3 * 1024 * 1024,
+          window: const Duration(seconds: 4),
+        ),
+      );
+      expect(v.alive, isTrue);
+      expect(v.languages, {'hin', 'eng'});
+      expect(v.need, 3200000 / 8);
+      // Three connections of about 650 kB a second each, as the lane reads them.
+      expect(v.speed, inInclusiveRange(1.2e6, 3e6));
+      expect(v.firstByte, isNotNull);
+      expect(hits.take(2), ['/hls/main.m3u8', '/hls/1080/list.m3u8']);
+      expect(hits.skip(2).toSet(), {'/hls/1080/seg5.ts', '/hls/1080/seg6.ts', '/hls/1080/seg7.ts'});
+      // The cap holds, the lists aside.
+      expect(v.read, lessThanOrEqualTo(3 * 1024 * 1024 + 3 * 64 * 1024 + 4096));
+      // At about 2 MB a second, a picture that needs 400 kB a second plays; one that needs 4 MB
+      // a second wouldn't.
+      expect(v.rate(), Rating.good);
+      expect(v.rate(4e6), Rating.slow);
+    });
 
     test('DASH: the list and a segment or two, and the sound languages', () async {
       hits.clear();

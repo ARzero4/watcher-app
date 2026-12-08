@@ -302,15 +302,59 @@ void main() {
       final copies = [
         for (final n in ['a', 'b', 'c']) Stream({'url': 'https://$n.example/f'}),
       ];
-      final won = await race(copies, (s) async {
-        asked.add(s.url);
-        // The first is slow; the second answers at once.
-        if (s.url.contains('a.')) await Future<void>.delayed(const Duration(seconds: 1));
-        return Verdict(at: DateTime.now(), alive: true);
-      }, gap: const Duration(milliseconds: 50));
+      final won = await race(
+        copies,
+        (s) async {
+          asked.add(s.url);
+          // The first is slow, past its head start; the second answers at once.
+          if (s.url.contains('a.')) await Future<void>.delayed(const Duration(seconds: 1));
+          return Verdict(at: DateTime.now(), alive: true);
+        },
+        gap: const Duration(milliseconds: 50),
+        lead: const Duration(milliseconds: 300),
+      );
       expect(won?.url, 'https://b.example/f');
       await Future<void>.delayed(const Duration(milliseconds: 150));
       expect(asked, ['https://a.example/f', 'https://b.example/f']);
+    });
+
+    test('the first copy has a head start over a worse one that answers sooner', () async {
+      final copies = [
+        for (final n in ['a', 'b']) Stream({'url': 'https://$n.example/f'}),
+      ];
+      Future<Verdict> look(Stream s, Duration first) async {
+        if (s.url.contains('a.')) await Future<void>.delayed(first);
+        return Verdict(at: DateTime.now(), alive: true);
+      }
+
+      // The first answers within its head start: it plays, though the second came sooner.
+      final clock = Stopwatch()..start();
+      final first = await race(
+        copies,
+        (s) => look(s, const Duration(milliseconds: 400)),
+        gap: const Duration(milliseconds: 50),
+      );
+      expect(first?.url, 'https://a.example/f');
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 900)));
+      // Past it: the second plays once the head start is over.
+      clock.reset();
+      final second = await race(
+        copies,
+        (s) => look(s, const Duration(seconds: 3)),
+        gap: const Duration(milliseconds: 50),
+      );
+      expect(second?.url, 'https://b.example/f');
+      expect(clock.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 950)));
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 2500)));
+      // The first not there: the second plays at once, without waiting out the head start.
+      clock.reset();
+      final gone = await race(copies, (s) async {
+        if (s.url.contains('a.')) return Verdict(at: DateTime.now(), alive: false);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        return Verdict(at: DateTime.now(), alive: true);
+      }, gap: const Duration(milliseconds: 50));
+      expect(gone?.url, 'https://b.example/f');
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 600)));
     });
 
     test('none answering well: null, and every answer is still heard', () async {

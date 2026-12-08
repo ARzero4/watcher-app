@@ -2,20 +2,22 @@
 // best for this viewer first and marked, the poorer ones folded away. Used by the film page and
 // each episode row.
 import 'dart:async';
+import 'dart:io' show HttpException;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../design/tap.dart';
 import '../design/tokens.dart';
-import '../player/best_copies.dart' show Weighing, shortList;
+import '../player/best_copies.dart' show Weighing, inBitrateOrder, shortList;
 import '../player/menu_parts.dart';
 import '../player/probe.dart';
 import '../player/sound_order.dart';
 import '../player/stream_info.dart';
 import '../player/streams.dart';
 import '../player/tester.dart';
+import '../shell/note.dart' show showNote, showNoteWith;
 import 'downloads.dart';
 
 // A copy offered, and why it's folded away (null for one shown at once).
@@ -64,13 +66,13 @@ Future<({List<_Offer> offers, Stream? suggested, String? error})> _offersFor(
       if (answers[i] != false) s,
   ], movie.runtime);
   if (order.isEmpty) return none('None of the copies answered. Try again later.');
-  // As the player's Quality list: by each copy's whole score, the best first and suggested, and
-  // cinema recordings, copies this phone would stutter on and the same file from another add-on
-  // folded under "Show N more". How fast a copy comes doesn't fold it away here.
+  // As the player's Quality list: highest bitrate first, the one with the best whole score
+  // suggested, and cinema recordings, copies this phone would stutter on and the same file from
+  // another add-on folded under "Show N more". How fast a copy comes doesn't fold it away here.
   final list = shortList(order, Weighing.here(movie.slug, ep, viewing: viewing), forPlay: false);
-  final offers = <_Offer>[for (final c in list.best) (c.stream, c.info, null)];
-  final more = <_Offer>[for (final c in list.more) (c.stream, c.info, c.why)];
-  final suggested = (offers.firstOrNull ?? more.first).$1;
+  final suggested = (list.best.firstOrNull ?? list.more.first).stream;
+  final offers = <_Offer>[for (final c in inBitrateOrder(list.best)) (c.stream, c.info, null)];
+  final more = <_Offer>[for (final c in inBitrateOrder(list.more)) (c.stream, c.info, c.why)];
   return (offers: [...offers, ...more], suggested: suggested, error: null);
 }
 
@@ -121,9 +123,9 @@ Future<String> saveChosen(BuildContext context, data.Title movie, String? ep) as
 }
 
 // A season, or the whole series, in one go and in one quality. The quality is chosen once, from
-// the first episode's copies; every other episode gets its copy in that same quality (see
-// sameQuality), found one after another while the viewer carries on. Episodes with no copy in
-// that quality are skipped and named when it's done. [what] is "Season 2" or "the series".
+// the first episode's copies; every episode is then in Downloads at once, waiting, and each gets
+// its copy in that same quality (see sameQuality) only as it comes to start (findCopyLike). One
+// with no copy in that quality says so in its row. [what] is "Season 2" or "the series".
 Future<String> saveEpisodes(
   BuildContext context,
   data.Title movie,
@@ -153,75 +155,131 @@ Future<String> saveEpisodes(
     app.netSpeed.stopTesting(watcher);
   }
   if (chosen == null || !context.mounted) return '';
-  final messenger = ScaffoldMessenger.maybeOf(context);
   final quality = StreamInfo.of(chosen).quality;
-  await app.downloads.add(
+  final added = await app.downloads.addEpisodes(
     slug: movie.slug,
     title: movie.title,
-    stream: chosen,
-    ep: todo.first,
+    like: chosen,
+    first: chosen,
+    eps: todo,
     year: movie.year,
     seasons: movie.seasons,
   );
-  unawaited(_saveRest(movie, todo.skip(1).toList(), chosen, what, messenger));
   final named = quality.startsWith('Unknown') ? '' : ' in $quality';
-  return 'Adding ${count(todo.length, 'episode')} of $what$named to Downloads.';
+  return 'Added ${count(added, 'episode')} of $what$named to Downloads.';
 }
 
-Future<void> _saveRest(
-  data.Title movie,
-  List<String> episodes,
-  Stream chosen,
-  String what,
-  ScaffoldMessengerState? messenger,
-) async {
-  final missed = <String>[];
-  for (final ep in episodes) {
-    var added = false;
-    try {
-      final found = await findStreams(app.api, movie, ep);
-      if (!found.error) {
-        final saveable = [
-          for (final s in found.streams)
-            if (Downloads.canSave(s) && s.addon != 'This device') s,
-        ];
-        for (final s in _byVerdicts(sameQuality(chosen, saveable), movie.runtime).take(4)) {
-          // Added meanwhile (another tap, or a season pack's address): one download an episode.
-          if (app.downloads.has(s, ep: ep) || app.downloads.entryFor('${movie.slug}/$ep') != null) {
-            added = true;
-            break;
-          }
-          if (await checkStream(s, heard: _heard(s)) == false) continue;
-          await app.downloads.add(
-            slug: movie.slug,
-            title: movie.title,
-            stream: s,
-            ep: ep,
-            year: movie.year,
-            seasons: movie.seasons,
-          );
-          added = true;
-          break;
-        }
-      }
-    } on DownloadProblem catch (e) {
-      // The folder can't take them (a full disk): the rest would fail the same way.
-      _note(messenger, e.message);
-      return;
-    } on Object {
-      // Counted as missed below.
-    }
-    if (!added) missed.add(episodeShort(ep));
+// The copy of a queued episode, as Downloads asks when it's next to start: one in the same quality
+// as [like] that answers, or null. Can't reach Watcher: it throws, and the episode is tried again
+// later like any download whose host didn't answer.
+Future<Stream?> findCopyLike(Download d, Stream like) async {
+  final movie = app.catalogue.title(d.slug);
+  if (movie == null) return null;
+  final found = await findStreams(app.api, movie, d.ep);
+  if (found.error) throw const HttpException('Couldn’t reach Watcher to find a copy');
+  final saveable = [
+    for (final s in found.streams)
+      if (Downloads.canSave(s) && s.addon != 'This device') s,
+  ];
+  for (final s in _byVerdicts(sameQuality(like, saveable), movie.runtime).take(4)) {
+    if (await checkStream(s, heard: _heard(s)) == false) continue;
+    return s;
   }
-  final quality = StreamInfo.of(chosen).quality;
-  final total = episodes.length + 1;
-  _note(
-    messenger,
-    missed.isEmpty
-        ? 'All ${count(total, 'episode')} of $what are in Downloads.'
-        : '${total - missed.length} of $total episodes of $what are in Downloads. '
-              'No $quality copy of ${missed.join(', ')}.',
+  return null;
+}
+
+// A copy of [movie] (or its episode [ep]) in the same quality as [chosen], added to Downloads:
+// false when there's none that answers. A full disk throws DownloadProblem.
+Future<bool> _addLike(data.Title movie, String? ep, Stream chosen) async {
+  try {
+    final found = await findStreams(app.api, movie, ep);
+    if (found.error) return false;
+    final saveable = [
+      for (final s in found.streams)
+        if (Downloads.canSave(s) && s.addon != 'This device') s,
+    ];
+    final key = ep == null ? movie.slug : '${movie.slug}/$ep';
+    for (final s in _byVerdicts(sameQuality(chosen, saveable), movie.runtime).take(4)) {
+      // Added meanwhile (another tap, or a season pack's address): one download each.
+      if (app.downloads.has(s, ep: ep) || app.downloads.entryFor(key) != null) return true;
+      if (await checkStream(s, heard: _heard(s)) == false) continue;
+      await app.downloads.add(
+        slug: movie.slug,
+        title: movie.title,
+        stream: s,
+        ep: ep,
+        year: movie.year,
+        seasons: movie.seasons,
+      );
+      return true;
+    }
+  } on DownloadProblem {
+    rethrow;
+  } on Object {
+    // Counted as missed.
+  }
+  return false;
+}
+
+// Several films at once (My list's Select): the quality is chosen once, from the first film's
+// copies, and every other film gets its copy in that same quality, found one after another while
+// the viewer carries on. Films with no copy in that quality are skipped and named when it's done.
+Future<String> saveFilms(BuildContext context, List<data.Title> films) async {
+  final todo = [
+    for (final m in films)
+      if (!m.series && app.downloads.entryFor(m.slug) == null) m,
+  ];
+  if (todo.isEmpty) return 'They’re already in Downloads.';
+  if (todo.length == 1) return saveChosen(context, todo.single, null);
+  final watcher = Object();
+  final Stream? chosen;
+  try {
+    final found = await _offersFor(context, todo.first, null, watcher);
+    if (found.error != null) return '${todo.first.title}: ${found.error!}';
+    if (!context.mounted) return '';
+    chosen = await _choose(
+      context,
+      found.offers,
+      found.suggested!,
+      todo.first.runtime,
+      about: '${count(todo.length, 'film')}, each in the quality chosen here',
+      times: todo.length,
+    );
+  } finally {
+    app.netSpeed.stopTesting(watcher);
+  }
+  if (chosen == null || !context.mounted) return '';
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  final first = todo.first;
+  await app.downloads.add(
+    slug: first.slug,
+    title: first.title,
+    stream: chosen,
+    year: first.year,
+    seasons: first.seasons,
   );
+  unawaited(() async {
+    final missed = <String>[];
+    for (final m in todo.skip(1)) {
+      try {
+        if (!await _addLike(m, null, chosen!)) missed.add(m.title);
+      } on DownloadProblem catch (e) {
+        _note(messenger, e.message);
+        return;
+      }
+    }
+    final quality = StreamInfo.of(chosen!).quality;
+    _note(
+      messenger,
+      missed.isEmpty
+          ? 'All ${count(todo.length, 'film')} are in Downloads.'
+          : '${todo.length - missed.length} of ${todo.length} films are in Downloads. '
+                'No $quality copy of ${missed.join(', ')}.',
+    );
+  }());
+  final quality = StreamInfo.of(chosen).quality;
+  final named = quality.startsWith('Unknown') ? '' : ' in $quality';
+  return 'Adding ${count(todo.length, 'film')}$named to Downloads.';
 }
 
 // "S2 E5" for "2:5".
@@ -232,16 +290,9 @@ String episodeShort(String ep) {
 
 String count(int n, String thing) => '$n ${n == 1 ? thing : '${thing}s'}';
 
-void _note(ScaffoldMessengerState? messenger, String text) => messenger
-  ?..hideCurrentSnackBar()
-  ..showSnackBar(
-    SnackBar(
-      content: Text(text, style: textStyle(size: TypeSize.fs15, height: 1.3)),
-      backgroundColor: Tone.surface3,
-      behavior: SnackBarBehavior.floating,
-      duration: const Duration(seconds: 8),
-    ),
-  );
+// Clear of a phone's tab bar (note.dart).
+void _note(ScaffoldMessengerState? messenger, String text) =>
+    showNoteWith(messenger, text, duration: const Duration(seconds: 8));
 
 extension on String {
   String? get nullIfEmpty => isEmpty ? null : this;
@@ -458,16 +509,7 @@ class _SaveButtonState extends State<SaveButton> {
     if (!mounted) return;
     setState(() => working = false);
     if (said.isEmpty) return;
-    ScaffoldMessenger.maybeOf(context)
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(said, style: textStyle(size: TypeSize.fs15, height: 1.3)),
-          backgroundColor: Tone.surface3,
-          behavior: SnackBarBehavior.floating,
-          width: !phoneLayout(MediaQuery.sizeOf(context)) ? 420 : null,
-        ),
-      );
+    showNote(context, said, width: !phoneLayout(MediaQuery.sizeOf(context)) ? 420 : null);
   }
 
   Downloads get _downloads => widget.downloads ?? app.downloads;

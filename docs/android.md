@@ -106,7 +106,7 @@ while its touch screen is in use (the mouse turns it off again).
 
 ## The engine
 
-Android plays through Watcher's own libmpv (mpv 0.42, FFmpeg release/9.0, OpenSSL 3.5), built
+Android plays through Watcher's own libmpv (mpv 0.42, FFmpeg n9.0.3, OpenSSL 3.5.10), built
 in Docker before the app: `docker build -f engine/android.Dockerfile --output engine/out/android
 engine` (about 15 minutes). Gradle copies its jars over media_kit's and stops with that command
 if they're missing. `-P watcherEngine=media_kit` builds with media_kit's 2023 engine instead

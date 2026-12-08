@@ -84,11 +84,14 @@ install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
 # media_kit_libs_windows_video bundles all of the ANGLE package it downloads, including three
 # files nothing loads: a 2022 developer build of the Vulkan loader, SwiftShader (found only
 # through a vk_swiftshader_icd.json that isn't shipped) and zlib 1.2.12 built against the debug
-# runtime. They stay out, and copies left by older builds are removed.
-list(FILTER PLUGIN_BUNDLED_LIBRARIES EXCLUDE REGEX "/(vulkan-1|vk_swiftshader|zlib)\\.dll$")
+# runtime. They stay out, and copies left by older builds are removed. So does its 2022 copy of
+# d3dcompiler_47.dll (4.9 MB): ANGLE (media_kit's, and the one inside flutter_windows.dll) takes
+# a copy already loaded or loads it by name, Windows 10 and 11 have it in System32, and Flutter
+# itself ships none.
+list(FILTER PLUGIN_BUNDLED_LIBRARIES EXCLUDE REGEX "/(vulkan-1|vk_swiftshader|zlib|d3dcompiler_47)\\.dll$")
 install(CODE "
   file(REMOVE \"${INSTALL_BUNDLE_LIB_DIR}/vulkan-1.dll\" \"${INSTALL_BUNDLE_LIB_DIR}/vk_swiftshader.dll\"
-    \"${INSTALL_BUNDLE_LIB_DIR}/zlib.dll\")
+    \"${INSTALL_BUNDLE_LIB_DIR}/zlib.dll\" \"${INSTALL_BUNDLE_LIB_DIR}/d3dcompiler_47.dll\")
   " COMPONENT Runtime)
 
 if(PLUGIN_BUNDLED_LIBRARIES)

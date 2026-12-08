@@ -2,7 +2,7 @@
 // typing underneath them, so typing runs on from box to box, Backspace runs back, and a whole
 // code pasted anywhere fills all four, with or without its dashes, in any case. Only the
 // characters codes are made of can be typed: never I, L, O, 0 or 1, which read alike.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../design/tap.dart' show ArrowsLeave;

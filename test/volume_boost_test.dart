@@ -3,82 +3,67 @@ import 'package:watcher/player/stream_info.dart';
 import 'package:watcher/player/volume_boost.dart';
 
 void main() {
-  Loudness up(double volume, double boost, {double hand = 1}) =>
-      stepVolume(volume: volume, boost: boost, by: 0.05, hand: hand);
-  Loudness down(double volume, double boost, {double hand = 1}) =>
-      stepVolume(volume: volume, boost: boost, by: -0.05, hand: hand);
+  ({double app, double? device}) up(double app, double? device) =>
+      stepLoudness(app: app, device: device, by: volumeStep);
+  ({double app, double? device}) down(double app, double? device) =>
+      stepLoudness(app: app, device: device, by: -volumeStep);
 
-  test('below full, the volume moves and no boost starts', () {
-    expect(up(0.5, 1).volume, closeTo(0.55, 1e-9));
-    expect(up(0.5, 1).boost, 1.0);
-    expect(up(0.98, 1), (volume: 1.0, boost: 1.0));
-    expect(down(0.5, 1).volume, closeTo(0.45, 1e-9));
-    expect(down(0.02, 1), (volume: 0.0, boost: 1.0));
-  });
-
-  test('past full, the boost rises a quarter at a time up to its top', () {
-    var now = (volume: 1.0, boost: 1.0);
+  test('up, the player’s own volume climbs in the same small steps past 100% to 200%', () {
+    // Several presses from 100%: 105, 110, 115…, never straight to 200%.
+    var now = (app: 1.0, device: 0.6 as double?);
     final seen = <double>[];
-    for (var i = 0; i < 6; i++) {
-      now = up(now.volume, now.boost);
-      seen.add(now.boost);
+    for (var i = 0; i < 4; i++) {
+      now = up(now.app, now.device);
+      seen.add(now.app);
     }
-    expect(seen, [1.25, 1.5, 1.75, 2.0, 2.0, 2.0]);
-    expect(now.volume, 1.0);
-    expect(boostTop, 2.0);
-  });
-
-  test('down takes the boost back to 100% first, then the volume', () {
-    var now = (volume: 1.0, boost: 1.75);
-    final seen = <Loudness>[];
-    for (var i = 0; i < 5; i++) {
-      now = down(now.volume, now.boost);
-      seen.add(now);
+    expect(seen, [1.05, 1.1, 1.15, 1.2]);
+    expect(now.device, 0.6);
+    // From silence to the top is forty steps of 5%, every one the same size.
+    now = (app: 0.0, device: 0.6);
+    final all = <double>[];
+    for (var i = 0; i < 40; i++) {
+      now = up(now.app, now.device);
+      all.add(now.app);
     }
-    expect(seen.map((l) => l.boost), [1.5, 1.25, 1.0, 1.0, 1.0]);
-    expect(seen.take(3).every((l) => l.volume == 1), isTrue);
-    expect(seen[4].volume, closeTo(0.9, 1e-9));
+    for (var i = 1; i < all.length; i++) {
+      expect(all[i] - all[i - 1], closeTo(0.05, 1e-9));
+    }
+    expect(all.last, boostTop);
+    expect(now.device, 0.6, reason: 'the device’s volume is left as it was');
   });
 
-  test('a hand-set boost is where the steps start, and what they come back to', () {
-    // Hand-set 130%: up goes on to 150%, then 175%.
-    expect(up(1, 1, hand: 1.3).boost, 1.5);
-    expect(up(1, 1.5, hand: 1.3).boost, 1.75);
-    // Down from 150% passes 125%, below the hand-set boost, so its own goes off.
-    expect(down(1, 1.5, hand: 1.3), (volume: 1.0, boost: 1.0));
-    // With none of its own on, down is the volume, as before.
-    expect(down(1, 1, hand: 1.3).volume, closeTo(0.95, 1e-9));
-    // A hand-set boost already at the top needs nothing more.
-    expect(up(1, 1, hand: 2), (volume: 1.0, boost: 1.0));
+  test('at 200%, more raises the device’s volume, which stops at its top', () {
+    expect(up(2.0, 0.6), (app: 2.0, device: 0.65));
+    expect(up(2.0, 0.98), (app: 2.0, device: 1.0));
+    expect(up(2.0, 1.0), (app: 2.0, device: 1.0));
+    // No device volume here: it stays at the player's top.
+    expect(up(2.0, null), (app: 2.0, device: null));
   });
 
-  test('a phone a hair below full still counts as full', () {
-    expect(up(0.9995, 1).boost, 1.25);
+  test('down, the player’s own volume comes down to 5%, then the device’s', () {
+    var now = (app: 2.0, device: 0.5 as double?);
+    for (var i = 0; i < 39; i++) {
+      now = down(now.app, now.device);
+    }
+    expect(now, (app: 0.05, device: 0.5));
+    now = down(now.app, now.device);
+    expect(now, (app: 0.05, device: 0.45));
+    expect(down(0.05, 0.0), (app: 0.05, device: 0.0));
+    expect(down(0.05, null), (app: 0.05, device: null));
+    // Set to nothing by hand: a step down is the device's, a step up the player's.
+    expect(down(0.0, 0.5), (app: 0.0, device: 0.45));
+    expect(up(0.0, 0.5), (app: 0.05, device: 0.5));
   });
 
-  test('the louder boost plays, never past the top', () {
-    expect(playingBoost(1.3, 1), 1.3);
-    expect(playingBoost(1.3, 1.5), 1.5);
-    expect(playingBoost(1, 3), 2.0);
+  test('a step from between two steps lands on a whole percent', () {
+    expect(up(1.234, null).app, 1.28);
+    expect(down(0.07, null).app, 0.05);
   });
 
-  test('a drag runs on one scale through full into the boost', () {
-    expect(loudnessLevel(0.6, 1), 0.6);
-    expect(loudnessLevel(1, 1.5), 1.5);
-    expect(loudnessAt(0.6), (volume: 0.6, boost: 1.0));
-    expect(loudnessAt(-0.2), (volume: 0.0, boost: 1.0));
-    expect(loudnessAt(1.1), (volume: 1.0, boost: 1.0));
-    expect(loudnessAt(1.3), (volume: 1.0, boost: 1.25));
-    expect(loudnessAt(1.5), (volume: 1.0, boost: 1.5));
-    expect(loudnessAt(9), (volume: 1.0, boost: 2.0));
-  });
-
-  test('the volume says the boost while it is on', () {
-    expect(volumeText(0.8), 'Volume 80%');
-    expect(volumeText(1, boost: 1.25), 'Volume 125%');
-    expect(volumeText(1, boost: 1.25, hand: 1.5), 'Volume 150%');
-    // A hand-set boost alone shows the volume, as before.
-    expect(volumeText(1, hand: 1.5), 'Volume 100%');
+  test('the volume is said as the player’s own, or the device’s', () {
+    expect(volumeText(1.5), 'Volume 150%');
+    expect(volumeText(0.05), 'Volume 5%');
+    expect(deviceVolumeText(0.6), 'Device volume 60%');
   });
 
   test('the player says quality and sound in plain words', () {

@@ -23,18 +23,24 @@ class CappedClient implements LaneClient {
   final int length;
   final int perConnection;
   int? stallAt;
+  // Every request to any other address is sent on here, as a resolver's link is to a debrid
+  // host.
+  Uri? redirect;
+  // How long each answer's headers take, the request counted as open meanwhile.
+  Duration answerAfter = Duration.zero;
   final ranges = <(int, int)>[];
   int open = 0, most = 0;
   DateTime? stalled;
 
   @override
-  Future<LaneRequest> getUrl(Uri uri) async => _Request(this);
+  Future<LaneRequest> getUrl(Uri uri) async => _Request(this, uri);
 }
 
 class _Request implements LaneRequest {
-  _Request(this.client);
+  _Request(this.client, this.uri);
 
   final CappedClient client;
+  final Uri uri;
   final _headers = <String, String>{};
   final _stop = Completer<void>();
 
@@ -56,6 +62,7 @@ class _Request implements LaneRequest {
       ..ranges.add((from, to))
       ..open += 1
       ..most = max(client.most, client.open);
+    if (client.answerAfter > Duration.zero) await Future<void>.delayed(client.answerAfter);
     var counted = true;
     void done() {
       if (!counted) return;
@@ -89,15 +96,23 @@ class _Request implements LaneRequest {
     };
     unawaited(_stop.future.then((_) => done()));
     body.onCancel = abort;
-    return _Response(body.stream, 'bytes $from-$to/${client.length}', to - from + 1);
+    final redirect = client.redirect;
+    return _Response(
+      body.stream,
+      'bytes $from-$to/${client.length}',
+      to - from + 1,
+      redirect != null && uri != redirect ? redirect : null,
+    );
   }
 }
 
 class _Response extends LaneResponse {
-  _Response(super.stream, this.range, this.size);
+  _Response(super.stream, this.range, this.size, this.movedTo);
 
   final String range;
   final int size;
+  @override
+  final Uri? movedTo;
 
   @override
   int get statusCode => 206;
@@ -109,8 +124,6 @@ class _Response extends LaneResponse {
   ContentType? get contentType => ContentType('video', 'mp4');
   @override
   List<Cookie> get cookies => const [];
-  @override
-  Uri? get movedTo => null;
   @override
   bool get packed => false;
 }
@@ -183,6 +196,68 @@ void main() {
     // Its stretches never take it past its most (_Host.ceiling).
     expect(client.most, lessThanOrEqualTo(3));
   }, timeout: const Timeout(Duration(seconds: 60)));
+
+  test('a resolver’s link that lands on a debrid host keeps to that host’s few', () async {
+    FastLane.keptOnDisk = 0;
+    addTearDown(forgetLandings);
+    final client = CappedClient(400 * mb, perConnection: 3 * mb)
+      ..redirect = Uri.parse('https://dl.real-debrid.test/d/film.mkv');
+    LaneNet.test = (_) => client;
+    // Its own address names no debrid service.
+    const link = 'https://resolver.example/resolve/abc/film.mkv';
+    expect(debridHost(Uri.parse(link)), isFalse);
+    final lane = await opened(link);
+    for (final seek in [250 * mb + 100000, 120 * mb, 300 * mb + 3 * mb]) {
+      final (_, got) = await readSome(lane, seek, 3 * mb);
+      expect(got, filmBytes(seek, seek + 3 * mb));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+    expect(client.most, lessThanOrEqualTo(3));
+    // Known for this address from now on, before its next link is asked.
+    expect(accountOf(Uri.parse('https://resolver.example/resolve/xyz/other.mkv')), 'realdebrid');
+  }, timeout: const Timeout(Duration(seconds: 60)));
+
+  test('checks before Play keep to a debrid account’s few connections', () async {
+    final client = CappedClient(400 * mb, perConnection: 3 * mb)
+      ..answerAfter = const Duration(milliseconds: 400);
+    LaneNet.test = (_) => client;
+    final answers = await Future.wait([
+      for (var i = 0; i < 7; i++)
+        FastLane.shared.check('https://cdn$i.real-debrid.test/d/$i/film.mkv', const {}),
+    ]);
+    // Every one answered, never more than three at once on the account.
+    expect(answers.map((a) => a.heard.status), everyElement(206));
+    expect(client.most, lessThanOrEqualTo(3));
+    expect(client.most, greaterThan(1));
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('a check waits while the film fills its debrid account', () async {
+    FastLane.keptOnDisk = 0;
+    final client = CappedClient(400 * mb, perConnection: 3 * mb);
+    LaneNet.test = (_) => client;
+    final lane = await opened('https://cdn.real-debrid.test/film.mkv');
+    // The film reading on, its account's connections all busy.
+    final reading = readSome(lane, 200 * mb, 24 * mb);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final a = await FastLane.shared.check('https://other.real-debrid.test/d/x.mkv', const {});
+    await reading;
+    // Answered (once there was room, or "can't tell" when there was none), and the film and
+    // the check together never past the film's own most.
+    expect(a.heard.status == 206 || !a.heard.answered, isTrue);
+    expect(client.most, lessThanOrEqualTo(4));
+  }, timeout: const Timeout(Duration(seconds: 60)));
+
+  test('a check notes where a resolver’s link lands', () async {
+    addTearDown(forgetLandings);
+    final client = CappedClient(400 * mb, perConnection: 3 * mb)
+      ..redirect = Uri.parse('https://dl.real-debrid.test/d/film.mkv');
+    LaneNet.test = (_) => client;
+    final a = await FastLane.shared.check('https://resolver.example/resolve/a/film.mkv', const {});
+    expect(a.heard.status, 206);
+    expect(a.landed, Uri.parse('https://dl.real-debrid.test/d/film.mkv'));
+    // The next link from the address is that account's before it's asked.
+    expect(accountOf(Uri.parse('https://resolver.example/resolve/b/other.mkv')), 'realdebrid');
+  }, timeout: const Timeout(Duration(seconds: 30)));
 
   test('a stretch that goes quiet is asked again, and the part still comes whole', () async {
     FastLane.keptOnDisk = 0;

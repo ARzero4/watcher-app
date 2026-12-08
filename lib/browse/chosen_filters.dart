@@ -1,14 +1,14 @@
 // What a list's filters have chosen, above its results: a chip for each choice, with an x to take
 // it off, and Clear all. A phone's type is lit in its own chips at the top of search, so it isn't
 // shown again here, and Clear all keeps it.
-import 'package:flutter/material.dart' show Icon, Icons;
+import 'package:material_ui/material_ui.dart' show Icon, Icons;
 import 'package:flutter/widgets.dart';
 
 import '../data/filters.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../shell/router.dart';
-import 'filter_sheet.dart' show keepFilters;
+import 'filter_sheet.dart' show keepFilters, rememberedAt;
 
 class ChosenFilters extends StatelessWidget {
   const ChosenFilters({super.key, required this.router, required this.kind, required this.view});
@@ -36,6 +36,15 @@ class ChosenFilters extends StatelessWidget {
         runSpacing: Space.s2,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
+          // Brought back from the last visit: said so, and Clear all takes them off.
+          if (router.here == rememberedAt)
+            Padding(
+              padding: const EdgeInsets.only(right: Space.s2),
+              child: Text(
+                'Filters from last time:',
+                style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.2),
+              ),
+            ),
           for (final c in choices)
             _Chosen(
               choice: c,
@@ -66,11 +75,11 @@ class _Chosen extends StatelessWidget {
       builder: (_, hover) => AnimatedContainer(
         duration: const Duration(milliseconds: 120),
         curve: ease,
-        height: 34,
+        height: controlHeight,
         padding: const EdgeInsets.only(left: Space.s3, right: Space.s2),
         decoration: BoxDecoration(
           color: hover ? Tone.controlHover : Tone.control,
-          borderRadius: BorderRadius.circular(17),
+          borderRadius: BorderRadius.circular(controlHeight / 2),
           border: Border.all(color: c.left || hover ? Tone.print : Tone.controlEdge),
         ),
         child: Row(
@@ -78,7 +87,7 @@ class _Chosen extends StatelessWidget {
           children: [
             Text(
               c.label,
-              style: textStyle(size: TypeSize.fs13, weight: 600, height: 1).copyWith(
+              style: textStyle(size: TypeSize.fs15, weight: 600, height: 1).copyWith(
                 decoration: c.left ? TextDecoration.lineThrough : TextDecoration.none,
                 decorationColor: Tone.print,
               ),

@@ -1,6 +1,6 @@
 // A series' seasons and episodes, one season at a time, as src/components/Episodes.jsx. A
 // long-running show can have thousands, so they show a page at a time.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 
@@ -28,6 +28,7 @@ class Episodes extends StatefulWidget {
     this.onSaveSeason,
     this.remember,
     this.watching,
+    this.upNext,
     this.saveSlug,
     this.onOpenDownloads,
   });
@@ -38,6 +39,8 @@ class Episodes extends StatefulWidget {
   final String? remember;
   // The season being watched, which the list opens on when none was chosen.
   final int? watching;
+  // The episode waiting next ("1:2"), once the one before it was finished.
+  final String? upNext;
   final void Function(int season, int number) onPlay;
   // Saves one episode to this device; it says how that went.
   final Future<String> Function(int season, int number)? onSave;
@@ -65,6 +68,92 @@ class _EpisodesState extends State<Episodes> {
     final saved = app.store.resumeOf('$slug/$season:$number');
     if (saved == null) return null;
     return ((saved['time'] as num?) ?? 0) / (saved['duration'] as num);
+  }
+
+  // Played to its end, or the whole series marked as watched.
+  bool finished(int season, int? number) {
+    final slug = widget.remember;
+    if (slug == null || number == null) return false;
+    return app.store.finished('$slug/$season:$number') || app.store.watched(slug);
+  }
+
+  // An episode held: marked watched or not, every one before it in the season, or the whole
+  // season, by hand.
+  Future<void> marks(BuildContext context, data.Season season, int number) async {
+    final slug = widget.remember!;
+    final numbered = [
+      for (final e in season.episodes)
+        if (e.number != null && e.number != 0) e.number!,
+    ];
+    String key(int n) => '$slug/${season.number}:$n';
+    final done = app.store.finished(key(number));
+    final choices = <(String, VoidCallback)>[
+      (
+        done ? 'Mark as not watched' : 'Mark as watched',
+        () => app.store.setEpisodesWatched([key(number)], !done),
+      ),
+      if (numbered.any((n) => n < number))
+        (
+          'Mark all before this as watched',
+          () => app.store.setEpisodesWatched([
+            for (final n in numbered)
+              if (n < number) key(n),
+          ], true),
+        ),
+      (
+        'Mark ${seasonLabel(season.number, false).toLowerCase()} as watched',
+        () => app.store.setEpisodesWatched([for (final n in numbered) key(n)], true),
+      ),
+    ];
+    await showDialog<void>(
+      context: context,
+      barrierColor: Tone.veil,
+      builder: (dialog) => Center(
+        child: Container(
+          width: 340,
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(
+            color: Tone.surface2,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: Tone.edgeSide),
+          ),
+          child: Material(
+            type: MaterialType.transparency,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(Space.s5, Space.s4, Space.s5, Space.s2),
+                  child: Text(
+                    'Episode $number',
+                    style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
+                  ),
+                ),
+                for (final (i, (label, act)) in choices.indexed)
+                  Tap(
+                    autofocus: i == 0,
+                    label: label,
+                    ring: 0,
+                    onTap: () {
+                      Navigator.of(dialog).pop();
+                      act();
+                    },
+                    builder: (_, hover) => Container(
+                      height: 48,
+                      color: hover ? Tone.surface3 : null,
+                      padding: const EdgeInsets.symmetric(horizontal: Space.s5),
+                      alignment: Alignment.centerLeft,
+                      child: Text(label, style: textStyle(size: TypeSize.fs15, height: 1.2)),
+                    ),
+                  ),
+                const SizedBox(height: Space.s3),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   static final _chosen = <String, int>{};
@@ -133,7 +222,11 @@ class _EpisodesState extends State<Episodes> {
         Row(
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            Text('Episodes', style: textStyle(size: 22, weight: 600, height: 1.2)),
+            Semantics(
+              header: true,
+              // As a shelf's heading, which More like this below it has.
+              child: Text('Episodes', style: headingStyle(MediaQuery.sizeOf(context).width)),
+            ),
             const SizedBox(width: Space.s4),
             Text(count(episodes.length), style: textStyle(color: Tone.silver)),
           ],
@@ -155,6 +248,11 @@ class _EpisodesState extends State<Episodes> {
             timed: timed,
             narrow: narrow,
             watched: watchedPart(season.number, e.number),
+            finished: finished(season.number, e.number),
+            next: widget.upNext == '${season.number}:${e.number}',
+            onHold: season.number != 0 && e.number != null && widget.remember != null
+                ? () => marks(context, season, e.number!)
+                : null,
             onTap: season.number != 0 && e.number != null
                 ? () => widget.onPlay(season.number, e.number!)
                 : null,
@@ -190,11 +288,17 @@ class _Row extends StatelessWidget {
     required this.timed,
     required this.narrow,
     required this.onTap,
+    this.onHold,
     this.watched,
+    this.finished = false,
+    this.next = false,
     this.onSave,
     this.savedAs,
     this.onOpenDownloads,
   });
+
+  // Played to its end: a tick by its name. The next one to watch says so.
+  final bool finished, next;
 
   final String? savedAs;
   final VoidCallback? onOpenDownloads;
@@ -203,6 +307,8 @@ class _Row extends StatelessWidget {
   // How much of it was watched, 0 to 1, when there's a place to resume from.
   final double? watched;
   final VoidCallback? onTap;
+  // Held (a long press, a right click, OK held on a remote): its watched marks.
+  final VoidCallback? onHold;
   final Future<String> Function()? onSave;
 
   @override
@@ -213,7 +319,17 @@ class _Row extends StatelessWidget {
         : e.number != null
         ? 'Episode ${e.number}'
         : 'Untitled episode';
-    final meta = [if (e.year != null) '${e.year}', if (timed) '${e.runtime} min'].join(', ');
+    final meta = [
+      if (next) 'Up next',
+      if (e.year != null) '${e.year}',
+      if (timed) '${e.runtime} min',
+    ].join(', ');
+    final tick = finished
+        ? const Padding(
+            padding: EdgeInsets.only(left: Space.s2),
+            child: Icon(Icons.check_circle, size: 18, color: Tone.print, semanticLabel: 'Watched'),
+          )
+        : null;
     final number = SizedBox(
       width: 34,
       child: Text(
@@ -258,13 +374,19 @@ class _Row extends StatelessWidget {
         : null;
     return Tap(
       onTap: onTap,
+      onHold: onHold,
       ring: 0,
       builder: (_, hover) {
         final style = textStyle(weight: 500).copyWith(
           decoration: hover && onTap != null ? TextDecoration.underline : TextDecoration.none,
           decorationColor: Tone.print,
         );
-        final title = Text(name, style: style);
+        final title = Row(
+          children: [
+            Flexible(child: Text(name, style: style)),
+            ?tick,
+          ],
+        );
         // On a phone the number leads the name on its line: "1. Pilot".
         final numbered = Text.rich(
           TextSpan(
@@ -296,7 +418,15 @@ class _Row extends StatelessWidget {
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [numbered, if (meta.isNotEmpty) when],
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(child: numbered),
+                              ?tick,
+                            ],
+                          ),
+                          if (meta.isNotEmpty) when,
+                        ],
                       ),
                     ),
                     if (onSave != null)

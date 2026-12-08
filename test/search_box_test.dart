@@ -1,6 +1,6 @@
 // The header's search box keeps its words and its cursor however the header around it changes,
 // and searches once the typing pauses.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/shell/header.dart';
 import 'package:watcher/shell/router.dart';

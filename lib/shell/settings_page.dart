@@ -5,18 +5,21 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../app.dart';
 import '../browse/browse_page.dart' show PageColumn, PageHeading;
 import '../data/library.dart' show regionName;
+import '../data/ui_memory.dart';
+import '../data/series_alerts.dart';
 import '../design/picture.dart' show NetPicture;
 import '../design/display_size.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../downloads/downloads.dart' show Downloads;
 import '../downloads/downloads_page.dart' show showDownloadSettings;
+import '../main.dart' show tvOverscan;
 import '../player/net_speed.dart' show dataSaverOn, network;
 import 'account_card.dart';
 import 'router.dart';
@@ -46,6 +49,8 @@ class SettingsPage extends StatelessWidget {
                     displaySize,
                     app.playerPrefs,
                     dataSaverOn,
+                    SeriesAlerts.shared,
+                    app.memory,
                   ]),
                   builder: (context, _) => SettingsCard(
                     rows: [
@@ -70,6 +75,12 @@ class SettingsPage extends StatelessWidget {
                         onTap: () => showDisplaySizes(context),
                       ),
                       SettingsRow(
+                        icon: Icons.star_outline,
+                        title: 'Top of Home',
+                        value: heroChoiceNames[heroChoice]!,
+                        onTap: () => showHeroChoices(context),
+                      ),
+                      SettingsRow(
                         icon: Icons.extension_outlined,
                         title: 'Add-ons',
                         value: 'Where streams come from',
@@ -80,6 +91,15 @@ class SettingsPage extends StatelessWidget {
                         title: 'Download settings',
                         value: downloadSummary(app.downloads),
                         onTap: () => showDownloadSettings(context),
+                      ),
+                      // The bell on a series' page follows or stops one series (series_alerts.dart).
+                      SettingsRow(
+                        icon: Icons.notifications_none,
+                        title: 'New episodes',
+                        value: SeriesAlerts.shared.on
+                            ? 'Told for series in My list or watched lately'
+                            : 'Off: only in Coming soon',
+                        onTap: () => SeriesAlerts.shared.setOn(!SeriesAlerts.shared.on),
                       ),
                       ...streamingRows(),
                     ],
@@ -178,16 +198,22 @@ class _UpdatesCardState extends State<UpdatesCard> {
           ? ('This copy can’t update itself', null)
           : switch (now.stage) {
               UpdateStage.none when checking => ('Looking for a newer version…', null),
-              UpdateStage.none => ('Watcher $appVersion is the newest. Tap to look again', look),
-              UpdateStage.found => ('Watcher $v is out. Tap to update', install),
+              UpdateStage.none => (
+                'Watcher $appVersion is the newest. $pressWord to look again',
+                look,
+              ),
+              UpdateStage.found => (
+                'Watcher $v is out${app.updates.sizeToFetch}. $pressWord to update',
+                install,
+              ),
               UpdateStage.downloading => (
                 'Downloading Watcher $v… ${(now.progress * 100).round()}%',
                 null,
               ),
               UpdateStage.ready => (
                 phone
-                    ? 'Watcher $v is ready. Tap to install'
-                    : 'Watcher $v is ready. Tap to restart and update',
+                    ? 'Watcher $v is ready. $pressWord to install'
+                    : 'Watcher $v is ready. $pressWord to restart and update',
                 install,
               ),
               UpdateStage.installing => ('Updating Watcher…', null),
@@ -281,10 +307,10 @@ class _CatalogueRowState extends State<CatalogueRow> {
           ? 'Looking for a newer catalogue…'
           : said ??
                 (app.file.ready
-                    ? 'A newer catalogue is ready. Tap to use it now'
+                    ? 'A newer catalogue is ready. $pressWord to use it now'
                     : version == null
-                    ? 'Tap to look for a newer one'
-                    : 'Version $version. Tap to look for a newer one');
+                    ? '$pressWord to look for a newer one'
+                    : 'Version $version. $pressWord to look for a newer one');
       return SettingsRow(
         icon: Icons.movie_filter_outlined,
         title: 'Catalogue',
@@ -446,6 +472,81 @@ String displaySizeName(int step) =>
 
 // How big Watcher draws everything: the steps around this screen's recommended size, the one in
 // use ticked. A choice applies at once.
+// What the top of Home shows: the person's favourites (chosen with "Show on my Home" in a
+// poster's options), a pick for them each day, or something new.
+HeroChoice get heroChoice =>
+    HeroChoice.values.asNameMap()[app.memory.get<String>('hero')] ?? HeroChoice.favourites;
+
+Future<void> showHeroChoices(BuildContext context) => showDialog<void>(
+  context: context,
+  barrierColor: Tone.veil,
+  builder: (dialog) => Padding(
+    padding: onTv ? tvOverscan : EdgeInsets.zero,
+    child: Center(
+      child: Container(
+        width: 420,
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: Tone.surface2,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: Tone.edgeSide),
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(Space.s5, Space.s4, Space.s5, Space.s1),
+                child: Text(
+                  'Top of Home',
+                  style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(Space.s5, 0, Space.s5, Space.s3),
+                child: Text(
+                  'Choose "Show on my Home" in a title’s options to make it one of your '
+                  'favourites. With several, they take turns, a day each.',
+                  style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
+                ),
+              ),
+              for (final choice in HeroChoice.values)
+                Tap(
+                  onTap: () {
+                    app.memory.set('hero', choice.name);
+                    Navigator.of(dialog).pop();
+                  },
+                  label: heroChoiceNames[choice],
+                  ring: 0,
+                  builder: (_, hover) => Container(
+                    height: 48,
+                    color: hover ? Tone.surface3 : null,
+                    padding: const EdgeInsets.symmetric(horizontal: Space.s5),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            heroChoiceNames[choice]!,
+                            style: textStyle(size: TypeSize.fs15, height: 1.2),
+                          ),
+                        ),
+                        if (choice == heroChoice)
+                          const Icon(Icons.check, size: 20, color: Tone.print),
+                      ],
+                    ),
+                  ),
+                ),
+              const SizedBox(height: Space.s4),
+            ],
+          ),
+        ),
+      ),
+    ),
+  ),
+);
+
 Future<void> showDisplaySizes(BuildContext context) {
   final phone = phoneLayout(MediaQuery.sizeOf(context));
   Widget body(BuildContext context) => ListenableBuilder(
@@ -545,20 +646,24 @@ Future<void> showCountryPicker(BuildContext context) {
       ),
     );
   }
+  // A TV keeps it clear of the edges it may crop, and a short screen makes it shorter.
   return showDialog<void>(
     context: context,
     barrierColor: Tone.veil,
-    builder: (dialog) => Center(
-      child: Container(
-        width: 420,
-        height: 560,
-        clipBehavior: Clip.antiAlias,
-        decoration: BoxDecoration(
-          color: Tone.surface2,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: Tone.edgeSide),
+    builder: (dialog) => Padding(
+      padding: onTv ? tvOverscan : EdgeInsets.zero,
+      child: Center(
+        child: Container(
+          width: 420,
+          height: 560,
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(
+            color: Tone.surface2,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: Tone.edgeSide),
+          ),
+          child: Material(type: MaterialType.transparency, child: body(dialog)),
         ),
-        child: Material(type: MaterialType.transparency, child: body(dialog)),
       ),
     ),
   );

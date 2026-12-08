@@ -1,13 +1,15 @@
 // The account in Settings: who's signed in, a new password, and signing out.
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../access/access_client.dart' show Answer;
 import '../access/access_screen.dart' show AccessField;
 import '../app.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
+import 'note.dart';
+import 'router.dart';
 import 'settings_page.dart';
 
 // The service's own rule: at least this many characters.
@@ -25,10 +27,22 @@ class AccountCard extends StatelessWidget {
         value: app.api.username == null ? 'Signed in' : 'Signed in as ${app.api.username}',
       ),
       SettingsRow(
+        icon: Icons.insights_outlined,
+        title: 'Your year in review',
+        value: 'Hours, titles and genres watched this year',
+        onTap: () => RouterScope.of(context)?.go('/year'),
+      ),
+      SettingsRow(
         icon: Icons.password,
         title: 'Change password',
         value: 'Your other devices will ask you to sign in again',
         onTap: () => showChangePassword(context),
+      ),
+      SettingsRow(
+        icon: Icons.playlist_add,
+        title: 'Requests',
+        value: 'Titles you asked for, and what came of them',
+        onTap: () => RouterScope.of(context)?.go('/requests'),
       ),
       SettingsRow(
         icon: Icons.logout,
@@ -72,18 +86,7 @@ Future<void> _confirmSignOut(BuildContext context) async {
 Future<void> showChangePassword(BuildContext context) async {
   final changed = await _panel<bool>(context, (_) => PasswordForm(change: app.api.changePassword));
   if (changed != true || !context.mounted) return;
-  ScaffoldMessenger.maybeOf(context)
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(
-      SnackBar(
-        content: Text(
-          'Password changed. Your other devices will ask you to sign in again.',
-          style: textStyle(size: TypeSize.fs15, height: 1.3),
-        ),
-        backgroundColor: Tone.surface3,
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
+  showNote(context, 'Password changed. Your other devices will ask you to sign in again.');
 }
 
 // [change] asks the service (the account's changePassword); tests give their own.

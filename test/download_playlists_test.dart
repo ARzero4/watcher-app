@@ -126,4 +126,50 @@ void main() {
       throwsA(isA<PlaylistError>()),
     );
   });
+
+  test('a start piece said again changes nothing; another one part way is refused', () async {
+    const piece = '#EXTINF:4,\np0.m4s\n';
+    final same = await planHls(
+      '$_base/same.m3u8',
+      _from({
+        '/same.m3u8':
+            '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n$piece'
+            '#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="init.mp4"\n$piece#EXT-X-ENDLIST\n',
+      }),
+    );
+    expect(same.video.start!.url, '$_base/init.mp4');
+    expect(same.video.pieces, hasLength(2));
+    for (final list in [
+      '#EXTM3U\n#EXT-X-MAP:URI="a.mp4"\n$piece#EXT-X-MAP:URI="b.mp4"\n$piece#EXT-X-ENDLIST\n',
+      '#EXTM3U\n$piece#EXT-X-MAP:URI="a.mp4"\n$piece#EXT-X-ENDLIST\n',
+    ]) {
+      await expectLater(
+        planHls('$_base/two.m3u8', _from({'/two.m3u8': list})),
+        throwsA(
+          isA<PlaylistError>().having((e) => e.message, 'message', contains('changes format')),
+        ),
+      );
+    }
+  });
+
+  test('DASH pieces and starts given as byte ranges of one file are asked for as such', () async {
+    final plan = await planDash(
+      '$_base/list.mpd',
+      _from({
+        '/list.mpd':
+            '<MPD type="static" mediaPresentationDuration="PT8S"><Period>'
+            '<AdaptationSet contentType="video"><Representation id="v" bandwidth="1">'
+            '<BaseURL>film.mp4</BaseURL><SegmentList>'
+            '<Initialization range="0-99"/>'
+            '<SegmentURL mediaRange="100-199"/><SegmentURL mediaRange="200-299"/>'
+            '</SegmentList></Representation></AdaptationSet></Period></MPD>',
+      }),
+    );
+    final video = plan.video;
+    expect([video.start!.url, video.start!.from, video.start!.to], ['$_base/film.mp4', 0, 99]);
+    expect(
+      [for (final p in video.pieces) (p.url, p.from, p.to)],
+      [('$_base/film.mp4', 100, 199), ('$_base/film.mp4', 200, 299)],
+    );
+  });
 }

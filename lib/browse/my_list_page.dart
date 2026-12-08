@@ -1,22 +1,25 @@
 // My list, as src/pages/MyList.jsx: folders, then titles, with ways to sort and narrow it, rows or
 // posters, and a Select mode to remove, mark as watched or download several at once (with Undo
 // after removing).
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../data/filters.dart' show Option;
+import '../data/library.dart' show sortKey;
+import '../data/people.dart' show byDirector, byLead;
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
-import '../downloads/save_best.dart' show saveChosen;
+import '../downloads/save_best.dart' show saveFilms;
 import '../home/widgets.dart' show ThumbTitle;
+import '../shell/note.dart';
 import '../shell/router.dart';
 import 'browse_page.dart';
 import 'dropdown.dart';
 import 'results_view.dart';
 
-enum _Sort { added, title, year, notStarted, recent }
+enum _Sort { added, title, year, notStarted, recent, director, lead }
 
 const _sorts = {
   _Sort.added: 'Recently added',
@@ -24,6 +27,8 @@ const _sorts = {
   _Sort.year: 'Newest first',
   _Sort.notStarted: 'Not started first',
   _Sort.recent: 'Recently watched',
+  _Sort.director: 'Director, A to Z',
+  _Sort.lead: 'Lead actor, A to Z',
 };
 
 const _shows = {
@@ -37,6 +42,11 @@ const _shows = {
   'done': 'Finished',
 };
 
+// Filed as a library would: "The Stranger" under S. By the name itself, as the titles in My list
+// can be the title's own record, which has no sort key of its own.
+List<data.Title> sortedByTitle(Iterable<data.Title> list) =>
+    [...list]..sort((a, b) => sortKey(a.title).compareTo(sortKey(b.title)));
+
 class MyListPage extends StatefulWidget {
   const MyListPage({super.key, required this.router});
 
@@ -48,8 +58,11 @@ class MyListPage extends StatefulWidget {
 
 class _MyListPageState extends State<MyListPage> {
   // Kept while Watcher runs, so coming back to My list finds it as it was left.
-  static _Sort sort = _Sort.added;
-  static String show = 'all';
+  // Kept on this device, so My list opens as it was left, after a restart too.
+  _Sort sort = _Sort.values.asNameMap()[app.memory.get<String>('myListSort')] ?? _Sort.added;
+  String show = _shows.containsKey(app.memory.get<String>('myListShow'))
+      ? app.memory.get<String>('myListShow')!
+      : 'all';
   bool selecting = false;
   final chosen = <String>{};
 
@@ -57,11 +70,16 @@ class _MyListPageState extends State<MyListPage> {
   void initState() {
     super.initState();
     app.store.addListener(refresh);
+    // The whole catalogue's rows carry the scores, read soon after Watcher starts.
+    app.library.addListener(refresh);
+    app.following.addListener(refresh);
   }
 
   @override
   void dispose() {
     app.store.removeListener(refresh);
+    app.library.removeListener(refresh);
+    app.following.removeListener(refresh);
     super.dispose();
   }
 
@@ -101,7 +119,7 @@ class _MyListPageState extends State<MyListPage> {
       case _Sort.added:
         break;
       case _Sort.title:
-        out.sort((a, b) => a.key.compareTo(b.key));
+        return sortedByTitle(out);
       case _Sort.year:
         out.sort((a, b) => (b.year ?? 0).compareTo(a.year ?? 0));
       case _Sort.notStarted:
@@ -112,6 +130,11 @@ class _MyListPageState extends State<MyListPage> {
         });
       case _Sort.recent:
         out.sort((a, b) => lastPlayed(b.slug).compareTo(lastPlayed(a.slug)));
+      // By surname (data/people.dart).
+      case _Sort.director:
+        out.sort(byDirector);
+      case _Sort.lead:
+        out.sort(byLead);
     }
     return out;
   }
@@ -121,91 +144,90 @@ class _MyListPageState extends State<MyListPage> {
     selecting = false;
   });
 
-  void removeChosen() {
+  // Each acts on the ones chosen that show under the chip that's on, as the count says.
+  void removeChosen(Set<String> picked) {
     final store = app.store;
+    // Where each was, for Undo to put it back there.
+    final places = {for (final (i, s) in store.list.indexed) s: i};
     final gone = [
       for (final s in store.list)
-        if (chosen.contains(s)) s,
+        if (picked.contains(s)) s,
     ];
     if (gone.isEmpty) return;
     for (final slug in gone) {
       store.toggleList(slug);
     }
     done();
-    ScaffoldMessenger.maybeOf(context)
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(
-            gone.length == 1 ? 'Removed from my list.' : 'Removed ${gone.length} from my list.',
-            style: textStyle(size: TypeSize.fs15, height: 1.3),
-          ),
-          backgroundColor: Tone.surface3,
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 6),
-          action: SnackBarAction(
-            label: 'Undo',
-            textColor: Tone.print,
-            // Back in the order they were in, the first of them on top.
-            onPressed: () {
-              for (final slug in gone.reversed) {
-                if (!store.list.contains(slug)) store.toggleList(slug);
-              }
-            },
-          ),
-        ),
-      );
+    showNote(
+      context,
+      gone.length == 1 ? 'Removed from my list.' : 'Removed ${gone.length} from my list.',
+      duration: const Duration(seconds: 6),
+      action: 'Undo',
+      // Back in the order they were in, the first of them on top.
+      onAction: () {
+        for (final slug in gone) {
+          store.putInList(slug, places[slug]!);
+        }
+      },
+    );
   }
 
-  void markChosen() {
-    for (final slug in chosen) {
-      if (!slug.startsWith(data.folderPrefix)) app.store.setWatched(slug, true);
+  void markChosen(Set<String> picked) {
+    final store = app.store;
+    final marking = [
+      for (final slug in picked)
+        if (!slug.startsWith(data.folderPrefix)) slug,
+    ];
+    if (marking.isEmpty) return;
+    final before = store.watchedBefore(marking);
+    for (final slug in marking) {
+      store.setWatched(slug, true);
     }
     done();
+    showNote(
+      context,
+      marking.length == 1 ? 'Marked as watched.' : 'Marked ${marking.length} as watched.',
+      duration: const Duration(seconds: 6),
+      action: 'Undo',
+      onAction: () => store.putBack(before),
+    );
   }
 
   Future<void> downloadChosen(List<data.Title> films) async {
     final messenger = ScaffoldMessenger.maybeOf(context);
     done();
-    for (final m in films) {
-      if (!mounted) return;
-      final said = await saveChosen(context, m, null);
-      if (said.isEmpty) continue;
-      messenger?.showSnackBar(
-        SnackBar(
-          content: Text('${m.title}: $said', style: textStyle(size: TypeSize.fs15)),
-          backgroundColor: Tone.surface3,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-    }
+    // The quality is asked once, for all of them (save_best.dart).
+    final said = await saveFilms(context, films);
+    if (said.isNotEmpty) messenger?.showSnackBar(note(said));
   }
 
-  void moveToTop() {
+  void moveToTop(Set<String> picked) {
     app.store.moveToTop([
       for (final s in app.store.list)
-        if (chosen.contains(s)) s,
+        if (picked.contains(s)) s,
     ]);
     done();
   }
 
   // The list's titles, looked up again only when the list or the catalogue changes, not at every
-  // redraw (choosing, filtering, a film in the small player saving its place).
+  // redraw (choosing, filtering, a film in the small player saving its place). The whole
+  // catalogue's rows once they're read, which carry the scores; the title's own until then.
   List<data.Title> get savedTitles {
-    final key = (app.store.shape, app.catalogue);
-    if (_titlesFor case (final shape, final catalogue)
-        when shape == key.$1 && identical(catalogue, key.$2)) {
+    final key = (app.store.shape, app.catalogue, app.library.version);
+    if (_titlesFor case (final shape, final catalogue, final version)
+        when shape == key.$1 && identical(catalogue, key.$2) && version == key.$3) {
       return _titles;
     }
     _titlesFor = key;
+    final rows = app.library.bySlug;
     return _titles = [
       for (final slug in app.store.list)
-        if (!slug.startsWith(data.folderPrefix)) ?app.catalogue.title(slug),
+        if (!slug.startsWith(data.folderPrefix)) ?(rows[slug] ?? app.catalogue.title(slug)),
     ];
   }
 
   List<data.Title> _titles = const [];
-  (int, data.Catalogue)? _titlesFor;
+  (int, data.Catalogue, int)? _titlesFor;
 
   @override
   Widget build(BuildContext context) {
@@ -227,6 +249,7 @@ class _MyListPageState extends State<MyListPage> {
       for (final m in [...folders, ...titles])
         if (chosen.contains(m.slug)) m,
     ];
+    final pickedSlugs = {for (final m in picked) m.slug};
     final films = picked.where((m) => !m.folder && !m.series).toList();
 
     // All, the kinds there are, and the stages of watching.
@@ -249,10 +272,15 @@ class _MyListPageState extends State<MyListPage> {
             child: Row(
               children: [
                 for (final key in chips) ...[
-                  _Chip(
+                  ListChip(
                     label: _shows[key]!,
                     on: show == key,
-                    onTap: () => setState(() => show = key),
+                    // Ones ticked under another chip are let go, so nothing hidden is changed.
+                    onTap: () => setState(() {
+                      show = key;
+                      app.memory.set('myListShow', key);
+                      chosen.clear();
+                    }),
                   ),
                   const SizedBox(width: Space.s2),
                 ],
@@ -274,7 +302,10 @@ class _MyListPageState extends State<MyListPage> {
                   panelWidth: 230,
                   options: [for (final e in _sorts.entries) Option(e.key.name, e.value, -1)],
                   chosen: [sort.name],
-                  onToggle: (v) => setState(() => sort = _Sort.values.byName(v)),
+                  onToggle: (v) => setState(() {
+                    sort = _Sort.values.byName(v);
+                    app.memory.set('myListSort', v);
+                  }),
                 ),
               ),
               FilterButton(
@@ -300,18 +331,21 @@ class _MyListPageState extends State<MyListPage> {
                 ),
                 FilterButton(
                   label: 'Remove from my list',
-                  onTap: picked.isEmpty ? null : removeChosen,
+                  onTap: picked.isEmpty ? null : () => removeChosen(pickedSlugs),
                 ),
                 FilterButton(
                   label: 'Mark as watched',
-                  onTap: picked.any((m) => !m.folder) ? markChosen : null,
+                  onTap: picked.any((m) => !m.folder) ? () => markChosen(pickedSlugs) : null,
                 ),
                 FilterButton(
                   label: 'Download',
                   onTap: films.isEmpty ? null : () => downloadChosen(films),
                 ),
                 if (sort == _Sort.added)
-                  FilterButton(label: 'Move to top', onTap: picked.isEmpty ? null : moveToTop),
+                  FilterButton(
+                    label: 'Move to top',
+                    onTap: picked.isEmpty ? null : () => moveToTop(pickedSlugs),
+                  ),
               ],
             ),
           ],
@@ -349,6 +383,12 @@ class _MyListPageState extends State<MyListPage> {
         SliverToBoxAdapter(
           child: PageHeading(
             title: 'My list',
+            // New and coming episodes of the series here, with how many have something new.
+            action: FilterButton(
+              label: 'Coming soon',
+              count: app.following.fresh.length,
+              onTap: () => router.go('/coming'),
+            ),
             intro: Intro(
               nothing
                   ? 'Nothing saved yet. Hold a poster and choose My list, or choose "Add to my '
@@ -380,33 +420,38 @@ class _MyListPageState extends State<MyListPage> {
   }
 }
 
-class _Chip extends StatelessWidget {
-  const _Chip({required this.label, required this.on, required this.onTap});
+class ListChip extends StatelessWidget {
+  const ListChip({super.key, required this.label, required this.on, required this.onTap});
 
   final String label;
   final bool on;
   final VoidCallback onTap;
 
+  // Chosen, for a screen reader, outside the tap, whose label stands for what's inside it.
   @override
-  Widget build(BuildContext context) => Tap(
-    onTap: onTap,
-    label: on ? '$label, chosen' : label,
-    builder: (_, hover) => Container(
-      height: 36,
-      padding: const EdgeInsets.symmetric(horizontal: Space.s4),
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: on ? Tone.print : (hover ? Tone.controlHover : null),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: on ? Tone.print : Tone.controlEdge),
-      ),
-      child: Text(
-        label,
-        style: textStyle(
-          size: TypeSize.fs15,
-          weight: 600,
-          color: on ? Tone.screen : Tone.print,
-          height: 1.2,
+  Widget build(BuildContext context) => Semantics(
+    selected: on,
+    checked: on,
+    child: Tap(
+      onTap: onTap,
+      label: label,
+      builder: (_, hover) => Container(
+        height: controlHeight,
+        padding: const EdgeInsets.symmetric(horizontal: Space.s4),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: on ? Tone.print : (hover ? Tone.controlHover : null),
+          borderRadius: BorderRadius.circular(controlHeight / 2),
+          border: Border.all(color: on ? Tone.print : Tone.controlEdge),
+        ),
+        child: Text(
+          label,
+          style: textStyle(
+            size: TypeSize.fs15,
+            weight: 600,
+            color: on ? Tone.screen : Tone.print,
+            height: 1.2,
+          ),
         ),
       ),
     ),

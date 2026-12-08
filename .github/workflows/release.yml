@@ -42,7 +42,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  FLUTTER_VERSION: 3.47.9
+  FLUTTER_VERSION: 3.50.2
   RELEASES_REPO: ARzero4/watcher-releases
 
 jobs:
@@ -87,7 +87,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: engine/out/windows
-          key: engine-windows-${{ hashFiles('engine/windows.Dockerfile', 'engine/windows-cross.ini', 'engine/static-pkg-config') }}
+          key: engine-windows-${{ hashFiles('engine/windows.Dockerfile', 'engine/windows-cross.ini', 'engine/windows-cross.cmake', 'engine/static-pkg-config', 'engine/ffmpeg-films.sh') }}
       - if: steps.cache.outputs.cache-hit != 'true'
         name: Build libmpv-2.dll in Docker
         run: docker build -f engine/windows.Dockerfile --output engine/out/windows engine
@@ -109,7 +109,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: engine/out/linux
-          key: engine-linux-${{ hashFiles('engine/linux.Dockerfile', 'engine/static-pkg-config') }}
+          key: engine-linux-${{ hashFiles('engine/linux.Dockerfile', 'engine/linux-pkg-config', 'engine/ffmpeg-films.sh') }}
       - if: steps.cache.outputs.cache-hit != 'true'
         name: Build libmpv in Docker
         run: docker build -f engine/linux.Dockerfile --output engine/out/linux engine

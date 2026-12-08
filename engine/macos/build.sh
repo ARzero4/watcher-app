@@ -18,16 +18,16 @@
 # of this file, so changing a version here rebuilds the engine.
 set -euo pipefail
 
-ZLIB=v1.3.2
+ZLIB=v1.4
 FREETYPE=VER-2-15-0
 FRIBIDI=v1.0.18
-HARFBUZZ=15.0.0
+HARFBUZZ=15.2.0
 LIBASS=0.17.5
-DAV1D=1.5.4
+DAV1D=1.5.5
 LIBPLACEBO=v7.387.0
-# FFmpeg's release/9.0 branch as of 11 Nov 2026 (n9.0.2 and the fixes since), by commit.
-FFMPEG=d838f9f9aeb0e09b4d068e2af20a46a12640696f
-OPENSSL=openssl-3.5.9
+# FFmpeg n9.0.3, by the tag's commit.
+FFMPEG=76c070aa057b590b75343e848f8b98b03c496572
+OPENSSL=openssl-3.5.10
 NGHTTP2=v1.71.0
 NGHTTP3=v1.19.0
 NGTCP2=v1.26.0

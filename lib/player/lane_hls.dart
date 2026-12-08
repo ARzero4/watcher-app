@@ -341,9 +341,22 @@ class _Hls extends _Film {
   final _cookies = <String, Map<String, String>>{};
   final _asking = <LaneRequest>{};
   bool _closed = false;
-  // Ticks from [begin], once segments are fetched, until the film is let go: before that there's
-  // nothing to measure or fetch, and a stream the lane can't carry never starts them.
+  // Ticks from [begin], once segments are fetched, while there's work: they stop after a few
+  // seconds with nothing being fetched (a film paused with its stretch here), and start again
+  // with the next fetch or the player's next ask. Before [begin] there's nothing to measure or
+  // fetch, and a stream the lane can't carry never starts them.
   Timer? _tidy;
+  int _idle = 0;
+  static const _idleTicks = 8;
+
+  void _wake() {
+    if (_tidy != null || _closed || _began == null) return;
+    _idle = 0;
+    _tidy = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+  }
+
+  // Development only: whether the ticks are running.
+  bool get ticking => _tidy != null;
 
   // At full speed, segments fetched at once in all and from one host, and how many seconds are
   // kept ready ahead of the player; otherwise as a player fetches them, with one more on the way.
@@ -357,6 +370,13 @@ class _Hls extends _Film {
 
   @override
   bool get busy => false;
+
+  // Got ready ahead of Play (FastLane.warmHls), and whether a player has opened it since: until
+  // one does, only a few seconds are fetched ahead, and they don't count towards how fast a film
+  // arrives.
+  bool warming = false, opened = false;
+  bool get _forSpeed => !warming || opened;
+  double get _ahead => warming && !opened ? 12.0 : target;
 
   @override
   ({int hosts, int connections, int fetching, int ahead}) get summary => (
@@ -381,8 +401,8 @@ class _Hls extends _Film {
   // carry it: the main list and the picture and sound chosen, several at once, kept for the
   // player's first ask. False when it can't (see [_safe]). A DASH stream's list is turned into
   // HLS lists first (lane_dash.dart). Subtitles' lists are read meanwhile, without waiting.
-  Future<bool> prepare() async {
-    final got = await _textOrNull(uri);
+  Future<bool> prepare({({String text, Uri base})? first}) async {
+    final got = first ?? await _textOrNull(uri);
     if (got == null) return false;
     var main = got;
     final dash = !got.text.trimLeft().startsWith('#EXTM3U');
@@ -594,7 +614,7 @@ class _Hls extends _Film {
   void begin() {
     final now = DateTime.now();
     _began = now;
-    _tidy ??= Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+    _wake();
     final resuming = (hint.start ?? Duration.zero) > Duration.zero;
     for (final n in [?_slot ?? (lists.isEmpty ? null : 0), ?_sound?.list]) {
       final list = lists[n];
@@ -629,7 +649,7 @@ class _Hls extends _Film {
     final began = _began;
     if (_picturesAsked || _closed || began == null) return;
     final slot = _slot;
-    if (slot == null || !_steppable(slot)) {
+    if (slot == null || !_canStep(slot)) {
       _picturesAsked = true;
       return;
     }
@@ -663,7 +683,41 @@ class _Hls extends _Film {
     return list.ended && list.starts.isEmpty && list.segs.isNotEmpty;
   }
 
-  // Reads the other pictures' lists, one host request each, all at once.
+  // Whether the picture in list [n] can be stepped from or to, either kind: MPEG-TS
+  // ([_steppable]), or fragmented MP4 (CMAF) with one start piece, not locked, whose segments
+  // another picture's can stand in for once made to fit it (see [_restyle]).
+  bool _canStep(int n) {
+    final list = lists[n];
+    if (_steppable(n)) return true;
+    // A DASH track's list is the lane's own, and DASH pictures don't step. Fragmented MP4 only
+    // once turned on (FastLane.fmp4Steps).
+    return FastLane.fmp4Steps &&
+        list.make == null &&
+        list.ended &&
+        list.segs.isNotEmpty &&
+        list.starts.length == 1 &&
+        list.starts.single.key == null;
+  }
+
+  bool _fmp4(int n) => lists[n].starts.isNotEmpty;
+
+  // What each fragmented-MP4 picture's start piece says of its picture track (null when it says
+  // nothing the lane can use), by list. The picture offered's comes as the player reads it; the
+  // others' are read with their lists.
+  final _inits = <int, _Init?>{};
+  final _initBytes = <int, Uint8List>{};
+
+  _Init? _initOf(int n) {
+    if (_inits.containsKey(n)) return _inits[n];
+    final piece = _pieces['i$n/0'];
+    final bytes =
+        _initBytes[n] ?? (piece != null && piece.done ? piece.view(0, piece.filled) : null);
+    if (bytes == null) return null;
+    return _inits[n] = _Init.read(bytes);
+  }
+
+  // Reads the other pictures' lists, one host request each, all at once; for fragmented MP4,
+  // their start pieces too.
   Future<void> _readPictures() async {
     final slot = _variantOf(_slot!)!;
     await Future.wait([
@@ -674,15 +728,27 @@ class _Hls extends _Film {
             if (t == null || _closed || !_safe(t.text, t.base)) return;
             lists[v.list].kept = t;
             _rewriteList(v.list, t.text, t.base, base);
+            if (!_fmp4(slot.list) || !_canStep(v.list) || !_fmp4(v.list)) return;
+            final start = lists[v.list].starts.single;
+            final bytes = start.from == null
+                ? (await _whole(start.uri).catchError((Object _) => null))?.bytes
+                : await _bytesOf(start.uri, start.from!, start.to!);
+            if (bytes != null && !_closed) _initBytes[v.list] = bytes;
           }(),
     ]);
   }
 
   // Whether picture [m] lines up with the one offered: as many segments, each as long, the same
-  // kinds of streams, no keys and no start pieces.
+  // kinds of streams, no keys; MPEG-TS with no start pieces, or fragmented MP4 whose start
+  // pieces agree (see _Init.fits).
   bool _aligned(int m) {
     final slot = lists[_slot!], other = lists[m];
-    if (!_steppable(m) || other.segs.length != slot.segs.length) return false;
+    if (!_canStep(m) || other.segs.length != slot.segs.length) return false;
+    if (_fmp4(_slot!) != _fmp4(m)) return false;
+    if (_fmp4(m)) {
+      final mine = _initOf(_slot!), theirs = _initOf(m);
+      if (mine == null || theirs == null || !theirs.fits(mine)) return false;
+    }
     final a = _variantOf(_slot!)!.kinds, b = _variantOf(m)!.kinds;
     if (a.isNotEmpty && b.isNotEmpty && (a.length != b.length || !a.containsAll(b))) return false;
     final x = slot.segs.values.toList(), y = other.segs.values.toList();
@@ -695,7 +761,10 @@ class _Hls extends _Film {
   // The pictures the lane can step between, softest first; none when the one offered can't.
   List<_Variant> _ladder() {
     final slot = _slot;
-    if (slot == null || !_steppable(slot) || _streams[slot] == null) return const [];
+    if (slot == null || !_canStep(slot)) return const [];
+    // What a segment from another picture is checked against: the streams the offered one's
+    // carry (MPEG-TS), or its start piece (fragmented MP4).
+    if (_fmp4(slot) ? _initOf(slot) == null : _streams[slot] == null) return const [];
     final seen = <int>{};
     return [
       for (final v in _variants)
@@ -724,6 +793,13 @@ class _Hls extends _Film {
   // should be, and segments fetched as connections come free.
   void _tick() {
     if (_closed) return;
+    if (_running > 0) {
+      _idle = 0;
+    } else if (++_idle > _idleTicks) {
+      _tidy?.cancel();
+      _tidy = null;
+      return;
+    }
     final now = DateTime.now();
     if (_busySince != null) {
       _busy += now.difference(_busySince!);
@@ -1102,7 +1178,7 @@ class _Hls extends _Film {
       final bytes = BytesBuilder(copy: false);
       await for (final chunk in response.timeout(const Duration(seconds: 15))) {
         bytes.add(chunk);
-        FastLane.shared._count(chunk.length);
+        FastLane.shared._count(chunk.length, speed: _forSpeed);
         // No list is this long: something else was sent.
         if (bytes.length > 16 * 1024 * 1024) return null;
       }
@@ -1181,6 +1257,7 @@ class _Hls extends _Film {
   Future<void> serve(HttpRequest request, List<String> path, {bool still = false}) async {
     final response = request.response;
     final here = still ? '$base${FastLane._still}' : base;
+    if (!still) _wake();
     try {
       final kind = path.firstOrNull;
       final n = path.length > 1 ? int.tryParse(path[1]) : null;
@@ -1447,6 +1524,7 @@ class _Hls extends _Film {
 
   void _start(String key, _Piece piece) {
     if (_closed) return;
+    _wake();
     piece.started = true;
     if (_running++ == 0) _busySince = DateTime.now();
     unawaited(
@@ -1559,7 +1637,7 @@ class _Hls extends _Film {
       if (!list.reading || at == null || idle(list)) continue;
       var ahead = 0.0;
       for (final e in list.segs.entries.where((e) => e.key > at)) {
-        if (ahead >= target || (!list.ended && e.key > at + liveAhead)) break;
+        if (ahead >= _ahead || (!list.ended && e.key > at + liveAhead)) break;
         final number = e.key;
         final when = ahead;
         ahead += e.value.seconds > 0 ? e.value.seconds : list.longest;
@@ -1597,6 +1675,8 @@ class _Hls extends _Film {
   Future<void> _fetch(_Piece piece) async {
     var tries = 0;
     Object? last;
+    // Its address was renewed once already (see [_renew]).
+    var renewed = false;
     // For a locked segment: how much of it has come (a retry carries on from there, as the
     // unlocking does), and its length once known.
     _Unlock? unlock;
@@ -1622,8 +1702,10 @@ class _Hls extends _Film {
       final before = piece.filled;
       final start = (seg.from ?? 0) + (locked ? got : piece.filled);
       final slot = _slot;
-      // Checked before it's handed over: a segment from another picture.
+      // Checked before it's handed over: a segment from another picture. A fragmented-MP4 one is
+      // held until it's all here, then made to fit the picture offered (see [_restyle]).
       final check = piece.list != null && piece.list == slot && piece.variant != slot;
+      final fmp4 = check && _fmp4(slot!);
       // Learned from the first segment of the picture offered.
       final learn = piece.list != null && piece.list == slot && piece.variant == slot;
       LaneRequest? request;
@@ -1701,6 +1783,16 @@ class _Hls extends _Film {
         void release() {
           final held = waiting!.takeBytes();
           waiting = null;
+          if (fmp4) {
+            final made = _closed ? held : _restyle(held, piece.variant!, slot);
+            if (made == null) throw const _Mismatch();
+            piece
+              ..length = made.length
+              ..most = null
+              ..answered(200, type);
+            pass(made);
+            return;
+          }
           if (!_closed && slot != null && tsStreams(held) != _streams[slot]) {
             throw const _Mismatch();
           }
@@ -1711,7 +1803,7 @@ class _Hls extends _Film {
         void take(Uint8List c) {
           if (waiting != null) {
             waiting!.add(c);
-            if (waiting!.length >= 188 * 20) release();
+            if (!fmp4 && waiting!.length >= 188 * 20) release();
             return;
           }
           pass(c);
@@ -1727,7 +1819,7 @@ class _Hls extends _Film {
             cut = true;
             break;
           }
-          FastLane.shared._count(chunk.length);
+          FastLane.shared._count(chunk.length, speed: _forSpeed);
           _sinceTick += chunk.length;
           var c = chunk is Uint8List ? chunk : Uint8List.fromList(chunk);
           if (skip > 0) {
@@ -1762,7 +1854,17 @@ class _Hls extends _Film {
         final opened =
             opener != null && !_closed && !piece.dropped && (size != null ? got >= size : !cut);
         if (opened) take(opener.close());
-        if (waiting != null) release();
+        if (waiting != null) {
+          // A fragmented-MP4 segment that came short is fetched again whole.
+          final all = opener != null
+              ? opened
+              : (piece.length != null ? waiting!.length >= piece.length! : !cut);
+          if (fmp4 && !all) {
+            waiting = null;
+          } else {
+            release();
+          }
+        }
         final whole = piece.length;
         if (opener != null ? opened : (whole != null ? piece.filled >= whole : !cut)) {
           // A segment shorter than the look its streams are learned from.
@@ -1773,7 +1875,13 @@ class _Hls extends _Film {
         } else {
           last = const HttpException('Came short');
         }
-      } on _HostSaid {
+      } on _HostSaid catch (e) {
+        // A signed address that expired: the list is read again for a fresh one, once.
+        if (!renewed && const [401, 403, 410].contains(e.status) && await _renew(piece)) {
+          renewed = true;
+          tries = 0;
+          continue;
+        }
         // From a picture stepped to: the picture offered instead, rather than the player
         // hearing a refusal for a segment it can have.
         if (_fallBack(piece)) {
@@ -1799,6 +1907,50 @@ class _Hls extends _Film {
         tries++;
       }
     }
+  }
+
+  // Segment [piece]'s address was refused as one whose signature has expired (401, 403, 410):
+  // its list is read again (once for every piece refused about then) and the segment takes the
+  // address the list names for it now. False when it can't be: a DASH track's list (the lane's
+  // own), a list that won't come, or one that no longer names the segment.
+  Future<bool> _renew(_Piece piece) async {
+    final n = piece.variant;
+    if (n == null || piece.list == null || _closed) return false;
+    // A locked segment part of which was handed over is unlocked from where it reached, which
+    // a fresh address can't carry on from.
+    if (piece.filled > 0 && piece.seg.key != null) return false;
+    final list = lists[n];
+    if (list.make != null) return false;
+    final number = list.segs.entries.where((e) => identical(e.value, piece.seg)).firstOrNull?.key;
+    if (number == null) return false;
+    final ({String text, Uri base})? got;
+    try {
+      got = await (_renewing[n] ??= _text(list.uri)
+        ..whenComplete(() {
+          // Another refusal a little later reads it again.
+          Timer(const Duration(seconds: 10), () => _renewing.remove(n));
+        }).ignore());
+    } on Object {
+      return false;
+    }
+    if (got == null || _closed || piece.dropped) return false;
+    _rewriteList(n, got.text, got.base, base);
+    if (list.ended) list.kept = got;
+    final fresh = list.segs[number];
+    if (fresh == null || fresh.uri == piece.seg.uri) return false;
+    piece.seg = fresh;
+    return true;
+  }
+
+  // Lists being read again for fresh addresses, by number.
+  final _renewing = <int, Future<({String text, Uri base})?>>{};
+
+  // Segment [bytes] of picture [from], made to stand in for a segment of picture [to], the one
+  // offered, whose start piece the player has: see _Init.restyle. Null when it can't be.
+  Uint8List? _restyle(Uint8List bytes, int from, int to) {
+    final theirs = _initOf(from), mine = _initOf(to);
+    if (theirs == null || mine == null) return null;
+    return theirs.restyle(bytes, mine);
   }
 
   // Segment [piece] of the picture offered, being fetched from a picture stepped to, comes from
@@ -1913,4 +2065,206 @@ class _Unlock {
     }
     return Uint8List.sublistView(held, 0, 16 - pad);
   }
+}
+
+// What a fragmented MP4's start piece (an init segment, EXT-X-MAP) says of its one picture track:
+// its number, its timescale, its codec (H.264 or HEVC), how many bytes give each NAL unit's
+// length, and the parameter sets (SPS and PPS, and VPS for HEVC) its pictures are decoded with.
+//
+// The player reads a stream's start piece once, so a segment from another picture can't simply
+// be handed over: its pictures would be decoded with the offered picture's parameter sets. Nor
+// does swapping the start piece mid-stream help, as the player's MP4 reader keeps the first one
+// it read and passes over any later one. So the lane makes the segment fit (see [restyle]): its
+// track takes the offered picture's number, and its own parameter sets go in front of its first
+// picture, where the decoder takes them up and changes size as it would mid-broadcast.
+class _Init {
+  const _Init(this.track, this.timescale, this.codec, this.lengthSize, this.sets);
+
+  final int track, timescale;
+  final String codec;
+  final int lengthSize;
+  final List<Uint8List> sets;
+
+  // Whether segments of this picture can be made to stand in for [offered]'s: the same codec,
+  // the same timescale (so their times line up), the same length before each NAL unit.
+  bool fits(_Init offered) =>
+      codec == offered.codec && timescale == offered.timescale && lengthSize == offered.lengthSize;
+
+  static _Init? read(Uint8List b) {
+    try {
+      final moov = _box(b, 0, b.length, 'moov');
+      if (moov == null) return null;
+      final traks = _boxes(b, moov.content, moov.end).where((x) => x.type == 'trak').toList();
+      if (traks.length != 1) return null;
+      final trak = traks.single;
+      final tkhd = _box(b, trak.content, trak.end, 'tkhd')!;
+      final track = _u32(b, tkhd.content + 4 + (b[tkhd.content] == 1 ? 16 : 8));
+      final mdia = _box(b, trak.content, trak.end, 'mdia')!;
+      final mdhd = _box(b, mdia.content, mdia.end, 'mdhd')!;
+      final timescale = _u32(b, mdhd.content + 4 + (b[mdhd.content] == 1 ? 16 : 8));
+      final hdlr = _box(b, mdia.content, mdia.end, 'hdlr')!;
+      if (String.fromCharCodes(b, hdlr.content + 8, hdlr.content + 12) != 'vide') return null;
+      final minf = _box(b, mdia.content, mdia.end, 'minf')!;
+      final stbl = _box(b, minf.content, minf.end, 'stbl')!;
+      final stsd = _box(b, stbl.content, stbl.end, 'stsd')!;
+      final entry = _boxes(b, stsd.content + 8, stsd.end).first;
+      final codec = switch (entry.type) {
+        'avc1' || 'avc3' => 'avc',
+        'hvc1' || 'hev1' => 'hevc',
+        _ => null,
+      };
+      if (codec == null) return null;
+      // Past the visual sample entry's own fields, its boxes.
+      final config = _box(b, entry.content + 78, entry.end, codec == 'avc' ? 'avcC' : 'hvcC');
+      if (config == null) return null;
+      final c = config.content;
+      final sets = <Uint8List>[];
+      Uint8List nal(int at, int length) => Uint8List.fromList(b.sublist(at, at + length));
+      int lengthSize;
+      if (codec == 'avc') {
+        lengthSize = (b[c + 4] & 3) + 1;
+        var p = c + 5;
+        for (var kind = 0; kind < 2; kind++) {
+          // SPS (a count in the low five bits), then PPS.
+          final count = kind == 0 ? b[p] & 0x1f : b[p];
+          p++;
+          for (var i = 0; i < count; i++) {
+            final n = _u16(b, p);
+            sets.add(nal(p + 2, n));
+            p += 2 + n;
+          }
+        }
+      } else {
+        lengthSize = (b[c + 21] & 3) + 1;
+        final arrays = b[c + 22];
+        var p = c + 23;
+        for (var a = 0; a < arrays; a++) {
+          final count = _u16(b, p + 1);
+          p += 3;
+          for (var i = 0; i < count; i++) {
+            final n = _u16(b, p);
+            sets.add(nal(p + 2, n));
+            p += 2 + n;
+          }
+        }
+      }
+      if (sets.isEmpty || lengthSize == 3) return null;
+      return _Init(track, timescale, codec, lengthSize, sets);
+    } on Object {
+      return null;
+    }
+  }
+
+  // A segment of this picture made to stand in for one of [offered]'s (see the class above): in
+  // its first fragment (moof), the track number becomes the offered one's, and this picture's
+  // parameter sets go in front of its first picture, its size and the media box's (mdat) grown
+  // to match. Null when the segment isn't laid out so that can be done safely: more than one
+  // track in a fragment, sample sizes not given one by one, data placed by absolute offsets.
+  Uint8List? restyle(Uint8List b, _Init offered) {
+    if (!fits(offered)) return null;
+    try {
+      final top = _boxes(b, 0, b.length).toList();
+      final i = top.indexWhere((x) => x.type == 'moof');
+      if (i < 0) return null;
+      final moof = top[i];
+      final mdat = top.skip(i + 1).where((x) => x.type == 'mdat').firstOrNull;
+      if (mdat == null) return null;
+      final trafs = _boxes(b, moof.content, moof.end).where((x) => x.type == 'traf').toList();
+      if (trafs.length != 1) return null;
+      final traf = trafs.single;
+      final tfhd = _box(b, traf.content, traf.end, 'tfhd')!;
+      if (_u24(b, tfhd.content + 1) & 0x01 != 0) return null;
+      final trun = _box(b, traf.content, traf.end, 'trun')!;
+      final flags = _u24(b, trun.content + 1);
+      // Its data placed from the fragment's start, and each sample's size given.
+      if (flags & 0x001 == 0 || flags & 0x200 == 0) return null;
+      if (_u32(b, trun.content + 4) == 0) return null;
+      var p = trun.content + 8;
+      final offset = ByteData.sublistView(b).getInt32(p);
+      p += 4;
+      if (flags & 0x004 != 0) p += 4;
+      if (flags & 0x100 != 0) p += 4;
+      final firstSize = p;
+      final at = moof.start + offset;
+      if (at < mdat.content || at > mdat.end) return null;
+      final extra = BytesBuilder(copy: false);
+      for (final set in sets) {
+        final length = Uint8List(lengthSize);
+        for (var k = 0; k < lengthSize; k++) {
+          length[k] = (set.length >> (8 * (lengthSize - 1 - k))) & 0xff;
+        }
+        extra
+          ..add(length)
+          ..add(set);
+      }
+      final add = extra.takeBytes();
+      final out = Uint8List(b.length + add.length)
+        ..setRange(0, at, b)
+        ..setRange(at, at + add.length, add)
+        ..setRange(at + add.length, b.length + add.length, b, at);
+      final d = ByteData.sublistView(out);
+      d
+        ..setUint32(tfhd.content + 4, offered.track)
+        ..setUint32(firstSize, d.getUint32(firstSize) + add.length);
+      if (_u32(b, mdat.start) == 1) {
+        d.setUint64(mdat.start + 8, d.getUint64(mdat.start + 8) + add.length);
+      } else {
+        final size = _u32(b, mdat.start);
+        if (size == 0) return out;
+        if (size + add.length > 0xffffffff) return null;
+        d.setUint32(mdat.start, size + add.length);
+      }
+      return out;
+    } on Object {
+      return null;
+    }
+  }
+
+  static int _u16(Uint8List b, int at) => b[at] << 8 | b[at + 1];
+  static int _u24(Uint8List b, int at) => b[at] << 16 | b[at + 1] << 8 | b[at + 2];
+  static int _u32(Uint8List b, int at) => ByteData.sublistView(b).getUint32(at);
+
+  // The boxes from [from] to [to]: each one's type, where it starts, where its contents start,
+  // and where it ends.
+  static Iterable<({String type, int start, int content, int end})> _boxes(
+    Uint8List b,
+    int from,
+    int to,
+  ) sync* {
+    var at = from;
+    while (at + 8 <= to) {
+      var size = _u32(b, at);
+      var header = 8;
+      if (size == 1) {
+        if (at + 16 > to) return;
+        size = ByteData.sublistView(b).getUint64(at + 8);
+        header = 16;
+      } else if (size == 0) {
+        size = to - at;
+      }
+      if (size < header || at + size > to) return;
+      yield (
+        type: String.fromCharCodes(b, at + 4, at + 8),
+        start: at,
+        content: at + header,
+        end: at + size,
+      );
+      at += size;
+    }
+  }
+
+  static ({String type, int start, int content, int end})? _box(
+    Uint8List b,
+    int from,
+    int to,
+    String type,
+  ) => _boxes(b, from, to).where((x) => x.type == type).firstOrNull;
+}
+
+// Development only: [_Init.restyle], from start pieces and a segment as bytes; null when the
+// start pieces don't read or the segment can't be made to fit.
+Uint8List? restyleSegment(Uint8List segment, Uint8List from, Uint8List offered) {
+  final theirs = _Init.read(from), mine = _Init.read(offered);
+  if (theirs == null || mine == null) return null;
+  return theirs.restyle(segment, mine);
 }

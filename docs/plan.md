@@ -800,7 +800,7 @@ This needs your go-ahead for the deploy. Run it with the tested prompt and `stat
 Already current, nothing to do:
 - mpv, libplacebo, harfbuzz, fribidi, libass, dav1d, FreeType and zlib in the engine
 - librqbit 9.1
-- Flutter 3.47.9
+- Flutter 3.50.2 (from 8 Dec)
 - no advisories in the Dart packages
 - all Android libraries 16 KB aligned
 
@@ -2128,8 +2128,579 @@ Then the small ones:
   helper rebuilds), then O9-O17, then Z5 with O8, O18, O19. Home's drawing measured before and
   after O1-O2 on a TV box and a 120 Hz phone (flutter run --profile, DevTools).
 
+## Planned: skip times for shows IntroDB doesn't know, and a fresher catalogue (asked 25 Nov)
+Skip times come only from IntroDB (server/src/segments.js), crowd-sourced and thin on Indian
+shows (Panchayat has none); a series found with none isn't asked again for six months.
+- K1. Intros and credits found on the device by comparing episodes' sound: while an episode
+  plays, a small fingerprint of its first 12 and last 8 minutes is kept (the meter already in
+  the sound's filters, with FFmpeg's aspectralstats beside it for the shape of the sound, ten
+  readings a second). When the next episode of the season plays, its opening is matched against
+  the last one's: the longest stretch of 15 s to 3 min that lines up is the intro, and the
+  credits likewise at the end. Nothing extra downloaded. From the third episode on, the skip
+  buttons show. M-L.
+- K2. Times found that way, and K3's, go to the service (a new POST beside /v1/segments, per
+  series, season and episode, with how they were found); the service keeps those two devices
+  agree on, or one strong match, and serves them after IntroDB's. Every device then has them
+  from the first episode. M, needs a deploy.
+- K3. Marked by hand: "Intro starts here" and "Intro ends here" (and the credits) in the
+  player's menu, two taps, sent the same way. Seeds a season at once. S-M.
+- K4. A series IntroDB had nothing for is asked again after two weeks while it's still airing,
+  not six months. S, needs a deploy.
+Catalogue (Dhindora's season 2 came 10 days late):
+- C1. Fixed: the daily build made the old catalogue format; update-catalogue.ps1 now makes
+  format 2 by default (1.0.18 is out), so the daily run keeps it.
+- C2. The daily update runs on this PC (Task Scheduler, only while signed in): 14-23 Nov it
+  didn't run, so nothing new reached the apps. Build and publish the catalogue on the VPS right
+  after the collector's 03:30 UTC run instead, so it doesn't depend on this PC. M, needs the
+  collector's VPS setup changed (go-ahead).
+- C3. Airing series are looked at again once a week; a season that has just started (Dhindora
+  season 2: no running times, pictures or first episode's name yet) fills in a week later. Look
+  daily at series with an episode out in the last 14 days or due in the next 7. S-M, collector
+  (MoviePedia) and its VPS deploy.
+
+## The deep dive of 7 Dec (asked 7 Dec; every bug built 7 Dec, upgrades and features to do)
+
+Six read-only reviews: player and subtitles, streaming, app pages, downloads/Android/TV, the
+service/helper/VPS pipeline, and upgrades. Found by reading the code; the first group was checked
+again by hand. All of E, P, S, A, D and V and U1 were built on 7 Dec (see "Waiting for the next
+release"), except the parts listed there as left. U2-U6 and the features are still to do.
+
+### First: things that hurt today
+
+- **E1. A service deploy puts back an older catalogue.** `server/deploy/deploy.ps1` sends the
+  PC's `dist/watcher.db.*` whenever it differs from the served one (almost always, now the VPS
+  publishes daily), and `deploy.sh` copies it over the newer one without the lock or a swap.
+  Don't run deploy.ps1 until fixed. Fix: skip the catalogue when the VPS publisher is installed;
+  otherwise take `publish.lock` and install-then-`mv`.
+- **E2. Many sign-ins at once can crash the service.** Each scrypt check takes 32 MB, also for
+  unknown names; 16 at once fill the 512 MB container. Fix: at most 2–4 scrypt checks at a time,
+  a strict nginx zone for sign-in/join/reset/renew, and IPv6 limits per /64, not per address.
+- **E3. Finding intros by sound downloads the episode's first 10 minutes again and upsets the
+  film.** The hidden player reads 0–600 s through the lane at full speed (hundreds of MB to over
+  1 GB), the lane takes it for a seek and drops the film's parts: stalls about 10.5 min in.
+  On failure (or a copy whose sound is a separate file) it starts again every second for the
+  rest of the episode. Fix: skip when intro and credits are known; read only parts already held;
+  never as the lane's reader; one try per copy; pass `audio-files`.
+- **E4. "Start from the beginning" doesn't restart a series.** It clears `slug`, but episodes
+  are saved under `slug/S:E`, and it leaves a stray marker that counts the series as seen.
+- **E5. The lane retries final 401/403/404/410 answers**: about 100 requests in tens of seconds
+  for an expired link. Fix: fail the copy at once so the renew path takes over.
+- **E6. The torrent helper's DHT still answers other nodes** (ping, find_node, get_peers) and
+  stores announces; only its own questions are marked read-only. Breaks the "DHT read-only"
+  rule. Fix: drop every incoming query, with a test.
+- **E7. Debrid limits are bypassed.** A resolver link that lands on a debrid host is judged by
+  its first address, so the lane uses 8+ connections there; checks, tests and speed tests run
+  beside the film outside the account count; the rescue path skips the ceiling. Fix: decide
+  debrid from where the link landed, one account budget in the lane, never test the copy playing.
+- **E8. TV: OK does nothing in a dropdown** (Season, Sort, Country). Only Enter is handled; the
+  remote sends Select.
+- **E9. The next episode's warm-up is thrown away.** Closing the old player calls
+  `Lane.shared.release()`, which drops every copy, the warmed one too (also the title page's
+  warm-up when Play is pressed with a film in the mini player). Fix: release only its own copy.
+- **E10. A forced or picture subtitle chosen at start stays** when the add-ons' full subtitles
+  arrive later, so almost nothing shows. Fix: choose again when they arrive, if the first pick
+  was a stand-in.
+
+### Player and subtitles
+
+- P1. A copy switch rewinds and loses seeks: the old copy plays on while the new one opens at
+  the frozen time. Read the place just before opening; exact seeks for switches.
+- P2. Add-on subtitles also show under "In the file" (media_kit lists `sub-add` tracks), so
+  turning subtitles on can pick one there, which can't be synced. Leave out external tracks.
+- P3. The second subtitle language often never shows when the add-ons answer after the start.
+- P4. The sleep timer and swiped brightness carry into the next film after closing from the mini
+  player; the sleep timer doesn't stop "Next episode starts in".
+- P5. TV re-syncs the display twice between episodes (frame rate cleared, then set again).
+- P6. Reopening after the quick look says "The connection dropped" and counts a drop; it can
+  also reopen a copy that's still opening.
+- P7. Subtitle sync work isn't tied to its copy: it goes on after a switch or close, and can
+  apply the old copy's delay. It also ignores the sound delay, and the second subtitle doesn't
+  follow the delay (`secondary-sub-delay`). A stepped sync is lost on a switch but its delay stays.
+- P8. M and the volume change the device's own volume and mute, and closing Watcher leaves it
+  muted. Keep mute in mpv, or put it back on close.
+- P9. Hand-marked times are ignored when the catalogue has any times; merge them, hand first.
+- P10. A pending Auto warm-up can switch again just after another switch.
+- P11. Dragging the timeline seeks on every move; seek on release (preview while dragging).
+- P12. Smaller: mpv can keep drawing a subtitle while the menu says Off; sound settings re-set
+  the language options mid-film; the system's media position is up to 10 s stale and its rate
+  fixed at 1; C and restore prefer different subtitles; add-ons are asked again every 15 minutes
+  under Auto even when nothing is wrong; the syncer's search is heavy on phones (coarse to fine).
+
+### Streaming and speed tests
+
+- S1. Tests during playback (the copy playing, the next episode's copies) are kept as real
+  speeds, so a good host is marked slow for a day. Mark them as floors.
+- S2. With every copy tested at once, the slower half get real "slow" verdicts; treat all as
+  floors unless far below the line's speed, or retest the leaders alone.
+- S3. Opening the Quality tab runs speed tests every 4 s that can lower the line's speed.
+- S4. HLS/DASH copies are judged by their sharpest picture (a 4K rendition on a 20 Mbps line is
+  "slow"); judge by the picture the lane would choose.
+- S5. HLS ignores Data Saver's 720p cap; a phone hotspot runs the lane as on Wi-Fi and loads
+  ahead while paused; the playback test budget ignores mobile data.
+- S6. No Retry-After in the lane (429/503 retried within a second).
+- S7. Opening has no overall deadline; a host that trickles its list keeps the spinner up.
+- S8. The race at Play takes a worse copy that answers 250 ms sooner; give #1 about 1 s.
+- S9. Smaller: a disk-store slot leaks after a write failure; a switch warm-up can miss the
+  resume point; a title page's warmed copy is kept while another film plays; DASH durations with
+  years or months aren't read; the HLS tick runs while paused.
+
+### App pages
+
+- A1. "You stopped at 0:00 of 0:01" after an episode ends; show "Up next: S1 E2" instead.
+- A2. My list: "Title, A to Z" doesn't sort (empty key), and bulk actions also hit items
+  ticked under another chip. Mark as watched has no Undo.
+- A3. Browse rebuilds every frame while the catalogue loads.
+- A4. A catalogue swap that can't happen (file held) reloads everything at every navigation.
+- A5. A catalogue update can start while a downloaded one waits, so a half-written file can be
+  put in place.
+- A6. Home's moving shelves never end (asked 7 Dec): when a shelf runs out it repeats its titles
+  or pulls in more. TV and keyboard: focus could land on hidden cards; a shelf that ran out kept
+  drawing its colour trail 15 times a second.
+- A7. Poster options (and the shelf and dropdown positions) are placed off on phones, by the
+  display scale.
+- A8. Windows/Linux: the window buttons cover the filter panel's Close.
+- A9. Snackbars cover the phone's tab bar (Undo too).
+- A10. Sync: a failed send is never retried, and the offline note never shows for a mid-session
+  drop.
+- A11. First start can be stuck on "A newer catalogue needs the latest Watcher" with no Update
+  button; odd server data leaves the download screen with no Try again.
+- A12. Smaller: "Not seen yet" ignores "Mark as not watched"; the first download's progress
+  callback is never removed; the Rating line is missing if the title opened before the
+  catalogue loaded; repeated work on redraws; the poster's hover story never shows on results;
+  "Because you watched" can be seeded from a removed title; TV sheets ignore the edge margin;
+  dropdowns don't tell screen readers which option is chosen.
+
+### Downloads, Android and TV
+
+- D1. Phone player menu in fullscreen sits under the camera cutout (no side padding).
+- D2. TV Continue watching row keeps a signed-out person's titles.
+- D3. A failed download's 3 retries are used up while offline; retry when the network comes
+  back, and show "Waiting for connection".
+- D4. After a reinstall, a re-download into a Download/ folder can fail at 100% on a file
+  Watcher no longer owns; pick a fresh name and retry.
+- D5. Smaller: the Wi-Fi lock does nothing on Android 14+; TV overscan misses the player bars and
+  menu; DASH SegmentList byte ranges and HLS with several EXT-X-MAP give broken files; smart
+  downloads can start from the background; "Allow installs" can throw on some TVs; updates still
+  ask for a tap though the text says they don't.
+- D6. Audio focus is still missing: Watcher doesn't pause for a call or another app's sound.
+
+### Service, torrent helper and the daily run
+
+- V1. Android helper: a restarted app gets 403 from the still-running helper (old token); a
+  failed start is remembered for the session; an orphaned helper can wipe a running one's
+  folder; `set_var("HOME")` while threads run; a stale port can leak the token; a request at
+  the idle cut-off just fails.
+- V2. The catalogue version hashes only some tables, so changes to details, episodes, credits,
+  posters or shelves alone are never sent. Hash everything.
+- V3. `FORCE=1` also turns off the 95% guard; split it. The guard only counts titles; check
+  episodes, details and shelves too.
+- V4. State files (`row-map.json`, `first-seen.json`) are written in place and the backup can be
+  overwritten by a broken one. Write then rename, keep dated backups.
+- V5. A dead collector looks healthy; "published" can be written when nothing was. Warn when the
+  newest change file is over 30 h old.
+- V6. A catalogue download can mix two files during a swap (stat, then open).
+- V7. One "matched" skip report is served to everyone; skip-time writes can overwrite each other.
+- V8. Smaller: a partial pull loses search-index refreshes; the torrent description cache can
+  reach 512 MB; a failed catalog build or code push leaves things half done.
+
+### Upgrades: security and platform
+
+- U1. `cargo update -p serde_json -p url` (three RustSec advisories). Tiny.
+- U2. One engine rebuild: FFmpeg n9.0.3 (subtitle decoder over-reads, HTTP, HLS/DASH and
+  decoder fixes), OpenSSL 3.5.10, zlib 1.4, HarfBuzz 15.2.0, dav1d 1.5.5.
+- U3. Flutter 3.50.2 (fixes a Windows GPU-thread crash) with AGP 9.5.3, Kotlin 2.4.21,
+  Gradle 9.9.3 and media_kit's latest commit; 3.50 won't build with today's AGP 9.1.0.
+- U4. Then window_manager 0.7 / screen_retriever 0.4 on their own (Snap Layouts fix, but risky
+  for the fullscreen fixes); sqlite3 3.9.3, dbus 0.8.1.
+- U5. Before targeting Android 17: the local network permission for the torrent helper's LAN
+  peers. Register for Android developer verification before the 2027 rollout.
+- U6. Service: alerts for the daily run (failure and a dead-man's switch), off-VPS backups of
+  the service database, housekeeping of old rows.
+
+### Upgrades: features
+
+Ranked by value for the group against effort:
+
+1. Ask for a title: friends request a missing film or season, you approve, they're told when
+   it's in. S–M.
+2. New-episode alerts and a "Coming soon" calendar for series in My list or started. M.
+3. "More like this" on the title page (reuses For you's ranking). S.
+4. Skip intro by itself (setting), and intro/credits marks on the timeline. S.
+5. Player touches: tap the clock for time left or "ends at 23:41"; hold for 2×; double taps
+   that add up; sleep timer "End of this episode"; zoom kept through a binge. S each.
+6. Watched ticks on episodes and an "Up next" label. S.
+7. Play on another of my devices, with the phone as the remote. M–L.
+8. Watch together, in sync (F150). L.
+9. Thumbs up/down that feed For you; year in review from watch history. S–M.
+10. Downloads: free-space check before starting, Pause all on the notification, "Downloaded"
+    notification. S each.
+11. Lane: keep what it learns about hosts across restarts; let fMP4 HLS change quality; refresh
+    signed HLS links on 401/403. S, L, M.
+12. Upscaling shaders for anime and low-resolution copies (desktop first). S–M.
+13. Later: profiles on shared TVs, TV home channel and voice search, background audio on
+    phones, Trakt sync, casting, Discord status.
+
+### Order
+
+1. E1–E10 and U1 (about 3–4 days; E1, E2 and E6 need a service or helper deploy).
+2. The player, streaming and app-page bugs above (about 5–6 days).
+3. Downloads/Android/TV and the daily-run fixes (about 3–4 days).
+4. Engine rebuild (U2), then Flutter 3.50 (U3), each tested on its own.
+5. Features, in the order above, as you choose.
+
+## Planned: controls that behave as people expect (asked 7 Dec)
+
+Two read-only reviews after the volume fix (app volume first, then the device's). Not built.
+
+### Player
+
+- C1. Subtitles move up above the controls while they show (pausing to read a line hides it).
+- C2. Controls stay up while the pointer rests on the bars or timeline; about 3 s to hide (TV 4-5 s).
+- C3. Holding Left/Right or a TV long press builds a target that speeds up (10, 30, 60 s), shows
+  "+2:30 → 41:10" with the timeline, and seeks once on release (or every ~300 ms), not a pile of
+  seeks from a stale place.
+- C4. Speed goes back to 1× for each new title (kept through a binge of one series); rotate and
+  flips reset per title like fit and zoom.
+- C5. A film's hand-picked sound track is kept and used again after a copy switch or resume.
+- C6. Subtitles on/off kept per series (and per film), not one switch for everything.
+- C7. Play on another device: a "Remote for <device>" row to reopen the remote; Play on again
+  doesn't send the TV back; the local player stops saving its stale place after handing off.
+- C8. Esc never closes the film on desktop (only the menu, fullscreen, the small window);
+  Backspace or the back arrow leaves. TV Back hides the controls first, then leaves.
+- C9. Endings: the next-episode countdown starts at the credits when known; a film's end shows
+  Watch again / Back to the title instead of a still frame.
+- C10. "Finished" uses the credits' start, else max(3 min, 5%) for films, not a fixed 3 minutes.
+- C11. Phones follow the picture's shape (an upright video plays upright) or auto-rotate, with
+  a rotate button.
+- C12. Phone swipes ignore the screen edges (the notification shade no longer changes brightness).
+- C13. Watch together: "Speed follows the room" instead of a speed that silently snaps back;
+  double-click for fullscreen no longer sends pause and play to everyone; hold-for-2× says why.
+- C14. Subtitle delay belongs to the subtitle file, reset when the version changes.
+- C15. One aspect list (the A key and the button agree) and one zoom range.
+- C16. Notes for B (loop), N with no next episode, hold-2× at 2×; speed shows "Normal" like the
+  menu; the < > keys only use the menu's speeds.
+- C17. Picking an episode from the menu keeps the release (binge), as Next does.
+- C18. One menu rule: after a single choice, go back to the parent page.
+- C19. The sleep timer keeps running when leaving the player for another film (or says it's off).
+- C20. The shortcuts list matches the keys (W/E, Enter, F11, Alt+Enter, Info, Esc).
+
+### The rest of the app
+
+- C21. TV focus: a title page focuses Play; Back focuses the card that was opened; Search
+  focuses the box and keeps the last search, as on phones.
+- C22. Continue watching cards resume playing (options keep Details), with "S2 E4 · 18 min
+  left", an × to remove, and See all.
+- C23. Back returns to the page before (Coming soon, a franchise folder, the previous title,
+  Requests, Year in review) instead of skipping to the section.
+- C24. Undo for poster options' Mark as watched, Remove from Continue watching and My list;
+  un-marking Watched brings the place back; the labels name the action ("Remove from my list").
+- C25. Search box: arrows move through suggestions while the box keeps focus, Enter opens one,
+  Escape closes then clears, an × on desktop too.
+- C26. Remembered filters apply when the page opens, with a "Filters from last time · Clear"
+  chip (or never); a second tap on a chip turns it off (hold or right-click excludes).
+- C27. New-episode alerts: follow = My list or played in the last 60 days; a bell on the title
+  page and a Settings switch; a thumbs down stops them; the dot on the phone's My list tab.
+- C28. Downloading several films from My list asks for quality once.
+- C29. Episodes: hold for watched / not watched, "Mark all before this", "Mark season watched".
+- C30. Home's hero: see "Home hero" below (Interstellar stays: it's the owner's favourite).
+- C31. Desktop asks before quitting or restarting to update while downloads run or a film is
+  in the small window; "Update when Watcher closes".
+- C32. Trailers on a TV with nothing to play them say so (or the button hides).
+- C33. Shelves keep their sideways place on Back; Back on Home first scrolls to the top, the
+  second leaves; My list keeps its sort and Show choice and Undo restores the old place.
+- C34. "Start from the beginning" plays from 0 without deleting the saved place first.
+- C35. Search finds "Rocky 2" for "Rocky II" and "&" for "and"; "the/a/and" don't match cast.
+- C36. Coming soon and new-episode notifications open the episode; the request note's button
+  opens the title once this device's catalogue has it; removing a download with nothing saved
+  asks nothing and offers Undo; desktop/TV text says "Select", not "Tap".
+
+- C37. Still poster rows (asked 7 Dec): "Because you watched", "New on Watcher" (Home) and
+  "More like this" (title page) are still rows (CardShelf) among Home's moving shelves. They
+  become moving shelves too, with the same never-ending, remote and hold-to-stop behaviour;
+  Continue watching stays still, as an ordered list of what to resume (its cards gain C22's
+  details).
+
+### Home hero (asked 7 Dec)
+
+Interstellar is there on purpose (the owner's favourite) and stays the default. Ideas:
+
+- H1. Each person's own hero: "Show on my Home" in a title's options sets their favourite,
+  synced with the account; Interstellar for anyone who hasn't picked one.
+- H2. A few favourites (up to 5) that take turns each day or each visit, if the person pins more
+  than one; with one pinned, it stays.
+- H3. The hero knows where you are: "Resume at 1:12:30" with a thin progress line, "Watch
+  again" once finished, the next episode for a series ("Play S2 E4"), and the My list state.
+- H4. A living hero: after a few seconds the backdrop drifts slowly (or the muted trailer plays
+  behind it, where one exists and the line allows), stopping on focus, hover-away, Data
+  Saver, mobile data and "reduce motion"; still on phones by default.
+- H5. Its facts in one line: year, length, rating, genres; the title's logo art instead of the
+  text title where the catalogue has one.
+- H6. A setting "Home hero": My favourites (default) · A pick for me each day (from For you,
+  skipping watched) · Something new (from New on Watcher).
+- H7. TV: Play is focused when Home opens, so OK plays the favourite at once; phones get a
+  shorter hero so the first shelf shows without scrolling.
+
+### Directors and cast (asked 7 Dec)
+
+Today each title's row carries two names only (a film's director, a series' two leads); the
+title page shows Director and Starring from its details but they can't be tapped, and lists
+can't be sorted or filtered by them.
+
+- P1. A people index in the catalogue: the daily build adds a `people` table (name, folded
+  name, role: director / writer / creator / cast with billing order, slug), from each title's
+  details: all directors, writers and creators and the top 10 billed cast. Compressed with the
+  rest; old apps ignore it. Same names folded for accents ("Penélope" = "Penelope").
+- P2. A person page (/person/<name>): everything of theirs in Watcher, as director, writer or
+  cast, with role chips, Movies/Series, and the usual sorts (newest, oldest, highest rated,
+  most popular); how many you've watched; a Play button for the next unwatched.
+- P3. Names on the title page become links: Director(s), Writers, Created by, and a cast row
+  (top 10, character names where known), each opening the person page; "More from Christopher
+  Nolan" as a shelf on the title page.
+- P4. Search finds people: typing a name shows a People row first ("Christopher Nolan · 12
+  titles"), then titles; "nolan" alone works.
+- P5. Sort by director and by lead actor: "Director, A to Z" (by surname, films grouped
+  together under each director) for Movies, "Lead actor, A to Z" for Series and anything with
+  cast, in Browse, My list and person pages.
+- P6. Filter by people: a People box in the Filter panel with suggestions as you type; several
+  names (all of them / any of them), e.g. Nolan and Michael Caine; shown as chips.
+- P7. Follow a person: a bell on their page; new titles of theirs entering Watcher show in
+  Coming soon and (phones) as a notification, like new episodes.
+- P8. A Home shelf "From directors you like", from thumbs up and finished films.
+- P9. Search by anyone credited (asked 7 Dec): titles are found through any person in the people
+  table (directors, writers, creators, composers, top 20 cast), ranked below title matches, with
+  "with / directed by / written by <name>" under each; a title word and a name can mix.
+- P10. More info for each film (asked 7 Dec): the people table also gets composer,
+  cinematographer, editor and producers, and cast grows to 20; each title's details gain tagline,
+  original title and language, spoken languages, production companies, release date (India
+  first), age certificate, budget and box office, keywords and collection, where the collected
+  data has them. The title page shows them in "More info"; keywords are tappable.
+
+### Downloading a whole series (asked 7 Dec)
+
+- W1. Queuing a season or a whole series listed each episode only after its copy was looked up,
+  one by one (about 20 minutes for 100s of episodes), and a series started by mistake couldn't
+  be removed until all were listed. Now every episode is listed at once as Waiting; copies are
+  looked up only when an episode is next to start; a series is one group in Downloads (count,
+  progress, expand) with Pause all / Resume / Remove all, which works at any moment and stops
+  any adding still under way. Smart downloads and season downloads use the same path.
+
+### Hindi dub names for South Indian films (asked 7 Dec)
+
+Telugu, Tamil, Malayalam and Kannada films are often known in the north by their Hindi dub's
+name (Arya 2 as "Arya Ek Deewana", and many YouTube-era dubs with names that share nothing
+with the original). Today search knows only the original title plus a short hand-made list
+(tool/search-aka.json, the "search:aka" page), so those names find nothing.
+
+- N1. Collect the dub names on the VPS, in the daily run: IMDb's own dataset file of other
+  titles (title.akas: region IN with language hi, and "dubbed" or alternative entries; from the
+  licensed dataset files the collector already uses, never IMDb's pages) and TMDB's alternative
+  titles and Hindi translations (the collector's TMDB calls, not this PC), for every title whose
+  original language is te, ta, ml or kn (and bn, mr if useful). Both Latin and Devanagari forms
+  kept.
+- N2. Merge them into the search names: the build's "search:aka" page gets them beside the
+  hand-made list (which stays and wins), deduplicated, folded like titles; names equal to the
+  original or another film's own title are dropped so they can't steal its place.
+- N3. Search: a match through a dub name shows the film with "Hindi: Arya Ek Deewana" under its
+  title, so it's clear why it came up; Devanagari typing works (and a typed Hindi name in Latin
+  letters matches its Devanagari form through a simple transliteration fold).
+- N4. Title page: "Also known as" lists the Hindi dub name(s) under the original title.
+- N5. Fill gaps by hand: on the VPS Dashboard, a request asking for a name that isn't found can
+  be linked to an existing title ("this is Arya 2"), which adds that name to the search names
+  and marks the request added. No separate "Add a name" box (asked 7 Dec).
+- N6. A Hindi-dubbed filter is not part of this: whether a copy has Hindi sound comes from the
+  copies, not the catalogue (Hindi audio is already preferred where a copy has it).
+
+### Small upgrades
+
+- "Resumed at 42:10 · Start over" for a few seconds; chapters on the timeline with PgUp/PgDn
+  and a list; wheel over the timeline seeks; right-click opens the menu; hold the mouse for 2×;
+  a touch lock on phones; a still while swiping to seek; previous episode key and button;
+  keys for subtitle size and sound delay; open films fullscreen (desktop option); the remote
+  gains Skip intro and language choices; Escape/Backspace as Back on desktop pages; "Delete
+  watched downloads"; moving downloads when the folder changes; update size shown on mobile
+  data; "Did you mean…" on an empty search; a thumbs down hides the title from Home shelves.
+
 ## Waiting for the next release
-(Nothing yet.)
+- 8 Dec, a smaller catalogue (format 3): each person stored once (persons, credits) and the file
+  sent zstd-compressed, 335 MB to 194 on a device and 163 MB to 111 to download; the app asks for
+  it with ?format=3 and unpacks zstd in Dart (archive). The VPS builds formats 2 and 3 (format 3 in
+  catalogue/format3/) until the cut-over, CATALOGUE_FORMATS=3 (MoviePedia docs/vps-daily.md).
+  Deploy the service and the VPS tools before this app goes out.
+- 8 Dec, smaller computer packages: the Windows and Linux engines' FFmpeg keeps only what films
+  need, Android's Z2 list (engine/ffmpeg-films.sh; D3D11/DXVA2 decoding and HTTP/3 kept), unused
+  code dropped at the link, OpenSSL without TLS 1.0/1.1, OCSP, DSA, DES and MD4. libmpv-2.dll
+  41.4 to 27.4 MB, libmpv.so.2 35.3 to 20.8 MB (7 Dec's kept as engine/out/*-prev2); both played
+  all 42 samples and HTTPS over HTTP/1.1, 2 and 3. No more d3dcompiler_47.dll (Windows 10/11 have
+  it), a level-9 portable zip, and a zstd-19 AppImage. Setup 31.8 to 26.4 MB, zip 41.0 to 33.6,
+  AppImage 29.3 to 21.8, Release folder 91.7 to 72.9.
+- 8 Dec: the app clears what it no longer needs a minute after each start (lib/data/tidy.dart):
+  catalogue and update leftovers, unfinished parts no download owns, Watcher's day-old temp files,
+  the fast lane's and torrent helper's leftovers, 60-day-old intro prints, and per-title settings of
+  titles gone from the catalogue and history; one log line says what was freed. VPS:
+  MoviePedia scripts/daily-vps/tidy.sh and server/deploy/tidy.sh; this PC: tool/tidy-pc.ps1.
+- 8 Dec: titles with no source are hidden. The VPS's daily run checks each released title once
+  against the shared add-ons (server/src/availability.js, in the service's container, with a
+  guard that keeps yesterday's marks when an add-on looks down); the catalogue's `unplayable` page
+  lists those with none, and goes in the daily patch (no new format). The app leaves them out of
+  Home, Browse, search, person and franchise pages, More like this, For you and new-episode
+  alerts, and counts only what's shown; My list, Continue watching, downloads and history keep
+  them, with Play saying "No source right now". Titles not out yet show the day they come out,
+  the bell and My list in place of Play (title page, poster options, Coming soon's new "Not out
+  yet"). Needs a service deploy, `seed.ps1 -CodeOnly`, then `daily.sh --check-sources` and
+  `daily.sh` on the VPS (docs in MoviePedia/docs/vps-daily.md).
+- 8 Dec: moved from Flutter's own Material to the material_ui package (1.13.0), as Flutter 3.50
+  asks; no more deprecation ignores. Old looks kept: 54% dimming behind dialogs, sheets and
+  drawers, the Add-ons address box's height, notes' text wrapping when the action drops below,
+  and Android page slides drawn live (main.dart, addons_page.dart, note.dart).
+- Built 8 Dec, from a friend's review of the Windows app on a smaller laptop (nothing committed):
+  - Shelf headings are bigger and bold: 30 on a wide window, down to 24 in a narrow one, 22 on a
+    phone, 28 on a TV (headingStyle, tokens.dart). The title page's Episodes heading matches.
+  - Home's hero: picture and words 52 to 48 with a 48 gap, on the page's edges. The title in type
+    stops at 96 (less for long names), the title's logo at 120 high.
+  - The header shares the page's edges: the wordmark starts where the page does, the Back arrow
+    hangs in the margin, and Settings ends at the right edge. The window's buttons keep the top
+    right corner above the header's controls (24 of room on one row, 32 on two); none in
+    fullscreen. The header is 16 taller on Windows and Linux.
+  - Chips, dropdowns, buttons and the List/Posters switch are one height (controlHeight: 44, 48
+    on a TV) on My list, Browse, search, Downloads and person pages.
+  - The Controls page draws keys as keys: [Alt] + [←], [→]. Screen readers read the words.
+  - A mouse wheel's notch glides in 110 ms, the same distance, and notches add up. Fine steps,
+    touchpads and less motion as before (smooth_wheel.dart; pages and the filter panel).
+  - Lag: Home drew the whole page again at every frame, as its shelves never stop (about 230
+    parts a frame); now each shelf's band, the hero's picture and the glow have their own
+    layers (18 parts idle, 30 while scrolling). The filters work out each genre's, country's and
+    network's slug once, share their value lists, keep the counts while nothing changes, and
+    filter the list already sorted. Over 80,000 titles in a debug test: opening the panel
+    700 to 300 ms, opening it again 140 to 0 ms, a pick about 100 to 85 ms.
+- Built 7 Dec, after the deep dive (nothing committed or deployed; analysis clean; app, service
+  and pipeline tests pass, apart from lane timing tests that fail only while the PC is busy):
+  - Features: player touches (auto-skip intros with Undo, intro/credit marks, tap the clock,
+    hold for 2×, double taps that add up, sleep timer "end of this episode" with a fade, zoom
+    through a binge, "Enhance picture" with Anime4K and deband, smooth copy switches); lane
+    (host memory per network, signed HLS links renewed, HLS/DASH warmed on the title page, disk
+    store sized from free space, parallel HLS tests, fMP4 quality steps behind FastLane.fmp4Steps,
+    off until tried with a real CMAF stream, debrid-aware checks before Play); pages (More like
+    this, watched ticks and Up next, thumbs, Coming soon with air dates, Year in review,
+    accessibility, F11 and Ctrl+F, TV recent searches); downloads and Android (free-space check,
+    Pause all/Resume, Downloaded notice, lock-screen controls, new-episode notifications, VPN on
+    Wi-Fi, sound with the screen off, TV My list row, TV global and voice search); Ask for a
+    title (service, VPS Dashboard queue, app); Play on another device with the phone as remote;
+    Watch together (SSE rooms, drift correction, reactions).
+  - Volume: the app's own volume first (0-200% in 5% steps, a vertical two-layer bar like
+    VLC), the device's only past the ends; the old boost settings dropped.
+  - Controls (C1-C37), Home hero (H1-H7, Interstellar the default favourite, up to 5 pinned),
+    directors and cast (P1-P10: the `people` table in the catalogue, person pages, credited
+    search, sorts, People filter, follow, More info), Hindi dub names (N1-N5, the `search:dub`
+    page, hand links from the dashboard written to /opt/watcher/data/hand-names.json), whole
+    series queued at once with Remove all.
+  - Catalogue: episode air dates (6th field), extra details keys, `people` (about 155 MB to
+    download whole once, then patches), `search:dub`; the collector fetches TMDB alternative
+    titles/translations and budget/revenue and refreshes IMDb's title.akas file.
+  - Rollout, in order: service deploy (deploy.ps1; nginx changes for /64 keys, the auth zone and
+    /v1/live); collector redeploy (MoviePedia: sh scripts/collector/deploy.sh); daily code
+    (seed.ps1 -CodeOnly), then FORCE_BUILD=1 daily.sh; VPS Dashboard restart; the app release
+    (rebuild the Android torrent .so and the Windows watcher-torrent.exe first).
+  - Left: room codes as links (needs a link scheme); the hero's muted trailer.
+    Room links built (8 Dec): watcher://join/<CODE> joins the room (after sign-in if needed;
+    room_link.dart): Android intent filter through placeFrom, Windows HKCU registration (runner
+    and installer) with the link handed to the open window by WM_COPYDATA, Linux .desktop %u and
+    the instance socket, macOS CFBundleURLTypes (untested); the site's /join/<CODE> page opens it.
+    Still to do: player_menu's Copy the code to give roomShareText (link and code).
+  - U2 engine rebuild (7 Dec): FFmpeg n9.0.3 (76c070a), OpenSSL 3.5.10, zlib 1.4, HarfBuzz
+    15.2.0, dav1d 1.5.5 in the Windows, Android and Linux engines (engine/out; 12 Nov's kept as
+    *-prev); Windows and Linux played all 42 samples with HTTPS over HTTP/1.1, 2 and 3; Android
+    built for three ABIs; the on-device engine test and the Mac build are still to do.
+  - U3 (8 Dec): Flutter 3.50.2 (Dart 3.14.2) in the shared SDK, AGP 9.5.3, Kotlin 2.4.21,
+    Gradle 9.9.3, media_kit pinned to 16ea556 (has #1435; iOS 15 / macOS 12 minimums), sqlite3
+    3.9.3, xml 7.2.0, dbus 0.8.1; Linux Dockerfile and GitHub workflows on 3.50.2. 3.50
+    deprecates `package:flutter/material.dart`; each import has an ignore line for now. Moving to
+    `material_ui` is its own step (`dart fix --apply --code=migrate_design_widgets`, then check
+    dialog backdrops, 32% instead of 54%). Release builds a little smaller (APK arm64 -164 KB,
+    Windows -322 KB), new engines inside. Lane timing tests (lane_hls, lane_speed,
+    net_speed_live) to rerun on an idle PC; Mac build unchecked.
+  - U4 deferred: window_manager 0.7 / screen_retriever 0.4 tried and reverted. The old API only
+    works through a deprecated bridge (window_bar.dart needs a rewrite), the native layer leaves
+    0 px top border where flutter_window.cpp's kTopBorder assumes 1 (fullscreen 1 px off), it
+    adds a 1.8 MB DLL, and Snap Layouts wouldn't show on Watcher's own buttons anyway.
+- Built 7 Dec, the deep dive's bugs (E1-E10, P1-P12, S1-S9, A1-A12, D1-D6, V1-V8, U1; nothing
+  committed or deployed). Tests and analysis pass. Highlights:
+  - Service: deploy.ps1 no longer sends the catalogue when the VPS publishes it (-Catalogue
+    sends it, under publish.lock with a swap); at most 2 scrypt checks at once; renew limited;
+    IPv6 limits per /64 (also in nginx, api.abhiman.dev.conf, with a stricter zone for the
+    sign-in routes; not tried on a real nginx); downloads stream from the opened file; one
+    person's report no longer sets skip times for all; tidy prunes old rows. Needs a deploy.
+  - Daily run: the version hashes the whole built catalogue (one patch on the first build);
+    FORCE_BUILD and ALLOW_SMALLER; a guard on details, episodes, shelves and size; state files
+    written then renamed, with dated backups; warnings for a stale collector and low disk;
+    "published" only after a real swap; code.bad; --health; optional alert and heartbeat URLs
+    (daily/alert.env). Roll out with MoviePedia/scripts/daily-vps/seed.ps1 -CodeOnly.
+  - Torrent helper: the DHT answers no one and stores nothing (test); the in-app helper hands
+    back its token and generation, a Starting state, no set_var(HOME), a token per helper, one
+    retry at the idle cut-off; description cache capped at 64 MB; serde_json and url updated.
+    The Android .so must be rebuilt (torrent/build-android.sh) and the Windows
+    watcher-torrent.exe should be, before packaging; an old .so turns torrents off.
+  - Player: intros found only from what's held, once per copy, skipped when times are known;
+    the forced subtitle upgraded; exact switches; external tracks out of "In the file"; second
+    language; sleep timer and brightness cleared; quiet quick-look reopen; sync tied to its copy,
+    the sound delay and secondary-sub-delay; mute kept in mpv; hand marks first; seek on release;
+    the menu clear of the cutout; TV overscan on the bars; Data Saver for HLS; hotspots metered.
+    Playing speed sent to Android's and Windows' media controls.
+  - Streaming: final 4xx fail at once; debrid decided by where links land, one account budget,
+    the playing copy never tested; per-copy release keeps warm-ups; tests beside a film stored
+    as floors; Retry-After; 12 s open deadlines; 1 s head start for the top copy; S9's list.
+  - Pages: start over for series; Up next; My list sort, bulk actions and Undo; TV OK in
+    dropdowns; Home's shelves never end (they go round again or borrow titles), reach every card
+    by remote, and stop drawing when still; display-scaled positions; window buttons clear of
+    Close; snackbars above the tab bar; sync retries and the offline note; the stuck first start
+    offers Update; catalogue swap and update fixes; A12's list.
+  - Downloads/Android/TV: TV row cleared on sign-out; waiting for a connection rather than
+    failing; a fresh name after a reinstall; DASH byte ranges; HLS map changes refused; no
+    background starts; one-tap updates on Android 12+; audio focus (pause for calls); Cancel
+    first on TV.
+  - Left: first-byte checks before Play (checkAll) still outside the debrid count; HLS tests
+    one segment at a time; the loading circle shows over the old copy during a switch; titles
+    only cleared from Continue watching still count as seen; Android 7 doesn't duck; the quick
+    IntroDB ask can run beside the background one; the PC's scripts/daily.ps1 backup copy.
+    - Built 8 Dec (nothing committed): checks before Play go through the fast lane
+      (FastLane.check), counted with the films' connections on a debrid account and waiting
+      for room; a resolver's first link is checked alone until it's known where its links land.
+      During a switch the circle shows only once the old copy is gone or has stopped moving.
+      Clearing a place now marks it as cleared on every device (its date ends in .5), and For
+      you offers such titles again. Skip times: an ask for the same episode already under way
+      is shared, in the app (SkipStore.ask) and the service (segments.js, needs a deploy).
+      Already done on 7 Dec: parallel HLS tests, Android 7 ducking, and daily.ps1 (it no
+      longer copies row-map.json; build-static.mjs keeps the dated backups).
+- Phones with Android's three on-screen buttons (asked 7 Dec, from a screenshot): the choice
+  sheets that rise from the bottom (the title page's Season, Browse's filters on a phone) kept
+  clear of the keyboard but not of the buttons' bar, so the last choice sat under the buttons
+  (a sheet's safe area covers only its top). They now keep clear of both (lib/browse/
+  dropdown.dart); the app's other sheets already did.
+- Quality lists (the player's Quality and Download's choice of copy) are again highest bitrate
+  first, as before 1.0.18, which had changed them to the order of each copy's score; "Best for
+  you" stays on the best-scoring copy wherever it lands (best_copies.dart's inBitrateOrder).
+- Subtitles turned on at the start no longer pick a track inside the file that has no text to
+  draw (a picture subtitle, as on Blu-ray copies) or only a few lines (forced, signs and songs):
+  those showed nothing until subtitles were turned off and on. A full text track comes first,
+  then an add-on's, then those; a picture subtitle chosen is drawn by mpv itself, so it shows.
+- The catalogue's daily build makes the smaller format (2).
+- Built 25 Nov (K1-K4, C2, C3; nothing deployed or committed):
+  - K1: intros and credits found by sound (intro_finder.dart, a 32-band fingerprint every 0.1 s,
+    every offset tried; 10 minutes fingerprinted in about 1 s, matched in 0.2 s; found within
+    2 s on test episodes). After 10.5 minutes of an episode its first 10 are fingerprinted, at
+    the end its last 7, from what the lane or file holds; not torrents, live or where data costs.
+    Kept per series (intro_prints.dart), matched against the season's others.
+  - K3: Skip times in the player's menu: Intro starts now, Intro ends now, Credits start now.
+  - K2: POST /v1/segments/report (migration 6, segment_reports): served where IntroDB has
+    nothing, when two people agree within 3 s, one strong match (0.8), or a hand mark from an
+    account in WATCHER_SKIP_MARKERS (api.env). K4: a series with none asked again after 14 days
+    while airing (was 30). Needs a service deploy.
+  - C2: the daily pipeline on the VPS (MoviePedia/scripts/daily-vps, WatcherApp/tool/
+    vps-catalogue.sh, runbook MoviePedia/docs/vps-daily.md): 03:45 UTC after the collector,
+    retry 15:45, low priority, 5 GB cap, the served catalogue kept if a build fails; the PC no
+    longer publishes Watcher's catalogue once it's installed. MoviePedia's catalog step moved
+    to node:sqlite (13.6 GB peak to 1.2 GB).
+  - C3: series airing now (an episode in the last 14 days or due in 7) looked at daily, and
+    their IMDb episode rows (names, running times) sent again when they change.
 
 ## 1.0.18 (packaged 13 Nov, after 1.0.17 was published): this and everything below it
 - Built on 12 Nov, third round: the smaller phone app and the lighter, faster app (Z1-Z5,

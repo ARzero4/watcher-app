@@ -1,7 +1,7 @@
 // Moving shelves under a heading, on Home and the list pages. The trails sit under everything,
 // so neighbouring bands meet behind the page. Give it a new key when the page's kind or country
 // changes: the shelves share one `seen` set, so a title never shows on two at once.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../data/catalogue.dart' as data;
 import '../design/tokens.dart';
@@ -15,7 +15,11 @@ class MovingShelves extends StatefulWidget {
     required this.shelves,
     required this.router,
     this.between = const [],
+    this.hide,
   });
+
+  // Titles kept off the shelves (a thumbs down).
+  final bool Function(String slug)? hide;
 
   final Widget head;
   final List<data.Shelf> shelves;
@@ -50,36 +54,40 @@ class _MovingShelvesState extends State<MovingShelves> {
     final w = cardWidth(width);
     final text = textScaleOf(context);
     final shelfHeight = shelfHeadHeight(width, text) + conveyorHeight(w, text);
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        _Trails(trails: trails, shelfHeight: shelfHeight, gap: gap, startKey: startKey),
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            KeyedSubtree(
-              key: startKey,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [widget.head, ...widget.between],
+    // Its own layer, so scrolling the page moves it rather than drawing it all again.
+    return RepaintBoundary(
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          _Trails(trails: trails, shelfHeight: shelfHeight, gap: gap, startKey: startKey),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              KeyedSubtree(
+                key: startKey,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [widget.head, ...widget.between],
+                ),
               ),
-            ),
-            for (final (i, s) in widget.shelves.indexed) ...[
-              if (i > 0) SizedBox(height: gap),
-              Conveyor(
-                key: ValueKey(s.id ?? s.href ?? s.title),
-                shelf: s,
-                seen: seen,
-                direction: i.isOdd ? -1 : 1,
-                trail: trails[i],
-                onOpen: (m) => widget.router.go(data.hrefOf(m)),
-                onHead: s.href == null ? null : () => widget.router.go(s.href!),
-              ),
+              for (final (i, s) in widget.shelves.indexed) ...[
+                if (i > 0) SizedBox(height: gap),
+                Conveyor(
+                  key: ValueKey(s.id ?? s.href ?? s.title),
+                  shelf: s,
+                  seen: seen,
+                  hide: widget.hide,
+                  direction: i.isOdd ? -1 : 1,
+                  trail: trails[i],
+                  onOpen: (m) => widget.router.go(data.hrefOf(m)),
+                  onHead: s.href == null ? null : () => widget.router.go(s.href!),
+                ),
+              ],
+              SizedBox(height: gap),
             ],
-            SizedBox(height: gap),
-          ],
-        ),
-      ],
+          ),
+        ],
+      ),
     );
   }
 }

@@ -24,6 +24,9 @@ const pictureDefaults = <String, Object>{
 };
 
 const _defaults = <String, Object>{
+  // The player's own volume, 0 to 2 (200%); the device's is only moved at its ends
+  // (volume_boost.dart). 'volume' and 'boost' are older settings, no longer used.
+  'appVolume': 1.0,
   'volume': 1.0,
   'muted': false,
   'speed': 1.0,
@@ -55,15 +58,32 @@ const _defaults = <String, Object>{
   'syncSubtitles': true,
   'surround': 'automatic',
   'delays': <String, double>{},
+  // Per title (by its address): whether subtitles show, and the sound track chosen.
+  'subtitlesFor': <String, bool>{},
+  'soundsFor': <String, Map<String, String>>{},
+  // On a computer: films open in fullscreen.
+  'openFullscreen': false,
   // How fast streams arrive here, in bytes a second; 0 until a film has played.
   'netSpeed': 0.0,
   // On a phone: per kind of copy ("HEVC 10"), the height at which it dropped frames.
   'tooHeavy': <String, int>{},
   // Skip intro, Skip recap and Next episode, when their times are known.
   'skipButtons': true,
+  // Intros and recaps skipped by themselves, with a moment to undo it.
+  'autoSkip': false,
+  // What the clock by the timeline shows: 'elapsed' (12:03 / 45:00), 'left' (time left at the
+  // speed playing) or 'ends' (the time of day it ends). Tapped through in turn.
+  'clock': 'elapsed',
+  // The picture enhanced (engine.dart's enhanceFor): banding smoothed, and low-resolution and
+  // anime copies sharpened as they're made larger. Uses more of the graphics chip, so off unless
+  // chosen.
+  'enhance': false,
   // On a phone: the chip's decoder draws straight onto the screen, for phones too weak for the
   // usual drawing. Brightness, contrast and copies the chip can't decode don't show then.
   'directToScreen': false,
+  // On a phone: the film's sound carries on with the screen off or Watcher left, the picture
+  // coming back on return (lib/android/background_sound.dart).
+  'keepSound': false,
   // The fast lane goes on fetching while a film is paused, into its store on this device, so a
   // pause fills it. On a phone, only on Wi-Fi unless the next is on.
   'loadPaused': true,

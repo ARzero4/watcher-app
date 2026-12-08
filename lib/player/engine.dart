@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
@@ -54,11 +55,8 @@ class Engine {
   // ask something of it; once closed, every call does nothing.
   bool disposed = false;
 
-  // The boost turned on by turning the volume up past full (volume_boost.dart). It belongs to
-  // this film only, so it isn't saved: the next film starts at 100%.
-  double autoBoost = 1;
-
-  double get boost => playingBoost(prefs.number('boost'), autoBoost);
+  // The player's own volume, 0 to 2 (volume_boost.dart).
+  double get volume => prefs.number('appVolume').clamp(0.0, boostTop);
 
   Future<void> set(String name, String value) async {
     if (disposed) return;
@@ -237,9 +235,11 @@ class Engine {
     // Development only: another way of decoding, to compare.
     final trying = shots.isEmpty ? null : Platform.environment['WATCHER_HWDEC'];
     if (trying != null) await set('hwdec', trying);
-    final now = await device.start();
-    if (now != null) prefs.set({'volume': now.level, 'muted': now.muted});
+    // The device's volume, followed so a step past the player's own ends can move it
+    // (volume_boost.dart). It's no longer the player's volume, and its mute stays its own.
+    await device.start();
     await applySound();
+    await _applyLanguages();
     await applyPicture();
   }
 
@@ -251,6 +251,12 @@ class Engine {
     // A lag of the speakers or headphones, made up for.
     await set('audio-delay', '${prefs.number('audioDelay')}');
     await applyVolume();
+  }
+
+  // The languages tracks are chosen by as a copy opens ([open]); only then, as setting them while
+  // a film plays could make mpv choose its tracks again (a sound setting changed mid-film would
+  // switch the sound track or put back a subtitle).
+  Future<void> _applyLanguages() async {
     // Each sound language in order, each in the ways files write it ("hin,hi,eng,en").
     await set('alang', [for (final l in prefs.trackLanguages) _languages[l] ?? l].join(','));
     // The subtitle language too, so a track in the file in it is chosen as the file opens. One
@@ -262,17 +268,85 @@ class Engine {
     await set('slang', _languages[language] ?? language);
   }
 
-  // Where the device's volume can be followed, it is the volume and the player plays at full
-  // (times the boost); elsewhere the player's own volume does the job.
+  // The player's own volume, 0 to 200% (mpv's volume, up to its volume-max), whatever the
+  // device's is. Muted, the player plays nothing: its mute is its own, never the device's.
+  // (It once played at the device's volume, with a boost on top that a hand-set "Volume boost"
+  // could put at 200% at once; that boost is gone.)
   Future<void> applyVolume() async {
     if (disposed) return;
-    if (device.linked) {
-      await player.setVolume(boost * 100);
-      return;
-    }
-    final level = prefs.number('volume') * boost * 100;
-    await player.setVolume(prefs.get<bool>('muted') ? 0 : level);
+    await player.setVolume(prefs.get<bool>('muted') ? 0 : volume * 100 * fade * duck);
   }
+
+  // A share of the volume, from 1 down to 0, as the sleep timer fades the sound out before it
+  // pauses (watch_page.dart); back to 1 once it has.
+  double fade = 1;
+
+  // A share of the volume while another app's short sound plays over the film, on an Android
+  // that doesn't lower it by itself (SystemMedia.ducked).
+  double duck = 1;
+
+  // The scaler mpv had before the picture was enhanced, put back when it isn't; whether it has
+  // been, and how it is now.
+  String? _scaleBefore;
+  bool _enhanced = false;
+  String? _enhancedAs;
+
+  // The picture enhanced or not, for a copy [height] pixels tall (prefs 'enhance', enhanceFor).
+  // Asked again as each copy plays and as the setting changes. Shaders a copy doesn't need are
+  // taken off, so a sharp copy after a low-resolution one isn't worked on for nothing.
+  Future<void> applyEnhance({required int? height}) async {
+    if (disposed) return;
+    final on = prefs.get<bool>('enhance');
+    // Never turned on in this player: mpv's own picture, left as it is.
+    if (!on && !_enhanced) return;
+    _enhanced = true;
+    final want = enhanceFor(on: on, height: height, anime: prefs.anime, direct: direct);
+    final key = '${want.deband} ${want.scale} ${want.shaders.join(',')}';
+    if (key == _enhancedAs) return;
+    _enhancedAs = key;
+    await set('deband', want.deband ? 'yes' : 'no');
+    _scaleBefore ??= await read('scale');
+    final before = _scaleBefore;
+    final scale = want.scale ?? before;
+    if (scale != null && scale.isNotEmpty) await set('scale', scale);
+    final paths = <String>[];
+    for (final name in want.shaders) {
+      final path = await _shaderFile(name);
+      if (path == null) {
+        paths.clear();
+        break;
+      }
+      paths.add(path);
+    }
+    try {
+      if (disposed) return;
+      await native.command(['change-list', 'glsl-shaders', 'clr', '']);
+      for (final path in paths) {
+        if (disposed) return;
+        await native.command(['change-list', 'glsl-shaders', 'append', path]);
+      }
+    } on Object {
+      // An engine that can't take shaders (the phone's direct drawing) plays as it was.
+    }
+  }
+
+  // A shader from the app's own files (assets/shaders/), written to this device the first time,
+  // as mpv reads shaders from files. Null when it can't be.
+  static final _shaders = <String, Future<String?>>{};
+
+  static Future<String?> _shaderFile(String name) => _shaders[name] ??= () async {
+    try {
+      final data = await rootBundle.load('assets/shaders/$name');
+      final folder = Directory('${(await getApplicationSupportDirectory()).path}/shaders');
+      await folder.create(recursive: true);
+      final file = File('${folder.path}/${name.split('/').last}');
+      await file.writeAsBytes(data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes));
+      return file.path;
+    } on Object {
+      _shaders.remove(name);
+      return null;
+    }
+  }();
 
   Future<void> applyPicture() async {
     await set('brightness', '${level(prefs.number('brightness'))}');
@@ -348,6 +422,7 @@ class Engine {
   // Plays from `at`, as the next open is the one that reads it. [lane]: it comes through the
   // fast lane; [live]: a live stream; [bytes]: the file's size, when known; [tenBit]: a copy in
   // ten-bit colour (HDR), which a phone's chip passes on whole only when copying its frames.
+  // [exact]: from exactly [at], for another copy taking over mid-film.
   // [quickLook]: a stream with no index of its tracks (HLS, DASH, MPEG-TS, AVI), whose tracks
   // are found by reading its first second rather than FFmpeg's usual five (and up to 1 MB rather
   // than 5): a few tenths of a second sooner, up to most of a second over a slow line. MP4 and MKV
@@ -362,11 +437,13 @@ class Engine {
     int? bytes,
     bool tenBit = false,
     bool quickLook = false,
+    bool exact = false,
   }) async {
     if (disposed) return;
     await set('demuxer-lavf-analyzeduration', quickLook ? '1' : '0');
     await set('demuxer-lavf-probesize', quickLook ? '${1024 * 1024}' : '0');
     lookedQuickly = quickLook;
+    await _applyLanguages();
     await _store(lane: lane, live: live, bytes: bytes);
     await set('network-timeout', timeoutFor(url));
     // A copy played straight from a secure host tries HTTP/3 first, and HTTP/2 or 1.1 when the
@@ -417,7 +494,7 @@ class Engine {
     // A resume lands on the nearest picture that stands on its own (a keyframe), a few seconds
     // before the saved place, rather than reading and decoding from there up to the exact second:
     // up to several seconds sooner over the web. Exact seeks again once it plays ([resumed]).
-    await set('hr-seek', at == Duration.zero ? 'default' : 'no');
+    await set('hr-seek', at == Duration.zero || exact ? 'default' : 'no');
     // The start goes with the film, not as a setting beforehand: opening a second stream closes
     // the first, and closing clears that setting, so a new copy started from the beginning.
     await player.open(Media(url, start: at == Duration.zero ? null : at));
@@ -492,6 +569,31 @@ class Engine {
     device.stop();
     return player.dispose();
   }
+}
+
+// The picture's enhancement, when it's turned on (prefs 'enhance'): banding in smooth skies and
+// dark scenes smoothed (mpv's deband) for every copy, and a copy shorter than 1080p made larger
+// with care: an anime by Anime4K's shaders (assets/shaders/anime4k, MIT licence, beside them),
+// made for drawn lines and flat colour, and anything else by mpv's own sharper scaler. Nothing
+// where the phone's chip draws straight onto the screen ([direct]), which takes no shaders.
+const anime4k = [
+  'anime4k/Anime4K_Clamp_Highlights.glsl',
+  'anime4k/Anime4K_Restore_CNN_S.glsl',
+  'anime4k/Anime4K_Upscale_CNN_x2_S.glsl',
+];
+
+({bool deband, String? scale, List<String> shaders}) enhanceFor({
+  required bool on,
+  required int? height,
+  required bool anime,
+  bool direct = false,
+}) {
+  if (!on || direct) return (deband: false, scale: null, shaders: const []);
+  final low = height != null && height > 0 && height < 1080;
+  if (!low) return (deband: true, scale: null, shaders: const []);
+  return anime
+      ? (deband: true, scale: null, shaders: anime4k)
+      : (deband: true, scale: 'ewa_lanczossharp', shaders: const []);
 }
 
 // A film from the torrent helper on this device: http://127.0.0.1:<port>/film/<torrent>/<file>

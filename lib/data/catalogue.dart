@@ -2,6 +2,7 @@
 // src/lib/data.js shapes its files.
 import 'dart:convert';
 import 'dart:io' show ZLibDecoder;
+import 'dart:math' show max;
 import 'dart:typed_data';
 
 import 'package:sqlite3/sqlite3.dart';
@@ -58,6 +59,7 @@ class Title {
     this.score,
     this.votes,
     this.added,
+    this.noSource = false,
   });
 
   final String slug, title, type;
@@ -79,6 +81,11 @@ class Title {
   final int? votes;
   // The day it first came into Watcher's catalogue (days since 1970), for Recently added.
   final int? added;
+  // Released, and the service's daily source check found nothing to play on its shared add-ons
+  // (the catalogue's `unplayable` page). Left out wherever titles are offered; still shown where
+  // the person already has it (My list, Continue watching, downloads, history), and its page
+  // still opens. A title not checked yet, or not out yet, is never marked.
+  final bool noSource;
 
   // Enough votes for the score to mean something; an anime's own score always counts.
   bool get rated => score != null && score! > 0 && (votes == -1 || (votes ?? 0) >= 50);
@@ -183,13 +190,17 @@ class Opening {
   final List<Shelf> shelves;
 }
 
-// A season's episode: [number, name, year, runtime, still].
+// A season's episode: [number, name, year, runtime, still, aired]. [aired] is the day it came out
+// or comes out ("2026-12-14"), in catalogues that carry it; older ones end at the still.
 class Episode {
-  const Episode(this.number, this.name, this.year, this.runtime, this.still);
+  const Episode(this.number, this.name, this.year, this.runtime, this.still, [this.aired]);
 
   final int? number, year, runtime;
   final String? name, still;
+  final DateTime? aired;
 }
+
+DateTime? _day(Object? v) => v is String && v.length >= 10 ? DateTime.tryParse(v) : null;
 
 class Season {
   const Season(this.number, this.episodes);
@@ -246,6 +257,29 @@ class Catalogue {
     return found.isEmpty ? null : jsonDecode(found.first['page'] as String);
   }
 
+  // The index positions of released titles with nothing to play (tool/build-db.mjs's
+  // `unplayable` page, from the service's daily source check). None in a catalogue from before it,
+  // or one that can't be read: then nothing is hidden.
+  late final Set<int> unplayable = () {
+    try {
+      return {for (final at in _page('unplayable') as List? ?? const []) at as int};
+    } on Object {
+      return const <int>{};
+    }
+  }();
+  // The same titles by slug, for a title read on its own.
+  late final Set<String> _unplayableSlugs = unplayable.isEmpty
+      ? const {}
+      : {
+          for (final r in db.select(
+            'SELECT slug FROM titles WHERE at IN (${unplayable.join(',')})',
+          ))
+            r['slug'] as String,
+        };
+
+  // Whether a title is released and has no source (see Title.noSource).
+  bool noSource(String slug) => !closed && _unplayableSlugs.contains(slug);
+
   Title _row(Row r) {
     final credit = (r['credit'] as String).isEmpty
         ? const <String>[]
@@ -263,6 +297,7 @@ class Catalogue {
       director: count != null ? const [] : credit,
       cast: count != null ? credit : const [],
       poster: r['poster'] as String?,
+      noSource: unplayable.contains(r['at']),
     );
   }
 
@@ -335,6 +370,7 @@ class Catalogue {
             },
             votes: at(counts, m.at)?.toInt(),
             added: at(arrived, m.at)?.toInt(),
+            noSource: m.noSource,
           );
         }(),
     ];
@@ -426,12 +462,18 @@ class Catalogue {
     if (only == null) all.sort((a, b) => placeOf(best[a.id]!).compareTo(placeOf(best[b.id]!)));
     if (limit != null && all.length > limit) all = all.sublist(0, limit);
     final faces = {
-      for (final m in titlesAt([
+      for (final m in titlesAt(withHidden: true, [
         for (final f in all)
           if (f.poster == null) best[f.id]!,
       ]))
         m.at: m,
     };
+    // A folder counts only the films it offers (those with a source, see Title.noSource).
+    String countOf(Franchise f) {
+      final n = f.films.where((at) => !unplayable.contains(at)).length;
+      return '$n film${n == 1 ? '' : 's'}';
+    }
+
     return [
       for (final f in all)
         Title(
@@ -442,23 +484,38 @@ class Catalogue {
           genres: const [],
           runtime: null,
           episodes: null,
-          director: [f.count],
+          director: [countOf(f)],
           cast: const [],
           poster: f.poster ?? faces[best[f.id]]?.poster,
-          note: f.count,
+          note: countOf(f),
         ),
     ];
   }
 
-  // A list page's opening shelves for a country.
+  // A list page's opening shelves for a country. Its counts are of every title of each kind, and
+  // count only those offered: titles with no source are taken off.
   Opening? opening(String kind, String region) {
     final page = _page('shelves:$region-$kind') as Map<String, dynamic>?;
     if (page == null) return null;
-    return Opening(
-      (page['counts'] as Map<String, dynamic>).cast<String, int>(),
-      _shelves(page['shelves']),
-    );
+    final counts = (page['counts'] as Map<String, dynamic>).cast<String, int>();
+    return Opening({
+      for (final MapEntry(:key, :value) in counts.entries)
+        key: max(0, value - (_hiddenByKind[key] ?? 0)),
+    }, _shelves(page['shelves']));
   }
+
+  // How many titles of each kind (as the opening counts name them) have no source.
+  late final Map<String, int> _hiddenByKind = unplayable.isEmpty
+      ? const {}
+      : {
+          for (final r in db.select(
+            'SELECT type, count(*) AS n FROM titles WHERE at IN (${unplayable.join(',')}) '
+            'GROUP BY type',
+          ))
+            if (r['type'] case final int t when t >= 0 && t < _kinds.length)
+              _kinds[t]: r['n'] as int,
+        };
+  static const _kinds = ['movies', 'series', 'anime'];
 
   List<Season> seasons(String slug) {
     final found = db.select(
@@ -478,6 +535,7 @@ class Catalogue {
               _number(e[2]),
               e.length > 3 ? _number(e[3]) : null,
               e.length > 4 ? _text(e[4]) : null,
+              e.length > 5 ? _day(e[5]) : null,
             ),
         ]),
     ];
@@ -513,12 +571,16 @@ class Catalogue {
   static int? _number(Object? v) => v is int && v != 0 ? v : null;
   static String? _text(Object? v) => v is String && v.isNotEmpty ? v : null;
 
-  // These index positions, in this order.
-  List<Title> titlesAt(List<int> positions) {
+  // These index positions, in this order, less those with no source (Title.noSource) unless
+  // [withHidden]: shelves, franchise folders and the like offer only what can be played.
+  List<Title> titlesAt(List<int> positions, {bool withHidden = false}) {
     if (positions.isEmpty) return const [];
     final found = db.select('SELECT * FROM titles WHERE at IN (${positions.join(',')})');
     final byAt = {for (final r in found) r['at'] as int: _row(r)};
-    return [for (final at in positions) ?byAt[at]];
+    return [
+      for (final at in positions)
+        if (withHidden || !unplayable.contains(at)) ?byAt[at],
+    ];
   }
 
   List<Shelf> _shelves(Object? list) => [
@@ -557,7 +619,8 @@ class Catalogue {
   void keepHome(String region, HomePageData? home) => _homes.putIfAbsent(region, () => home);
   bool hasHome(String region) => _homes.containsKey(region);
 
-  List<String> get regions => [
+  // Read once for each catalogue, not at every redraw of the header that offers them.
+  late final List<String> regions = [
     for (final r in (_page('regions') as List).cast<Map<String, dynamic>>()) r['code'] as String,
   ];
 
@@ -597,6 +660,7 @@ class Catalogue {
       seasons: d['seasons'] as int?,
       language: d['language'] as String?,
       fans: d['fans'] as num?,
+      noSource: noSource(slug),
     );
   }
 }

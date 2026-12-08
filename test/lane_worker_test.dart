@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -39,4 +40,31 @@ void main() {
     expect(opened.heard?.total, file.length);
     expect(await fetch(opened.address, 'bytes=0-99'), file.sublist(0, 100));
   });
+  test('the copy playing is known until its player lets go of it', () async {
+    final host = await slowHost(file);
+    addTearDown(() => host.close(force: true));
+    final direct = 'http://127.0.0.1:${host.port}/film.mkv';
+    final opened = await Lane.shared.open(direct, const {});
+    Lane.shared.keepOnly(opened.address);
+    expect(Lane.shared.playingUrl, direct);
+    // Its player closing lets go of it.
+    Lane.shared.release(opened.address);
+    expect(Lane.shared.playingUrl, isNull);
+  });
+
+  test('opening a copy that doesn’t answer in time plays it directly', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    // Takes the request and never answers.
+    server.listen((_) {});
+    final deadline = Lane.deadline;
+    Lane.deadline = const Duration(seconds: 1);
+    addTearDown(() => Lane.deadline = deadline);
+    final url = 'http://127.0.0.1:${server.port}/film.mkv';
+    final clock = Stopwatch()..start();
+    final opened = await Lane.shared.open(url, const {});
+    expect(opened.address, url);
+    expect(opened.heard, isNull);
+    expect(clock.elapsed, lessThan(const Duration(seconds: 4)));
+  }, timeout: const Timeout(Duration(seconds: 30)));
 }

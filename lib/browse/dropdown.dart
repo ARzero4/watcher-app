@@ -3,7 +3,7 @@
 // with `single`, which closes on choosing. `searchable` adds a box that narrows the list.
 import 'dart:async';
 
-import 'package:flutter/material.dart'
+import 'package:material_ui/material_ui.dart'
     show
         Icon,
         Icons,
@@ -47,7 +47,7 @@ class Dropdown extends StatefulWidget {
     this.searchable = false,
     this.single = false,
     this.floating = false,
-    this.fieldHeight = 44,
+    this.fieldHeight,
     this.fieldMaxWidth,
     this.panelWidth = 280,
   });
@@ -57,7 +57,8 @@ class Dropdown extends StatefulWidget {
   final List<String> chosen;
   final ValueChanged<String> onToggle;
   final bool searchable, single, floating;
-  final double fieldHeight;
+  // controlHeight unless given (tap.dart), to line up with the controls beside it.
+  final double? fieldHeight;
   final double? fieldMaxWidth, panelWidth;
 
   @override
@@ -143,7 +144,11 @@ class _DropdownState extends State<Dropdown> {
     value ? BackSteps.add(closeOnBack) : BackSteps.remove(closeOnBack);
     final box = context.findRenderObject() as RenderBox?;
     if (value && widget.floating && box != null && box.hasSize) {
-      final right = box.localToGlobal(Offset(box.size.width, 0)).dx;
+      // In the overlay's space, where the list is laid out (the display size scales it on screen).
+      final space = Overlay.maybeOf(context)?.context.findRenderObject();
+      final right = box
+          .localToGlobal(Offset(box.size.width, 0), ancestor: space is RenderBox ? space : null)
+          .dx;
       fromLeft = right - (widget.panelWidth ?? 0) < 0;
     }
     setState(() {
@@ -171,6 +176,14 @@ class _DropdownState extends State<Dropdown> {
     if (widget.single) set(false);
   }
 
+  // A remote's OK sends Select, a controller A; Enter on a keyboard, either one.
+  static final _ok = {
+    LogicalKeyboardKey.enter,
+    LogicalKeyboardKey.numpadEnter,
+    LogicalKeyboardKey.select,
+    LogicalKeyboardKey.gameButtonA,
+  };
+
   void step(int by, int length) {
     setState(() => active = (active + by).clamp(0, length - 1 < 0 ? 0 : length - 1));
     reveal();
@@ -186,8 +199,11 @@ class _DropdownState extends State<Dropdown> {
       step(1, options.length);
     } else if (key == LogicalKeyboardKey.arrowUp) {
       step(-1, options.length);
-    } else if (key == LogicalKeyboardKey.enter && options.isNotEmpty) {
-      choose(options[active.clamp(0, options.length - 1)].value);
+    } else if ((_ok.contains(key) || (key == LogicalKeyboardKey.space && !typingInBox())) &&
+        options.isNotEmpty) {
+      // Space picks too, as on a web page's list, but types in the search box. Held down, it
+      // picks once.
+      if (e is KeyDownEvent) choose(options[active.clamp(0, options.length - 1)].value);
     } else {
       return KeyEventResult.ignored;
     }
@@ -208,7 +224,7 @@ class _DropdownState extends State<Dropdown> {
       onTap: toggle,
       label: widget.label,
       builder: (_, _) => Container(
-        height: widget.fieldHeight,
+        height: widget.fieldHeight ?? controlHeight,
         constraints: BoxConstraints(maxWidth: widget.fieldMaxWidth ?? double.infinity),
         padding: EdgeInsets.only(left: widget.floating ? Space.s3 : Space.s4, right: Space.s3),
         decoration: BoxDecoration(
@@ -410,8 +426,13 @@ class _SheetState extends State<_Sheet> {
         ? widget.options
         : widget.options.where((o) => o.label.toLowerCase().contains(q)).toList();
     final style = textStyle(size: TypeSize.fs15, height: 1.2);
+    // Clear of the keyboard while it's up, and always of the phone's own bar along the bottom (its
+    // three buttons take more room than the gesture line): a sheet's safe area covers only its
+    // top, so the last choices sat under the buttons.
     return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.viewInsetsOf(context).bottom + MediaQuery.paddingOf(context).bottom,
+      ),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.75),
         child: Column(
@@ -498,53 +519,61 @@ class _Row extends StatelessWidget {
   final bool active, chosen, round;
   final VoidCallback onEnter, onTap;
 
+  // A screen reader hears which options are chosen: one ticked in a list that takes one, or
+  // each box checked in a list that takes several.
   @override
-  Widget build(BuildContext context) => MouseRegion(
-    cursor: SystemMouseCursors.click,
-    onEnter: (_) => onEnter(),
-    child: GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: Container(
-        color: active ? Tone.controlHover : null,
-        padding: const EdgeInsets.symmetric(horizontal: Space.s3),
-        child: Row(
-          children: [
-            // A list that takes one choice ticks it, as the player's menus do; one that takes
-            // several keeps a box for each.
-            if (round)
-              SizedBox(
-                width: 16,
-                child: chosen ? const Icon(Icons.check, size: 16, color: Tone.print) : null,
-              )
-            else
-              Container(
-                width: 14,
-                height: 14,
-                padding: const EdgeInsets.all(3),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(2),
-                  border: Border.all(color: chosen ? Tone.print : Tone.ruleStrong),
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    selected: chosen,
+    checked: round ? null : chosen,
+    inMutuallyExclusiveGroup: round,
+    child: MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => onEnter(),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          color: active ? Tone.controlHover : null,
+          padding: const EdgeInsets.symmetric(horizontal: Space.s3),
+          child: Row(
+            children: [
+              // A list that takes one choice ticks it, as the player's menus do; one that takes
+              // several keeps a box for each.
+              if (round)
+                SizedBox(
+                  width: 16,
+                  child: chosen ? const Icon(Icons.check, size: 16, color: Tone.print) : null,
+                )
+              else
+                Container(
+                  width: 14,
+                  height: 14,
+                  padding: const EdgeInsets.all(3),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(2),
+                    border: Border.all(color: chosen ? Tone.print : Tone.ruleStrong),
+                  ),
+                  child: chosen
+                      ? const DecoratedBox(decoration: BoxDecoration(color: Tone.print))
+                      : null,
                 ),
-                child: chosen
-                    ? const DecoratedBox(decoration: BoxDecoration(color: Tone.print))
-                    : null,
+              const SizedBox(width: Space.s3),
+              Expanded(
+                child: Text(
+                  option.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: textStyle(size: TypeSize.fs15, height: 1.2),
+                ),
               ),
-            const SizedBox(width: Space.s3),
-            Expanded(
-              child: Text(
-                option.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: textStyle(size: TypeSize.fs15, height: 1.2),
-              ),
-            ),
-            if (option.count >= 0)
-              Text(
-                count(option.count),
-                style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.2),
-              ),
-          ],
+              if (option.count >= 0)
+                Text(
+                  count(option.count),
+                  style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.2),
+                ),
+            ],
+          ),
         ),
       ),
     ),

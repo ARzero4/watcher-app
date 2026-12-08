@@ -271,14 +271,16 @@ void main() {
     r.go('/watch/a');
     r.go('/title/b');
     r.go('/watch/b');
-    // The player goes back to its title, and a title to the place it came from: the films
-    // watched and the pages passed on the way are skipped.
+    // The player goes back to its title, a title to the one opened before it, then the place
+    // the way started from: the films watched are skipped.
     r.back();
     expect(r.path, '/title/b');
+    r.back();
+    expect(r.path, '/title/a');
     r.back();
     expect(r.path, '/series');
     r.forward();
-    expect(r.path, '/title/b');
+    expect(r.path, '/title/a');
     r.back();
     r.back();
     expect(r.path, '/');
@@ -298,6 +300,20 @@ void main() {
     r.go('/movies?genre=Crime', replace: true);
     r.back();
     expect(r.path, '/');
+    // Pages opened from a page go back to it: Coming soon, a franchise, Year in review.
+    r.go('/list');
+    r.go('/coming');
+    r.go('/title/d');
+    r.back();
+    expect(r.path, '/coming');
+    r.back();
+    expect(r.path, '/list');
+    // A page opened again cuts the way back to it.
+    r.go('/title/e');
+    r.go('/title/f');
+    r.go('/title/e');
+    r.back();
+    expect(r.path, '/list');
   });
 
   test('Leaving the player never leads back into it', () {

@@ -3,8 +3,10 @@
 import 'dart:math';
 
 import 'catalogue.dart';
+import 'dub_names.dart';
 import 'library.dart';
 import 'names.dart';
+import 'people.dart';
 import 'store.dart';
 
 const _genreLabels = {
@@ -31,21 +33,46 @@ String leftOut(String value) => '$_notMark$value';
 String _cleanSlug(String s) => slugOf(s).replaceAll(_endDashes, '');
 final _endDashes = RegExp(r'^-+|-+$');
 
-String _decade(Title m) => '${(m.year! ~/ 10) * 10}';
+// A group's values for a title come as a list with each value once, and the panel counts every
+// title for every group each time a choice changes: so the lists are made once and shared, not
+// made again for each title at each count. One value's list is the same list for every title
+// with it, and a decade's name is made once.
+final _ones = <String, List<String>>{};
+List<String> _one(String value) => _ones[value] ??= List.unmodifiable([value]);
+final _decades = <int, String>{};
+String _decade(Title m) {
+  final d = (m.year! ~/ 10) * 10;
+  return _decades[d] ??= '$d';
+}
+
+// The same few genres, countries and networks name thousands of titles: each name's slug is
+// worked out once, not once for every title that has it.
+final _slugs = <String, String>{}, _countrySlugOf = <String, String>{};
+final _networkSlugOf = <String, String>{};
+String _slugOnce(String name) => _slugs[name] ??= slugOf(name);
+String _countrySlug(String code) => _countrySlugOf[code] ??= slugOf(regionName(code));
+String _networkSlug(String name) => _networkSlugOf[name] ??= _cleanSlug(name);
 
 // Worked out once for each title, as every count in the panel asks again.
 final _genreSlugs = Expando<List<String>>();
-List<String> _genresOf(Title m) => _genreSlugs[m] ??= [
+List<String> _genresOf(Title m) => _genreSlugs[m] ??= {
   for (final g in m.genres)
-    if (!_notGenres.contains(g)) slugOf(g),
-];
+    if (!_notGenres.contains(g)) _slugOnce(g),
+}.toList();
 final _countrySlugs = Expando<List<String>>();
 List<String> _countriesOf(Title m) =>
-    _countrySlugs[m] ??= [for (final c in m.countries) slugOf(regionName(c))];
+    _countrySlugs[m] ??= {for (final c in m.countries) _countrySlug(c)}.toList();
+// Side by side with the networks' names (the labels read them in step); _networkValues has each
+// once.
 final _networkSlugs = Expando<List<String>>();
 List<String> _networksOf(Title m) => m.networks.isEmpty
     ? const []
-    : _networkSlugs[m] ??= [for (final n in m.networks) _cleanSlug(n)];
+    : _networkSlugs[m] ??= [for (final n in m.networks) _networkSlug(n)];
+final _networkSets = Expando<List<String>>();
+List<String> _networkValues(Title m) {
+  final all = _networksOf(m);
+  return all.length < 2 ? all : _networkSets[m] ??= all.toSet().toList();
+}
 
 // The catalogue's languages are TMDB's codes, two of which the list of names doesn't name.
 const _languageLabels = {'cn': 'Cantonese', 'xx': 'No spoken language'};
@@ -58,25 +85,34 @@ const _seasons = {'one': 'One season', 'few': '2 to 4 seasons', 'many': '5 or mo
 List<String> _lengthOf(Title m) {
   final r = m.runtime;
   if (m.series || r == null || r <= 0) return const [];
-  return [
-    r < 90
-        ? 'short'
-        : r <= 120
-        ? 'mid'
-        : 'long',
-  ];
+  return r < 90
+      ? const ['short']
+      : r <= 120
+      ? const ['mid']
+      : const ['long'];
 }
 
 List<String> _seasonsOf(Title m) {
   final s = m.seasons;
   if (!m.series || s == null || s <= 0) return const [];
-  return [
-    s == 1
-        ? 'one'
-        : s <= 4
-        ? 'few'
-        : 'many',
-  ];
+  return s == 1
+      ? const ['one']
+      : s <= 4
+      ? const ['few']
+      : const ['many'];
+}
+
+// A score's floors, highest first: 7.4 is in "7 and up" and "6 and up".
+List<String> _floorsOf(Title m) {
+  if (!m.rated) return const [];
+  final s = m.score!;
+  return s >= 8
+      ? const ['8', '7', '6']
+      : s >= 7
+      ? const ['7', '6']
+      : s >= 6
+      ? const ['6']
+      : const [];
 }
 
 const _formats = {'tv': 'TV series', 'film': 'Film', 'ova': 'OVA'};
@@ -92,18 +128,34 @@ const _viewing = {
 const _retired = {'not-started'};
 const _types = {'movie': 'Movies', 'series': 'Series', 'anime': 'Anime'};
 
-bool _viewingTest(String value, Title m, Store s) => switch (value) {
-  'not-seen' => !_marks(s).seen.contains(m.slug),
-  'not-started' => !_marks(s).started.contains(m.slug),
-  'in-progress' => _marks(s).started.contains(m.slug),
-  _ => s.list.contains(m.slug),
-};
+// The viewing values a title has, in _viewing's order: one shared list for each of the sixteen
+// ways they can fall.
+final _viewingLists = List<List<String>>.generate(16, (bits) {
+  final keys = _viewing.keys.toList();
+  return List.unmodifiable([
+    for (var i = 0; i < keys.length; i++)
+      if (bits & (1 << i) != 0) keys[i],
+  ]);
+});
+
+List<String> _viewingOf(Title m, Store s) {
+  final marks = _marks(s);
+  final started = marks.started.contains(m.slug);
+  // In _viewing's order: not seen, in progress, in my list, not started.
+  final bits =
+      (marks.seen.contains(m.slug) ? 0 : 1) |
+      (started ? 2 : 0) |
+      (s.list.contains(m.slug) ? 4 : 0) |
+      (started ? 0 : 8);
+  return _viewingLists[bits];
+}
 
 typedef _Marks = ({Set<String> started, Set<String> seen});
 
 // The titles with a place to resume from, and those with any progress at all (started, finished
 // or cleared), worked out once for each change to the store rather than by looking through all
-// progress for every title in the catalogue.
+// progress for every title in the catalogue. "Mark as not watched" takes a title back out of
+// seen, until it's played again after that. One only cleared isn't seen (Store.played).
 Store? _marksOf;
 int _marksAt = -1;
 _Marks _marked = (started: const {}, seen: const {});
@@ -111,17 +163,30 @@ _Marks _marked = (started: const {}, seen: const {});
 _Marks _marks(Store s) {
   if (!identical(s, _marksOf) || s.shape != _marksAt) {
     final started = <String>{}, seen = <String>{};
-    for (final k in s.progress.keys) {
+    // When each title was last played, and when one was marked as not watched.
+    final played = <String, num>{}, unmarked = <String, num>{};
+    num at(Object? v) => v is Map ? (v['updated'] as num?) ?? 0 : 0;
+    for (final MapEntry(key: k, value: v) in s.progress.entries) {
       // Marked as watched by hand counts as seen.
       if (k.startsWith('#seen/')) {
         final slug = k.substring('#seen/'.length);
-        if (s.watched(slug)) seen.add(slug);
+        if (s.watched(slug)) {
+          seen.add(slug);
+        } else {
+          unmarked[slug] = at(v);
+        }
         continue;
       }
       if (k.startsWith('#')) continue;
       final slug = k.split('/').first;
-      seen.add(slug);
       if (s.resumeOf(k) != null) started.add(slug);
+      // Cleared or taken out of Continue watching, and nothing more: not seen.
+      if (!s.played(k)) continue;
+      seen.add(slug);
+      if (at(v) > (played[slug] ?? -1)) played[slug] = at(v);
+    }
+    for (final MapEntry(key: slug, value: marked) in unmarked.entries) {
+      if (marked > (played[slug] ?? 0)) seen.remove(slug);
     }
     _marksOf = s;
     _marksAt = s.shape;
@@ -166,7 +231,8 @@ class Group {
 
   final String key, label;
   final bool single;
-  final Iterable<String> Function(Title, Store) values;
+  // A title's values, each once.
+  final List<String> Function(Title, Store) values;
   final Map<String, String> Function(List<Title>) labels;
   final int Function(Option, Option) order;
   final bool Function(String, FilterState)? when;
@@ -190,7 +256,7 @@ final groups = <Group>[
   Group(
     key: 'type',
     label: 'Type',
-    values: (m, _) => [m.type],
+    values: (m, _) => _one(m.type),
     labels: (_) => _types,
     order: (a, b) => _inOrder(_types.keys, a, b),
     when: (kind, _) => kind == 'all',
@@ -201,7 +267,7 @@ final groups = <Group>[
     values: (m, _) => _genresOf(m),
     labels: (pool) => {
       for (final m in pool)
-        for (final g in m.genres) slugOf(g): genreLabel(g),
+        for (final g in m.genres) _slugOnce(g): genreLabel(g),
     },
     order: _byUse,
   ),
@@ -210,7 +276,7 @@ final groups = <Group>[
   Group(
     key: 'decade',
     label: 'Years',
-    values: (m, _) => m.year != null ? [_decade(m)] : const [],
+    values: (m, _) => m.year != null ? _one(_decade(m)) : const [],
     labels: (pool) => {
       for (final m in pool)
         if (m.year != null) _decade(m): '${_decade(m)}s',
@@ -236,7 +302,7 @@ final groups = <Group>[
   Group(
     key: 'format',
     label: 'Format',
-    values: (m, _) => [m.format],
+    values: (m, _) => _one(m.format),
     labels: (_) => _formats,
     order: (a, b) => _inOrder(_formats.keys, a, b),
     when: (kind, state) => _isKind(kind, state, 'anime', 'anime'),
@@ -247,17 +313,14 @@ final groups = <Group>[
     key: 'rating',
     label: 'Rating',
     single: true,
-    values: (m, _) => [
-      for (final floor in _ratingFloors.keys)
-        if (m.rated && m.score! >= int.parse(floor)) floor,
-    ],
+    values: (m, _) => _floorsOf(m),
     labels: (pool) => pool.any((m) => m.rated) ? _ratingFloors : const {},
     order: (a, b) => b.value.compareTo(a.value),
   ),
   Group(
     key: 'language',
     label: 'Language',
-    values: (m, _) => m.language == null ? const [] : [m.language!],
+    values: (m, _) => m.language == null ? const [] : _one(m.language!),
     labels: (pool) => {
       for (final m in pool)
         if (m.language != null) m.language!: languageLabel(m.language!),
@@ -270,14 +333,14 @@ final groups = <Group>[
     values: (m, _) => _countriesOf(m),
     labels: (pool) => {
       for (final m in pool)
-        for (final c in m.countries) slugOf(regionName(c)): regionName(c),
+        for (final c in m.countries) _countrySlug(c): regionName(c),
     },
     order: _byUse,
   ),
   Group(
     key: 'network',
     label: 'Network',
-    values: (m, _) => _networksOf(m),
+    values: (m, _) => _networkValues(m),
     labels: (pool) => {
       for (final m in pool)
         if (m.networks.isNotEmpty)
@@ -290,10 +353,7 @@ final groups = <Group>[
     key: 'viewing',
     label: 'Your viewing',
     single: true,
-    values: (m, s) => [
-      for (final v in _viewing.keys)
-        if (_viewingTest(v, m, s)) v,
-    ],
+    values: _viewingOf,
     labels: (_) => _viewing,
     order: (a, b) => _inOrder(_viewing.keys, a, b),
   ),
@@ -301,8 +361,10 @@ final groups = <Group>[
 
 // The years chosen, kept in the address apart from the groups.
 const _yearKeys = ['from', 'to'];
+// People chosen (folded names, people.dart), and whether titles need all of them or any.
+const peopleKeys = ['people', 'peoplemode'];
 // Every key of the address that is a filter.
-final filterKeys = [for (final g in groups) g.key, ..._yearKeys];
+final filterKeys = [for (final g in groups) g.key, ..._yearKeys, ...peopleKeys];
 
 // Titles with no value for a sort go last, whichever way it runs.
 int Function(Title, Title) _by<T extends Comparable<Object>>(T? Function(Title) get, int dir) =>
@@ -347,10 +409,21 @@ final _sorts = <Sort>[
   Sort('oldest', 'Oldest first', _by<num>((m) => m.year, 1)),
   Sort('shortest', 'Shortest first', _by<num>((m) => m.runtime, 1), timed: true),
   Sort('longest', 'Longest first', _by<num>((m) => m.runtime, -1), timed: true),
+  Sort('director', 'Director, A to Z', byDirector),
+  Sort('lead', 'Lead actor, A to Z', byLead),
 ];
 
-List<Sort> sortsFor(String kind, FilterState state) =>
-    _sorts.where((s) => !s.timed || _timed(kind, state)).toList();
+List<Sort> sortsFor(String kind, FilterState state) => _sorts
+    .where((s) => (!s.timed || _timed(kind, state)) && _bySomeone(s.value, kind, state))
+    .toList();
+
+// By director for anything but series; by lead actor wherever there's cast to go by: series
+// always (their rows name their leads), films only with the catalogue's people.
+bool _bySomeone(String sort, String kind, FilterState state) => switch (sort) {
+  'director' => !_isKind(kind, state, 'series', 'series'),
+  'lead' => people != null || !_isKind(kind, state, 'movies', 'movie'),
+  _ => true,
+};
 
 String sortLabel(String sort) => _sorts.where((s) => s.value == sort).firstOrNull?.label ?? sort;
 
@@ -374,6 +447,7 @@ FilterState readFilters(Map<String, String> params) {
     'decade': const [],
     'from': [if (from != null) '$from'],
     'to': [if (to != null) '$to'],
+    for (final k in peopleKeys) k: listOf(k),
   };
 }
 
@@ -429,7 +503,8 @@ String yearsLabel(({int? from, int? to}) years) {
 // Whether a title passes a group's choices: one of those chosen, if any, and none left out.
 bool _matches(Title m, Group g, List<String> values, Store store) {
   if (values.isEmpty) return true;
-  final has = values.length == 1 ? g.values(m, store) : g.values(m, store).toSet();
+  // A few values at most: a list is as quick to look through as a set, without making one.
+  final has = g.values(m, store);
   var wanted = false, any = false;
   for (final v in values) {
     if (isLeftOut(v)) {
@@ -446,14 +521,24 @@ bool _matches(Title m, Group g, List<String> values, Store store) {
 List<Title> _filterList(List<Title> pool, FilterState active, Store store) {
   final live = groups.where((g) => active[g.key]!.isNotEmpty).toList();
   final years = yearsOf(active);
-  if (live.isEmpty && years == null) return pool;
+  final who = _peopleIn(active);
+  if (live.isEmpty && years == null && who == null) return pool;
   return pool
       .where(
         (m) =>
+            (who == null || who.contains(m.slug)) &&
             (years == null || _inYears(m, years)) &&
             live.every((g) => _matches(m, g, active[g.key]!, store)),
       )
       .toList();
+}
+
+// The titles with the people chosen, or null when none are (or the catalogue has none).
+Set<String>? _peopleIn(FilterState active) {
+  final chosen = active['people'] ?? const [];
+  final p = people;
+  if (chosen.isEmpty || p == null) return null;
+  return p.slugsFor(chosen, any: (active['peoplemode'] ?? const []).contains('any'));
 }
 
 // Only relevant groups take effect, so a stale choice is ignored rather than emptying the list.
@@ -461,11 +546,8 @@ FilterState _activeFilters(String kind, FilterState state) => {
   for (final g in groups)
     g.key: g.when == null || g.when!(kind, state) ? state[g.key] ?? const [] : const [],
   for (final k in _yearKeys) k: state[k] ?? const [],
+  for (final k in peopleKeys) k: state[k] ?? const [],
 };
-
-// A title's values for a group, each once.
-Iterable<String> _distinct(Iterable<String> values) =>
-    values is List<String> && values.length < 2 ? values : values.toSet();
 
 // What's worked out from the list alone, kept for the last list asked about: it changes only with
 // a search, the catalogue or the store, not as filters are picked. How many titles each option
@@ -485,7 +567,7 @@ void _readPool(List<Title> pool, Store store) {
   for (final m in pool) {
     for (final g in groups) {
       final counts = totals[g.key]!;
-      for (final v in _distinct(g.values(m, store))) {
+      for (final v in g.values(m, store)) {
         counts[v] = (counts[v] ?? 0) + 1;
       }
     }
@@ -497,7 +579,27 @@ void _readPool(List<Title> pool, Store store) {
 // that would give nothing keeps its place, to be shown dimmed, so options don't jump about as
 // others are picked; one with nothing behind it at all is dropped unless chosen, and so is a
 // group with nothing to choose.
+// The panel is built again whenever the address, the catalogue or the store changes, often with
+// the same choices: the last answer is kept for those.
+Object? _facetsKey;
+List<Facet> _facetsLast = const [];
+
 List<Facet> facets(String kind, FilterState state, List<Title> pool, Store store) {
+  final key = (
+    kind,
+    [for (final e in state.entries) '${e.key}=${e.value.join(',')}'].join('&'),
+    identityHashCode(pool),
+    pool.length,
+    identityHashCode(store),
+    store.shape,
+  );
+  if (key == _facetsKey) return _facetsLast;
+  final answer = _facets(kind, state, pool, store);
+  _facetsKey = key;
+  return _facetsLast = answer;
+}
+
+List<Facet> _facets(String kind, FilterState state, List<Title> pool, Store store) {
   final active = _activeFilters(kind, state);
   _readPool(pool, store);
   final shown = [
@@ -529,7 +631,7 @@ List<Facet> facets(String kind, FilterState state, List<Title> pool, Store store
     for (final g in shown) {
       if (failed != null && g.key != failed) continue;
       final c = counts[g.key]!;
-      for (final v in _distinct(g.values(m, store))) {
+      for (final v in g.values(m, store)) {
         c[v] = (c[v] ?? 0) + 1;
       }
     }
@@ -592,11 +694,10 @@ FilterState pick(FilterState state, Group g, String value, {bool hold = false}) 
   if (value.isEmpty) return {...state, g.key: const []};
   final current = state[g.key] ?? const <String>[];
   final on = current.contains(value), off = current.contains(leftOut(value));
+  // A tap turns it on, and a second tap off; a hold (or a right click) leaves it out.
   final next = hold
       ? (off ? null : leftOut(value))
-      : on
-      ? leftOut(value)
-      : off
+      : on || off
       ? null
       : value;
   return {
@@ -641,6 +742,12 @@ List<Choice> choicesOf(Browsed view, {bool withType = true}) {
     for (final v in values) {
       final name = labels[plainValue(v)] ?? plainValue(v);
       choices.add(Choice(g.key, v, name, left: isLeftOut(v)));
+    }
+  }
+  final p = people;
+  if (p != null) {
+    for (final f in view.active['people'] ?? const <String>[]) {
+      choices.add(Choice('people', f, p.nameOf(f) ?? f));
     }
   }
   if (view.sort != defaultSort) choices.add(Choice('sort', view.sort, sortLabel(view.sort)));
@@ -693,6 +800,60 @@ Uri phoneAddress(Uri uri) {
 // names (cast and crew) or the year, so "knight dark" finds The Dark Knight and "nolan batman"
 // finds Nolan's Batman films. A word can also run across a title's spaces and hyphens.
 final _wordGap = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
+
+// Words too common to find a person by.
+const _little = {'the', 'a', 'an', 'and', 'of', 'in', 'on', 'to', 'for'};
+
+const _roman = ['i', 'ii', 'iii', 'iv', 'v', 'vi', 'vii', 'viii', 'ix', 'x', 'xi', 'xii'];
+
+// A sequel's number written the other way: "2" for "ii", "ii" for "2". Null for other words.
+String? _otherNumber(String w) {
+  final n = int.tryParse(w);
+  if (n != null) return n >= 2 && n <= _roman.length ? _roman[n - 1] : null;
+  final at = _roman.indexOf(w);
+  return at >= 1 ? '${at + 1}' : null;
+}
+
+// For a search that found nothing: the title whose name is nearest the words typed, by a few
+// letters, the most popular first. Null when none is near enough.
+String? didYouMean(String query, List<Title> list) {
+  final q = fold(query.trim());
+  if (q.length < 3) return null;
+  final most = q.length <= 5 ? 1 : (q.length <= 10 ? 2 : 3);
+  Title? best;
+  var bestApart = most + 1;
+  for (final m in list) {
+    if (m.folder) continue;
+    final name = m.fold;
+    if ((name.length - q.length).abs() > most) continue;
+    final apart = _apart(name, q, bestApart);
+    if (apart < bestApart || (apart == bestApart && best != null && m.rank < best.rank)) {
+      if (apart <= most) {
+        best = m;
+        bestApart = apart;
+      }
+    }
+  }
+  return best?.title;
+}
+
+// How many letters apart two words are (edits), stopping early past [limit].
+int _apart(String a, String b, int limit) {
+  var before = List<int>.generate(b.length + 1, (i) => i);
+  for (var i = 1; i <= a.length; i++) {
+    final now = List<int>.filled(b.length + 1, 0)..[0] = i;
+    var low = now[0];
+    for (var j = 1; j <= b.length; j++) {
+      final cost = a.codeUnitAt(i - 1) == b.codeUnitAt(j - 1) ? 0 : 1;
+      now[j] = min(min(now[j - 1] + 1, before[j] + 1), before[j - 1] + cost);
+      if (now[j] < low) low = now[j];
+    }
+    if (low > limit) return limit + 1;
+    before = now;
+  }
+  return before[b.length];
+}
+
 // Each title with its spaces and marks taken out, so "spiderman" finds Spider-Man.
 final _joined = Expando<String>();
 
@@ -733,16 +894,26 @@ List<Title> search(String query, String programme, List<Title> list) {
   if (q.isEmpty && programme.isEmpty) return list;
   final words = q.split(_wordGap).where((w) => w.isNotEmpty).toList();
   final looseWords = {for (final w in words) w: loose(w)};
+  // A sequel's number either way ("Rocky 2" finds Rocky II), whole words only.
+  final numbers = {
+    for (final w in words)
+      if (_otherNumber(w) case final other?)
+        w: RegExp(r'(^|[^\p{L}\p{N}])' + other + r'($|[^\p{L}\p{N}])', unicode: true),
+  };
   bool has(Title m, String w) =>
       m.fold.contains(w) ||
-      m.credits.contains(w) ||
+      // Little words ("the", "a", "and") are matched in names of titles, not of people.
+      (!_little.contains(w) && m.credits.contains(w)) ||
       (m.year != null && '${m.year}' == w) ||
+      (numbers[w]?.hasMatch(m.fold) ?? false) ||
+      // "and" finds "&".
+      (w == 'and' && m.fold.contains('&')) ||
       (_joined[m] ??= m.fold.replaceAll(_wordGap, '')).contains(w) ||
       // Another name people use for it: "ddlj", "kabi kushi kabi gam".
       (m.aka.isNotEmpty &&
           (m.aka.contains(w) || (_akaJoined[m] ??= _joinLines(m.aka)).contains(w))) ||
       // Spelt another way: from three letters, so short words don't match everything.
-      (w.length >= 3 && _hasLoose(m, looseWords[w]!));
+      (w.length >= 3 && !_little.contains(w) && _hasLoose(m, looseWords[w]!));
   bool inProgramme(Title m) => programme.isEmpty || m.programme == programme;
   final found = list.where((m) {
     if (!inProgramme(m)) return false;
@@ -857,6 +1028,13 @@ class Browsed {
 String? _lastKey;
 Browsed? _last;
 
+// What a list is before its filters: the kind's titles, those the search finds among them, and
+// those in the order asked for. It changes with the search, the sort or the catalogue, not as
+// filters are picked; and filtering keeps the order, so a pick filters the sorted list rather
+// than sorting what's left again.
+String? _foundKey;
+({List<Title> pool, List<Title> found, List<Title> sorted})? _foundLast;
+
 // Everything a list page shows, worked out from its kind and address. The header's filter
 // menu asks for the same thing, so the last answer is kept.
 Browsed browse(
@@ -866,33 +1044,31 @@ Browsed browse(
   List<Title> rows,
   int version,
 ) {
-  final key = '$kind?$params#$version:${identityHashCode(store)}:${store.shape}';
+  // Titles found through people come a moment later (people.dart), and the list again with them.
+  final key =
+      '$kind?$params#$version:${identityHashCode(store)}:${store.shape}:${creditSearches.value}';
   if (key == _lastKey) return _last!;
   final q = params['q'] ?? '';
   final wanted = params['programme'] ?? '';
   final programme = kindOf(kind, params) == 'movies' && programmes.containsKey(wanted)
       ? wanted
       : '';
-  final type = kindTypes[kind];
-  final pool = type == null ? rows : rows.where((m) => m.type == type).toList();
-  final found = search(q, programme, pool);
   final state = readFilters(params);
   final wantedSort = _sortOf(params);
   final sort = sortsFor(kind, state).any((s) => s.value == wantedSort) ? wantedSort : defaultSort;
   final active = _activeFilters(kind, state);
-  final by = _sorts.firstWhere((s) => s.value == sort).compare;
-  final tie = _sorts.firstWhere((s) => s.value == 'title').compare;
-  // A search in the usual order puts names that answer it first, popular first within each.
-  final tiers = q.trim().isEmpty || sort != defaultSort
-      ? null
-      : {for (final m in found) m: searchTier(m, q)};
-  final results = [..._filterList(found, active, store)]
-    ..sort((a, b) {
-      final t = tiers == null ? 0 : tiers[a]! - tiers[b]!;
-      if (t != 0) return t;
-      final c = by(a, b);
-      return c != 0 ? c : tie(a, b);
-    });
+  if (q.trim().isEmpty) creditedWhy = const {};
+  final foundKey =
+      '$kind|$q|$programme|$sort#$version:${identityHashCode(rows)}:${rows.length}'
+      ':${creditSearches.value}';
+  final (:pool, :found, :sorted) = foundKey == _foundKey
+      ? _foundLast!
+      : _found(kind, q, programme, sort, rows);
+  _foundKey = foundKey;
+  _foundLast = (pool: pool, found: found, sorted: sorted);
+  final filtered = _filterList(sorted, active, store);
+  // A list of its own, as every answer has been: the sorted one is kept for the next.
+  final results = identical(filtered, sorted) ? [...sorted] : filtered;
   _lastKey = key;
   return _last = Browsed(
     q: q,
@@ -904,8 +1080,48 @@ Browsed browse(
     active: active,
     results: results,
     // The years count as one, however they're chosen.
-    chosen: groups.fold(0, (n, g) => n + active[g.key]!.length) + (yearsOf(active) == null ? 0 : 1),
+    chosen:
+        groups.fold(0, (n, g) => n + active[g.key]!.length) +
+        (yearsOf(active) == null ? 0 : 1) +
+        (people == null ? 0 : active['people']!.length),
   );
+}
+
+({List<Title> pool, List<Title> found, List<Title> sorted}) _found(
+  String kind,
+  String q,
+  String programme,
+  String sort,
+  List<Title> rows,
+) {
+  final type = kindTypes[kind];
+  final pool = type == null ? rows : rows.where((m) => m.type == type).toList();
+  final byName = search(q, programme, pool);
+  // Then those found through anyone credited in them, after the ones found by name.
+  final credited = q.trim().isEmpty ? const <Title>[] : creditedTitles(q, pool, byName);
+  // And those found by a Hindi dub name (dub_names.dart), before the ones found through people.
+  final dubbed = q.trim().isEmpty
+      ? const <Title>[]
+      : dubbedTitles(q, pool, [...byName, ...credited]);
+  final found = credited.isEmpty && dubbed.isEmpty ? byName : [...byName, ...dubbed, ...credited];
+  final by = _sorts.firstWhere((s) => s.value == sort).compare;
+  final tie = _sorts.firstWhere((s) => s.value == 'title').compare;
+  // A search in the usual order puts names that answer it first, popular first within each.
+  final tiers = q.trim().isEmpty || sort != defaultSort
+      ? null
+      : {
+          for (final m in byName) m: searchTier(m, q),
+          for (final m in dubbed) m: 1 << 19,
+          for (final m in credited) m: 1 << 20,
+        };
+  final sorted = [...found]
+    ..sort((a, b) {
+      final t = tiers == null ? 0 : tiers[a]! - tiers[b]!;
+      if (t != 0) return t;
+      final c = by(a, b);
+      return c != 0 ? c : tie(a, b);
+    });
+  return (pool: pool, found: found, sorted: sorted);
 }
 
 // The address for a new set of choices on this kind's page.

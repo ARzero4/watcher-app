@@ -532,10 +532,13 @@ Future<String?> fetchSubtitle(Api api, Subtitle s) async {
 // Whether a stream's host answers: true, false, or null when it can't be told, as with a slow
 // host or one that refuses a plain request. Only a clear no rules a stream out. [heard] is told
 // what the host said, for the host's record and for the fast lane, which then needn't ask again.
+// [ask] asks the host in place of askHost (the player's checks go through the fast lane, which
+// keeps a debrid account's connections within its budget).
 Future<bool?> checkStream(
   Stream stream, {
   Duration limit = const Duration(seconds: 6),
   void Function(HostAnswer)? heard,
+  Future<HostAnswer> Function(Uri uri, Map<String, String> headers, Duration limit)? ask,
 }) async {
   // A torrent's peers can't be checked ahead: the helper finds out when it opens. Nor can a live
   // stream's, nor a file Android hands over by its content:// address or as fd://N (opened by
@@ -552,7 +555,8 @@ Future<bool?> checkStream(
     }
   }
   // Whatever goes wrong, the check answers: askHost never throws, and gives up after [limit].
-  final a = await askHost(uri, stream.headers, limit: limit);
+  final a =
+      await (ask?.call(uri, stream.headers, limit) ?? askHost(uri, stream.headers, limit: limit));
   heard?.call(a);
   if (a.gone) return false;
   if (!a.answered || a.status! >= 400) return null;

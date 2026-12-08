@@ -40,16 +40,21 @@ class _DashTrack {
   Future<List<_Seg>> segments() => index == null ? Future.value(segs) : _found ??= index!();
 }
 
-// Seconds from an ISO 8601 length ("PT1H2M3.5S"); null for none.
+// Seconds from an ISO 8601 length ("PT1H2M3.5S", "P0Y0M0DT1H2M3S"); null for none. Years and
+// months (nearly always 0 in a film's list) count as 365 and 30 days.
 double? _isoSeconds(String? iso) {
   if (iso == null) return null;
+  const n = r'(\d+(?:\.\d+)?)';
   final m = RegExp(
-    r'^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$',
+    '^P(?:${n}Y)?(?:${n}M)?(?:${n}W)?(?:${n}D)?(?:T(?:${n}H)?(?:${n}M)?(?:${n}S)?)?\$',
   ).firstMatch(iso.trim());
   if (m == null) return null;
-  double n(int i) => double.tryParse(m[i] ?? '') ?? 0;
-  return n(1) * 86400 + n(2) * 3600 + n(3) * 60 + n(4);
+  double at(int i) => double.tryParse(m[i] ?? '') ?? 0;
+  return (at(1) * 365 + at(2) * 30 + at(3) * 7 + at(4)) * 86400 + at(5) * 3600 + at(6) * 60 + at(7);
 }
+
+// Development only: [_isoSeconds].
+double? isoSecondsOf(String? iso) => _isoSeconds(iso);
 
 // The segments a sidx box lists, as byte ranges of the file with how long each plays. [at] is
 // where [b] starts in the file. Null when there's no sidx, or it points to further sidx boxes.

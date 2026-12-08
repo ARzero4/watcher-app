@@ -293,12 +293,16 @@ int? minutesOf(String slug, String? ep) {
 // The copies a title page (or the episode coming next) found, tested straight away: every one,
 // all at once (two at a time on one host), each reading its share of 24 MB, from 512 KB to 2 MB.
 // On a phone away from Wi-Fi, a share of 6 MB, from 256 KB to 1 MB. Nothing on screen waits on
-// it.
+// it. [alongside]: a film plays meanwhile ([playing] is its copy), so each speed found is only
+// "at least this fast" (Tester.ahead). An HLS or DASH copy is judged by the picture the lane would
+// choose for this screen and speed, and the line's speed says which copies were truly slow.
 Future<int> testBeforePlay(
   List<Stream> copies, {
   required Tester tester,
   Weighing? weighing,
   bool metered = false,
+  bool alongside = false,
+  String? playing,
 }) {
   final w = weighing ?? Weighing(verdictOf: tester.of);
   final ranked = w.sorted([
@@ -316,6 +320,9 @@ Future<int> testBeforePlay(
     budget: budget,
     perHost: 2,
     need: w.need,
+    viewing: w.viewing,
+    alongside: alongside,
+    playing: playing,
   );
 }
 
@@ -575,4 +582,15 @@ String? playLabel(String slug, String? ep) {
   }
   final good = w.good;
   return good != null && good.ep == ep ? good.label : null;
+}
+
+// A short list's copies as quality lists show them: highest bitrate first (stream_info.dart's
+// byBitrate), copies alike in that kept in the order of their score. "Best for you" is still the
+// best-scoring one, wherever that lands.
+List<Listed> inBitrateOrder(List<Listed> copies) {
+  final at = {for (final (i, c) in copies.indexed) c.index: i};
+  return [...copies]..sort((a, b) {
+    final by = byBitrate(a.info, b.info);
+    return by != 0 ? by : at[a.index]! - at[b.index]!;
+  });
 }

@@ -3,7 +3,7 @@
 // panel with a keyboard or a remote.
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/browse/chosen_filters.dart';
@@ -176,35 +176,41 @@ void main() {
     expect(viewing, ['not-seen', 'in-progress', 'in-list']);
   });
 
-  test('an option left out takes its titles away, and a second tap or a hold leaves it out', () {
-    final store = memoryStore();
-    final view = browse('movies', {'genre': '-horror'}, store, rows, _version++);
-    expect(slugs(view), ['mid-english']);
-    expect(view.chosen, 1);
-    expect(describe(view.active, view.sort, view.found), 'Not Horror.');
-    expect(
-      slugs(browse('all', {'language': 'en', 'network': '-netflix'}, store, rows, _version++)),
-      ['mid-english', 'long-english'],
-    );
+  test(
+    'an option left out takes its titles away; a second tap turns it off, a hold leaves it out',
+    () {
+      final store = memoryStore();
+      final view = browse('movies', {'genre': '-horror'}, store, rows, _version++);
+      expect(slugs(view), ['mid-english']);
+      expect(view.chosen, 1);
+      expect(describe(view.active, view.sort, view.found), 'Not Horror.');
+      expect(
+        slugs(browse('all', {'language': 'en', 'network': '-netflix'}, store, rows, _version++)),
+        ['mid-english', 'long-english'],
+      );
 
-    final genre = groups.firstWhere((g) => g.key == 'genre');
-    var state = readFilters(const {});
-    state = pick(state, genre, 'horror');
-    expect(state['genre'], ['horror']);
-    state = pick(state, genre, 'horror');
-    expect(state['genre'], ['-horror']);
-    state = pick(state, genre, 'horror');
-    expect(state['genre'], isEmpty);
-    state = pick(state, genre, 'comedy', hold: true);
-    expect(state['genre'], ['-comedy']);
-    state = pick(state, genre, 'comedy', hold: true);
-    expect(state['genre'], isEmpty);
-    // A single choice is replaced, left out or not.
-    final viewing = groups.firstWhere((g) => g.key == 'viewing');
-    state = pick(pick(state, viewing, 'in-list'), viewing, 'in-progress', hold: true);
-    expect(state['viewing'], ['-in-progress']);
-    expect(pick(state, viewing, '')['viewing'], isEmpty);
-  });
+      final genre = groups.firstWhere((g) => g.key == 'genre');
+      var state = readFilters(const {});
+      state = pick(state, genre, 'horror');
+      expect(state['genre'], ['horror']);
+      state = pick(state, genre, 'horror');
+      expect(state['genre'], isEmpty);
+      state = pick(state, genre, 'horror', hold: true);
+      expect(state['genre'], ['-horror']);
+      // A tap on one left out takes it off too.
+      state = pick(state, genre, 'horror');
+      expect(state['genre'], isEmpty);
+      state = pick(state, genre, 'comedy', hold: true);
+      expect(state['genre'], ['-comedy']);
+      state = pick(state, genre, 'comedy', hold: true);
+      expect(state['genre'], isEmpty);
+      // A single choice is replaced, left out or not.
+      final viewing = groups.firstWhere((g) => g.key == 'viewing');
+      state = pick(pick(state, viewing, 'in-list'), viewing, 'in-progress', hold: true);
+      expect(state['viewing'], ['-in-progress']);
+      expect(pick(state, viewing, '')['viewing'], isEmpty);
+    },
+  );
 
   test('an option that would give nothing stays, counted 0, and the most used come first', () {
     final store = memoryStore();
@@ -425,10 +431,10 @@ void main() {
       await tester.pump();
       final picked = router.here.queryParameters['genre'];
       expect(['comedy', 'horror'], contains(picked));
-      // OK again leaves it out.
+      // OK again takes it off.
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
       await tester.pump();
-      expect(router.here.queryParameters['genre'], '-$picked');
+      expect(router.here.queryParameters['genre'], isNull);
 
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();

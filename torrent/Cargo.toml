@@ -51,8 +51,9 @@ winresource = "0.1"
 # trackers told port 0, as nothing listens; and HTTPS through ring alone.
 [patch.crates-io]
 librqbit = { path = "vendor/librqbit" }
-# librqbit-dht 9.1.0 with one change (vendor/librqbit-dht/src/bprotocol.rs): Watcher's DHT is a
-# read-only node, which asks other nodes for peers but isn't asked anything itself.
+# librqbit-dht 9.1.0 with one change (vendor/librqbit-dht/src/bprotocol.rs and dht.rs): Watcher's
+# DHT is a read-only node, which asks other nodes for peers, says so, and answers nothing: a
+# question that comes anyway is dropped, and an announce never stored.
 librqbit-dht = { path = "vendor/librqbit-dht" }
 
 # Built for size, as one unit with whole-program link-time optimisation, but hashing every piece

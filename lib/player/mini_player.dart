@@ -5,7 +5,7 @@
 import 'dart:async';
 import 'dart:math' show max, min;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../design/tap.dart';
 import '../design/tokens.dart';

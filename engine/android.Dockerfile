@@ -1,5 +1,5 @@
 # Builds libmpv.so for Android (arm64-v8a, armeabi-v7a, x86_64): the same LGPL engine as the
-# Windows and Linux ones (FFmpeg release/9.0, libass, libplacebo, dav1d), with MediaCodec
+# Windows and Linux ones (FFmpeg 9.0, libass, libplacebo, dav1d), with MediaCodec
 # decoding, FFmpeg's HTTPS through OpenSSL 3.5, and FFmpeg's decoders, demuxers and filters chosen
 # for films (engine/android/build.sh lists them), all linked with link-time optimisation. It
 # is packed as media_kit_libs_android_video packs its own: one .jar per ABI holding
@@ -26,19 +26,19 @@ WORKDIR /src
 
 # The same versions as windows.Dockerfile and linux.Dockerfile. zlib is our own static copy, as
 # on Linux, so nothing depends on which zlib a phone has.
-RUN git clone --depth 1 -b v1.3.2 https://github.com/madler/zlib \
+RUN git clone --depth 1 -b v1.4 https://github.com/madler/zlib \
     && git clone --depth 1 -b VER-2-15-0 https://github.com/freetype/freetype \
     && git clone --depth 1 -b v1.0.18 https://github.com/fribidi/fribidi \
-    && git clone --depth 1 -b 15.0.0 https://github.com/harfbuzz/harfbuzz \
+    && git clone --depth 1 -b 15.2.0 https://github.com/harfbuzz/harfbuzz \
     && git clone --depth 1 -b 0.17.5 https://github.com/libass/libass \
-    && git clone --depth 1 -b 1.5.4 https://github.com/videolan/dav1d \
+    && git clone --depth 1 -b 1.5.5 https://github.com/videolan/dav1d \
     && git clone --depth 1 --recurse-submodules --shallow-submodules -b v7.387.0 https://github.com/haasn/libplacebo \
-    && git clone --depth 1 -b openssl-3.5.9 https://github.com/openssl/openssl \
+    && git clone --depth 1 -b openssl-3.5.10 https://github.com/openssl/openssl \
     && git clone --depth 1 -b v0.42.0 https://github.com/mpv-player/mpv \
     && git clone --depth 1 -b v2.15.4 https://gitlab.gnome.org/GNOME/libxml2.git libxml2
 
-# FFmpeg's release/9.0 branch at the commit windows.Dockerfile names.
-ARG FFMPEG_COMMIT=d838f9f9aeb0e09b4d068e2af20a46a12640696f
+# FFmpeg n9.0.3, at the commit windows.Dockerfile names.
+ARG FFMPEG_COMMIT=76c070aa057b590b75343e848f8b98b03c496572
 RUN git init -q FFmpeg && cd FFmpeg \
     && git fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg $FFMPEG_COMMIT && git checkout -q FETCH_HEAD
 

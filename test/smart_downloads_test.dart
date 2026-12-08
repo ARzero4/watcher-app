@@ -66,7 +66,6 @@ void main() {
       store: store,
       titleOf: (_) => null,
       seasonsOf: (_) => seasons,
-      copiesOf: (_, _) async => null,
       clock: () => now,
     );
     final plan = smart.planFor('dark');
@@ -102,7 +101,6 @@ void main() {
       seasonsOf: (_) => [
         Season(1, [for (var n = 1; n <= 10; n++) Episode(n, null, null, null, null)]),
       ],
-      copiesOf: (_, _) async => null,
     );
     final plan = smart.planFor('dark');
     expect(plan.resume.map((d) => d.ep), ['1:4']);
@@ -124,7 +122,6 @@ void main() {
       ..progress = {
         'dark/1:4': {'time': 300, 'duration': 3000, 'updated': 1},
       };
-    var asked = 0;
     final smart = SmartDownloads(
       downloads: downloads,
       store: store,
@@ -143,15 +140,11 @@ void main() {
       seasonsOf: (_) => [
         Season(1, [for (var n = 1; n <= 10; n++) Episode(n, null, null, null, null)]),
       ],
-      copiesOf: (_, _) async {
-        asked++;
-        return null;
-      },
     );
     await smart.run();
     expect(downloads.items.single.state, DownloadState.failed);
     expect(downloads.held, isNotEmpty);
-    expect(asked, 0);
+    expect(downloads.items, hasLength(1), reason: 'nothing added');
   });
 
   testWidgets('a look comes within 20 seconds even while downloads change every second', (
@@ -175,7 +168,6 @@ void main() {
         return null;
       },
       seasonsOf: (_) => const [],
-      copiesOf: (_, _) async => null,
     )..watch();
     for (var s = 0; s < 45; s++) {
       // What a download's progress does every second.

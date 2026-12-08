@@ -19,6 +19,11 @@ final touchDevice = ValueNotifier<bool>(Platform.isAndroid || Platform.isIOS);
 bool bigTargets = Platform.isAndroid || Platform.isIOS;
 const touchTarget = 48.0;
 
+// One height for the controls that stand side by side in a row (chips, dropdown fields, buttons
+// such as Select, and the List and Posters switch), so their tops and bottoms line up: 44, and 48
+// on a TV, seen from across the room. A phone's are drawn at 44 too, in a finger's 48 (MinTarget).
+double get controlHeight => onTv ? 48 : 44;
+
 bool get isTouch => touchDevice.value;
 
 // The touch switch, for widgets that should change with it.
@@ -52,6 +57,9 @@ class TouchWatch extends StatelessWidget {
 
 // Whether the keyboard is typing into a text box, whose own keys come before any shortcut.
 // The box's focus sits inside its EditableText, so that's looked for above it too.
+// What pressing a thing is called in text: Tap on a phone or tablet, Select on a computer or TV.
+String get pressWord => handheld ? 'Tap' : 'Select';
+
 bool typingInBox() {
   final focused = FocusManager.instance.primaryFocus?.context;
   return focused?.widget is EditableText ||
@@ -119,9 +127,12 @@ class Tap extends StatefulWidget {
     this.onFocus,
     this.label,
     this.onHold,
+    this.autofocus = false,
   });
 
   final Widget Function(BuildContext context, bool hover) builder;
+  // Takes the keyboard's or remote's focus as it first shows (a TV title page's Play).
+  final bool autofocus;
   final VoidCallback? onTap;
   // Holding OK (a remote), Enter or a controller's A, for a second thing to do, such as adding a
   // poster to My list. A short press still does [onTap], when the key comes up.
@@ -186,6 +197,7 @@ class _TapState extends State<Tap> {
     // A label stands for what's drawn, so a screen reader doesn't read the text inside as well.
     final detector = FocusableActionDetector(
       enabled: onTap != null,
+      autofocus: widget.autofocus,
       mouseCursor: onTap == null ? SystemMouseCursors.basic : SystemMouseCursors.click,
       onShowHoverHighlight: (v) {
         // Under touch nothing starts hovering, but a hover that started still ends.
@@ -326,12 +338,15 @@ class FilterButton extends StatelessWidget {
     required this.onTap,
     this.count = 0,
     this.keepRoom = false,
+    this.height,
   });
 
   final String label;
   final VoidCallback? onTap;
   final int count;
   final bool keepRoom;
+  // controlHeight unless given: the header's are 40, as its search box is.
+  final double? height;
 
   @override
   Widget build(BuildContext context) => Tap(
@@ -339,7 +354,7 @@ class FilterButton extends StatelessWidget {
     builder: (_, hover) => AnimatedContainer(
       duration: const Duration(milliseconds: 150),
       curve: ease,
-      height: 40,
+      height: height ?? controlHeight,
       padding: const EdgeInsets.symmetric(horizontal: Space.s4),
       decoration: BoxDecoration(
         color: Tone.control,

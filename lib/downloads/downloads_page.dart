@@ -3,7 +3,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 
 import '../android/host.dart';
@@ -16,6 +16,7 @@ import '../design/tokens.dart';
 import '../home/widgets.dart' show ThumbTitle;
 import '../player/menu_parts.dart' show MenuSegments;
 import '../player/streams.dart' show watchHref;
+import '../shell/note.dart' show showNote, showNoteWith;
 import '../shell/router.dart';
 import 'downloads.dart';
 
@@ -50,9 +51,16 @@ class DownloadsPage extends StatelessWidget {
         final running = d.active.length, queued = d.waiting.length;
         final going = d.items.where(_going).toList();
         final done = d.items.where((i) => !_going(i)).toList();
+        // Films and episodes played to their end (not in tests, which have no account).
+        final watched = downloads == null ? d.watched(app.store.finished) : const <Download>[];
         final status = [
           if (running > 0) '$running downloading at ${bytes(d.speed)}/s',
-          if (queued > 0) d.mayDownload ? '$queued waiting' : '$queued waiting for Wi-Fi',
+          if (queued > 0)
+            !d.mayDownload
+                ? '$queued waiting for Wi-Fi${d.vpnMetered ? ' (VPN counted as mobile data)' : ''}'
+                : !d.online
+                ? '$queued waiting for a connection'
+                : '$queued waiting',
         ].join(', ');
         // "All" only when there's more than one to act on, and something they'd change.
         final many = going.length > 1;
@@ -72,6 +80,13 @@ class DownloadsPage extends StatelessWidget {
               title: 'Downloaded',
               // A swipe can't be seen, so it's said once.
               note: phone ? 'Tap to play. Swipe left to remove.' : null,
+              actions: [
+                if (watched.isNotEmpty)
+                  FilterButton(
+                    label: 'Delete watched',
+                    onTap: () => _deleteWatched(context, d, watched),
+                  ),
+              ],
               rows: _grouped(done, d, titleOf, done: true),
             ),
         ];
@@ -314,15 +329,22 @@ class _ShowState extends State<_Show> {
       seasons.putIfAbsent(_number(d).$1, () => []).add(d);
     }
     final bySeason = seasons.length > 1 || (movie?.seasons ?? 1) > 1;
+    final finished = items.where((d) => d.state == DownloadState.done).length;
     final summary = [
       _count(items.length, 'episode'),
+      if (finished < items.length) '$finished done',
       if (size > 0) bytes(size),
       if (running > 0) '$running downloading',
     ].join(', ');
+    // Together, the episodes' progress so far.
+    final share = items.isEmpty
+        ? 0.0
+        : items.fold(0.0, (n, d) => n + (d.state == DownloadState.done ? 1 : d.progress)) /
+              items.length;
     final actions = [
       if (items.any(_moving))
         FilterButton(
-          label: 'Pause',
+          label: 'Pause all',
           onTap: () {
             for (final d in items.where(_moving)) {
               downloads.pause(d);
@@ -331,7 +353,7 @@ class _ShowState extends State<_Show> {
         ),
       if (items.any(_stopped))
         FilterButton(
-          label: 'Resume',
+          label: 'Resume all',
           onTap: () {
             for (final d in items.where(_stopped)) {
               downloads.resume(d);
@@ -340,7 +362,10 @@ class _ShowState extends State<_Show> {
         ),
       // A phone removes the show with a swipe instead.
       if (!narrow)
-        FilterButton(label: 'Remove', onTap: () => _confirmRemoveAll(context, first.title, items)),
+        FilterButton(
+          label: 'Remove all',
+          onTap: () => _confirmRemoveAll(context, first.title, items),
+        ),
     ];
     final heading = Container(
       padding: const EdgeInsets.symmetric(vertical: Space.s4),
@@ -378,6 +403,18 @@ class _ShowState extends State<_Show> {
                   summary,
                   style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
                 ),
+                if (finished < items.length)
+                  Padding(
+                    padding: const EdgeInsets.only(top: Space.s2),
+                    child: SizedBox(
+                      height: 4,
+                      child: LinearProgressIndicator(
+                        value: share,
+                        backgroundColor: Tone.rule,
+                        color: Tone.print,
+                      ),
+                    ),
+                  ),
                 if (actions.isNotEmpty) ...[
                   const SizedBox(height: Space.s3),
                   Wrap(spacing: Space.s2, runSpacing: Space.s2, children: actions),
@@ -431,8 +468,22 @@ class _ShowState extends State<_Show> {
     );
   }
 
-  // True once they're gone.
+  // True once they're gone. Nothing saved of any yet: they go at once, with Undo, rather than a
+  // question. Any copy still being looked up stops, and nothing more of them is started.
   Future<bool> _confirmRemoveAll(BuildContext context, String title, List<Download> items) async {
+    if (items.every(Downloads.nothingSaved)) {
+      final downloads = widget.downloads;
+      final at = {for (final d in items) d: downloads.items.indexOf(d)};
+      final removing = downloads.removeAll(items);
+      showNote(
+        context,
+        'Removed ${_count(items.length, 'episode')} of $title.',
+        duration: const Duration(seconds: 6),
+        action: 'Undo',
+        onAction: () => unawaited(removing.then((_) => downloads.putBackAll(at))),
+      );
+      return true;
+    }
     // Only finished files can be kept, and on a phone only those outside Watcher's own storage,
     // where another app can still reach them.
     final keepable = <Download>{
@@ -450,10 +501,7 @@ class _ShowState extends State<_Show> {
     if (choice == null) return false;
     // An unfinished episode's parts are no use to anyone. All leave the list at once; their
     // files are deleted after.
-    await Future.wait([
-      for (final d in items)
-        widget.downloads.remove(d, deleteFile: choice || !keepable.contains(d)),
-    ]);
+    await widget.downloads.removeAll(items, deleteFile: (d) => choice || !keepable.contains(d));
     return true;
   }
 }
@@ -518,7 +566,9 @@ Future<bool?> _askRemove(
                     label: many ? 'Keep the files' : 'Keep the file',
                     onTap: () => Navigator.of(context).pop(false),
                   ),
-                FilterButton(label: 'Cancel', onTap: () => Navigator.of(context).pop()),
+                _FocusFirst(
+                  child: FilterButton(label: 'Cancel', onTap: () => Navigator.of(context).pop()),
+                ),
               ],
             ),
           ],
@@ -527,6 +577,40 @@ Future<bool?> _askRemove(
     ),
   ),
 );
+
+// On a TV, the remote's focus starts on [child] (Cancel), so a first press of OK, or a press
+// meant for something behind, can't delete anything. Elsewhere it does nothing.
+class _FocusFirst extends StatefulWidget {
+  const _FocusFirst({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_FocusFirst> createState() => _FocusFirstState();
+}
+
+class _FocusFirstState extends State<_FocusFirst> {
+  final _outer = FocusNode(skipTraversal: true, canRequestFocus: false);
+
+  @override
+  void initState() {
+    super.initState();
+    if (!onTv) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _outer.descendants.where((n) => n.canRequestFocus).firstOrNull?.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _outer.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Focus(focusNode: _outer, child: widget.child);
+}
 
 String _count(int n, String thing) => '$n ${n == 1 ? thing : '${thing}s'}';
 
@@ -675,13 +759,20 @@ class DownloadSettings extends StatelessWidget {
                   onTap: () async {
                     if (Platform.isAndroid) return _chooseOnPhone(context, d);
                     final chosen = await getDirectoryPath();
-                    if (chosen != null) d.setSettings(folder: chosen);
+                    if (chosen == null) return;
+                    final before = await d.place;
+                    d.setSettings(folder: chosen);
+                    if (context.mounted) await _offerMove(context, d, before);
                   },
                 ),
               if (Platform.isAndroid && d.folder.isNotEmpty)
                 FilterButton(
                   label: 'Use Watcher’s storage',
-                  onTap: () => d.setSettings(folder: ''),
+                  onTap: () async {
+                    final before = await d.place;
+                    d.setSettings(folder: '');
+                    if (context.mounted) await _offerMove(context, d, before);
+                  },
                 ),
             ],
           ),
@@ -696,16 +787,8 @@ class DownloadSettings extends StatelessWidget {
 // for access to the phone's storage. New downloads go there; ones already saved stay put.
 Future<void> _chooseOnPhone(BuildContext context, Downloads d) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
-  void note(String text) => messenger
-    ?..hideCurrentSnackBar()
-    ..showSnackBar(
-      SnackBar(
-        content: Text(text, style: textStyle(size: TypeSize.fs15, height: 1.3)),
-        backgroundColor: Tone.surface3,
-        behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 8),
-      ),
-    );
+  // Clear of a phone's tab bar (note.dart).
+  void note(String text) => showNoteWith(messenger, text, duration: const Duration(seconds: 8));
   final chosen = await AndroidHost.chooseFolder();
   if (chosen == null) return;
   final path = chosen.path;
@@ -723,7 +806,9 @@ Future<void> _chooseOnPhone(BuildContext context, Downloads d) async {
       );
     }
   }
+  final before = await d.place;
   d.setSettings(folder: path);
+  if (context.mounted) await _offerMove(context, d, before);
   note(
     chosen.onCard
         ? 'Before Android 11, Watcher can save to an SD card only in its own folder there. New '
@@ -731,6 +816,96 @@ Future<void> _chooseOnPhone(BuildContext context, Downloads d) async {
         : 'New downloads are saved to $path.',
   );
 }
+
+// The download folder changed: the films already saved in the old one can move to the new one
+// too, asked once. Those that can't move stay where they are and still play.
+Future<void> _offerMove(BuildContext context, Downloads d, String before) async {
+  final now = await d.place;
+  final root = '$before${Platform.pathSeparator}';
+  final there = d.items.where((x) => x.state == DownloadState.done && x.file.startsWith(root));
+  if (now == before || there.isEmpty || !context.mounted) return;
+  final n = there.length;
+  final yes = await _askYesNo(
+    context,
+    question: n == 1
+        ? 'Move the film already downloaded?'
+        : 'Move the $n films already downloaded?',
+    text: 'They move from $before to the new folder. Otherwise they stay where they are.',
+    yes: n == 1 ? 'Move it' : 'Move them',
+    no: 'Leave them',
+  );
+  if (yes != true || !context.mounted) return;
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  final moved = await d.moveAll(before, now);
+  showNoteWith(
+    messenger,
+    moved == n
+        ? (n == 1 ? 'Moved.' : 'Moved all $n.')
+        : 'Moved $moved of $n. The rest stay in $before (in use, or no room).',
+    duration: const Duration(seconds: 6),
+  );
+}
+
+// Delete the downloads of what's been played to its end, after asking.
+Future<void> _deleteWatched(BuildContext context, Downloads d, List<Download> watched) async {
+  final n = watched.length;
+  final yes = await _askYesNo(
+    context,
+    question: n == 1 ? 'Delete 1 watched download?' : 'Delete $n watched downloads?',
+    text: 'Films and episodes played to their end are deleted from this device.',
+    yes: 'Delete',
+    no: 'Cancel',
+  );
+  if (yes != true) return;
+  await Future.wait([for (final x in watched) d.remove(x)]);
+}
+
+Future<bool?> _askYesNo(
+  BuildContext context, {
+  required String question,
+  required String text,
+  required String yes,
+  required String no,
+}) => showDialog<bool>(
+  context: context,
+  barrierColor: Tone.veil,
+  builder: (context) => Center(
+    child: Container(
+      width: 400,
+      margin: const EdgeInsets.symmetric(horizontal: Space.s4),
+      padding: const EdgeInsets.all(Space.s6),
+      decoration: BoxDecoration(
+        color: Tone.surface2,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: Tone.edgeSide),
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(question, style: textStyle(size: TypeSize.fs21, weight: 600)),
+            const SizedBox(height: Space.s3),
+            Text(text, style: textStyle(color: Tone.silver)),
+            const SizedBox(height: Space.s6),
+            Wrap(
+              spacing: Space.s2,
+              runSpacing: Space.s2,
+              children: [
+                FilterButton(label: yes, onTap: () => Navigator.of(context).pop(true)),
+                // On a TV, the remote starts on the choice that changes nothing.
+                _FocusFirst(
+                  child: FilterButton(label: no, onTap: () => Navigator.of(context).pop(false)),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ),
+  ),
+);
 
 // Says why Android is about to ask, and that the page it opens has one switch to turn on.
 Future<bool?> _askAccess(BuildContext context) => showDialog<bool>(
@@ -806,9 +981,15 @@ class _Row extends StatelessWidget {
       // Under "Downloaded", the size is all that's left to say.
       DownloadState.done => bytes(d.total),
       DownloadState.failed => d.error,
-      DownloadState.queued => d.received > 0 ? 'Waiting, ${_size(d)}' : 'Waiting',
+      // With no connection at all, it says so rather than seem stuck or failed.
+      DownloadState.queued => [
+        downloads.online ? 'Waiting' : 'Waiting for a connection',
+        if (d.received > 0) _size(d),
+      ].join(', '),
       DownloadState.paused => 'Paused, ${_size(d)}',
       // A torrent with few peers waits for more, which can take minutes.
+      // An episode queued with its series: its copy is being looked up.
+      DownloadState.downloading when d.finding => 'Finding a copy',
       DownloadState.downloading when d.waitingForPeers => [
         _size(d),
         switch (d.peers) {
@@ -941,6 +1122,19 @@ class _Row extends StatelessWidget {
   // True once it's gone. A finished film in Watcher's own storage on a phone isn't offered to
   // be kept: once it's out of the list, no app could reach it.
   Future<bool> _confirmRemove(BuildContext context, Download d) async {
+    // Nothing saved yet: gone at once, with Undo rather than a question.
+    if (Downloads.nothingSaved(d)) {
+      final at = downloads.items.indexOf(d);
+      final removing = downloads.remove(d);
+      showNote(
+        context,
+        'Removed ${nested ? d.label : d.title}.',
+        duration: const Duration(seconds: 6),
+        action: 'Undo',
+        onAction: () => unawaited(removing.then((_) => downloads.putBack(d, at))),
+      );
+      return true;
+    }
     final keepable = d.state == DownloadState.done && !await Downloads.inOwnStorage(d.file);
     if (!context.mounted) return false;
     final choice = await _askRemove(
@@ -1020,8 +1214,8 @@ class _IconButton extends StatelessWidget {
     onTap: onTap,
     label: label,
     builder: (_, hover) => Container(
-      width: 40,
-      height: 40,
+      width: controlHeight,
+      height: controlHeight,
       decoration: BoxDecoration(
         color: Tone.control,
         borderRadius: BorderRadius.circular(4),

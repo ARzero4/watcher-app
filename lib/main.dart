@@ -3,7 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 
@@ -14,33 +14,46 @@ import 'android/host.dart';
 import 'app.dart';
 import 'browse/addons_page.dart';
 import 'browse/browse_page.dart';
+import 'browse/coming_page.dart';
 import 'browse/filter_sheet.dart';
 import 'browse/my_list_page.dart';
+import 'browse/person_page.dart';
 import 'design/display_size.dart';
 import 'design/picture.dart' show NetPicture;
+import 'design/smooth_wheel.dart';
 import 'design/tokens.dart';
 import 'downloads/downloads_page.dart';
+import 'home/continue_shelf.dart' show ContinuePage;
 import 'home/home_page.dart';
 import 'player/decoders.dart';
 import 'player/engine.dart' show Engine;
 import 'player/mini_player.dart';
 import 'player/opened_file.dart';
+import 'player/room_link.dart';
 import 'player/screen_hdr.dart';
+import 'player/together.dart' show Live;
 import 'player/torrents.dart';
 import 'player/watch_page.dart';
 import 'browse/franchise_page.dart';
 import 'shell/controls_page.dart';
 import 'shell/header.dart';
+import 'shell/note.dart';
 import 'shell/portrait.dart';
+import 'shell/quit_guard.dart';
+import 'shell/requests_page.dart';
 import 'shell/router.dart';
 import 'shell/window_bar.dart';
 import 'title/title_page.dart';
+import 'data/catalogue_file.dart' show newerCatalogueNeedsApp;
 import 'data/filters.dart' show browsePaths, phoneAddress;
+import 'data/dub_names.dart' show catalogueSource;
+import 'data/people.dart' show peopleSource;
 import 'design/tap.dart' show TouchWatch, bigTargets, touchDevice, typingInBox;
-import 'home/widgets.dart' show LinkButton;
+import 'home/widgets.dart' show LinkButton, cardsOpened, refocusCard;
 import 'shell/settings_page.dart';
 import 'shell/licences.dart';
 import 'shell/update_check.dart';
+import 'shell/year_page.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -88,8 +101,14 @@ Future<void> main(List<String> args) async {
   // Closing the window first sends any list or progress change the account hasn't got yet, and
   // so does quitting to update itself.
   beforeQuit = _closingSave;
+  // Closing or updating asks first while downloads run or a film is in the small window.
+  QuitGuard.watch();
   await saveBeforeClosing(_closingSave);
+  // A room's link Watcher was started with, and those it's handed while open (room_link.dart).
+  await RoomLinks.start(args);
   runApp(const Watcher());
+  // What's no longer needed on this device goes, a minute on (data/tidy.dart).
+  unawaited(app.tidySoon());
 }
 
 Future<void> _startAndroid() async {
@@ -109,7 +128,11 @@ Future<void> _pictureMemory() async {
   if (await Engine.lowMemory()) PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
 }
 
+// Set by the pages while they show: keeps the section open now and how far down it is.
+void Function()? _keepPlace;
+
 Future<void> _closingSave() async {
+  _keepPlace?.call();
   app.playerPrefs.flush();
   unawaited(app.flushSync());
   final until = DateTime.now().add(const Duration(seconds: 3));
@@ -124,6 +147,11 @@ Future<void> _closingSave() async {
 final _phone = Platform.isAndroid || Platform.isIOS || portraitPhone;
 const _toTop = Duration(milliseconds: 350);
 const tvOverscan = EdgeInsets.symmetric(horizontal: 48, vertical: 27);
+const pageTextMost = 2.0, barTextMost = 1.3;
+
+// The bars and the player keep to 1.3× however large the text is set: their heights are fixed.
+Widget barText(Widget child) =>
+    MediaQuery.withClampedTextScaling(maxScaleFactor: barTextMost, child: child);
 
 class Watcher extends StatelessWidget {
   const Watcher({super.key});
@@ -140,16 +168,36 @@ class Watcher extends StatelessWidget {
         selectionColor: Tone.print,
         cursorColor: Tone.print,
       ),
+      // material_ui dims behind dialogs, sheets and drawers at 32%; the SDK's Material, which
+      // the app was made with, at 54%. Kept at 54% wherever a call doesn't set its own.
+      dialogTheme: const DialogThemeData(barrierColor: Colors.black54),
+      bottomSheetTheme: const BottomSheetThemeData(modalBarrierColor: Colors.black54),
+      drawerTheme: const DrawerThemeData(scrimColor: Colors.black54),
+      // material_ui draws an Android page's slide (the Licences page) from a snapshot of it;
+      // drawn live, as before.
+      pageTransitionsTheme: PageTransitionsTheme(
+        builders: {
+          ...const PageTransitionsTheme().builders,
+          TargetPlatform.android: const PredictiveBackPageTransitionsBuilder(
+            allowSnapshotting: false,
+          ),
+        },
+      ),
     ),
     scrollBehavior: const _Scrolling(),
-    // A phone set to very large text still fits the bars and cards; the page reflows up to 1.3×.
+    // Text set larger in a phone's or tablet's settings: the pages reflow up to twice the size,
+    // for those who need it; the bars and the player, which have fixed heights, up to 1.3×
+    // (barText). A computer or TV goes up to 1.3× everywhere.
     builder: (context, child) => TouchWatch(
       child: ResizeEdges(
         child: portraitFrame(
           context,
           DisplayScaled(
             child: AboveDialogs(
-              child: MediaQuery.withClampedTextScaling(maxScaleFactor: 1.3, child: child!),
+              child: MediaQuery.withClampedTextScaling(
+                maxScaleFactor: handheld ? pageTextMost : barTextMost,
+                child: child!,
+              ),
             ),
           ),
         ),
@@ -367,6 +415,12 @@ class _GateState extends State<Gate> {
     });
   }
 
+  // A room's link opened Watcher before it was signed in: the room is joined once it is.
+  String? get linkNotice {
+    final code = RoomLinks.waiting.value ?? roomCodeFrom(AndroidHost.openPlace.value);
+    return code == null ? null : 'Sign in, and you’ll join the room $code.';
+  }
+
   Widget get screen => switch (stage) {
     // Only waiting: just the logo. Words come only when there's something to do.
     Stage.starting => WaitScreen(pointer: pointer, title: '', text: ''),
@@ -380,9 +434,22 @@ class _GateState extends State<Gate> {
     Stage.signIn => AccessScreen(
       api: app.api,
       pointer: pointer,
-      notice: notice,
+      notice: notice ?? linkNotice,
       onSignedIn: afterSignIn,
     ),
+    // A catalogue only a newer Watcher reads: once the update is found, it's offered here, as
+    // the pages that would show it can't open yet.
+    Stage.catalogue when catalogueProblem == newerCatalogueNeedsApp =>
+      ValueListenableBuilder<UpdateState>(
+        valueListenable: app.updates.state,
+        builder: (_, now, _) => WaitScreen(
+          pointer: pointer,
+          title: 'Getting Watcher ready',
+          text: catalogueProblem!,
+          action: now.update == null ? 'Try again' : 'Update Watcher',
+          onAction: now.update == null ? afterSignIn : () => unawaited(app.updates.install()),
+        ),
+      ),
     Stage.catalogue => WaitScreen(
       pointer: pointer,
       title: catalogueProblem == null ? '' : 'Getting Watcher ready',
@@ -420,6 +487,19 @@ class _GateState extends State<Gate> {
                 height: buttonsHeight,
                 child: WindowDrag(seeThrough: true),
               ),
+            // Before the pages open, an update being fetched or ready to install says so here.
+            if (stage == Stage.catalogue)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: Space.s6,
+                child: ValueListenableBuilder<UpdateState>(
+                  valueListenable: app.updates.state,
+                  builder: (_, now, _) => now.stage == UpdateStage.none || now.hidden
+                      ? const SizedBox.shrink()
+                      : Center(child: UpdateNote(now)),
+                ),
+              ),
             // A narrow window, once signed in, has them at the end of its bar instead, and the
             // player shows its own, hidden with its controls.
             if (stage != Stage.ready || !phoneLayout(MediaQuery.sizeOf(context)))
@@ -452,7 +532,8 @@ class Shell extends StatefulWidget {
 class _ShellState extends State<Shell> with WidgetsBindingObserver {
   final router = AppRouter();
   // Flutter's own memory of the offset would hand one page's to the next; `left` does the job.
-  final scroll = ScrollController(keepScrollOffset: false);
+  // A wheel's notches glide (smooth_wheel.dart).
+  final scroll = SmoothWheelController(keepScrollOffset: false);
   // Where each address was left, so going back lands in the same place.
   final left = <Uri, double>{};
   late Uri at = router.here;
@@ -470,6 +551,19 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
   void onCatalogue() {
     if (mounted) setState(() {});
+    checkFollowing();
+  }
+
+  // Whether a followed series has a new episode, for the badge by My list. Looked at again as
+  // pages open, so a day turning over is noticed too.
+  void checkFollowing({bool start = false}) {
+    try {
+      start
+          ? app.following.watch(app.store, () => app.catalogue)
+          : app.following.check(app.store, app.catalogue);
+    } on Object {
+      // No catalogue to read (a preview build): no badge.
+    }
   }
 
   // A film went into the mini player, or out of it.
@@ -481,6 +575,16 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // Two moves before a frame (a page that tidies its own address) would otherwise save the
     // page still on screen as the one just left.
     if (scroll.hasClients && built == at) left[at] = scroll.offset;
+    if (built == at) keepPlace(at);
+    if (router.path == '/' || sections.contains(router.path)) {
+      app.memory
+        ..set('lastPlace', router.here.toString())
+        ..set('lastScroll', left[router.here] ?? 0.0);
+    }
+    // Back to a page a card was opened from: on a TV, the remote's focus goes back to that card.
+    refocusCard.value = cardsOpened[router.here.toString()];
+    // Only as the page first shows: a card that comes along later doesn't take it.
+    Timer(const Duration(seconds: 1), () => refocusCard.value = null);
     at = router.here;
     // The player in the full window draws its own window buttons; the mini player sits over
     // the pages, which have theirs.
@@ -499,6 +603,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // A new page, not a search being typed: a newer catalogue, downloaded, can take over now.
     // Not while the box still has the cursor, which would empty the results under the words.
     if (!typingSearch) app.takeCatalogueIfFree();
+    checkFollowing();
     // Opened straight into a film, the catalogue is read once the player is left.
     if (!watching && early?.isActive != true) unawaited(app.library.load(app.store.region));
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -512,9 +617,22 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     super.initState();
     router.addListener(onRoute);
     MiniPlayer.shared.addListener(onDock);
+    // Back on Home, scrolled down, first goes to the top; the next Back leaves.
+    BackSteps.add(homeToTop);
+    _keepPlace = keepPlace;
+    WidgetsBinding.instance.addPostFrameCallback((_) => openLastPlace());
     inPlayer.value = watching;
+    // Signed in: the person's other devices can find and steer this one, and rooms reach it
+    // (player/together.dart).
+    Live.shared.begin(router);
     // A newer catalogue taking over redraws the page from it.
     app.catalogueChanged.addListener(onCatalogue);
+    // Directors and cast (data/people.dart) and Hindi dub names come from the catalogue in use.
+    catalogueSource = () => app.catalogue;
+    peopleSource = () {
+      final c = app.catalogue;
+      return c.closed ? null : c.db;
+    };
     if (shots.isNotEmpty) selfPortrait();
     HardwareKeyboard.instance.addHandler(onKey);
     WidgetsBinding.instance.addObserver(this);
@@ -527,6 +645,12 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     AndroidHost.openPlace.addListener(toPlace);
     if (AndroidHost.openPlace.value != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) => toPlace());
+    }
+    // A room's link: the room is joined, also when the link opened Watcher or came while the
+    // sign-in page was up.
+    RoomLinks.waiting.addListener(toRoomLink);
+    if (RoomLinks.waiting.value != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => toRoomLink());
     }
     // A video file another app opened Watcher with plays straight away, also when it's what
     // started Watcher, or arrived while the sign-in page was up.
@@ -543,11 +667,18 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       if (now != raised) setState(() => raised = now);
     });
     FocusManager.instance.addListener(onFocus);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) checkFollowing(start: true);
+    });
     // The whole catalogue is read a moment after Home is up, on a thread of its own, so Filter
     // and search have it ready when they're opened rather than loading then. Not in the player,
     // which wants the device to itself as it starts.
     early = Timer(const Duration(seconds: 3), () {
       if (mounted && !watching) unawaited(app.library.load(app.store.region));
+    });
+    // Titles the person asked for that are in Watcher now, said once (requests_page.dart).
+    Timer(const Duration(seconds: 6), () {
+      if (mounted && !watching) unawaited(tellAddedRequests(context));
     });
   }
 
@@ -617,7 +748,26 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     final place = AndroidHost.openPlace.value;
     if (!mounted || place == null) return;
     AndroidHost.openPlace.value = null;
+    // A room's link, from Android (placeFrom): joined, not gone to.
+    if (roomCodeFrom(place) != null) return RoomLinks.heard(place);
     router.go(place);
+  }
+
+  void toRoomLink() {
+    final code = RoomLinks.waiting.value;
+    if (!mounted || code == null) return;
+    RoomLinks.waiting.value = null;
+    unawaited(() async {
+      final said = await RoomLinks.join(
+        code,
+        join: Live.shared.join,
+        current: () => Live.shared.room.value,
+        playerOpen: () => Live.shared.player != null,
+        // Over a film playing here (one that can't be in a room: a file), in its place.
+        open: (href) => router.go(href, replace: router.path.startsWith('/watch/')),
+      );
+      if (mounted) showNote(context, said);
+    }());
   }
 
   void toOpenedFile() {
@@ -632,23 +782,77 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     final name = OpenedFiles.refused.value;
     if (!mounted || name == null) return;
     OpenedFiles.refused.value = null;
-    ScaffoldMessenger.maybeOf(context)
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          backgroundColor: Tone.surface3,
-          content: Text(
-            'Watcher couldn’t open $name.',
-            style: textStyle(size: TypeSize.fs15, height: 1.3),
-          ),
-        ),
-      );
+    showNote(context, 'Watcher couldn’t open $name.');
   }
 
   // The tab already showing, tapped again: back to the top of its page.
   void toTop() {
     if (scroll.hasClients) unawaited(scroll.animateTo(0, duration: _toTop, curve: ease));
+  }
+
+  bool homeToTop() {
+    if (!mounted || router.path != '/' || watching) return false;
+    if (!scroll.hasClients || scroll.offset < 40) return false;
+    toTop();
+    return true;
+  }
+
+  // The section open now and how far down it is, kept for the next start (ui_memory.dart). Not
+  // a title or the player: Watcher opens on the place they belong to.
+  void keepPlace([Uri? left]) {
+    final place = left ?? router.here;
+    if (!mounted || !(place.path == '/' || sections.contains(place.path))) return;
+    if (left == null && watching) return;
+    app.memory.set('lastPlace', place.toString());
+    if (scroll.hasClients && built == place) app.memory.set('lastScroll', scroll.offset);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused) keepPlace();
+  }
+
+  // At start: the section open last, as far down as it was, once its list has come.
+  void openLastPlace() {
+    if (!mounted || shots.isNotEmpty || router.path != '/') return;
+    final saved = app.memory.get<String>('lastPlace');
+    final place = saved == null ? null : Uri.tryParse(saved);
+    final down = app.memory.get<num>('lastScroll')?.toDouble() ?? 0;
+    if (place == null || !(place.path == '/' || sections.contains(place.path))) return;
+    if (place.path != '/') router.go(place.toString());
+    if (down <= 0) return;
+    var tries = 0;
+    void again() {
+      if (!mounted || router.here.toString() != (rewrittenOf(place)) || tries++ > 20) return;
+      if (scroll.hasClients && scroll.position.maxScrollExtent >= down) {
+        scroll.jumpTo(down);
+        return;
+      }
+      Future<void>.delayed(const Duration(milliseconds: 250), again);
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) => again());
+  }
+
+  String rewrittenOf(Uri place) => (router.rewrite?.call(place) ?? place).toString();
+
+  // Escape or Backspace on a computer's page, when nothing on it took the key: Back.
+  KeyEventResult onPageKey(FocusNode _, KeyEvent e) {
+    if (e is! KeyDownEvent || handheld || onTv || typingInBox()) return KeyEventResult.ignored;
+    final key = e.logicalKey;
+    if (key != LogicalKeyboardKey.escape && key != LogicalKeyboardKey.backspace) {
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.escape && fullscreen.value) return KeyEventResult.ignored;
+    if (BackSteps.closeOne()) return KeyEventResult.handled;
+    if (router.canGoBack) {
+      router.back();
+    } else if (router.path != '/') {
+      router.go('/', replace: true);
+    } else {
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
   }
 
   @override
@@ -659,9 +863,12 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     AndroidHost.openDownloads.removeListener(toDownloads);
     AndroidHost.openPlace.removeListener(toPlace);
+    RoomLinks.waiting.removeListener(toRoomLink);
     OpenedFiles.waiting.removeListener(toOpenedFile);
     OpenedFiles.refused.removeListener(sayRefused);
     router.removeListener(onRoute);
+    Live.shared.end();
+    phoneNavShown = false;
     // Back to the sign-in page: a film in the mini player goes with the pages.
     MiniPlayer.shared
       ..removeListener(onDock)
@@ -720,17 +927,25 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     if (parts.length == 3 && parts[1] == 'franchise') {
       return FranchisePage(key: ValueKey(router.path), id: parts[2], router: router);
     }
+    if (parts.length == 3 && parts[1] == 'person') {
+      final fold = Uri.decodeComponent(parts[2]);
+      return PersonPage(key: ValueKey(router.path), fold: fold, router: router);
+    }
     if (parts.length == 3 && parts[1] == 'title') {
       return box(TitlePage(key: ValueKey(router.path), slug: parts[2], router: router, top: top));
     }
     return switch (router.path) {
       '/' => box(HomePage(router: router, top: top)),
       '/list' => MyListPage(router: router),
+      '/continue' => box(ContinuePage(router: router)),
+      '/coming' => box(ComingPage(router: router)),
+      '/year' => box(const YearPage()),
       '/franchises' => FranchisesPage(router: router),
       '/addons' => box(const AddonsPage()),
       '/downloads' => box(DownloadsPage(router: router)),
       '/settings' => box(SettingsPage(router: router)),
       '/controls' => box(const ControlsPage()),
+      '/requests' => box(const RequestsPage()),
       _ => box(NotFoundPage(router: router)),
     };
   }
@@ -784,10 +999,32 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   // which has keys of its own; not with a dialog or menu over the page; and once per press, not
   // again as the key repeats.
   bool onKey(KeyEvent e) {
-    if (e is! KeyDownEvent || !mounted || watching || typingInBox()) return false;
+    if (e is! KeyDownEvent || !mounted || watching) return false;
     if (Navigator.maybeOf(context)?.canPop() ?? false) return false;
     final keys = HardwareKeyboard.instance;
     final key = e.logicalKey;
+    // On a computer, F11 fills the screen with the pages too, and Escape leaves it, as in a
+    // browser. Ctrl+F (⌘F on a Mac) opens the filters, from the search page when the page has
+    // no list. Both work while typing in the search box too.
+    if (!handheld && !onTv) {
+      if (key == LogicalKeyboardKey.f11) {
+        unawaited(setFullscreen(!fullscreen.value));
+        return true;
+      }
+      if (key == LogicalKeyboardKey.escape && fullscreen.value && !typingInBox()) {
+        unawaited(setFullscreen(false));
+        return true;
+      }
+      final command = Platform.isMacOS ? keys.isMetaPressed : keys.isControlPressed;
+      if (command && key == LogicalKeyboardKey.keyF && !keys.isAltPressed) {
+        if (!browsePaths.contains(router.path)) router.go('/all');
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) openFiltersFor(context, router);
+        });
+        return true;
+      }
+    }
+    if (typingInBox()) return false;
     final back =
         (keys.isAltPressed && key == LogicalKeyboardKey.arrowLeft) ||
         (keys.isMetaPressed && key == LogicalKeyboardKey.bracketLeft);
@@ -826,12 +1063,15 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // past the camera cutout and the bars too, so the film sits in the middle of the screen. Its
     // key is the one the mini player uses for it too, so moving between them keeps the player.
     if (watching) {
+      phoneNavShown = false;
       return ValueListenableBuilder<bool>(
         valueListenable: fullscreen,
-        child: WatchPage(
-          key: MiniPlayer.shared.keyFor(router.here),
-          address: router.here,
-          router: router,
+        child: barText(
+          WatchPage(
+            key: MiniPlayer.shared.keyFor(router.here),
+            address: router.here,
+            router: router,
+          ),
         ),
         builder: (_, full, player) => SafeArea(
           left: _phone && !full,
@@ -853,7 +1093,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       // still fills the screen.
       child: Padding(
         padding: onTv ? tvOverscan : EdgeInsets.zero,
-        child: Focus(autofocus: true, child: browsing()),
+        child: Focus(autofocus: true, onKeyEvent: onPageKey, child: browsing()),
       ),
     );
   }
@@ -877,6 +1117,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         ? 0.0
         : phoneBarSpace(context);
     final nav = phone && !keyboard;
+    // Notes along the bottom float clear of it (note.dart).
+    phoneNavShown = nav;
     final under = phone ? MediaQuery.paddingOf(context).bottom : 0.0;
     final bottom = (nav ? phoneNavHeight : 0.0) + under;
     built = router.here;
@@ -917,7 +1159,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                     setState(() => headerHeights[layout] = height);
                   }
                 },
-                child: Header(router: router, raised: raised, pointer: widget.pointer),
+                child: barText(Header(router: router, raised: raised, pointer: widget.pointer)),
               ),
             ),
             if (nav)
@@ -925,7 +1167,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                 left: 0,
                 right: 0,
                 bottom: 0,
-                child: PhoneNav(router: router, onTop: toTop),
+                child: barText(PhoneNav(router: router, onTop: toTop)),
               ),
             Positioned(
               left: 0,
@@ -954,11 +1196,13 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
               MiniDock(
                 phone: phone,
                 clear: EdgeInsets.only(top: phone ? phoneBarSpace(context) : top, bottom: bottom),
-                child: WatchPage(
-                  key: MiniPlayer.shared.keyFor(docked),
-                  address: docked,
-                  router: router,
-                  mini: true,
+                child: barText(
+                  WatchPage(
+                    key: MiniPlayer.shared.keyFor(docked),
+                    address: docked,
+                    router: router,
+                    mini: true,
+                  ),
                 ),
               ),
           ],
@@ -982,7 +1226,7 @@ class UpdateNote extends StatelessWidget {
     final v = found.version;
     final phone = Platform.isAndroid;
     final (String said, String? act) = switch (now.stage) {
-      UpdateStage.found => ('Watcher $v is out.', 'Update'),
+      UpdateStage.found => ('Watcher $v is out${app.updates.sizeToFetch}.', 'Update'),
       UpdateStage.downloading => ('Downloading Watcher $v… ${(now.progress * 100).round()}%', null),
       UpdateStage.ready => ('Watcher $v is ready.', phone ? 'Install' : 'Restart to update'),
       UpdateStage.installing => ('Updating Watcher…', null),

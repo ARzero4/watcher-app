@@ -7,22 +7,28 @@ import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart' show AudioTrack;
 
+import '../android/background_sound.dart';
 import '../app.dart';
+import '../main.dart' show tvOverscan;
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../title/title_page.dart' show formatClock;
 import 'audio.dart';
-import 'best_copies.dart' show Listed, Weighing, shortList;
+import 'best_copies.dart' show Listed, Weighing, inBitrateOrder, shortList;
 import 'lane_worker.dart';
 import 'decoders.dart';
 import 'menu_parts.dart';
 import 'prefs.dart';
+import 'remote_sheet.dart';
+import 'room_link.dart' show roomShareText;
 import 'stream_info.dart';
 import 'streams.dart';
+import 'together.dart';
+import 'volume_boost.dart' show volumeStep;
 import 'watch_page.dart';
 
 const _titles = {
@@ -33,6 +39,7 @@ const _titles = {
   'stream': 'Quality',
   'episodes': 'Episodes',
   'sleep': 'Sleep timer',
+  'marks': 'Skip times',
   'subtitles': 'Subtitles',
   'versions': 'Version',
   'sublang': 'Subtitle language',
@@ -46,6 +53,8 @@ const _titles = {
   'sound': 'Sound',
   'speakers': 'Speakers',
   'outside': 'Open in another player',
+  'together': 'Watch together',
+  'chapters': 'Chapters',
   'more': 'More',
   'skip': 'Skip by',
   'info': 'Stream details',
@@ -58,11 +67,14 @@ const menuParent = {
   'stream': 'main',
   'episodes': 'main',
   'sleep': 'main',
+  'marks': 'main',
   'subtitles': 'main',
   'picture': 'main',
   'sound': 'main',
   'more': 'main',
   'outside': 'main',
+  'together': 'main',
+  'chapters': 'main',
   'versions': 'subtitles',
   'sublang': 'subtitles',
   'sublang2': 'subtitles',
@@ -82,11 +94,14 @@ const _fits = {
   'cover': 'Crop to fill',
   'fill': 'Stretch',
 };
-const _speeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+// The speeds offered, in the menu and by the < and > keys.
+const playerSpeeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 const _skips = [5, 10, 30, 60];
-const _sleeps = [0, 15, 30, 60, 90];
+const _sleeps = [0, WatchPageState.endOfEpisode, 15, 30, 60, 90];
 const aspects = <Object>['', '16:9', '4:3', '21:9', '1:1'];
-const zooms = <Object>[1.0, 1.25, 1.5, 2.0];
+// The zoom's range everywhere (the Z key, the menu, a pinch): half size to three times.
+const zoomLeast = 0.5, zoomMost = 3.0;
+const zooms = <Object>[1.0, 1.25, 1.5, 2.0, 3.0];
 const _speakers = {
   Surround.automatic: ('Automatic', 'Fits the sound to this device’s speakers'),
   Surround.stereo: ('Stereo', 'Two speakers or headphones'),
@@ -97,30 +112,37 @@ const _speakers = {
 // The player's keys, also listed in Settings > Controls.
 const playerKeys = [
   ('Space or K', 'Play or pause'),
-  ('F', 'Fullscreen'),
+  ('Enter', 'The button on screen, or play or pause'),
+  ('F, F11 or Alt + Enter', 'Fullscreen'),
   ('M', 'Mute'),
   ('P', 'Mini player'),
-  ('Left, Right', 'Skip back or forward'),
+  ('Left, Right', 'Skip back or forward; held, further the longer'),
   ('J and L', 'Skip 10 seconds'),
   ('Shift + Left, Right', 'Skip 3 seconds'),
   ('Ctrl + Left, Right', 'Skip 1 minute'),
+  ('Page Up, Page Down', 'Previous or next chapter'),
   ('0 to 9', 'Jump to that tenth of the film'),
   ('Home, End', 'Start or end'),
   ('Up, Down', 'Volume'),
   ('[ and ], < and >', 'Slower or faster'),
   ('=', 'Normal speed'),
-  (', and .', 'Previous or next frame'),
+  (', and . or W and E', 'Previous or next frame'),
   ('C or V', 'Subtitles on or off'),
   ('G and H', 'Subtitles earlier or later'),
+  ('{ and }', 'Subtitles smaller or larger'),
+  ('- and +', 'Sound earlier or later'),
   ('A', 'Aspect ratio'),
   ('Z', 'Zoom'),
   ('B', 'Loop between two points'),
   ('S', 'Skip intro or recap, when offered'),
-  ('N', 'Next episode'),
-  ('T', 'Show the time'),
+  ('N, Shift + N', 'Next episode'),
+  ('Shift + P', 'Previous episode'),
+  ('T or Info', 'Show the time'),
   ('Media keys', 'Play, pause, skip, next episode'),
+  ('Right click', 'This menu'),
   ('?', 'This list'),
-  ('Esc', 'Close, then leave the player'),
+  ('Esc', 'Close the menu, leave fullscreen or the small window'),
+  ('Backspace', 'Leave the player'),
 ];
 
 String _percent(double v) => '${(v * 100).round()}%';
@@ -182,6 +204,10 @@ class LastInput {
 class _PlayerMenuState extends State<PlayerMenu> {
   final search = TextEditingController();
   final jump = TextEditingController();
+  final roomCode = TextEditingController();
+  // What starting or joining a room last said, and whether one is under way.
+  String roomNote = '';
+  bool roomBusy = false;
   // The menu's own focus: opened from a keyboard, a remote or a controller, the arrows move
   // through its rows straight away, and each page of it starts on its first row. Opened with
   // the mouse, the keyboard stays with the player: Space plays, the arrows seek, F, M and C work.
@@ -210,6 +236,12 @@ class _PlayerMenuState extends State<PlayerMenu> {
   }
 
   void close() => page.refresh(() => page.tab = '');
+
+  // After a single choice, back to the page it was chosen from.
+  void back() => open(menuParent[page.tab] ?? 'main');
+
+  // The season the Episodes page shows: the one playing, until another is chosen there.
+  String? episodeSeason;
   void change(Map<String, Object?> patch) => prefs.set(patch);
   void changeSound(Map<String, Object?> patch) {
     prefs.set(patch);
@@ -226,6 +258,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
     scope.dispose();
     search.dispose();
     jump.dispose();
+    roomCode.dispose();
     super.dispose();
   }
 
@@ -286,14 +319,58 @@ class _PlayerMenuState extends State<PlayerMenu> {
             onTap: () => open('stream'),
           ),
         if (page.seasons.isNotEmpty) MenuRow(label: 'Episodes', onTap: () => open('episodes')),
+        if (page.chapterList.isNotEmpty)
+          MenuRow(
+            label: 'Chapters',
+            value: '${page.chapterList.length}',
+            onTap: () => open('chapters'),
+          ),
+        if (page.printable != null) MenuRow(label: 'Skip times', onTap: () => open('marks')),
         const MenuLine(),
         MenuRow(label: 'Picture', onTap: () => open('picture')),
         MenuRow(label: 'Sound', value: presetName(p.eq), onTap: () => open('sound')),
-        MenuRow(
-          label: 'Sleep timer',
-          value: page.sleep > 0 ? '${page.sleep} min' : 'Off',
-          onTap: () => open('sleep'),
-        ),
+        MenuRow(label: 'Sleep timer', value: page.sleepLeft, onTap: () => open('sleep')),
+        // Another of the person's devices that's on (a TV, the computer) plays it from here, and
+        // this one becomes its remote (remote_sheet.dart).
+        if (page.movie != null && Live.shared.devices.value.isNotEmpty)
+          MenuRow(
+            label: 'Play on another device',
+            opens: false,
+            onTap: () {
+              close();
+              unawaited(
+                showPlayOn(
+                  page.context,
+                  slug: page.widget.slug,
+                  ep: page.ep,
+                  title: page.heading,
+                  position: page.player.state.position.inMilliseconds / 1000,
+                  sent: () {
+                    unawaited(page.player.pause());
+                    // Its place is the other device's now.
+                    page.handedOff = true;
+                  },
+                ),
+              );
+            },
+          ),
+        // The remote for the device this one handed the film to, while it's on.
+        if (Live.shared.devices.value.where((d) => d.id == Live.shared.remoteFor).firstOrNull
+            case final d?)
+          MenuRow(
+            label: 'Remote for ${d.name}',
+            opens: false,
+            onTap: () {
+              close();
+              unawaited(showRemote(page.context, d));
+            },
+          ),
+        if (page.movie != null)
+          MenuRow(
+            label: 'Watch together',
+            value: Live.shared.room.value == null ? null : 'In a room',
+            onTap: () => open('together'),
+          ),
         // A phone can't hand a stream to another player by path.
         if (stream != null && !Platform.isAndroid && !Platform.isIOS)
           MenuRow(label: 'Open in another player', onTap: () => open('outside')),
@@ -327,9 +404,8 @@ class _PlayerMenuState extends State<PlayerMenu> {
                 : null,
             chosen: t.id == current?.id,
             onTap: () {
-              page.player.setAudioTrack(t);
-              if (t.language != null) change({'audioLang': t.language});
-              page.refresh(() {});
+              page.chooseSound(t);
+              back();
             },
           ),
       ],
@@ -346,7 +422,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
             chosen: t.id == current.id,
             onTap: () {
               page.player.setVideoTrack(t);
-              page.refresh(() {});
+              back();
             },
           ),
       ],
@@ -356,8 +432,8 @@ class _PlayerMenuState extends State<PlayerMenu> {
   // The rest of the Quality list, folded under "Show N more" until asked for.
   bool showMore = false;
 
-  // The copies that would play well, by each one's whole score (best_copies.dart), "Best for
-  // you" first. The rest (not answering, too slow here, cinema recordings, the same file from
+  // The copies that would play well, highest bitrate first, "Best for you" on the one with the
+  // best whole score (best_copies.dart). The rest (not answering, too slow here, cinema recordings, the same file from
   // another add-on) are folded away; any still being checked show up as they answer, and a
   // torrent nobody shares isn't listed. The one playing always shows. Redrawn as tests come in.
   Widget get streamList => ListenableBuilder(
@@ -373,6 +449,8 @@ class _PlayerMenuState extends State<PlayerMenu> {
       );
       final waiting = page.order.where((s) => !page.answered.containsKey(s.url)).length;
       final auto = page.autoQuality;
+      final topPick = list.best.firstOrNull?.index;
+      final best = inBitrateOrder(list.best), more = inBitrateOrder(list.more);
       Widget option(Listed c, {bool best = false}) => MenuOption(
         label: c.stream.addon == 'This device' ? 'On this device' : c.info.quality,
         tag: auto && c.index == page.at ? 'Playing' : c.why ?? (best ? 'Best for you' : null),
@@ -395,37 +473,79 @@ class _PlayerMenuState extends State<PlayerMenu> {
             onTap: page.chooseAuto,
           ),
           const MenuLine(),
-          for (final (k, c) in list.best.indexed) option(c, best: k == 0),
-          if (list.more.isNotEmpty)
+          for (final c in best) option(c, best: c.index == topPick),
+          if (more.isNotEmpty)
             MenuRow(
-              label: showMore ? 'Show fewer' : 'Show ${list.more.length} more',
+              label: showMore ? 'Show fewer' : 'Show ${more.length} more',
               opens: false,
               onTap: () => setState(() => showMore = !showMore),
             ),
           if (showMore)
-            for (final c in list.more) option(c),
+            for (final c in more) option(c),
           if (waiting > 0) MenuHelp('Checking $waiting more…'),
         ],
       );
     },
   );
 
+  // The episodes of a season, the one playing's first; another season from the chips above.
+  // An episode picked keeps the copy's release, as Next episode does (episodeHref).
   Widget get episodeList {
-    final [season, ...] = page.ep!.split(':');
+    final [playing, ...] = page.ep!.split(':');
+    final seasons = [
+      for (final s in page.seasons)
+        if (s.number > 0) '${s.number}',
+    ];
+    final season = episodeSeason ?? playing;
     final list =
         page.seasons.where((s) => '${s.number}' == season).firstOrNull?.episodes ?? const [];
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (seasons.length > 1)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s2),
+            child: Wrap(
+              spacing: Space.s2,
+              runSpacing: Space.s2,
+              children: [
+                for (final n in seasons)
+                  MenuButton(
+                    label: 'Season $n',
+                    on: n == season,
+                    onTap: () => setState(() => episodeSeason = n),
+                  ),
+              ],
+            ),
+          ),
         for (final e in list)
           if (e.number != null && e.number != 0)
             MenuOption(
               label: '${e.number}. ${e.name ?? 'Episode ${e.number}'}',
               chosen: '$season:${e.number}' == page.ep,
-              onTap: () => page.widget.router.go(
-                watchHref(page.widget.slug, '$season:${e.number}'),
-                replace: true,
-              ),
+              onTap: () => page.goEpisode(page.episodeHref('$season:${e.number}')),
             ),
+      ],
+    );
+  }
+
+  // The copy's chapters, each going to its start.
+  Widget get chapterList {
+    final at = page.player.state.position.inMilliseconds / 1000;
+    final list = page.chapterList;
+    final current = list.lastIndexWhere((c) => c.start <= at + 0.5);
+    return Column(
+      children: [
+        for (final (i, c) in list.indexed)
+          MenuOption(
+            label: c.title.isEmpty ? 'Chapter ${i + 1}' : c.title,
+            detail: formatClock(c.start.round()),
+            chosen: i == current,
+            onTap: () {
+              page.seekTo(Duration(milliseconds: (c.start * 1000).round()));
+              close();
+            },
+          ),
       ],
     );
   }
@@ -441,7 +561,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
     final groups = page.groups;
     final chosen = page.chosen;
     final group = groups.where((g) => g.lang == chosen?.lang).firstOrNull;
-    final delay = prefs.delayOf(page.saveAs);
+    final delay = prefs.delayOf(page.delayKey);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -480,6 +600,36 @@ class _PlayerMenuState extends State<PlayerMenu> {
       ],
     );
   }
+
+  // Marking this episode's intro and credits by hand, for series with no skip times: the
+  // marks go to every device (skip_store.dart's report).
+  Widget get marksList => _Pad(
+    children: [
+      Text(
+        page.markNote.isNotEmpty
+            ? page.markNote
+            : 'Press as the intro starts, then as it ends. Watcher also finds intros by itself '
+                  'once two episodes of a season have played.',
+        style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.45),
+      ),
+      Row(
+        children: [
+          Expanded(
+            child: MenuButton(
+              label: 'Intro starts now',
+              on: page.introStartMark != null,
+              onTap: page.markIntroStart,
+            ),
+          ),
+          const SizedBox(width: Space.s2),
+          Expanded(
+            child: MenuButton(label: 'Intro ends now', onTap: page.markIntroEnd),
+          ),
+        ],
+      ),
+      MenuButton(label: 'Credits start now', onTap: page.markCreditsStart),
+    ],
+  );
 
   // The subtitle language page of a short screen: choosing one goes back to the settings.
   Widget get languageList => languages(false);
@@ -568,14 +718,17 @@ class _PlayerMenuState extends State<PlayerMenu> {
             label: s.release ?? s.label ?? 'Version ${i + 1}',
             tag: i == 0 && group!.matched ? 'Best match' : null,
             chosen: chosen?.id == s.id,
-            onTap: () => page.pick(s),
+            onTap: () {
+              page.pick(s);
+              back();
+            },
           ),
       ],
     );
   }
 
   Widget get timingList {
-    final delay = prefs.delayOf(page.saveAs);
+    final delay = prefs.delayOf(page.delayKey);
     final auto = prefs.get<bool>('syncSubtitles');
     return _Pad(
       children: [
@@ -725,14 +878,36 @@ class _PlayerMenuState extends State<PlayerMenu> {
         opens: false,
         onTap: () => change({'flipY': !prefs.get<bool>('flipY')}),
       ),
+      // Banding smoothed, and low-resolution and anime copies sharpened (engine.dart's
+      // enhanceFor). Off unless chosen, as it works the graphics chip harder: on a phone it's
+      // offered as "High quality", which costs battery. Not on a TV, whose chip is too weak, nor
+      // where the phone's chip draws straight onto the screen, which takes no shaders.
+      if (!onTv && !page.engine.direct)
+        MenuRow(
+          label: Platform.isAndroid ? 'High quality picture' : 'Enhance picture',
+          value: prefs.get<bool>('enhance') ? 'On' : 'Off',
+          opens: false,
+          onTap: () {
+            final on = !prefs.get<bool>('enhance');
+            change({'enhance': on});
+            unawaited(page.applyEnhance());
+            page.flash(
+              !on
+                  ? 'The picture as it comes'
+                  : Platform.isAndroid
+                  ? 'High quality: smoother and sharper, using more battery'
+                  : 'Smoother, and sharper on low-resolution and anime copies',
+            );
+          },
+        ),
       const MenuLine(),
       _Pad(
         children: [
           MenuSlider(
             label: 'Zoom',
-            value: prefs.number('zoom'),
-            min: 1,
-            max: 3,
+            value: prefs.number('zoom').clamp(zoomLeast, zoomMost),
+            min: zoomLeast,
+            max: zoomMost,
             step: 0.05,
             onChange: (v) => change({'zoom': v}),
             show: _percent,
@@ -763,17 +938,20 @@ class _PlayerMenuState extends State<PlayerMenu> {
     return _Pad(
       children: [
         _SpeakersRow(value: _speakers[prefs.surround]!.$1, onTap: () => open('speakers')),
-        MenuSlider(
-          label: 'Volume boost',
-          value: prefs.number('boost'),
-          min: 1,
-          max: 2,
-          step: 0.05,
-          onChange: (v) {
-            prefs.set({'boost': v});
-            page.engine.applyVolume();
-          },
-          show: _percent,
+        // The player's own volume, up to 200%, a step at a time, as the keys step it
+        // (volume_boost.dart): only at its ends the device's.
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Volume ${(page.engine.volume * 100).round()}%',
+                style: textStyle(size: TypeSize.fs15, height: 1.3),
+              ),
+            ),
+            MenuButton(label: '−', onTap: () => page.nudgeVolume(-volumeStep)),
+            const SizedBox(width: Space.s2),
+            MenuButton(label: '+', onTap: () => page.nudgeVolume(volumeStep)),
+          ],
         ),
         MenuSegments<bool>(
           label: 'Clearer voices',
@@ -789,6 +967,17 @@ class _PlayerMenuState extends State<PlayerMenu> {
           onChange: (on) => changeSound({'nightMode': on}),
           show: (on) => on ? 'On' : 'Off',
         ),
+        if (BackgroundSound.offered)
+          MenuSegments<bool>(
+            label: 'Keep playing sound with the screen off',
+            value: prefs.get<bool>('keepSound'),
+            options: const [false, true],
+            onChange: (on) {
+              change({'keepSound': on});
+              unawaited(BackgroundSound.allow(on));
+            },
+            show: (on) => on ? 'On' : 'Off',
+          ),
         MenuSlider(
           label: 'Sound delay',
           value: prefs.number('audioDelay'),
@@ -830,11 +1019,131 @@ class _PlayerMenuState extends State<PlayerMenu> {
           chosen: prefs.surround == e.key,
           onTap: () {
             changeSound({'surround': e.key.name});
-            page.refresh(() {});
+            back();
           },
         ),
     ],
   );
+
+  // Watch together (together.dart): start a room for this film, or join one with a code; in a
+  // room, its code to pass on, who's there, reactions, and leaving.
+  Widget get togetherList => ValueListenableBuilder<Room?>(
+    valueListenable: Live.shared.room,
+    builder: (_, room, _) {
+      if (room == null) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const MenuHelp(
+              'Watch with friends, each on their own copy, kept at the same place: when anyone '
+              'plays, pauses or skips, everyone does. Start a room and send them its code.',
+            ),
+            MenuRow(label: 'Start a room', opens: false, onTap: roomBusy ? null : startRoom),
+            Padding(
+              padding: const EdgeInsets.only(left: Space.s4),
+              child: Row(
+                children: [
+                  Text('Join with a code', style: textStyle(size: TypeSize.fs15, height: 1.3)),
+                  const Spacer(),
+                  SizedBox(
+                    width: 150,
+                    child: _Field(controller: roomCode, hint: 'ABC234', onSubmit: joinRoom),
+                  ),
+                ],
+              ),
+            ),
+            if (roomNote.isNotEmpty) MenuHelp(roomNote),
+          ],
+        );
+      }
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _Pad(
+            children: [
+              Text(room.code, style: textStyle(size: TypeSize.fs28, weight: 700, height: 1.1)),
+              Text(
+                'Send this link to friends: it opens Watcher and joins the room. They can also '
+                'type the code in Settings, Watch together.',
+                style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.45),
+              ),
+            ],
+          ),
+          MenuRow(
+            label: 'Copy the link',
+            opens: false,
+            onTap: () {
+              unawaited(Clipboard.setData(ClipboardData(text: roomShareText(room.code))));
+              page.flash('Link copied');
+            },
+          ),
+          const MenuLine(),
+          for (final m in room.members)
+            MenuOption(
+              label: m.name,
+              tag: m.name == room.host ? 'Started it' : null,
+              detail: m.on ? null : 'Away',
+              chosen: false,
+              onTap: () {},
+            ),
+          const MenuLine(),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s2),
+            child: Wrap(
+              spacing: Space.s2,
+              children: [
+                for (final r in roomReactions)
+                  MenuButton(label: r, onTap: () => unawaited(Live.shared.react(r))),
+              ],
+            ),
+          ),
+          MenuRow(
+            label: 'Leave the room',
+            opens: false,
+            onTap: () {
+              unawaited(Live.shared.leave());
+              page.flash('You left the room');
+            },
+          ),
+        ],
+      );
+    },
+  );
+
+  Future<void> startRoom() async {
+    setState(() {
+      roomBusy = true;
+      roomNote = '';
+    });
+    final made = await Live.shared.start(
+      slug: page.widget.slug,
+      ep: page.ep,
+      title: page.heading,
+      position: page.player.state.position.inMilliseconds / 1000,
+      playing: page.playing,
+    );
+    if (!mounted) return;
+    setState(() {
+      roomBusy = false;
+      roomNote = made.error ?? '';
+    });
+  }
+
+  Future<void> joinRoom(String code) async {
+    if (code.trim().isEmpty) return;
+    setState(() => roomNote = 'Joining…');
+    final joined = await Live.shared.join(code);
+    if (!mounted) return;
+    setState(() => roomNote = joined.error ?? '');
+    if (joined.room != null) {
+      roomCode.clear();
+      page.flash(
+        joined.room!.host == null
+            ? 'You joined the room'
+            : 'You joined ${joined.room!.host}’s room',
+      );
+    }
+  }
 
   Widget get outsideList {
     final url = page.stream?.url ?? '';
@@ -870,11 +1179,27 @@ class _PlayerMenuState extends State<PlayerMenu> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         MenuRow(label: 'Skip by', value: '${prefs.get<num>('skip')} s', onTap: () => open('skip')),
+        // A computer: each film opens filling the screen.
+        if (!Platform.isAndroid && !Platform.isIOS)
+          MenuRow(
+            label: 'Open films in fullscreen',
+            value: prefs.get<bool>('openFullscreen') ? 'On' : 'Off',
+            opens: false,
+            onTap: () => change({'openFullscreen': !prefs.get<bool>('openFullscreen')}),
+          ),
         MenuRow(
           label: 'Skip intro and next episode',
           value: prefs.get<bool>('skipButtons') ? 'On' : 'Off',
           opens: false,
           onTap: () => change({'skipButtons': !prefs.get<bool>('skipButtons')}),
+        ),
+        // Intros and recaps skipped without a press, where their times are known; a moment to
+        // undo each.
+        MenuRow(
+          label: 'Skip intros by themselves',
+          value: prefs.get<bool>('autoSkip') ? 'On' : 'Off',
+          opens: false,
+          onTap: () => change({'autoSkip': !prefs.get<bool>('autoSkip')}),
         ),
         // Copies this phone dropped frames on are left out for a few days; this tries them again
         // at once, after a phone that was hot or busy has cooled down.
@@ -1004,19 +1329,36 @@ class _PlayerMenuState extends State<PlayerMenu> {
     'main' => mainList,
     'speed' => MenuChoice<double>(
       value: prefs.number('speed'),
-      options: _speeds,
-      onChange: page.setSpeed,
+      options: playerSpeeds,
+      onChange: (v) {
+        page.setSpeed(v);
+        back();
+      },
       show: (v) => v == 1 ? 'Normal' : '$v×',
     ),
     'quality' => qualityList,
     'audio' => audioList,
     'stream' => streamList,
     'episodes' => episodeList,
-    'sleep' => MenuChoice<int>(
-      value: page.sleep,
-      options: _sleeps,
-      onChange: page.setSleep,
-      show: (m) => m > 0 ? '$m minutes' : 'Off',
+    'marks' => marksList,
+    'sleep' => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (page.sleep != 0) MenuHelp('${page.sleepLeft}. The sound fades out before it pauses.'),
+        MenuChoice<int>(
+          value: page.sleep,
+          options: _sleeps,
+          onChange: (v) {
+            page.setSleep(v);
+            back();
+          },
+          show: (m) => m == WatchPageState.endOfEpisode
+              ? (page.ep != null ? 'End of this episode' : 'End of this film')
+              : m > 0
+              ? '$m minutes'
+              : 'Off',
+        ),
+      ],
     ),
     'subtitles' => subtitleList,
     'versions' => versionList,
@@ -1028,29 +1370,43 @@ class _PlayerMenuState extends State<PlayerMenu> {
     'fit' => MenuChoice<String>(
       value: prefs.get<String>('fit'),
       options: _fits.keys.toList(),
-      onChange: (fit) => change({'fit': fit}),
+      onChange: (fit) {
+        change({'fit': fit});
+        back();
+      },
       show: (f) => _fits[f]!,
     ),
     'aspect' => MenuChoice<String>(
       value: prefs.get<String>('aspect'),
       options: aspects.cast<String>(),
-      onChange: (aspect) => change({'aspect': aspect}),
+      onChange: (aspect) {
+        change({'aspect': aspect});
+        back();
+      },
       show: (a) => a.isEmpty ? 'Original' : a,
     ),
     'rotate' => MenuChoice<int>(
       value: prefs.get<num>('rotate').toInt(),
       options: const [0, 90, 180, 270],
-      onChange: (rotate) => change({'rotate': rotate}),
+      onChange: (rotate) {
+        change({'rotate': rotate});
+        back();
+      },
       show: (r) => '$r°',
     ),
     'sound' => soundList,
     'speakers' => speakerList,
     'outside' => outsideList,
+    'together' => togetherList,
+    'chapters' => chapterList,
     'more' => moreList,
     'skip' => MenuChoice<int>(
       value: prefs.get<num>('skip').toInt(),
       options: _skips,
-      onChange: (skip) => change({'skip': skip}),
+      onChange: (skip) {
+        change({'skip': skip});
+        back();
+      },
       show: (s) => '$s seconds',
     ),
     'info' => infoList,
@@ -1065,8 +1421,11 @@ class _PlayerMenuState extends State<PlayerMenu> {
     // A phone's menu rises from the bottom at the right edge, only as wide as its rows need: the
     // whole width only on a screen narrower than that. Narrower than the screen, it can stand
     // taller, as a phone held sideways has little height.
-    final phoneWide = min(size.width, phoneMenuWidth);
-    final fullWidth = phoneWide >= size.width;
+    // Clear of a phone's camera cutout and rounded corners (fullscreen leaves the picture under
+    // them) and of a TV's cropped edges.
+    final clear = MediaQuery.paddingOf(context) + (onTv ? tvOverscan : EdgeInsets.zero);
+    final phoneWide = min(size.width - clear.horizontal, phoneMenuWidth);
+    final fullWidth = phoneWide >= size.width - clear.horizontal;
     final parent = menuParent[page.tab];
     focusFirstRow();
     final panel = ClipRRect(
@@ -1079,8 +1438,8 @@ class _PlayerMenuState extends State<PlayerMenu> {
           width: phone ? phoneWide : menuWidth,
           constraints: BoxConstraints(
             maxHeight: phone
-                ? size.height * (fullWidth ? 0.72 : 0.92)
-                : (size.height - 120).clamp(0, 560),
+                ? (size.height - clear.vertical) * (fullWidth ? 0.72 : 0.92)
+                : (size.height - 120 - clear.vertical).clamp(0, 560),
           ),
           decoration: BoxDecoration(
             color: const Color.fromRGBO(20, 20, 19, 0.92),
@@ -1121,7 +1480,11 @@ class _PlayerMenuState extends State<PlayerMenu> {
         ),
       ),
     );
-    return Positioned(right: phone ? 0 : menuRight, bottom: phone ? 0 : menuBottom, child: panel);
+    return Positioned(
+      right: (phone ? 0 : menuRight) + clear.right,
+      bottom: (phone ? 0 : menuBottom) + clear.bottom,
+      child: panel,
+    );
   }
 }
 

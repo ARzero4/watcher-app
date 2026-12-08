@@ -1,6 +1,10 @@
+// Changed for Watcher (see torrent/Cargo.toml): a read-only node. on_received_message drops every
+// question from other nodes unanswered and never stores an announce; the tests at the end check
+// it, and that the node still reads answers to its own questions after a bad datagram.
+
 use std::{
     cmp::Reverse,
-    net::{Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    net::{Ipv6Addr, SocketAddr},
     str::FromStr,
     sync::{
         Arc,
@@ -13,8 +17,8 @@ use std::{
 use crate::{
     Error, INACTIVITY_TIMEOUT, REQUERY_INTERVAL, RESPONSE_TIMEOUT,
     bprotocol::{
-        self, AnnouncePeer, CompactNodeInfo, CompactNodeInfoOwned, ErrorDescription,
-        FindNodeRequest, GetPeersRequest, Message, MessageKind, Node, PingRequest, Response, Want,
+        self, AnnouncePeer, ErrorDescription, FindNodeRequest, GetPeersRequest, Message,
+        MessageKind, PingRequest, Response, Want,
     },
     peer_store::PeerStore,
     routing_table::{InsertResult, NodeStatus, RoutingTable},
@@ -28,7 +32,6 @@ use futures::{
 
 use leaky_bucket::RateLimiter;
 use librqbit_core::{
-    compact_ip::{CompactSerialize, CompactSerializeFixedLen},
     crate_version,
     hash_id::Id20,
     peer_id::generate_azereus_style,
@@ -710,61 +713,12 @@ impl DhtState {
         (transaction_id, message)
     }
 
-    fn generate_compact_nodes_both(
-        &self,
-        target: Id20,
-        want: Want,
-    ) -> (
-        Option<CompactNodeInfoOwned<SocketAddrV4>>,
-        Option<CompactNodeInfoOwned<SocketAddrV6>>,
-    ) {
-        let now = now();
-        match want {
-            Want::V4 => (
-                Some(self.generate_compact_nodes(target, &self.routing_table_v4.read(), now)),
-                None,
-            ),
-            Want::V6 => (
-                None,
-                Some(self.generate_compact_nodes(target, &self.routing_table_v6.read(), now)),
-            ),
-            Want::Both => (
-                Some(self.generate_compact_nodes(target, &self.routing_table_v4.read(), now)),
-                Some(self.generate_compact_nodes(target, &self.routing_table_v6.read(), now)),
-            ),
-            Want::None => (None, None),
-        }
-    }
-
     fn get_table_for_addr(&self, addr: SocketAddr) -> &RwLock<RoutingTable> {
         if addr.is_ipv4() {
             &self.routing_table_v4
         } else {
             &self.routing_table_v6
         }
-    }
-
-    fn generate_compact_nodes<A>(
-        &self,
-        target: Id20,
-        table: &RoutingTable,
-        now: Instant,
-    ) -> CompactNodeInfo<ByteBufOwned, A>
-    where
-        A: CompactSerialize + CompactSerializeFixedLen + FromSocketAddr,
-        Node<A>: CompactSerialize + CompactSerializeFixedLen,
-    {
-        let it = table
-            .sorted_by_distance_from(target, now)
-            .into_iter()
-            .filter_map(|r| {
-                Some(Node {
-                    id: r.id(),
-                    addr: A::from_socket_addr(r.addr())?,
-                })
-            })
-            .take(8);
-        CompactNodeInfo::new_from_iter(it)
     }
 
     fn on_received_message(
@@ -810,122 +764,12 @@ impl DhtState {
             _ => {}
         };
 
-        trace!("received query from {addr}: {msg:?}");
-
-        match &msg.kind {
-            // Otherwise, respond to a query.
-            MessageKind::PingRequest(req) => {
-                let message = Message {
-                    transaction_id: msg.transaction_id,
-                    version: None,
-                    ip: Some(addr),
-                    kind: MessageKind::Response(bprotocol::Response {
-                        id: self.id,
-                        ..Default::default()
-                    }),
-                };
-                self.get_table_for_addr(addr)
-                    .write()
-                    .mark_last_query(&req.id, now());
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
-                Ok(())
-            }
-            MessageKind::AnnouncePeer(ann) => {
-                self.get_table_for_addr(addr)
-                    .write()
-                    .mark_last_query(&ann.id, now());
-                let added = self.peer_store.store_peer(ann, addr);
-                trace!("{addr}: added_peer={added}, announce={ann:?}");
-                let message = Message {
-                    transaction_id: msg.transaction_id,
-                    version: None,
-                    ip: Some(addr),
-                    kind: MessageKind::Response(bprotocol::Response {
-                        id: self.id,
-                        ..Default::default()
-                    }),
-                };
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
-                Ok(())
-            }
-            MessageKind::GetPeersRequest(req) => {
-                let want = req
-                    .want
-                    .unwrap_or(if addr.is_ipv6() { Want::V6 } else { Want::V4 });
-                let (nodes, nodes6) = self.generate_compact_nodes_both(req.info_hash, want);
-                let compact_peer_info = self.peer_store.get_for_info_hash(req.info_hash, want);
-                self.get_table_for_addr(addr)
-                    .write()
-                    .mark_last_query(&req.id, now());
-                let message = Message {
-                    transaction_id: msg.transaction_id,
-                    version: None,
-                    ip: Some(addr),
-                    kind: MessageKind::Response(bprotocol::Response {
-                        id: self.id,
-                        nodes,
-                        nodes6,
-                        values: Some(compact_peer_info),
-                        token: Some(ByteBufOwned::from(
-                            &self.peer_store.gen_token_for(req.id, addr)[..],
-                        )),
-                    }),
-                };
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
-                Ok(())
-            }
-            MessageKind::FindNodeRequest(req) => {
-                let want = req
-                    .want
-                    .unwrap_or(if addr.is_ipv6() { Want::V6 } else { Want::V4 });
-                let (nodes, nodes6) = self.generate_compact_nodes_both(req.target, want);
-                self.get_table_for_addr(addr)
-                    .write()
-                    .mark_last_query(&req.id, now());
-                let message = Message {
-                    transaction_id: msg.transaction_id,
-                    version: None,
-                    ip: Some(addr),
-                    kind: MessageKind::Response(bprotocol::Response {
-                        id: self.id,
-                        nodes,
-                        nodes6,
-                        ..Default::default()
-                    }),
-                };
-                self.worker_sender
-                    .send(WorkerSendRequest {
-                        our_tid: None,
-                        message,
-                        addr,
-                    })
-                    .ok()
-                    .ok_or(Error::DhtDead)?;
-                Ok(())
-            }
-            _ => unreachable!(),
-        }
+        // Watcher: a read-only node (BEP 43). Every question from another node (ping, find_node,
+        // get_peers, announce_peer) is dropped unanswered, so nothing about this node or the
+        // peers it knows goes out, and no announce is ever stored. Only answers to its own
+        // questions (above) are read.
+        trace!("dropped a query from {addr}: {msg:?}");
+        Ok(())
     }
 
     pub fn get_stats(&self) -> DhtStats {
@@ -1398,28 +1242,6 @@ impl DhtState {
     // }
 }
 
-trait FromSocketAddr: Sized {
-    fn from_socket_addr(addr: SocketAddr) -> Option<Self>;
-}
-
-impl FromSocketAddr for SocketAddrV4 {
-    fn from_socket_addr(addr: SocketAddr) -> Option<Self> {
-        match addr {
-            SocketAddr::V4(a) => Some(a),
-            _ => None,
-        }
-    }
-}
-
-impl FromSocketAddr for SocketAddrV6 {
-    fn from_socket_addr(addr: SocketAddr) -> Option<Self> {
-        match addr {
-            SocketAddr::V6(a) => Some(a),
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1428,74 +1250,159 @@ mod tests {
     };
 
     use bencode::ByteBufOwned;
+    use librqbit_core::hash_id::Id20;
     use tokio::net::UdpSocket;
 
     use super::{DhtConfig, DhtState};
     use crate::{
         Dht,
-        bprotocol::{self, MessageKind},
+        bprotocol::{self, MessageKind, Want},
     };
 
-    async fn start_dht(bootstrap_addr: SocketAddr) -> Dht {
+    async fn start_dht(bootstrap_addrs: &[SocketAddr]) -> Dht {
         DhtState::with_config(DhtConfig {
             listen_addr: Some((Ipv4Addr::LOCALHOST, 0).into()),
-            bootstrap_addrs: Some(vec![bootstrap_addr.to_string()]),
+            bootstrap_addrs: Some(bootstrap_addrs.iter().map(|a| a.to_string()).collect()),
             ..Default::default()
         })
         .await
         .unwrap()
     }
 
-    async fn assert_answers_ping(dht: &Dht) {
-        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        client
-            .send_to(
-                b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe",
-                dht.listen_addr(),
-            )
-            .await
-            .unwrap();
-        let mut buf = [0u8; 1024];
-        let len = tokio::time::timeout(Duration::from_secs(5), async {
+    // The next message the DHT sends to [socket], within [wait].
+    async fn next_from(
+        dht: &Dht,
+        socket: &UdpSocket,
+        wait: Duration,
+    ) -> Option<bprotocol::Message<ByteBufOwned>> {
+        let mut buf = [0u8; 2048];
+        tokio::time::timeout(wait, async {
             loop {
-                match client.recv_from(&mut buf).await {
-                    Ok((len, addr)) if addr == dht.listen_addr() => return len,
+                match socket.recv_from(&mut buf).await {
+                    Ok((len, addr)) if addr == dht.listen_addr() => {
+                        if let Ok(m) = bprotocol::deserialize_message(&buf[..len]) {
+                            return m;
+                        }
+                    }
                     _ => continue,
                 }
             }
         })
         .await
-        .expect("the DHT stopped answering");
-        let response = bprotocol::deserialize_message::<ByteBufOwned>(&buf[..len]).unwrap();
-        assert!(matches!(response.kind, MessageKind::Response(_)));
+        .ok()
+    }
+
+    // [node] is a bootstrap node: it answers the DHT's find_node with one node, [next], and the
+    // DHT, reading that answer, asks [next] in turn. So the DHT still reads answers to its own
+    // questions.
+    async fn assert_reads_answers(dht: &Dht, node: &UdpSocket, next: &UdpSocket) {
+        let asked = next_from(dht, node, Duration::from_secs(5))
+            .await
+            .expect("the DHT asked its bootstrap node nothing");
+        assert!(matches!(asked.kind, MessageKind::FindNodeRequest(_)));
+        let tid: &[u8] = asked.transaction_id.as_ref();
+        let SocketAddr::V4(at) = next.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let mut answer = b"d1:rd2:id20:bbbbbbbbbbbbbbbbbbbb5:nodes26:".to_vec();
+        answer.extend_from_slice(b"cccccccccccccccccccc");
+        answer.extend_from_slice(&at.ip().octets());
+        answer.extend_from_slice(&at.port().to_be_bytes());
+        answer.extend_from_slice(format!("e1:t{}:", tid.len()).as_bytes());
+        answer.extend_from_slice(tid);
+        answer.extend_from_slice(b"1:y1:re");
+        node.send_to(&answer, dht.listen_addr()).await.unwrap();
+        let then = next_from(dht, next, Duration::from_secs(5))
+            .await
+            .expect("the DHT stopped reading answers");
+        assert!(matches!(then.kind, MessageKind::FindNodeRequest(_)));
+    }
+
+    async fn local_socket() -> UdpSocket {
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
     }
 
     // On Windows, an ICMP port unreachable that comes back for an earlier send_to makes the next
     // recv_from on the same UDP socket fail with WSAECONNRESET (os error 10054).
     #[tokio::test]
-    async fn test_dht_answers_after_icmp_port_unreachable() {
+    async fn test_dht_reads_after_icmp_port_unreachable() {
         // Nothing listens on this port once the socket is dropped.
         let closed = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
             .local_addr()
             .unwrap();
-        let dht = start_dht(closed).await;
+        let (node, next) = (local_socket().await, local_socket().await);
+        let dht = start_dht(&[closed, node.local_addr().unwrap()]).await;
 
         // Let the bootstrap query reach the closed port and the ICMP error come back.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_answers_ping(&dht).await;
+        assert_reads_answers(&dht, &node, &next).await;
     }
 
     // On Windows, a datagram longer than the receive buffer makes recv_from fail with
     // WSAEMSGSIZE (os error 10040).
     #[tokio::test]
-    async fn test_dht_answers_after_oversized_datagram() {
-        // Stays open, so the bootstrap query gets neither an answer nor an ICMP error.
-        let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let dht = start_dht(silent.local_addr().unwrap()).await;
+    async fn test_dht_reads_after_oversized_datagram() {
+        let (node, next) = (local_socket().await, local_socket().await);
+        let dht = start_dht(&[node.local_addr().unwrap()]).await;
 
         // Some platforms refuse to send a datagram this large, which is fine.
-        let _ = silent.send_to(&[0u8; 20_000], dht.listen_addr()).await;
-        assert_answers_ping(&dht).await;
+        let _ = next.send_to(&[0u8; 20_000], dht.listen_addr()).await;
+        assert_reads_answers(&dht, &node, &next).await;
+    }
+
+    // Watcher: other nodes' questions go unanswered, and an announce, even one with a token this
+    // node handed out, is not stored.
+    #[tokio::test]
+    async fn watcher_answers_no_questions_and_stores_no_announces() {
+        let (node, next, asker) = (
+            local_socket().await,
+            local_socket().await,
+            local_socket().await,
+        );
+        let dht = start_dht(&[node.local_addr().unwrap()]).await;
+        let asker_id = Id20::new(*b"abcdefghij0123456789");
+        // Close enough to this node's id to be stored, with a token it would accept.
+        let info_hash = dht.id;
+        let token = dht
+            .peer_store
+            .gen_token_for(asker_id, asker.local_addr().unwrap());
+
+        let mut announce =
+            b"d1:ad2:id20:abcdefghij012345678912:implied_porti0e9:info_hash20:".to_vec();
+        announce.extend_from_slice(&info_hash.0);
+        announce.extend_from_slice(b"4:porti6881e5:token4:");
+        announce.extend_from_slice(&token);
+        announce.extend_from_slice(b"e1:q13:announce_peer1:t2:aa1:y1:qe");
+        let mut get_peers = b"d1:ad2:id20:abcdefghij01234567899:info_hash20:".to_vec();
+        get_peers.extend_from_slice(&info_hash.0);
+        get_peers.extend_from_slice(b"e1:q9:get_peers1:t2:ab1:y1:qe");
+        let mut find_node = b"d1:ad2:id20:abcdefghij01234567896:target20:".to_vec();
+        find_node.extend_from_slice(&info_hash.0);
+        find_node.extend_from_slice(b"e1:q9:find_node1:t2:ac1:y1:qe");
+        let ping = b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:ad1:y1:qe".to_vec();
+
+        for question in [&ping, &find_node, &get_peers, &announce] {
+            // Each is a question this DHT reads (it would have answered it before).
+            let read = bprotocol::deserialize_message::<ByteBufOwned>(question).unwrap();
+            assert!(!matches!(
+                read.kind,
+                MessageKind::Response(_) | MessageKind::Error(_)
+            ));
+            asker.send_to(question, dht.listen_addr()).await.unwrap();
+        }
+        assert_reads_answers(&dht, &node, &next).await;
+        assert!(
+            next_from(&dht, &asker, Duration::from_secs(1))
+                .await
+                .is_none(),
+            "a question was answered"
+        );
+        assert!(
+            dht.peer_store
+                .get_for_info_hash(info_hash, Want::Both)
+                .is_empty(),
+            "an announce was stored"
+        );
     }
 }

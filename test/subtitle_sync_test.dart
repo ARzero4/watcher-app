@@ -43,6 +43,15 @@ void main() {
     expect(sure(fit), isTrue);
   });
 
+  test('a delay between the coarse search’s steps is still found to the tenth', () {
+    final r = Random(7);
+    final cues = lines(r, 6);
+    final spoken = [for (final c in cues) (from: c.from - 2.7, to: c.to - 2.7)];
+    final fit = subFitOf(cues, hear(spoken, r, 6).speech());
+    expect(fit!.delay, closeTo(-2.7, 0.15));
+    expect(sure(fit), isTrue);
+  });
+
   test('a subtitle made for 25 fps on a 23.976 film is found by its frame rate', () {
     final r = Random(2);
     final cues = lines(r, 8);

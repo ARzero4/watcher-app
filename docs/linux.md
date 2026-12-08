@@ -31,9 +31,9 @@ build image 5 minutes, then about 3 minutes per app build.
 ### The engine
 
 `engine/linux.Dockerfile` builds the same LGPL engine as Windows, at the same versions: zlib
-1.3.2, FreeType 2.15.0, FriBidi 1.0.18, HarfBuzz 15.0.0, libass 0.17.5, dav1d 1.5.4, libplacebo
-7.387.0, FFmpeg n9.0.2 (`--disable-encoders --disable-muxers --enable-muxer=spdif`, no
-`--enable-gpl`; the build checks `CONFIG_GPL 0` and `CONFIG_NONFREE 0`) and mpv 0.41.0
+1.4, FreeType 2.15.0, FriBidi 1.0.18, HarfBuzz 15.2.0, libass 0.17.5, dav1d 1.5.5, libplacebo
+7.387.0, FFmpeg n9.0.3 (`--disable-encoders --disable-muxers --enable-muxer=spdif`, no
+`--enable-gpl`; the build checks `CONFIG_GPL 0` and `CONFIG_NONFREE 0`) and mpv 0.42.0
 (`-Dgpl=false -Dlibmpv=true -Dcplayer=false`; checks `HAVE_GPL 0`). FFmpeg reports
 "License: LGPL version 2.1 or later".
 

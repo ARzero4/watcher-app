@@ -34,7 +34,7 @@ function cursorOf(params, first) {
   return cursor
 }
 
-export function adminApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares }) {
+export function adminApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests }) {
   const started = clock()
   const once = idempotency({ db, secret: config.secret, clock })
   const devicesOf = (id) =>
@@ -144,6 +144,7 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
         linkedPhones: count("devices WHERE slot = 'phone'"),
         signIns24h: count("activity WHERE type = 'sign_in' AND at > ?", clock() - 86400000),
         torrentsToReview: torrents.pending(),
+        requestsWaiting: requests.waiting(),
         catalogueVersion: await version(),
       })
     }],
@@ -285,6 +286,16 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
       torrents.removeHost(host)
       return json({ ok: true })
     }],
+    // Titles people asked for (requests.js), by status: asked (the default), approved,
+    // declined, added or all, newest first, each with who asked and their notes.
+    ['GET', /^\/requests$/, async (_, __, params) =>
+      json(requests.list(params.get('status') ?? 'asked', cursorOf(params, Number.MAX_SAFE_INTEGER)))],
+    // { action: 'approve', 'decline' or 'done', note }: the note is shown to whoever asked.
+    ['PATCH', /^\/requests\/([\w-]+)$/, async (request, [id]) =>
+      json(requests.act(id, await readBody(request)))],
+    // Names linked by hand to titles (action 'link' above), as the daily build reads them.
+    ['GET', /^\/hand-names$/, async () => json({ items: requests.handNames() })],
+    ['POST', /^\/requests\/check$/, async () => json({ added: await requests.checkCatalogue() })],
     ['GET', /^\/activity$/, async (_, __, params) => json(activityPage(params))],
     ['POST', /^\/limits\/clear$/, async () => json({ cleared: await store.clearLimits() })],
   ]

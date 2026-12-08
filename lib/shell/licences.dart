@@ -1,5 +1,6 @@
 // The licences of what Watcher ships besides Dart packages: the playback engine (our LGPL
-// libmpv and the libraries inside it), the two fonts and the torrent helper's Rust crates.
+// libmpv and the libraries inside it), the two fonts, the torrent helper's Rust crates and the
+// picture enhancement's shaders.
 // Their texts are in assets/licences/ and show on Flutter's licence page with the rest.
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -29,6 +30,8 @@ const licenceFiles = <String, String>{
   'big-shoulders-display.txt': 'Big Shoulders Display',
   'libre-franklin.txt': 'Libre Franklin',
   'rust-crates.txt': 'watcher-torrent',
+  // The picture enhancement's shaders (assets/shaders/anime4k).
+  'anime4k.txt': 'Anime4K',
 };
 
 // rust-crates.txt holds one licence per crate group, between lines of 78 "=" signs

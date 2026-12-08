@@ -119,14 +119,17 @@ exec "$here/watcher" "$@"
 EOF
 chmod +x "$app/AppRun" "$app/watcher"
 [ ! -f "$app/watcher-torrent" ] || chmod +x "$app/watcher-torrent"
+# Rooms' links (watcher://join/<CODE>) open Watcher once the AppImage is added to the desktop's
+# menu (AppImageLauncher, Gear Lever and the like install this file): %u hands the link over.
 cat > "$app/watcher.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Watcher
 Comment=Films and series
-Exec=watcher
+Exec=watcher %u
 Icon=watcher
 Categories=AudioVideo;Video;Player;
+MimeType=x-scheme-handler/watcher;
 StartupWMClass=dev.abhiman.watcher
 Terminal=false
 X-AppImage-Version=$version
@@ -145,7 +148,11 @@ open(sys.argv[2], 'wb').write(best[1])
 EOF
 cp "$app/watcher.png" "$app/.DirIcon"
 
+# zstd (the only compressor appimagetool's mksquashfs and the runtime have) at level 19 in 1 MB
+# blocks, rather than its default level in 128 KB blocks: about 2 MB smaller, and unpacking the
+# whole AppImage took no longer (about 0.2 s either way).
 VERSION=$version ARCH=x86_64 appimagetool --no-appstream --runtime-file /opt/appimage/runtime-x86_64 \
+  --mksquashfs-opt -b --mksquashfs-opt 1M --mksquashfs-opt -Xcompression-level --mksquashfs-opt 19 \
   "$app" "/out/$name-x86_64.AppImage"
 if [ "$mode" = release ]; then
   rm -rf /out/bundle

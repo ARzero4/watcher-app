@@ -2,7 +2,9 @@
 // every few hours it asks api.abhiman.dev what the newest app is (tool/publish-update.ps1 puts
 // it there), fetches this system's package in the background, and checks it whole against the
 // answer. Then one tap installs it: a computer closes, updates and opens again; a phone hands
-// it to Android's installer, which asks only the first time.
+// it to Android's installer. The first time, Android asks to allow installs from Watcher and to
+// confirm; from Android 12, once Watcher has installed itself, the tap is all it takes (before
+// 12, Android asks to confirm each update).
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
@@ -11,6 +13,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+
+import '../design/tokens.dart' show handheld;
 
 /// This build's version. The fallback must equal pubspec.yaml's version, which a test checks;
 /// release builds may pass `--dart-define=WATCHER_VERSION=x.y.z`.
@@ -150,7 +154,7 @@ class Updater {
       stage: UpdateStage.failed,
       message: switch (status) {
         // PackageInstaller.STATUS_FAILURE_ABORTED: cancelled in Android's screen.
-        3 => 'The update was cancelled. Tap to install it.',
+        3 => 'The update was cancelled. ${handheld ? 'Tap' : 'Select'} to install it.',
         // STATUS_FAILURE_STORAGE.
         6 => 'This device is out of space. Free up some room and tap to try again.',
         _ =>
@@ -327,6 +331,21 @@ class Updater {
       await download();
       if (state.value.stage != UpdateStage.ready) return;
     }
+    // A computer quits to update: asked first while downloads run or a film is in the small
+    // window (quit_guard.dart), which can put it off until Watcher closes.
+    if (_restarts && askBeforeUpdate != null) {
+      final choice = await askBeforeUpdate!();
+      if (choice == null) return;
+      if (choice == 'later') {
+        _atClose = true;
+        state.value = state.value.copy(
+          stage: UpdateStage.waiting,
+          message: 'Watcher ${found.version} updates when it closes.',
+        );
+        return;
+      }
+    }
+    _atClose = false;
     state.value = state.value.copy(stage: UpdateStage.installing, message: '', hidden: false);
     final file = await _file(found);
     Installed? said;
@@ -334,7 +353,9 @@ class Updater {
       // Checked again just before it runs, in case anything touched it since.
       said = await _whole(file, found.file)
           ? await _install(file)
-          : const Installed('The update was damaged. Tap Update to fetch it again.');
+          : Installed(
+              'The update was damaged. ${handheld ? 'Tap' : 'Select'} Update to fetch it again.',
+            );
     } on Object {
       said = const Installed(
         'The update couldn’t be installed. Try again, or install the new app by hand.',
@@ -345,6 +366,34 @@ class Updater {
       stage: said.waiting ? UpdateStage.waiting : UpdateStage.failed,
       message: said.message,
     );
+  }
+
+  // Whether installing quits Watcher (a computer, but not a Mac, which opens the disk image).
+  static bool get _restarts => Platform.isWindows || Platform.isLinux;
+
+  /// " (48 MB)" for an update found but not fetched by itself (a phone on mobile data or under
+  /// Data Saver), so the viewer knows what a tap fetches; '' otherwise.
+  String get sizeToFetch {
+    final now = state.value;
+    final found = now.update;
+    if (now.stage != UpdateStage.found || found == null || mayFetchAlone()) return '';
+    return ' (${(found.file.size / (1024 * 1024)).ceil()} MB)';
+  }
+
+  // Chosen "Update when Watcher closes".
+  bool _atClose = false;
+
+  /// Asked before a computer quits to update itself (quit_guard.dart sets it): 'now', 'later'
+  /// for when Watcher closes, or null to stay as it is.
+  Future<String?> Function()? askBeforeUpdate;
+
+  /// Watcher is closing: an update put off until then is installed now (it quits as it goes).
+  Future<void> installAtClose() async {
+    final found = state.value.update;
+    if (!_atClose || found == null) return;
+    _atClose = false;
+    final file = await _file(found);
+    if (await _whole(file, found.file)) await _install(file);
   }
 
   /// "Not now": the notice goes until the next start or a newer version. Settings still has it.
@@ -393,6 +442,13 @@ Future<Installed?> installPackage(File package) async {
     return switch (said) {
       'permission' => const Installed(
         'Allow installs from Watcher on the screen that opened, then come back and tap Install.',
+        waiting: true,
+      ),
+      // No such screen on this device (some TVs).
+      'permission-manual' => const Installed(
+        'Allow Watcher to install apps in Android’s settings: Apps, Special app access, Install '
+        'unknown apps (on a TV: Device Preferences, Security & restrictions, Unknown sources). '
+        'Then come back and tap Install.',
         waiting: true,
       ),
       'started' => const Installed(

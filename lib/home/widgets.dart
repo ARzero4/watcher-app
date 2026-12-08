@@ -2,7 +2,7 @@
 import 'dart:math';
 import 'dart:ui' show PointerDeviceKind;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../data/catalogue.dart' hide Title;
 import 'poster_options.dart';
@@ -10,6 +10,7 @@ import '../data/catalogue.dart' as data show Title;
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
+import '../shell/router.dart' show RouterScope;
 import '../title/ask_ahead.dart';
 
 // .film-title: long titles step down in size so they never run past three lines. A phone's
@@ -105,14 +106,29 @@ class Balanced extends StatelessWidget {
   );
 }
 
+// Home's hero sets the title beside its picture, in about half the width: it grows with the
+// window as the title page's does, but stops well short of it, long titles sooner.
+double heroTitleMost(int length) => length <= 12
+    ? 96
+    : length <= 20
+    ? 84
+    : length <= 30
+    ? 72
+    : 60;
+
 class FilmTitle extends StatelessWidget {
-  const FilmTitle(this.title, {super.key});
+  const FilmTitle(this.title, {super.key, this.most});
 
   final String title;
+  // The largest it may be set, where it shares the width (Home's hero).
+  final double? most;
 
   @override
   Widget build(BuildContext context) {
-    final size = filmTitleSize(title.length, MediaQuery.sizeOf(context).width);
+    final size = min(
+      filmTitleSize(title.length, MediaQuery.sizeOf(context).width),
+      most ?? double.infinity,
+    );
     return Balanced(
       title,
       style: TextStyle(
@@ -128,14 +144,17 @@ class FilmTitle extends StatelessWidget {
 }
 
 class PlayButton extends StatelessWidget {
-  const PlayButton({super.key, required this.onTap, this.label = 'Play'});
+  const PlayButton({super.key, required this.onTap, this.label = 'Play', this.autofocus = false});
 
   final VoidCallback onTap;
   final String label;
+  // On a TV, Play has the remote's focus as the page opens, so OK plays at once.
+  final bool autofocus;
 
   @override
   Widget build(BuildContext context) => Tap(
     onTap: onTap,
+    autofocus: autofocus,
     builder: (_, hover) => AnimatedContainer(
       duration: const Duration(milliseconds: 150),
       curve: ease,
@@ -371,6 +390,26 @@ class ThumbTitle extends StatelessWidget {
   }
 }
 
+// The card each page opened a title from, by the page's address, and the one to give the
+// remote's focus back to as that page shows again (a TV's Back lands where it left).
+final cardsOpened = <String, String>{};
+final refocusCard = ValueNotifier<String?>(null);
+
+// A card is opened: noted against the page it's on.
+void noteCardOpened(BuildContext context, String slug) {
+  final here = RouterScope.of(context)?.here;
+  if (here == null) return;
+  cardsOpened[here.toString()] = slug;
+  if (cardsOpened.length > 50) cardsOpened.remove(cardsOpened.keys.first);
+}
+
+// Whether this card takes the focus as its page shows again (on a TV).
+bool takesFocusBack(String slug) {
+  if (!onTv || refocusCard.value != slug) return false;
+  WidgetsBinding.instance.addPostFrameCallback((_) => refocusCard.value = null);
+  return true;
+}
+
 class PosterCard extends StatefulWidget {
   const PosterCard({
     super.key,
@@ -380,9 +419,12 @@ class PosterCard extends StatefulWidget {
     this.progress,
     this.onHover,
     this.options = true,
+    this.caption,
   });
 
   final data.Title movie;
+  // In place of the names under the title: Continue watching's "S2 E4 · 18 min left".
+  final String? caption;
   final double width;
   final VoidCallback onTap;
   // Holding OK on a remote, a long press or a right click shows its options (poster_options.dart).
@@ -412,7 +454,11 @@ class _PosterCardState extends State<PosterCard> {
     final m = widget.movie;
     final pixels = (widget.width * MediaQuery.devicePixelRatioOf(context)).round();
     return Tap(
-      onTap: widget.onTap,
+      onTap: () {
+        noteCardOpened(context, m.slug);
+        widget.onTap();
+      },
+      autofocus: takesFocusBack(m.slug),
       onHold: widget.options
           ? () => showPosterOptions(context, m, inContinue: widget.progress != null)
           : null,
@@ -458,7 +504,7 @@ class _PosterCardState extends State<PosterCard> {
           ),
           const SizedBox(height: Space.s1),
           Text(
-            m.shortCredit,
+            widget.caption ?? m.shortCredit,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.6),
@@ -552,29 +598,36 @@ class CardShelf extends StatelessWidget {
   }
 }
 
-// The space under a shelf's heading: less on a phone, where the shelves sit closer too.
-double shelfHeadGap(double width) => width <= phoneWidth ? Space.s3 : Space.s8;
+// The space under a shelf's heading: less on a phone, where the shelves sit closer too. The
+// heading is large and bold, so a little less than the shelves' own spacing keeps it with its
+// shelf rather than floating between two.
+double shelfHeadGap(double width) => width <= phoneWidth ? Space.s3 : Space.s6;
 
-// The shelf's heading, a link where it has somewhere to go.
+// The shelf's heading, a link where it has somewhere to go (headingStyle, tokens.dart).
 class ShelfHeading extends StatelessWidget {
   const ShelfHeading({super.key, required this.title, this.onTap});
 
   final String title;
   final VoidCallback? onTap;
 
-  TextStyle _style(bool hover) => textStyle(size: 22, weight: 600, height: 1.2).copyWith(
-    letterSpacing: 22 * -0.005,
+  static TextStyle _style(double width, bool hover) => headingStyle(width).copyWith(
     decoration: hover ? TextDecoration.underline : TextDecoration.none,
     decorationThickness: 2,
     decorationColor: Tone.print,
   );
 
+  // A heading, for a screen reader to jump between shelves.
   @override
   Widget build(BuildContext context) {
-    if (onTap == null) return Text(title, style: _style(false));
-    return Tap(
-      onTap: onTap,
-      builder: (_, hover) => Text(title, style: _style(hover)),
+    final width = MediaQuery.sizeOf(context).width;
+    return Semantics(
+      header: true,
+      child: onTap == null
+          ? Text(title, style: _style(width, false))
+          : Tap(
+              onTap: onTap,
+              builder: (_, hover) => Text(title, style: _style(width, hover)),
+            ),
     );
   }
 }

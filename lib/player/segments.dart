@@ -72,6 +72,28 @@ SkipTimes chapterTimes(String json, double duration) {
   return SkipTimes(intro: found['intro'], recap: found['recap'], credits: found['credits']);
 }
 
+// mpv's `chapter-list` as a list of chapters in order, each its title ('' for none) and start, in
+// seconds. Nothing for a copy with one chapter or none.
+List<({String title, double start})> chaptersOf(String json) {
+  final out = <({String title, double start})>[];
+  try {
+    final list = jsonDecode(json);
+    if (list is! List) return const [];
+    for (final c in list) {
+      if (c case {'time': final num time}) {
+        out.add((
+          title: c['title'] is String ? (c['title'] as String).trim() : '',
+          start: time.toDouble(),
+        ));
+      }
+    }
+  } on FormatException {
+    return const [];
+  }
+  out.sort((a, b) => a.start.compareTo(b.start));
+  return out.length < 2 ? const [] : out;
+}
+
 // The intro or recap playing at [at], while more than a second of it is left.
 Offer? skipAt(SkipTimes t, double at) {
   for (final (kind, span) in [('recap', t.recap), ('intro', t.intro)]) {

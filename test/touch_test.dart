@@ -4,7 +4,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/android/back.dart';
@@ -145,6 +145,9 @@ Widget _hoverable() => Tap(
 );
 
 void main() {
+  // Each shelf starts afresh, not where another test's was left.
+  setUp(forgetShelves);
+
   final wasTouch = touchDevice.value;
   final wasBig = bigTargets;
   tearDown(() {

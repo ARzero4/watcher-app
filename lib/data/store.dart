@@ -9,6 +9,7 @@
 // format, which takes only time, duration and updated for each entry.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
@@ -19,8 +20,18 @@ const _regionMark = '#region';
 // Watched, or not: `#seen/<slug>`, time 1 or 0. Its duration is 1, so it's kept for good rather
 // than pruned like the list's marks, and it's never a place to resume from.
 const _seenMark = '#seen/';
+// Thumbs up or down: `#rate/<slug>`, time 1 (up), 2 (down) or 0 (neither). Its duration is 1,
+// so it's kept for good, as the watched mark is.
+const _rateMark = '#rate/';
+// A title chosen for the top of Home: `#fav/<slug>`, time 1 (on) or 0 (off), duration 1, kept
+// for good. Up to [mostFavourites]; they take turns, a day each.
+const _favMark = '#fav/';
+const mostFavourites = 5;
 // Markers older than this are dropped: by then both devices have seen them.
 const _keepMarks = Duration(days: 120);
+// A finished episode or film keeps how far it went (its time, with duration 0), for the episode
+// list's ticks and the year in review, for two years rather than 120 days.
+const _keepFinished = Duration(days: 730);
 
 // How long a change waits before it's sent to the account. A change to My list or the country
 // goes in a few seconds; watch progress, saved every few seconds while a film plays, goes at most
@@ -56,6 +67,7 @@ class Store extends ChangeNotifier {
       if (data['region'] case final String r) region = r;
       if (data['unsent'] case final bool u) unsent = u;
       if (data['owner'] case final String o) owner = o;
+      if (data['finishedSince'] case final num at) finishedSince = at.toInt();
       if (data['parked'] case final Map p) {
         parked = {
           for (final e in p.entries)
@@ -75,6 +87,11 @@ class Store extends ChangeNotifier {
   String region = 'IN';
   // The account this copy belongs to, so another person signing in here starts afresh.
   String? owner;
+  // When this device first kept the time a finished title reached. A marker with no time from
+  // before then may be a finished title or a cleared one: they can't be told apart, so it still
+  // counts as watched. One from after is only cleared. Set at the first start that keeps times,
+  // and kept on this device.
+  int finishedSince = _now;
   // Changes another account made here that never reached it (the device switched accounts
   // first), by username, kept until that account signs in here again and sends them.
   Map<String, Map<String, dynamic>> parked = {};
@@ -121,6 +138,7 @@ class Store extends ChangeNotifier {
     'region': region,
     'unsent': unsent,
     'owner': owner,
+    'finishedSince': finishedSince,
     if (parked.isNotEmpty) 'parked': parked,
   });
 
@@ -277,13 +295,63 @@ class Store extends ChangeNotifier {
 
   void _prune() {
     final oldest = _now - _keepMarks.inMilliseconds;
-    progress.removeWhere(
-      (k, v) =>
-          k != _regionMark &&
-          v is Map &&
-          ((v['duration'] as num?) ?? 0) == 0 &&
-          ((v['updated'] as num?) ?? 0) < oldest,
-    );
+    final oldestFinished = _now - _keepFinished.inMilliseconds;
+    progress.removeWhere((k, v) {
+      if (k == _regionMark || v is! Map || ((v['duration'] as num?) ?? 0) != 0) return false;
+      final updated = (v['updated'] as num?) ?? 0;
+      final finished = !k.startsWith('#') && ((v['time'] as num?) ?? 0) > 0;
+      return updated < (finished ? oldestFinished : oldest);
+    });
+  }
+
+  // Played to its end (the last few minutes count): a film, or an episode under
+  // `slug/season:episode`. Cleared or taken out of Continue watching isn't finished.
+  // Whether this place says the title was watched: started (the next episode waiting counts),
+  // finished, or a marker with no time from before finished titles kept theirs (finishedSince).
+  // Not one only cleared, or taken out of Continue watching, since then.
+  bool played(String key) {
+    final e = progress[key];
+    if (key.startsWith('#') || e is! Map) return false;
+    if (((e['duration'] as num?) ?? 0) > 0 || ((e['time'] as num?) ?? 0) > 0) return true;
+    final updated = (e['updated'] as num?) ?? 0;
+    // Said to be cleared ([_clear]), on whichever device it was.
+    if (updated % 1 != 0) return false;
+    return updated < finishedSince;
+  }
+
+  bool finished(String key) {
+    final e = progress[key];
+    return !key.startsWith('#') &&
+        e is Map &&
+        ((e['duration'] as num?) ?? 0) == 0 &&
+        ((e['time'] as num?) ?? 0) > 0;
+  }
+
+  // 1 for thumbs up, -1 for thumbs down, 0 for neither.
+  int rating(String slug) => switch ((progress['$_rateMark$slug'] as Map?)?['time']) {
+    1 => 1,
+    2 => -1,
+    _ => 0,
+  };
+
+  // Every title rated, up (1) or down (-1).
+  Map<String, int> get ratings => {
+    for (final k in progress.keys)
+      if (k.startsWith(_rateMark) && rating(k.substring(_rateMark.length)) != 0)
+        k.substring(_rateMark.length): rating(k.substring(_rateMark.length)),
+  };
+
+  // The same thumb again takes it off.
+  void setRating(String slug, int value) {
+    progress = {
+      ...progress,
+      '$_rateMark$slug': {
+        'time': value > 0 ? 1 : (value < 0 ? 2 : 0),
+        'duration': 1,
+        'updated': _now,
+      },
+    };
+    _save();
   }
 
   void _mark(String key, {double time = 0}) {
@@ -293,15 +361,28 @@ class Store extends ChangeNotifier {
     };
   }
 
+  // A place cleared: taken out of Continue watching, or an episode marked not watched. It's
+  // dated half a millisecond on, which says it was cleared on every device. Finished titles from
+  // before they kept their time look the same otherwise, and only their date (finishedSince)
+  // tells them apart, which on a device signed in later would take every place cleared before
+  // then for a title seen. The account keeps only numbers, so the half is the mark; older
+  // versions of the app read it as before.
+  void _clear(String key) {
+    progress = {
+      ...progress,
+      key: {'time': 0, 'duration': 0, 'updated': _now + 0.5},
+    };
+  }
+
   void clearProgress(String key) {
-    _mark(key);
+    _clear(key);
     _save();
   }
 
   // Out of Continue watching: every place to resume the title or its episodes from.
   void forgetResume(String slug) {
     for (final key in progress.keys.toList()) {
-      if ((key == slug || key.startsWith('$slug/')) && resumeOf(key) != null) _mark(key);
+      if ((key == slug || key.startsWith('$slug/')) && resumeOf(key) != null) _clear(key);
     }
     _save();
   }
@@ -313,13 +394,101 @@ class Store extends ChangeNotifier {
   }
 
   // Watched takes it out of Continue watching too; not watched only takes the mark off.
+  // Marking as watched takes the places to resume from away; taking the mark off again (while
+  // Watcher runs) brings them back.
   void setWatched(String slug, bool on) {
     _seen(slug, on);
     if (on) {
-      for (final key in progress.keys.toList()) {
-        if ((key == slug || key.startsWith('$slug/')) && resumeOf(key) != null) _mark(key);
+      final places = placesOf(slug);
+      if (places.isNotEmpty) _unwatched[slug] = places;
+      for (final key in places.keys) {
+        _clear(key);
+      }
+    } else if (_unwatched.remove(slug) case final places?) {
+      final now = _now;
+      progress = {
+        ...progress,
+        for (final MapEntry(:key, :value) in places.entries)
+          // Only where nothing newer was saved since.
+          if (resumeOf(key) == null) key: {...value, 'updated': now},
+        // The mark a moment newer than the places, so the title still counts as not seen
+        // ("Not seen yet") while it can be resumed again.
+        '$_seenMark$slug': {'time': 0, 'duration': 1, 'updated': now + 1},
+      };
+      _lastSaved = null;
+    }
+    _save();
+  }
+
+  final _unwatched = <String, Map<String, Map<String, dynamic>>>{};
+
+  // Every place to resume the title or its episodes from, for Undo.
+  Map<String, Map<String, dynamic>> placesOf(String slug) => {
+    for (final key in progress.keys)
+      if ((key == slug || key.startsWith('$slug/')) && resumeOf(key) != null) key: resumeOf(key)!,
+  };
+
+  // Episodes marked by hand, as `slug/season:episode`: watched (as if played to the end) or not
+  // (cleared), in one change.
+  void setEpisodesWatched(Iterable<String> keys, bool on) {
+    for (final key in keys) {
+      if (on) {
+        if (!finished(key)) _mark(key, time: 1);
+      } else if (finished(key) || resumeOf(key) != null) {
+        _clear(key);
       }
     }
+    _lastSaved = null;
+    _save();
+  }
+
+  // The titles chosen for the top of Home, the one chosen first first.
+  List<String> get favourites {
+    final on = [
+      for (final MapEntry(:key, :value) in progress.entries)
+        if (key.startsWith(_favMark) && value is Map && ((value['time'] as num?) ?? 0) > 0)
+          (key.substring(_favMark.length), (value['updated'] as num?) ?? 0),
+    ]..sort((a, b) => a.$2.compareTo(b.$2));
+    return [for (final (slug, _) in on) slug];
+  }
+
+  bool favourite(String slug) => favourites.contains(slug);
+
+  // On or off. A sixth takes the place of the one chosen longest ago.
+  void setFavourite(String slug, bool on) {
+    final now = _now;
+    final before = favourites;
+    progress = {
+      ...progress,
+      if (on && !before.contains(slug) && before.length >= mostFavourites)
+        '$_favMark${before.first}': {'time': 0, 'duration': 1, 'updated': now},
+      '$_favMark$slug': {'time': on ? 1 : 0, 'duration': 1, 'updated': now},
+    };
+    _save();
+  }
+
+  // What marking these as watched would change, kept for Undo: each one's mark, and every place
+  // to resume it or its episodes from.
+  Map<String, Map<String, dynamic>?> watchedBefore(Iterable<String> slugs) => {
+    for (final slug in slugs) ...{
+      '$_seenMark$slug': (progress['$_seenMark$slug'] as Map?)?.cast<String, dynamic>(),
+      for (final key in progress.keys)
+        if ((key == slug || key.startsWith('$slug/')) && resumeOf(key) != null) key: resumeOf(key),
+    },
+  };
+
+  // Undo: those entries as they were, dated now so the account's copy takes them back too. A
+  // title that had no mark yet is marked not watched.
+  void putBack(Map<String, Map<String, dynamic>?> before) {
+    final now = _now;
+    progress = {
+      ...progress,
+      for (final MapEntry(:key, :value) in before.entries)
+        key: value == null
+            ? {'time': 0, 'duration': 1, 'updated': now}
+            : {...value, 'updated': now},
+    };
+    _lastSaved = null;
     _save();
   }
 
@@ -339,6 +508,14 @@ class Store extends ChangeNotifier {
     for (final slug in moving.reversed) {
       _mark('$_listMark$slug', time: 1);
     }
+    _save();
+  }
+
+  // Back in My list where it was (Undo), rather than at the top.
+  void putInList(String slug, int at) {
+    if (list.contains(slug)) return;
+    list = [...list]..insert(at.clamp(0, list.length), slug);
+    _mark('$_listMark$slug', time: 1);
     _save();
   }
 
@@ -371,13 +548,23 @@ class Store extends ChangeNotifier {
     return RegExp(r'^[A-Z]{2}$').hasMatch(code) ? code : null;
   }
 
+  // Whether a place [time] seconds into [duration] counts as played to the end: from where the
+  // credits start ([credits], when the player knows it), and otherwise the last 3 minutes, or for
+  // a film (a key with no episode) the last 5% when that's longer, as a film's credits are.
+  static bool finishedAt(String key, double time, double duration, {double? credits}) {
+    if (credits != null && credits > duration / 2 && credits < duration) return time >= credits;
+    final tail = key.contains('/') ? 180.0 : max(180.0, duration * 0.05);
+    return duration - time < tail;
+  }
+
   // `next` is the following episode's key: once this one is finished, the series continues
-  // there instead of starting again at its first episode.
-  void saveProgress(String key, double time, double duration, {String? next}) {
+  // there instead of starting again at its first episode. [credits]: where its credits start,
+  // when known (finishedAt).
+  void saveProgress(String key, double time, double duration, {String? next, double? credits}) {
     if (duration <= 0 || !duration.isFinite) return;
-    // Treat the last few minutes (credits) as finished.
-    if (duration - time < 180) {
-      _mark(key);
+    // The end (the credits) counts as finished: how far it went is kept.
+    if (finishedAt(key, time, duration, credits: credits)) {
+      _mark(key, time: max(1, time));
       // A film played to the end is watched; a series is marked by hand.
       if (!key.contains('/') && !watched(key)) _seen(key, true);
       if (next != null && resumeOf(next) == null) {

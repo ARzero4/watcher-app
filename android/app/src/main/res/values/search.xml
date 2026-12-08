@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Names for the system's search (xml/searchable.xml). -->
+<resources>
+    <string name="search_label">Watcher</string>
+    <string name="search_hint">Search films and series</string>
+    <string name="search_settings">Films and series in Watcher</string>
+</resources>

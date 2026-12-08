@@ -1,0 +1,3 @@
+Anime4K v4.0.1 (Clamp_Highlights, Restore_CNN_S, Upscale_CNN_x2_S), by bloc97:
+https://github.com/bloc97/Anime4K. MIT licence, in LICENSE beside these files and at the top of
+each shader. Used by engine.dart (enhanceFor) when "Enhance picture" is on.

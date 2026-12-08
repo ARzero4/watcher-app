@@ -1,14 +1,16 @@
 // One index page per kind (/movies, /series, /anime) plus /all, as src/pages/Browse.jsx. Its
 // filters are chosen from the menu in the header.
+import 'dart:async';
 import 'dart:math';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../data/filters.dart';
 import '../data/library.dart';
 import '../data/names.dart';
+import '../data/people.dart' show creditSearches;
 import '../data/view_choice.dart';
 import '../design/picture.dart';
 import '../design/tap.dart';
@@ -16,9 +18,12 @@ import '../design/tokens.dart';
 import '../home/shelves.dart';
 import '../home/poster_options.dart';
 import '../home/widgets.dart';
-import '../shell/header.dart' show SearchChips, phoneBarAction;
+import '../shell/header.dart' show SearchChips, phoneBarAction, searchAgain;
+import '../shell/requests_page.dart' show AskForSearch;
 import '../shell/router.dart';
 import 'chosen_filters.dart';
+import 'filter_sheet.dart' show bringBackFilters;
+import 'person_page.dart' show PeopleRow;
 import 'dropdown.dart';
 import 'results_view.dart';
 
@@ -151,13 +156,17 @@ class _PageHeadingState extends State<PageHeading> {
           Row(
             children: [
               Expanded(
-                child: Text(
-                  widget.title,
-                  style: textStyle(
-                    size: size,
-                    weight: 700,
-                    height: 1.05,
-                  ).copyWith(letterSpacing: size * -0.015),
+                // A heading, for a screen reader to jump between.
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    widget.title,
+                    style: textStyle(
+                      size: size,
+                      weight: 700,
+                      height: 1.05,
+                    ).copyWith(letterSpacing: size * -0.015),
+                  ),
                 ),
               ),
               if (widget.action != null) ...[const SizedBox(width: Space.s4), widget.action!],
@@ -174,6 +183,47 @@ class _PageHeadingState extends State<PageHeading> {
       ),
     );
   }
+}
+
+// The recent searches as buttons along a row, for a TV, whose remote can't reach the list under
+// the search box. Choosing one searches for it again.
+class RecentSearchRow extends StatelessWidget {
+  const RecentSearchRow({super.key, required this.router});
+
+  final AppRouter router;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: app.searches,
+    builder: (context, _) {
+      final words = app.searches.words;
+      if (words.isEmpty) return const SizedBox.shrink();
+      final g = gutter(MediaQuery.sizeOf(context).width);
+      return Padding(
+        padding: EdgeInsets.fromLTRB(g, 0, g, Space.s8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Semantics(
+              header: true,
+              child: Text(
+                'Recent searches',
+                style: textStyle(size: TypeSize.fs15, color: Tone.silver),
+              ),
+            ),
+            const SizedBox(height: Space.s3),
+            Wrap(
+              spacing: Space.s3,
+              runSpacing: Space.s3,
+              children: [
+                for (final w in words) FilterButton(label: w, onTap: () => searchAgain(w, router)),
+              ],
+            ),
+          ],
+        ),
+      );
+    },
+  );
 }
 
 class Intro extends StatelessWidget {
@@ -231,12 +281,18 @@ class _BrowsePageState extends State<BrowsePage> {
   void initState() {
     super.initState();
     app.library.addListener(refresh);
+    creditSearches.addListener(refresh);
     app.store.addListener(refresh);
+    // Movies, Series or Anime opened with no filters of their own: the ones chosen there last.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.kind != 'all') bringBackFilters(widget.router);
+    });
   }
 
   @override
   void dispose() {
     app.library.removeListener(refresh);
+    creditSearches.removeListener(refresh);
     app.store.removeListener(refresh);
     super.dispose();
   }
@@ -245,11 +301,34 @@ class _BrowsePageState extends State<BrowsePage> {
     if (mounted) setState(() {});
   }
 
+  // What an empty search may have meant, worked out once for each search.
+  String? meant(String q, List<data.Title> rows) {
+    final key = (q, app.library.version);
+    if (key == _meantFor) return _meant;
+    _meantFor = key;
+    return _meant = didYouMean(q, rows);
+  }
+
+  String? _meant;
+  (String, int)? _meantFor;
+
+  // The catalogue asked for once at a time, not again at each redraw while it's read.
+  Future<void>? asking;
+
   void loadIndex() {
-    setState(() => failed = false);
-    app.library.load(app.store.region).catchError((Object _) {
-      if (mounted) setState(() => failed = true);
-    });
+    if (!mounted || asking != null) return;
+    if (failed) setState(() => failed = false);
+    final now = app.library.load(app.store.region);
+    asking = now;
+    unawaited(
+      now
+          .catchError((Object _) {
+            if (mounted) setState(() => failed = true);
+          })
+          .whenComplete(() {
+            if (identical(asking, now)) asking = null;
+          }),
+    );
   }
 
   // Nothing found isn't kept, so the next visit asks again.
@@ -344,8 +423,8 @@ class _BrowsePageState extends State<BrowsePage> {
         : label;
     final rows = app.library.rows;
     if (rows == null) {
-      if (!failed) {
-        WidgetsBinding.instance.addPostFrameCallback((_) => mounted ? loadIndex() : null);
+      if (!failed && asking == null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => loadIndex());
       }
       // While the catalogue is read: rows shaped like the ones coming, so nothing jumps when
       // they arrive.
@@ -413,7 +492,36 @@ class _BrowsePageState extends State<BrowsePage> {
         box(PageHeading(title: heading, intro: intro.isEmpty && !filtered ? null : Intro(intro))),
         // What the filters have chosen, each with an x, and Clear all.
         box(ChosenFilters(router: router, kind: widget.kind, view: view)),
+        // People whose names answer the search, before the titles (person_page.dart).
+        if (q.isNotEmpty) box(PeopleRow(words: q, router: router)),
+        // A TV's search page offers its recent searches where the remote reaches them.
+        if (onTv && widget.kind == 'all' && q.isEmpty && !filtered)
+          box(RecentSearchRow(router: router)),
         IndexSliver(movies: list, kind: kind, empty: empty, router: router),
+        // A search that found nothing: the title it may have meant, a few letters off.
+        if (q.isNotEmpty && view.results.isEmpty && !filtered)
+          if (meant(q, rows) case final name?)
+            box(
+              Padding(
+                padding: EdgeInsets.fromLTRB(g, 0, g, Space.s6),
+                child: Intro(
+                  'Did you mean $name?',
+                  action: 'Search for it',
+                  onAction: () => searchAgain(name, router),
+                ),
+              ),
+            ),
+        // A search that found nothing: ask for it (requests_page.dart).
+        if (q.isNotEmpty && view.results.isEmpty && !filtered)
+          box(
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: g),
+              child: AskForSearch(
+                words: q,
+                kind: const {'movies': 'movie', 'series': 'series'}[widget.kind],
+              ),
+            ),
+          ),
         SliverToBoxAdapter(
           // A phone keeps no empty footer above its tabs.
           child: Padding(

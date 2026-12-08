@@ -7,8 +7,6 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.net.NetworkCapabilities
-import android.net.wifi.WifiManager
-import android.os.Build
 import androidx.annotation.RequiresApi
 import java.io.File
 
@@ -17,7 +15,9 @@ import java.io.File
 // the service (DownloadService), Android gives it no daily limit in the background, and it waits
 // for its network itself: on Wi-Fi only, Android stops it when Wi-Fi goes and starts it again
 // once it's back, with Watcher in the background or not. The downloading itself stays in Dart,
-// as with the service.
+// as with the service. Android keeps the phone awake for a running job itself. No Wi-Fi lock is
+// taken: from Android 14 the high-performance one does nothing, and the low-latency one only
+// works with Watcher on screen.
 @RequiresApi(34)
 class DownloadJob : JobService() {
     companion object {
@@ -33,7 +33,6 @@ class DownloadJob : JobService() {
         private var title = ""
         private var text = ""
         private var progress = -1
-        private var busy = true
 
         // False when Android won't take the job (it's asked from the background, say); the
         // service is tried then.
@@ -42,14 +41,12 @@ class DownloadJob : JobService() {
             title: String,
             text: String,
             progress: Int,
-            busy: Boolean,
             idle: Boolean,
             wifiOnly: Boolean,
         ): Boolean {
             this.title = title
             this.text = text
             this.progress = progress
-            this.busy = busy
             val scheduler = context.getSystemService(JobScheduler::class.java) ?: return false
             val pending = scheduler.getPendingJob(JOB)
             val onWifi = pending?.requiredNetwork
@@ -74,7 +71,6 @@ class DownloadJob : JobService() {
             if (running != null && params != null) {
                 manager.cancel(DownloadService.WAIT_ID)
                 manager.notify(DownloadService.ID, DownloadService.build(context, title, text, progress))
-                running.hold()
             } else if (idle) {
                 // Not running while Wi-Fi is away: an ordinary notification says what waits.
                 manager.notify(
@@ -101,13 +97,10 @@ class DownloadJob : JobService() {
             val p = params
             instance = null
             params = null
-            running?.release()
             if (running != null && p != null) running.jobFinished(p, false)
             scheduler.cancel(JOB)
         }
     }
-
-    private var wifi: WifiManager.WifiLock? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
         val manager = DownloadService.manager(this)
@@ -128,7 +121,6 @@ class DownloadJob : JobService() {
             JobService.JOB_END_NOTIFICATION_POLICY_REMOVE,
         )
         manager.cancel(DownloadService.WAIT_ID)
-        hold()
         started?.invoke()
         return true
     }
@@ -142,7 +134,6 @@ class DownloadJob : JobService() {
             instance = null
             Companion.params = null
         }
-        release()
         val reason = params.stopReason
         if (reason == JobParameters.STOP_REASON_USER) {
             try {
@@ -153,30 +144,5 @@ class DownloadJob : JobService() {
             return false
         }
         return reason != JobParameters.STOP_REASON_CANCELLED_BY_APP
-    }
-
-    // The screen going off mustn't slow the connection while anything downloads; Android keeps
-    // the phone awake for a running job itself. Nothing is held while the queue only waits.
-    private fun hold() {
-        if (!busy) {
-            release()
-            return
-        }
-        @Suppress("DEPRECATION")
-        val f = wifi ?: (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "watcher:downloads")
-            .apply { setReferenceCounted(false) }
-            .also { wifi = it }
-        if (!f.isHeld) f.acquire()
-    }
-
-    private fun release() {
-        wifi?.let { if (it.isHeld) it.release() }
-        wifi = null
-    }
-
-    override fun onDestroy() {
-        release()
-        super.onDestroy()
     }
 }

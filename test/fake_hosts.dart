@@ -78,6 +78,10 @@ class FakeHost {
   Duration stallFor = const Duration(seconds: 20);
   // More answers at once than this are refused with 503.
   int? limit;
+  // The next this many ranges asked for are answered 429 (too many), saying to wait
+  // [retryAfter] seconds when that's set.
+  int tooManyNext = 0;
+  int? retryAfter;
   // Stops sending when the reader hangs up, as a real host does. dart:io's server doesn't hear
   // that on its own, and would go on "sending" to no one, so the answer's body goes straight
   // onto the connection, which then isn't kept for the next request.
@@ -119,6 +123,14 @@ class FakeHost {
       forbidNext--;
       forbidden++;
       response.statusCode = 403;
+      await response.close();
+      return;
+    }
+    if (tooManyNext > 0 && request.headers.value('range') != null) {
+      tooManyNext--;
+      refused++;
+      response.statusCode = 429;
+      if (retryAfter != null) response.headers.set('retry-after', '$retryAfter');
       await response.close();
       return;
     }
@@ -381,6 +393,11 @@ class StreamHost {
   int failOnce = -1;
   // Addresses answered 403 every time, as segments whose token expired are.
   bool Function(String path)? refuse;
+  // Signed segment addresses: when set, the lists name each segment with "?t=" this, and a
+  // segment asked for with any other is refused (403), as a link whose signature expired.
+  int token = 0;
+  // Pictures' and sounds' lists read, in all.
+  int listsRead = 0;
   int open = 0, most = 0;
   final asked = <String>[];
   // Bytes of segments sent, by variant.
@@ -420,7 +437,7 @@ class StreamHost {
     );
     for (var i = 0; i < segments; i++) {
       b.writeln('#EXTINF:${seconds.toStringAsFixed(3)},');
-      b.writeln('s$i.ts');
+      b.writeln(token > 0 ? 's$i.ts?t=$token' : 's$i.ts');
     }
     b.writeln('#EXT-X-ENDLIST');
     return '$b';
@@ -458,7 +475,12 @@ class StreamHost {
       if (path == '/main.m3u8') return await text(main, 'application/vnd.apple.mpegurl');
       final m = RegExp(r'^/(\w+)/(list\.m3u8|s(\d+)\.ts)$').firstMatch(path);
       if (m != null && m[2] == 'list.m3u8') {
+        listsRead++;
         return await text(list(m[1]!), 'application/vnd.apple.mpegurl');
+      }
+      if (m != null && token > 0 && request.uri.queryParameters['t'] != '$token') {
+        response.statusCode = 403;
+        return await response.close();
       }
       Uint8List? bytes;
       if (m != null) {

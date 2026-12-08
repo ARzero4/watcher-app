@@ -3,8 +3,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 
-import 'package:flutter/foundation.dart' show ValueNotifier;
+import 'package:flutter/foundation.dart' show ValueNotifier, debugPrint;
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
@@ -13,11 +14,15 @@ import 'access/access_client.dart';
 import 'android/host.dart';
 import 'data/catalogue.dart';
 import 'data/catalogue_file.dart';
+import 'data/coming.dart';
 import 'data/library.dart';
 import 'data/store.dart';
+import 'data/tidy.dart';
 import 'data/recent_searches.dart';
+import 'data/ui_memory.dart';
 import 'data/view_choice.dart';
 import 'downloads/downloads.dart';
+import 'downloads/save_best.dart' show findCopyLike;
 import 'downloads/smart_downloads.dart';
 import 'player/streams.dart' show fetchSubtitle, findStreams;
 import 'player/subtitles_apart.dart' show findSubtitles;
@@ -89,18 +94,27 @@ class App {
   final catalogueNote = ValueNotifier<String?>(null);
 
   // Puts a downloaded catalogue in place now rather than at the next start. False if the file
-  // couldn't be swapped (another program holding it); then it waits for the next start.
+  // couldn't be swapped (another program holding it); then it's tried again a few minutes on,
+  // or at the next start.
   Future<bool> useNewCatalogue() async {
     if (!file.ready) return false;
     // Closed, swapped and opened again with no pause between: a page drawn in a pause would
     // open the old file again and hold it, and the library would rank from a closed one.
     _catalogue?.close();
     _catalogue = null;
-    file.adoptUpdateSync();
+    final taken = file.adoptUpdateSync();
+    if (!taken) {
+      // The same file opened again: the rows already read stay, and the pages as they are.
+      library.catalogue = catalogue;
+      _swapFailed = DateTime.now();
+      return false;
+    }
     library.swap(catalogue);
     catalogueChanged.value++;
-    return !file.ready;
+    return true;
   }
+
+  DateTime? _swapFailed;
 
   late final Downloads downloads = Downloads(File('${store.file.parent.path}/downloads.json'))
     // Sound in Hindi, then English; an anime's in Japanese, then Hindi.
@@ -127,6 +141,8 @@ class App {
       return own is String && own.isNotEmpty ? own : playerPrefs.get<String>('subLang');
     })
     ..subtitleFile = ((x) => fetchSubtitle(api, x))
+    // An episode queued with its season or series finds its copy as it comes to start.
+    ..copyFinder = findCopyLike
     // A torrent download says how many peers are sending it.
     ..peersOf = ((address) async => (await (await Torrents.shared)?.health(address))?.peers)
     // A running download shows how fast the connection can go.
@@ -138,12 +154,12 @@ class App {
     store: store,
     titleOf: (slug) => catalogue.title(slug),
     seasonsOf: (slug) => catalogue.seasons(slug),
-    copiesOf: (movie, ep) async {
-      final found = await findStreams(api, movie, ep);
-      return found.error ? null : found.streams;
-    },
     saver: dataSaverOn,
   );
+  // Whether a followed series has a new episode, for the badge by My list (coming.dart).
+  late final Following following = Following(File('${store.file.parent.path}/coming.json'));
+  // How the pages were left, and what the top of Home shows (ui_memory.dart).
+  late final UiMemory memory = UiMemory(File('${store.file.parent.path}/ui.json'));
   late final ViewChoice views = ViewChoice(File('${store.file.parent.path}/views.json'));
   late final RecentSearches searches = RecentSearches(
     File('${store.file.parent.path}/searches.json'),
@@ -158,8 +174,14 @@ class App {
   // Skip times found for series beyond the catalogue's, asked of the service per series.
   late final SkipStore skipStore = SkipStore(File('${store.file.parent.path}/skips.json'));
 
-  // The account's copy of the list and progress. A failure waits for the next change or start.
+  // The account's copy of the list and progress. A failure is tried again, 5 seconds on at
+  // first, then twice as long each time, up to 5 minutes.
   Timer? _pending;
+  Timer? _retry;
+  int _failures = 0;
+  // Requests to the account that found no connection, in a row: at two, the offline note shows
+  // until one gets through.
+  int _unreachable = 0;
   bool _sending = false;
   // Asked to send now while a send was under way: the change it was waiting for goes too.
   bool _flush = false;
@@ -172,17 +194,11 @@ class App {
     try {
       final hosts = await api.send('GET', '/v1/torrent-hosts');
       if (hosts.ok) Torrents.sites = (hosts.data['hosts'] as List? ?? const []).cast<String>();
-      final answer = await api.send('GET', '/v1/sync');
-      if (answer.ok) {
-        store.merge(answer.data);
-        // Not on a new device's first start, before the catalogue has come.
-        if (file.present) library.rank(store.region);
-        // Films downloaded while the service couldn't be reached get their subtitles now.
-        unawaited(downloads.saveMissingSubtitles());
-      }
+      if (!await _pull()) _tryAgainLater();
     } on Object {
-      // Tried again on coming back to the app; what follows must be in place regardless, or
-      // nothing would be sent to the account all session.
+      // Tried again soon; what follows must be in place regardless, or nothing would be sent to
+      // the account all session.
+      _tryAgainLater();
     }
     store
       ..removeListener(_pushSoon)
@@ -191,8 +207,16 @@ class App {
     store.progressTicks
       ..removeListener(_pushSoon)
       ..addListener(_pushSoon);
-    // A TV's own Continue watching row follows this one.
-    AndroidHost.watchContinue(store, _titleOf);
+    // A TV's own Continue watching row follows this one, and Watcher's My list row there.
+    AndroidHost.watchContinue(
+      store,
+      _titleOf,
+      signOuts: signOuts,
+      signedIn: () => api.signedIn,
+      catalogueChanged: catalogueChanged,
+    );
+    // And a phone's notifications of new episodes (lib/android/new_episodes.dart).
+    AndroidHost.watchNewEpisodes(store, () => catalogue, catalogueChanged, refresh: _freshen);
     // Coming back to the app takes in what the other device did meanwhile.
     _foreground ??= AppLifecycleListener(
       onResume: () {
@@ -243,6 +267,9 @@ class App {
     // Waited for, a few seconds at most: sent after the sign-in has gone, it would be refused.
     await flushSync().timeout(const Duration(seconds: 5), onTimeout: () {});
     await api.signOut();
+    // Nothing is tried again for an account that's gone from here.
+    _retry?.cancel();
+    _failures = 0;
     signOuts.value++;
   }
 
@@ -250,8 +277,64 @@ class App {
     await file.update();
   }
 
+  // Not at every page opened after a swap that couldn't happen: a few minutes on.
   void takeCatalogueIfFree() {
+    final failed = _swapFailed;
+    if (failed != null && DateTime.now().difference(failed) < const Duration(minutes: 3)) return;
     if (playersOpen.value == 0 && file.ready) unawaited(useNewCatalogue());
+  }
+
+  // For Android's daily look for new episodes: a newer catalogue, put in place if it can be.
+  Future<void> _freshen() async {
+    if (file.present && !file.ready && !offline.value) await updateCatalogue();
+    takeCatalogueIfFree();
+  }
+
+  // Takes in the account's copy. False when it couldn't be read.
+  Future<bool> _pull() async {
+    final answer = await api.send('GET', '/v1/sync');
+    _heard(answer);
+    if (!answer.ok) return false;
+    store.merge(answer.data);
+    // Not on a new device's first start, before the catalogue has come.
+    if (file.present) library.rank(store.region);
+    // Films downloaded while the service couldn't be reached get their subtitles now.
+    unawaited(downloads.saveMissingSubtitles());
+    return true;
+  }
+
+  // Whether the account answered: losing the connection mid-session shows the offline note, and
+  // the first answer after it takes the note away again.
+  void _heard(Answer answer) {
+    if (answer.http == 0) {
+      if (++_unreachable >= 2 && !offline.value) offline.value = true;
+      return;
+    }
+    _unreachable = 0;
+    if (answer.ok && offline.value) {
+      offline.value = false;
+      lookForCatalogue();
+    }
+  }
+
+  // A send or read that failed is tried again by itself, waiting longer after each failure.
+  void _tryAgainLater() {
+    if (_retry?.isActive ?? false) return;
+    final wait = Duration(seconds: min(300, 5 << min(_failures, 6)));
+    _failures++;
+    _retry = Timer(wait, () async {
+      try {
+        if (store.unsent) {
+          await _push();
+        } else if (await _pull()) {
+          _failures = 0;
+        } else {
+          _tryAgainLater();
+        }
+      } on Object {
+        _tryAgainLater();
+      }
+    });
   }
 
   void _pushSoon() {
@@ -294,12 +377,17 @@ class App {
     if (_sending) return;
     _sending = true;
     var sent = false;
+    var failed = false;
     var raced = 0;
     try {
       while (store.unsent) {
         _pushed = DateTime.now();
         final latest = await api.send('GET', '/v1/sync');
-        if (!latest.ok) return;
+        _heard(latest);
+        if (!latest.ok) {
+          failed = true;
+          return;
+        }
         store.merge(latest.data);
         if (!store.unsent) break;
         final sending = store.version;
@@ -310,20 +398,106 @@ class App {
           body: store.toSync(),
           headers: {HttpHeaders.ifMatchHeader: ?tag},
         );
+        _heard(answer);
         // The other device saved in between: its copy is taken in, and this one sent again,
         // a few times at most.
         if (answer.http == 412 && ++raced < 4) continue;
-        if (!answer.ok) return;
+        if (!answer.ok) {
+          failed = true;
+          return;
+        }
         if (sending == store.version) store.markSent();
         sent = true;
         if (store.onlyProgress && !_flush) break;
         _flush = false;
       }
+    } on Object {
+      failed = true;
     } finally {
       _sending = false;
       _flush = false;
+      if (failed) {
+        _tryAgainLater();
+      } else {
+        _failures = 0;
+        _retry?.cancel();
+      }
       if (sent) _pushSoon();
     }
+  }
+
+  // What Watcher wrote on this device and no longer needs goes (data/tidy.dart): once, a minute
+  // after the start, and never while a film starts or plays. One line says what was freed.
+  Future<void> tidySoon({Duration after = const Duration(minutes: 1)}) async {
+    final started = DateTime.now();
+    await Future<void>.delayed(after);
+    while (playersOpen.value > 0) {
+      await Future<void>.delayed(const Duration(minutes: 1));
+    }
+    try {
+      final freed = await _tidy(started);
+      debugPrint(freed.line);
+    } on Object catch (e) {
+      debugPrint('watcher-tidy: stopped ($e)');
+    }
+  }
+
+  Future<Tidied> _tidy(DateTime started) async {
+    final (support, cache, temp) = await (
+      getApplicationSupportDirectory(),
+      getApplicationCacheDirectory(),
+      getTemporaryDirectory(),
+    ).wait;
+    setTorrentFolderAside(cache.path, () => Torrents.resting);
+    // Parts in Watcher's own downloads folder are weighed against the list, so a list that
+    // can't be read leaves them all.
+    String? own;
+    try {
+      if (await downloads.file.exists()) jsonDecode(await downloads.file.readAsString()) as Map;
+      final base = Platform.isAndroid
+          ? await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory()
+          : await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory();
+      own = '${base.path}${Platform.pathSeparator}Watcher';
+    } on Object {
+      own = null;
+    }
+    final freed = await tidyFilesAway(
+      TidyPlaces(
+        support: support.path,
+        cache: cache.path,
+        temp: temp.path,
+        version: appVersion,
+        started: started,
+        catalogue: file.present ? databasePath : null,
+        downloads: own,
+        downloadsKept: {
+          for (final d in downloads.items) ...[
+            d.file,
+            '${d.file}.part',
+            ?d.audio,
+            if (d.audio != null) '${d.audio}.part',
+            d.piecesFolder,
+          ],
+        }.map(tidyKey).toSet(),
+        oldPictures: Platform.isAndroid ? '${cache.path}/images' : null,
+      ),
+    );
+    // Per-title settings only with the account's list and history here to weigh them against.
+    if (api.signedIn && file.present && store.owner != null) {
+      try {
+        freed.addAll(
+          await tidyTitles(
+            catalogue: databasePath,
+            kept: titlesKept(store.list, store.progress, store.parked),
+            prefs: playerPrefs,
+            skips: skipStore,
+          ),
+        );
+      } on Object {
+        // The catalogue couldn't be read: nothing of it goes, and it's tried at the next start.
+      }
+    }
+    return freed;
   }
 
   // The Windows uninstaller runs `watcher.exe --uninstall`, so downloaded films and everything

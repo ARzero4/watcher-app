@@ -89,9 +89,31 @@ void main() {
       '//example.com/watch/dark',
       '/watch/Dark',
       '/watch/dark#x',
+      '/all',
+      '/all?q=',
+      '/all?q=dark&genre=x',
     ]) {
       expect(placeFrom(bad), isNull, reason: '$bad');
     }
+  });
+
+  test('a search from the system opens Watcher’s own search', () {
+    expect(Uri.parse(placeFrom('/all?q=the%20dark%20knight')!).queryParameters, {
+      'q': 'the dark knight',
+    });
+  });
+
+  test('My list as the TV’s own row takes it, in its order, with posters', () {
+    final known = {
+      'heat-1995': title('heat-1995', 'Heat', poster: 'heat', year: 1995),
+      'dark': title('dark', 'Dark', poster: '/own'),
+    };
+    final entries = myListEntries(['dark', 'franchise:x', 'gone', 'heat-1995'], (s) => known[s]);
+    expect(entries.map((e) => e['key']), ['dark', 'heat-1995']);
+    expect(entries.first['picture'], isNull, reason: 'only pictures the TV can fetch');
+    expect(entries.last['picture'], data.posterUrl('heat', 342));
+    expect(entries.last['place'], '/title/heat-1995');
+    expect(entries.last['year'], 1995);
   });
 
   test('why Android stopped the downloads', () {

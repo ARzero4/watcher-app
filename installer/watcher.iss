@@ -68,11 +68,21 @@ Type: filesandordirs; Name: "{app}\licences"
 Type: files; Name: "{app}\vulkan-1.dll"
 Type: files; Name: "{app}\vk_swiftshader.dll"
 Type: files; Name: "{app}\zlib.dll"
+; Windows 10 and 11 have their own (System32), which Flutter's ANGLE already uses.
+Type: files; Name: "{app}\d3dcompiler_47.dll"
 
 [Files]
 ; Everything in the package, the licences folder and the Visual C++ runtime included. The runtime
 ; stays private to Watcher's folder, so it never touches the system's copy.
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Registry]
+; Rooms' links (watcher://join/<CODE>, from the website's join page) open Watcher. Watcher
+; writes the same at each start when it's missing or names another copy (windows\runner\main.cpp).
+Root: HKCU; Subkey: "Software\Classes\watcher"; ValueType: string; ValueName: ""; ValueData: "URL:Watcher room link"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\watcher"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\watcher\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\watcher.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\watcher\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\watcher.exe"" ""%1"""
 
 [Icons]
 Name: "{autoprograms}\Watcher"; Filename: "{app}\watcher.exe"

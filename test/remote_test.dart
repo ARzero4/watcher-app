@@ -1,6 +1,6 @@
 // A TV remote, a keyboard's arrows or a game controller reach everything: buttons and links take
 // focus and OK, and the arrows leave a text box instead of being stuck in it.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/design/tap.dart';

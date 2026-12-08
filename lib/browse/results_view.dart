@@ -5,77 +5,84 @@
 // start of its story.
 import 'dart:math';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
+import '../data/people.dart' show creditedWhy;
 import '../data/catalogue.dart' as data;
 import '../data/view_choice.dart';
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/poster_options.dart';
-import '../home/widgets.dart' show Intertitle;
+import '../home/widgets.dart' show Intertitle, noteCardOpened, takesFocusBack;
 import '../shell/router.dart';
 
 // List | Posters, at the right above the results.
 class ViewSwitch extends StatelessWidget {
-  const ViewSwitch({super.key, required this.place});
+  const ViewSwitch({super.key, required this.place, this.choice});
 
   final String place;
+  // The device's remembered choices; the app's unless given (a test's).
+  final ViewChoice? choice;
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: app.views,
-    builder: (context, _) {
-      final now = app.views.of(place);
-      Widget side(ResultsView v, String label, IconData icon) {
-        final on = now == v;
-        return Tap(
-          onTap: () => app.views.choose(place, v),
-          label: '$label${on ? ', chosen' : ''}',
-          builder: (_, hover) => Container(
-            height: 36,
-            padding: const EdgeInsets.symmetric(horizontal: Space.s3),
-            decoration: BoxDecoration(
-              color: on ? Tone.print : (hover ? Tone.controlHover : null),
-              borderRadius: BorderRadius.circular(18),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(icon, size: 18, color: on ? Tone.screen : Tone.print),
-                const SizedBox(width: Space.s2),
-                Text(
-                  label,
-                  style: textStyle(
-                    size: TypeSize.fs15,
-                    weight: 600,
-                    color: on ? Tone.screen : Tone.print,
-                    height: 1.2,
+  Widget build(BuildContext context) {
+    final views = choice ?? app.views;
+    return ListenableBuilder(
+      listenable: views,
+      builder: (context, _) {
+        final now = views.of(place);
+        Widget side(ResultsView v, String label, IconData icon) {
+          final on = now == v;
+          return Tap(
+            onTap: () => views.choose(place, v),
+            label: '$label${on ? ', chosen' : ''}',
+            // Inside the switch's edge and its 2 of padding, so the whole is controlHeight.
+            builder: (_, hover) => Container(
+              height: controlHeight - 6,
+              padding: const EdgeInsets.symmetric(horizontal: Space.s3),
+              decoration: BoxDecoration(
+                color: on ? Tone.print : (hover ? Tone.controlHover : null),
+                borderRadius: BorderRadius.circular((controlHeight - 6) / 2),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, size: 18, color: on ? Tone.screen : Tone.print),
+                  const SizedBox(width: Space.s2),
+                  Text(
+                    label,
+                    style: textStyle(
+                      size: TypeSize.fs15,
+                      weight: 600,
+                      color: on ? Tone.screen : Tone.print,
+                      height: 1.2,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
+          );
+        }
+
+        return Container(
+          padding: const EdgeInsets.all(2),
+          decoration: BoxDecoration(
+            border: Border.all(color: Tone.controlEdge),
+            borderRadius: BorderRadius.circular(controlHeight / 2),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              side(ResultsView.list, 'List', Icons.view_list),
+              side(ResultsView.posters, 'Posters', Icons.grid_view),
+            ],
           ),
         );
-      }
-
-      return Container(
-        padding: const EdgeInsets.all(2),
-        decoration: BoxDecoration(
-          border: Border.all(color: Tone.controlEdge),
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            side(ResultsView.list, 'List', Icons.view_list),
-            side(ResultsView.posters, 'Posters', Icons.grid_view),
-          ],
-        ),
-      );
-    },
-  );
+      },
+    );
+  }
 }
 
 // How many posters across: two or three on a phone, four on a tablet, five to seven on a
@@ -129,9 +136,10 @@ class PosterGrid extends StatelessWidget {
 // A series in progress says where it was left ("Season 2, episode 4"); anything else, its
 // director or first stars.
 String creditOrPlace(data.Title m, {int stars = 99}) {
+  // Found by a search through someone credited in it: "with Michael Caine" (people.dart).
+  if (creditedWhy[m.slug] case final why?) return why;
   if (m.series) {
-    final left = app.store.continueWatching.where((e) => e['slug'] == m.slug).firstOrNull;
-    final ep = left?['ep'] as String?;
+    final ep = _placesNow()[m.slug];
     if (ep != null && ep.contains(':')) {
       final [season, episode] = ep.split(':');
       return 'Season $season, episode $episode';
@@ -140,9 +148,46 @@ String creditOrPlace(data.Title m, {int stars = 99}) {
   return (m.director.isNotEmpty ? m.director : m.cast).take(stars).join(', ');
 }
 
+// Where each series was left, worked out once for each change to the store rather than for
+// every row or tile drawn.
+Map<String, String?> _places = const {};
+Object? _placesOf;
+int _placesAt = -1;
+
+Map<String, String?> _placesNow() {
+  final store = app.store;
+  if (identical(store, _placesOf) && store.shape == _placesAt) return _places;
+  _placesOf = store;
+  _placesAt = store.shape;
+  return _places = {
+    for (final e in store.continueWatching) e['slug'] as String: e['ep'] as String?,
+  };
+}
+
+// The start of a title's story, for the tile the pointer or the remote rests on. The whole
+// catalogue's rows leave it out, so it's read from the title's own record, once each.
+final _stories = <String, String?>{};
+Object? _storiesFrom;
+
+String? storyOf(data.Title m) {
+  if (m.overview != null) return m.overview;
+  final catalogue = app.catalogue;
+  if (!identical(_storiesFrom, catalogue) || _stories.length > 500) {
+    _stories.clear();
+    _storiesFrom = catalogue;
+  }
+  return _stories.putIfAbsent(m.slug, () {
+    try {
+      return catalogue.title(m.slug)?.overview;
+    } on Object {
+      return null;
+    }
+  });
+}
+
 const _typeLabel = {'series': 'Series', 'anime': 'Anime'};
 
-class PosterTile extends StatelessWidget {
+class PosterTile extends StatefulWidget {
   const PosterTile({
     super.key,
     required this.movie,
@@ -155,6 +200,19 @@ class PosterTile extends StatelessWidget {
   final String kind;
   final double width;
   final VoidCallback onTap;
+
+  @override
+  State<PosterTile> createState() => _PosterTileState();
+}
+
+class _PosterTileState extends State<PosterTile> {
+  // The remote's or keyboard's focus is on it, which shows its story as the pointer does.
+  bool focused = false;
+
+  data.Title get movie => widget.movie;
+  String get kind => widget.kind;
+  double get width => widget.width;
+  VoidCallback get onTap => widget.onTap;
 
   // How far a film was watched, as Continue watching shows it.
   double? get _watched {
@@ -179,82 +237,101 @@ class PosterTile extends StatelessWidget {
     final seen = !m.folder && app.store.watched(m.slug);
     return Builder(
       builder: (context) => Tap(
-        onTap: onTap,
+        onTap: () {
+          noteCardOpened(context, m.slug);
+          onTap();
+        },
         onHold: () => showPosterOptions(context, m),
         label: m.title,
-        builder: (_, hover) => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: Stack(
-                children: [
-                  m.poster != null
-                      ? Picture(
-                          url: data.posterUrl(m.poster!, pixels),
-                          aspect: 2 / 3,
-                          decodeWidth: pixels,
-                        )
-                      : Intertitle(movie: m, hover: hover),
-                  if (watched != null)
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      height: 3,
-                      child: ColoredBox(
-                        color: const Color.fromRGBO(0, 0, 0, 0.6),
-                        child: FractionallySizedBox(
-                          alignment: Alignment.centerLeft,
-                          widthFactor: watched,
-                          child: const ColoredBox(color: Tone.print),
-                        ),
-                      ),
-                    ),
-                  if (seen)
-                    const Positioned(
-                      top: Space.s2,
-                      right: Space.s2,
-                      child: Icon(Icons.check_circle, size: 20, color: Tone.print),
-                    ),
-                ],
-              ),
-            ),
-            const SizedBox(height: Space.s2),
-            Text(
-              m.title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: textStyle(weight: 600, height: 1.25).copyWith(
-                decoration: hover ? TextDecoration.underline : TextDecoration.none,
-                decorationColor: Tone.print,
-              ),
-            ),
-            if (facts.isNotEmpty)
-              Text(
-                facts,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.3),
-              ),
-            // The pointer or the remote on it: the start of its story, in place of the names.
-            if (hover && (m.overview ?? '').isNotEmpty)
-              Text(
-                m.overview!,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.3),
-              )
-            else if (names.isNotEmpty)
-              Text(
-                names,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.3),
-              ),
-          ],
-        ),
+        autofocus: takesFocusBack(m.slug),
+        onFocus: (on) => setState(() => focused = on),
+        builder: (_, hover) => _tile(context, m, hover, pixels, names, facts, watched, seen),
       ),
+    );
+  }
+
+  Widget _tile(
+    BuildContext context,
+    data.Title m,
+    bool hover,
+    int pixels,
+    String names,
+    String facts,
+    double? watched,
+    bool seen,
+  ) {
+    final story = hover || focused ? storyOf(m) ?? '' : '';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: Stack(
+            children: [
+              m.poster != null
+                  ? Picture(
+                      url: data.posterUrl(m.poster!, pixels),
+                      aspect: 2 / 3,
+                      decodeWidth: pixels,
+                    )
+                  : Intertitle(movie: m, hover: hover),
+              if (watched != null)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: 3,
+                  child: ColoredBox(
+                    color: const Color.fromRGBO(0, 0, 0, 0.6),
+                    child: FractionallySizedBox(
+                      alignment: Alignment.centerLeft,
+                      widthFactor: watched,
+                      child: const ColoredBox(color: Tone.print),
+                    ),
+                  ),
+                ),
+              if (seen)
+                const Positioned(
+                  top: Space.s2,
+                  right: Space.s2,
+                  child: Icon(Icons.check_circle, size: 20, color: Tone.print),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: Space.s2),
+        Text(
+          m.title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: textStyle(weight: 600, height: 1.25).copyWith(
+            decoration: hover ? TextDecoration.underline : TextDecoration.none,
+            decorationColor: Tone.print,
+          ),
+        ),
+        if (facts.isNotEmpty)
+          Text(
+            facts,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.3),
+          ),
+        // The pointer or the remote on it: the start of its story, in place of the names.
+        if (story.isNotEmpty)
+          Text(
+            story,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.3),
+          )
+        else if (names.isNotEmpty)
+          Text(
+            names,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.3),
+          ),
+      ],
     );
   }
 }

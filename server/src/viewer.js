@@ -1,13 +1,15 @@
 // What the apps ask of the service, at api.abhiman.dev. Everything but signing in needs a
 // session, and video never passes through here: streams only say where a video is.
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
-import { createReadStream, promises as fs } from 'node:fs'
+import { promises as fs } from 'node:fs'
 import { join, normalize, sep } from 'node:path'
 import { Readable } from 'node:stream'
 
 import { AccountError, SESSION_MS, usernameOf } from './accounts.js'
 import { fetchPicture, keptAt, PACK, PACKED, PICTURE_TYPES } from './pictures.js'
-import { segmentFinder, SHOW } from './segments.js'
+import { ASK_LIMIT } from './requests.js'
+import { checkReport, REPORT_LIMIT, segmentFinder, segmentReports, SHOW } from './segments.js'
+import { liveHub } from './together.js'
 import {
   addAddon,
   AddonError,
@@ -37,6 +39,9 @@ const FAILURES = ['BAD_CREDENTIALS', 'BAD_CODE']
 const waitAfter = (count, free) =>
   count < free ? 0 : Math.min(1000 * 2 ** (count - free), BACKOFF.longest)
 const SIGN_UP_LIMIT = { count: 10, seconds: 60 * 60 }
+// Renewals from one address in ten minutes. A device renews about every ten minutes, so this
+// leaves room for a houseful of friends behind one address.
+const RENEW_LIMIT = { count: 60, seconds: 10 * 60 }
 const CODE_CHECK_LIMIT = { count: 40, seconds: 60 * 60 }
 const API_LIMIT = { count: 120, seconds: 60 }
 // Lists asked for afresh (fresh=1, past every add-on's kept answer) by one person in an hour.
@@ -61,6 +66,9 @@ const SEGMENTS_LIMIT = { count: 300, seconds: 60 * 60 }
 const PACKAGE =
   /^Watcher-[0-9A-Za-z.+-]{1,40}-(android(?:-arm64|-arm|-x64)?\.apk|windows-setup\.exe|windows-portable\.zip|linux-x86_64\.AppImage|macos\.dmg)$/
 const SHA256 = /^[0-9a-f]{64}$/
+// Watch together: at most 30 wrong room codes an hour from one person, so rooms can't be found by
+// trying codes.
+const ROOM_MISSES = { count: 30, seconds: 60 * 60 }
 // Share links: at most 60 wrong codes an hour from one address, so codes can't be found by trying.
 const SHARE_LIMIT = { count: 60, seconds: 60 * 60 }
 // A counted download can be carried on for a day; the browser has a minute to follow on to it,
@@ -148,11 +156,29 @@ function rangeOf(request, stat) {
   return { start, end }
 }
 
-// Sends a file, or the part of it a Range header asks for, so a download can resume. `known` is
-// the file's details when the caller has already looked, so both go by the same file.
+// Sends a file, or the part of it a Range header asks for, so a download can resume. The file is
+// opened first and its size and date read from what was opened, so a file swapped in meanwhile
+// (a new catalogue, say, renamed over the old) is never sent with the other's length. [known] is
+// the file's details when the caller has already decided by them: a file that's changed since
+// is answered as not found, so what the caller let through is what's sent.
 async function sendFile(path, type, request, cache, more = {}, known = null) {
-  const stat = known ?? (await fs.stat(path).catch(() => null))
-  if (!stat?.isFile()) return fail(404, 'NOT_FOUND', 'Not found.')
+  const file = await fs.open(path, 'r').catch(() => null)
+  if (!file) return fail(404, 'NOT_FOUND', 'Not found.')
+  let sending = false
+  try {
+    const stat = await file.stat()
+    const changed = known && (stat.ino !== known.ino || stat.size !== known.size || stat.mtimeMs !== known.mtimeMs)
+    if (!stat.isFile() || changed) return fail(404, 'NOT_FOUND', 'Not found.')
+    const answer = answerFor(file, stat, type, request, cache, more)
+    sending = answer.body !== null
+    return answer
+  } finally {
+    // The stream closes the file once it's read or the download is dropped.
+    if (!sending) await file.close().catch(() => {})
+  }
+}
+
+function answerFor(file, stat, type, request, cache, more) {
   const range = rangeOf(request, stat)
   const start = range?.start ?? 0
   const end = range?.end ?? stat.size - 1
@@ -171,7 +197,7 @@ async function sendFile(path, type, request, cache, more = {}, known = null) {
     ...more,
   }
   const whole = stat.size && request.method !== 'HEAD'
-  const body = whole ? Readable.toWeb(createReadStream(path, { start, end })) : null
+  const body = whole ? Readable.toWeb(file.createReadStream({ start, end })) : null
   return new Response(body, { status: range ? 206 : 200, headers })
 }
 
@@ -236,14 +262,38 @@ function seasonNames(names, season) {
 
 const digest = (text) => createHash('sha256').update(text).digest()
 
-export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares }) {
+// An address as the limits count it: IPv4 whole, IPv6 by its first 64 bits, as one home or
+// server is given a whole /64 and could otherwise try from a new address each time. An IPv4
+// address written as IPv6 (::ffff:1.2.3.4) is the IPv4 one. Anything else is kept as given.
+export function limitKey(address) {
+  const text = String(address).trim().toLowerCase().replace(/%.*$/, '')
+  if (!text.includes(':')) return text
+  const mapped = /^(?:0{1,4}:){0,4}:?(?:0{0,4}:)?ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(text)
+  if (mapped) return mapped[1]
+  const halves = text.split('::')
+  if (halves.length > 2) return text
+  // An IPv4 address at the end stands for the last two groups.
+  const groupsOf = (part) => (part ? part.split(':').flatMap((g) => (g.includes('.') ? ['0', '0'] : [g])) : [])
+  const left = groupsOf(halves[0])
+  const right = halves.length === 2 ? groupsOf(halves[1]) : []
+  const missing = 8 - left.length - right.length
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return text
+  const groups = [...left, ...Array(missing).fill('0'), ...right]
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return text
+  return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`
+}
+
+export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests, live = liveHub({ clock }) }) {
   const over = async (name, limit) => (await store.hit(name, limit.seconds)) > limit.count
+  // Skip times the apps report, served after IntroDB's once agreed enough.
+  const reports = segmentReports({ db, clock, trusted: config.skipMarkers ?? [] })
   // Tests stand in for IntroDB with net.introdb.
   const segments = segmentFinder({
     store,
     clock,
     gap: config.segmentGap ?? 600,
     get: (url, options) => (net?.introdb ?? fetch)(url, options),
+    reported: async (imdb) => reports.agreed(imdb),
   })
   // The viewer's address. Only nginx can say it, and it sends the proxy secret alongside, as
   // anything else on the VPS could set X-Real-IP. Without the secret, every request is `local`.
@@ -251,7 +301,7 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
   const addressOf = (request) => {
     const given = request.headers.get('x-watcher-proxy')
     if (!proxy || !given || !timingSafeEqual(digest(given), proxy)) return 'local'
-    return (request.headers.get('x-real-ip') ?? 'local').slice(0, 64)
+    return limitKey((request.headers.get('x-real-ip') ?? 'local').slice(0, 64))
   }
   const appOf = (request) => request.headers.get('x-watcher-app')
 
@@ -296,6 +346,28 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     }
   }
 
+  // Which catalogue an app gets. One that reads format 3 asks with ?format=3, and while the
+  // daily build makes both, format 3 is in its own folder, format3/ (tool/vps-catalogue.sh):
+  // it gets that one, and an older app, asking nothing, the folder's own (format 2). Once
+  // format 3 alone is built it's the folder's own, and there's no format3/: every app gets it,
+  // and an older one is told it needs the latest Watcher. An app asking ?format=3 reads zstd
+  // too, so it's sent the .zst where there is one, else the .gz.
+  async function editionOf(request) {
+    const asked = Number(new URL(request.url).searchParams.get('format')) || 0
+    const own = join(config.catalogue, 'format3')
+    const newer = asked >= 3 && (await fs.stat(join(own, 'watcher.db.json')).catch(() => null))?.isFile()
+    return { folder: newer ? own : config.catalogue, zstd: asked >= 3 }
+  }
+
+  async function catalogueFile(request, name) {
+    const { folder, zstd } = await editionOf(request)
+    if (zstd) {
+      const answer = await sendFile(join(folder, `${name}.zst`), 'application/zstd', request, 'private, no-store')
+      if (answer.status !== 404) return answer
+    }
+    return sendFile(join(folder, `${name}.gz`), 'application/gzip', request, 'private, no-store')
+  }
+
   // Answers 503 when the database or the catalogue file isn't there, so Docker and the
   // deploy see a service that can't do its job.
   async function health() {
@@ -328,8 +400,11 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       if (await over(`codes-ip:${addressOf(request)}`, CODE_CHECK_LIMIT)) throw busy()
       return json(accounts.checkCode(kind, code))
     },
-    'POST /v1/renew': async (request) =>
-      json(accounts.renew(await readBody(request), appOf(request))),
+    'POST /v1/renew': async (request) => {
+      const body = await readBody(request)
+      if (await over(`renew-ip:${addressOf(request)}`, RENEW_LIMIT)) throw busy()
+      return json(accounts.renew(body, appOf(request)))
+    },
     'POST /v1/reset': async (request) => {
       const body = await readBody(request)
       return json(await attempt(request, 'reset', body.username, () => accounts.reset(body, appOf(request))))
@@ -348,6 +423,34 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
         await attempt(request, 'signin', me.user.username, () => accounts.changePassword(me, body))
       )
     },
+    // Play on another of my devices, and watch together (together.js): the live stream each app
+    // keeps open, and what goes down it.
+    'GET /v1/live': async (request, me) => {
+      const device = db.prepare('SELECT label, platform FROM devices WHERE id = ?').get(me.deviceId)
+      const asked = new URL(request.url).searchParams.get('kind')
+      // A TV signs in as an Android device; it says it's a TV, so a phone can offer it.
+      const kind = device?.platform === 'android' ? (asked === 'tv' ? 'tv' : 'phone') : 'pc'
+      live.tidyRooms()
+      return live.open(me, { label: device?.label ?? '', kind })
+    },
+    'POST /v1/live/command': async (request, me) => json(live.command(me, await readBody(request))),
+    'POST /v1/live/status': async (request, me) => json(live.status(me, await readBody(request))),
+    'GET /v1/rooms/mine': async (_, me) => json(live.room(me)),
+    'POST /v1/rooms': async (request, me) => json(live.create(me, await readBody(request)), 201),
+    // Only wrong codes count, before the room is looked for, so a guesser is stopped while a
+    // friend with the right code never is.
+    'POST /v1/rooms/join': async (request, me) => {
+      const body = await readBody(request)
+      const key = `room-miss:${me.user.id}`
+      if ((await store.failures(key, ROOM_MISSES.seconds)).count >= ROOM_MISSES.count) throw busy()
+      const joined = live.join(me, body)
+      if (joined) return json(joined)
+      await store.fail(key, ROOM_MISSES.seconds)
+      return fail(404, 'NO_ROOM', 'There’s no room with that code. Check it and try again.')
+    },
+    'POST /v1/rooms/leave': async (request, me) => json(live.leave(me, await readBody(request))),
+    'POST /v1/rooms/state': async (request, me) => json(live.state(me, await readBody(request))),
+    'POST /v1/rooms/react': async (request, me) => json(live.react(me, await readBody(request))),
     'GET /v1/me': async (_, me) =>
       json({ username: me.user.username, sessionMinutes: SESSION_MS / 60000 }),
     // The account's copy carries a tag (ETag) that the app sends back (If-Match) when it saves,
@@ -362,17 +465,17 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       const { sync, tag } = accounts.writeSync(me.user, body, wanted)
       return json(sync, 200, { ETag: `"${tag}"` })
     },
-    'GET /v1/catalogue': async () => {
-      const info = await fs.readFile(join(config.catalogue, 'watcher.db.json'), 'utf8').catch(() => null)
+    'GET /v1/catalogue': async (request) => {
+      const { folder } = await editionOf(request)
+      const info = await fs.readFile(join(folder, 'watcher.db.json'), 'utf8').catch(() => null)
       return info ? json(JSON.parse(info)) : fail(503, 'NO_CATALOGUE', 'The catalogue isn’t ready.')
     },
-    'GET /v1/catalogue/file': (request) =>
-      sendFile(join(config.catalogue, 'watcher.db.gz'), 'application/gzip', request, 'private, no-store'),
+    'GET /v1/catalogue/file': async (request) => catalogueFile(request, 'watcher.db'),
     // What changed since the catalogue before, which watcher.db.json names (tool/build-patch.mjs).
-    'GET /v1/catalogue/patch': (request) =>
-      sendFile(join(config.catalogue, 'watcher.db.patch.gz'), 'application/gzip', request, 'private, no-store'),
+    'GET /v1/catalogue/patch': async (request) => catalogueFile(request, 'watcher.db.patch'),
     // A series' skip times (segments.js): what's kept, and the first ask fetches the series. The
-    // app sends the series' episodes, which only the catalogue on the device lists.
+    // app sends the series' episodes, which only the catalogue on the device lists, and whether
+    // the series is still airing (optional: then one IntroDB has none for is looked at sooner).
     'POST /v1/segments': async (request, me) => {
       const body = await readBody(request, SEGMENTS_BODY)
       const imdb = typeof body.imdb === 'string' ? body.imdb : ''
@@ -389,7 +492,36 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
         ? body.want
         : null
       if (await over(`segments:${me.user.id}`, SEGMENTS_LIMIT)) throw busy()
-      return json(await segments.lookup(imdb, episodes.filter(([s]) => s > 0), want))
+      const airing = body.airing === true
+      return json(await segments.lookup(imdb, episodes.filter(([s]) => s > 0), want, { airing }))
+    },
+    // Skip times an app found for an episode, or a viewer marked: { imdb, season, episode, method
+    // ('matched' or 'hand'), confidence (a match's, 0 to 1), length (the episode's, in seconds;
+    // optional, but credits with no end need it), and any of intro, recap and credits as
+    // { start, end } in seconds, credits' end optional }. Kept as this person's for those parts (segments.js), and served
+    // to everyone once agreed enough.
+    'POST /v1/segments/report': async (request, me) => {
+      const body = await readBody(request)
+      const report = checkReport(body)
+      if (typeof report === 'string') return fail(400, 'BAD_REQUEST', report)
+      if (await over(`segment-reports:${me.user.id}`, REPORT_LIMIT)) throw busy()
+      reports.add(me.user.id, report)
+      return json({ ok: true })
+    },
+    // Titles the person asked for (requests.js), newest first, each with its status: asked,
+    // approved, declined (the admin's reply says why) or added, and whether they've been told.
+    'GET /v1/requests': async (_, me) => json({ items: requests.mine(me.user) }),
+    // Asks for a title: { kind ('movie' or 'series'), imdb or name (and year), season (a
+    // series'), note }. The same title asked again is the same request.
+    'POST /v1/requests': async (request, me) => {
+      const body = await readBody(request)
+      if (await over(`requests:${me.user.id}`, ASK_LIMIT)) throw busy()
+      return json({ request: requests.ask(me.user, body) }, 201)
+    },
+    // The app told the person these were added: { ids }.
+    'POST /v1/requests/told': async (request, me) => {
+      requests.told(me.user, (await readBody(request)).ids)
+      return json({ ok: true })
     },
     // A title's streams, with the subtitle add-ons' answers beside them, as older apps expect.
     // With subtitles=apart the subtitle add-ons aren't waited for: the app asks /v1/subtitles.
@@ -610,7 +742,7 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     ]
     for (const file of places) {
       const kept = await fs.stat(file).catch(() => null)
-      if (kept?.isFile()) return sendFile(file, type, request, cache, {}, kept)
+      if (kept?.isFile()) return sendFile(file, type, request, cache)
     }
     if (await over(`poster:${me.user.id}`, POSTER_LIMIT)) throw busy()
     const file = places[0]

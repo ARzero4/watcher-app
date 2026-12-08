@@ -44,6 +44,16 @@ int64_t NumberArg(const flutter::EncodableMap& args, const char* name) {
   return 0;
 }
 
+// The playing speed (1 when the player didn't say), so Windows' own clock for the film keeps up
+// with it between updates.
+double RateArg(const flutter::EncodableMap& args) {
+  auto found = args.find(flutter::EncodableValue("rate"));
+  if (found == args.end()) return 1;
+  if (const auto* value = std::get_if<double>(&found->second)) return *value > 0 ? *value : 1;
+  if (const auto* value = std::get_if<int32_t>(&found->second)) return *value > 0 ? *value : 1;
+  return 1;
+}
+
 bool BoolArg(const flutter::EncodableMap& args, const char* name) {
   auto found = args.find(flutter::EncodableValue(name));
   if (found == args.end()) return false;
@@ -130,6 +140,7 @@ struct MediaControls::State {
     controls.IsNextEnabled(BoolArg(args, "hasNext"));
     controls.IsPreviousEnabled(BoolArg(args, "hasPrevious"));
     controls.PlaybackStatus(playing ? MediaPlaybackStatus::Playing : MediaPlaybackStatus::Paused);
+    controls.PlaybackRate(RateArg(args));
     auto display = controls.DisplayUpdater();
     display.Type(MediaPlaybackType::Video);
     display.VideoProperties().Title(winrt::hstring(Wide(StringArg(args, "title"))));

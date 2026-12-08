@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, test } from 'node:test'
@@ -364,6 +364,173 @@ test('skip times are fetched per series, once, the first time someone asks', asy
   await s.viewer.segmentsIdle?.()
 })
 
+// A person signed in, for skip-time reports; IntroDB knows nothing unless a test says otherwise.
+const reporter = async (username, n) => bearer((await signUp(username, pc(n))).body.session)
+const report = (h, body) => viewer('POST', '/v1/segments/report', body, h)
+const timesOf = async (h, imdb, episodes = [[1, 1], [1, 2]], more = {}) =>
+  (await read(await viewer('POST', '/v1/segments', { imdb, episodes, ...more }, h))).body
+
+test('skip times reported by the apps are checked hard, and one per person per part is kept', async () => {
+  net.introdb = async () => new Response('', { status: 404 })
+  const h = await reporter('ravi', 'a')
+  const good = { imdb: 'tt0000101', season: 1, episode: 1, method: 'hand', intro: { start: 30, end: 90 } }
+  const bad = [
+    { ...good, imdb: 'x' },
+    { ...good, season: 0 },
+    { ...good, episode: 1.5 },
+    { ...good, method: 'guess' },
+    { ...good, method: 'matched' },
+    { ...good, method: 'matched', confidence: 1.2 },
+    { ...good, intro: { start: 90, end: 30 } },
+    { ...good, intro: { start: 30 } },
+    { ...good, intro: { start: 30, end: 31 } },
+    { ...good, intro: { start: 30, end: 30 + 6 * 60 } },
+    { ...good, intro: { start: 1200, end: 1260 } },
+    { ...good, intro: { start: '30', end: 90 } },
+    { ...good, intro: null },
+    { ...good, intro: { start: 10, end: 70 }, length: 50 },
+    { ...good, credits: { start: 2500, end: null } },
+    { ...good, credits: { start: 600, end: null }, length: 2700 },
+    { ...good, credits: { start: 2500, end: 2800 }, length: 2700 },
+    { ...good, length: 5 * 60 * 60 },
+    { ...good, credits: { start: 10, end: 40 } },
+  ]
+  for (const body of bad) assert.equal((await report(h, body)).status, 400, JSON.stringify(body))
+  assert.equal((await report(null, good)).status, 401)
+  assert.equal(s.db.prepare('SELECT count(*) n FROM segment_reports').get().n, 0)
+
+  assert.equal((await report(h, good)).status, 200)
+  assert.equal(
+    (await report(h, {
+      ...good, method: 'matched', confidence: 0.5, length: 2700,
+      recap: { start: 0, end: 25 }, credits: { start: 2600 },
+    })).status,
+    200
+  )
+  // Credits with an end need no length: they lie in the last 20 minutes before it.
+  assert.equal((await report(h, { ...good, episode: 2, intro: null, credits: { start: 2500, end: 2600 } })).status, 200)
+  s.db.prepare('DELETE FROM segment_reports WHERE episode = 2').run()
+  // The newer intro replaced the first; recap and credits were added beside it.
+  const kept = s.db.prepare('SELECT part, start_sec, end_sec, method, confidence FROM segment_reports ORDER BY part').all()
+  assert.deepEqual(kept.map((r) => ({ ...r })), [
+    { part: 'credits', start_sec: 2600, end_sec: null, method: 'matched', confidence: 0.5 },
+    { part: 'intro', start_sec: 30, end_sec: 90, method: 'matched', confidence: 0.5 },
+    { part: 'recap', start_sec: 0, end_sec: 25, method: 'matched', confidence: 0.5 },
+  ])
+  // One person's unsure match isn't served.
+  assert.deepEqual((await timesOf(h, 'tt0000101')).episodes, {})
+})
+
+test('reported skip times are served once two people agree, never on one person’s match alone, after IntroDB’s', async () => {
+  net.introdb = async (url) => {
+    if (url.includes('tt0000202') && url.includes('episode=1'))
+      return Response.json({ intro: { start_sec: 5, end_sec: 50 } })
+    return new Response('', { status: 404 })
+  }
+  const ravi = await reporter('ravi', 'a')
+  const sita = await reporter('sita', 'c')
+  const base = { season: 1, method: 'hand' }
+  // One person's hand mark waits for another's.
+  await report(ravi, { ...base, imdb: 'tt0000201', episode: 1, intro: { start: 30, end: 90 } })
+  assert.deepEqual((await timesOf(ravi, 'tt0000201')).episodes, {})
+  await new Promise((done) => setTimeout(done, 50))
+  // A second within 3 s agrees: served at their middle.
+  await report(sita, { ...base, imdb: 'tt0000201', episode: 1, intro: { start: 32, end: 91 }, method: 'matched', confidence: 0.3 })
+  // Two that don't agree aren't served.
+  await report(ravi, { ...base, imdb: 'tt0000201', episode: 2, intro: { start: 30, end: 90 } })
+  await report(sita, { ...base, imdb: 'tt0000201', episode: 2, intro: { start: 40, end: 100 } })
+  const agreed = await timesOf(ravi, 'tt0000201')
+  assert.equal(agreed.state, 'ready')
+  assert.deepEqual(agreed.episodes, { '1:1': { intro: [31, 90.5], recap: null, credits: null } })
+
+  // One person's match, however sure, isn't served to everyone; a second person agreeing is.
+  await report(ravi, { ...base, imdb: 'tt0000203', episode: 1, method: 'matched', confidence: 0.99, length: 1500, credits: { start: 1400 } })
+  assert.deepEqual((await timesOf(ravi, 'tt0000203')).episodes, {})
+  await report(sita, { ...base, imdb: 'tt0000203', episode: 1, method: 'matched', confidence: 0.6, length: 1500, credits: { start: 1402 } })
+  assert.deepEqual((await timesOf(ravi, 'tt0000203')).episodes, { '1:1': { intro: null, recap: null, credits: [1401, null] } })
+
+  // IntroDB's times come first, part by part: its intro, the reported credits.
+  await report(ravi, { ...base, imdb: 'tt0000202', episode: 1, method: 'matched', confidence: 0.9, length: 1500, intro: { start: 60, end: 120 }, credits: { start: 1450, end: 1490 } })
+  await report(sita, { ...base, imdb: 'tt0000202', episode: 1, length: 1500, intro: { start: 60, end: 120 }, credits: { start: 1450, end: 1490 } })
+  await timesOf(ravi, 'tt0000202')
+  await new Promise((done) => setTimeout(done, 50))
+  const both = await timesOf(ravi, 'tt0000202')
+  assert.deepEqual(both.episodes['1:1'], { intro: [5, 50], recap: null, credits: [1450, 1490] })
+
+  // A disabled account's reports stop counting.
+  const { body: people } = await read(await admin('GET', '/people'))
+  await admin('POST', `/people/${people.items.find((p) => p.username === 'sita').id}/disable`, { reason: 'test' })
+  assert.deepEqual((await timesOf(ravi, 'tt0000201')).episodes, {})
+})
+
+test('a trusted marker’s hand mark is served alone, and reports are limited per hour', async () => {
+  s = build({ ...settings(), WATCHER_SKIP_MARKERS: ' Owner ,nobody' }, net, clock)
+  net.introdb = async () => new Response('', { status: 404 })
+  const owner = await reporter('owner', 'a')
+  const ravi = await reporter('ravi', 'c')
+  const mark = { imdb: 'tt0000301', season: 2, episode: 3, method: 'hand', intro: { start: 12, end: 72 } }
+  await report(ravi, { ...mark, intro: { start: 100, end: 160 } })
+  assert.deepEqual((await timesOf(ravi, 'tt0000301', [[2, 3]])).episodes, {})
+  await report(owner, mark)
+  assert.deepEqual((await timesOf(ravi, 'tt0000301', [[2, 3]])).episodes['2:3'].intro, [12, 72])
+
+  // With the one before, 60 in the hour.
+  now = Date.now()
+  for (let i = 1; i < 60; i++)
+    assert.equal((await report(ravi, { ...mark, episode: i })).status, 200)
+  assert.equal((await report(ravi, { ...mark, episode: 61 })).status, 429)
+  // Someone else's count is their own, and an hour later it starts again.
+  assert.equal((await report(owner, { ...mark, episode: 61 })).status, 200)
+  now += 61 * 60 * 1000
+  const again = bearer((await signIn('ravi', pc('c'))).body.session)
+  assert.equal((await report(again, { ...mark, episode: 61 })).status, 200)
+})
+
+test('a series IntroDB had nothing for is looked at again after two weeks while airing, else a month', async () => {
+  await signUp()
+  const asked = []
+  net.introdb = async (url) => {
+    const [, imdb, season, episode] = /imdb_id=(tt\d+)&season=(\d+)&episode=(\d+)/.exec(url)
+    asked.push(`${imdb}:${season}:${episode}`)
+    return new Response('', { status: 404 })
+  }
+  const show = [[1, 1], [1, 2], [2, 1], [2, 2]]
+  const look = async (imdb, airing, after = 0) => {
+    now = start + after
+    const h = bearer((await signIn('ravi', pc())).body.session)
+    const body = await timesOf(h, imdb, show, airing === undefined ? {} : { airing })
+    await new Promise((done) => setTimeout(done, 50))
+    return body
+  }
+  const start = Date.now()
+  // Still airing: its newest episode is asked as well as its first.
+  await look('tt0000401', true)
+  await look('tt0000402', false)
+  await look('tt0000403')
+  assert.deepEqual(asked, ['tt0000401:1:1', 'tt0000401:2:2', 'tt0000402:1:1', 'tt0000403:1:1'])
+  assert.equal((await look('tt0000401', true)).state, 'none')
+  asked.length = 0
+  for (const imdb of ['tt0000401', 'tt0000402', 'tt0000403']) await look(imdb, imdb === 'tt0000401', 15 * DAY)
+  assert.deepEqual(asked, ['tt0000401:1:1', 'tt0000401:2:2'])
+  asked.length = 0
+  for (const imdb of ['tt0000402', 'tt0000403']) await look(imdb, false, 31 * DAY)
+  assert.deepEqual(asked, ['tt0000402:1:1', 'tt0000403:1:1'])
+  // An airing series IntroDB knows only the newest episode of is then asked for the rest.
+  asked.length = 0
+  net.introdb = async (url) => {
+    const [, imdb, season, episode] = /imdb_id=(tt\d+)&season=(\d+)&episode=(\d+)/.exec(url)
+    asked.push(`${imdb}:${season}:${episode}`)
+    return season === '2' && episode === '2'
+      ? Response.json({ intro: { start_sec: 10, end_sec: 70 } })
+      : new Response('', { status: 404 })
+  }
+  await look('tt0000404', true, 31 * DAY)
+  const ready = await look('tt0000404', true, 31 * DAY)
+  assert.deepEqual(asked, ['tt0000404:1:1', 'tt0000404:2:2', 'tt0000404:1:2', 'tt0000404:2:1'])
+  assert.equal(ready.state, 'ready')
+  assert.deepEqual(Object.keys(ready.episodes), ['2:2'])
+})
+
 test('the catalogue and art need a session, and paths can’t escape', async () => {
   const { body } = await signUp()
   writeFileSync(join(dir, 'catalogue/watcher.db.json'), '{"version":"v1","bytes":6}')
@@ -383,6 +550,43 @@ test('the catalogue and art need a session, and paths can’t escape', async () 
   writeFileSync(join(dir, 'catalogue/watcher.db.patch.gz'), 'patch')
   assert.equal((await viewer('GET', '/v1/catalogue/patch')).status, 401)
   assert.equal(await (await viewer('GET', '/v1/catalogue/patch', null, h)).text(), 'patch')
+})
+
+test('an app reading format 3 gets format3/ while both are built, zstd where there is one', async () => {
+  const { body } = await signUp()
+  const h = bearer(body.session)
+  const cat = join(dir, 'catalogue')
+  writeFileSync(join(cat, 'watcher.db.json'), '{"version":"v2","format":2,"bytes":3}')
+  writeFileSync(join(cat, 'watcher.db.gz'), 'old')
+  const get = async (path) => {
+    const answer = await viewer('GET', path, null, h)
+    return { status: answer.status, type: answer.headers.get('content-type'), text: await answer.text() }
+  }
+  // Before format 3 is built, a new app gets format 2 as an old one does, gzipped.
+  assert.equal(JSON.parse((await get('/v1/catalogue?format=3')).text).version, 'v2')
+  assert.deepEqual(await get('/v1/catalogue/file?format=3'), { status: 200, type: 'application/gzip', text: 'old' })
+  // Both built: each app its own.
+  mkdirSync(join(cat, 'format3'))
+  writeFileSync(join(cat, 'format3/watcher.db.json'), '{"version":"v3","format":3,"bytes":3}')
+  writeFileSync(join(cat, 'format3/watcher.db.zst'), 'new')
+  writeFileSync(join(cat, 'format3/watcher.db.gz'), 'gz3')
+  writeFileSync(join(cat, 'format3/watcher.db.patch.zst'), 'p3')
+  assert.equal(JSON.parse((await get('/v1/catalogue')).text).version, 'v2')
+  assert.equal((await get('/v1/catalogue/file')).text, 'old')
+  assert.equal(JSON.parse((await get('/v1/catalogue?format=3')).text).version, 'v3')
+  assert.deepEqual(await get('/v1/catalogue/file?format=3'), { status: 200, type: 'application/zstd', text: 'new' })
+  assert.equal((await get('/v1/catalogue/patch?format=3')).text, 'p3')
+  assert.equal((await get('/v1/catalogue/patch')).status, 404, 'format 2 has no patch here')
+  const part = await viewer('GET', '/v1/catalogue/file?format=3', null, { ...h, range: 'bytes=1-' })
+  assert.equal(part.status, 206)
+  assert.equal(await part.text(), 'ew')
+  // After the cut-over format 3 is the folder's own: an old app is told it's newer than it reads.
+  rmSync(join(cat, 'format3'), { recursive: true })
+  writeFileSync(join(cat, 'watcher.db.json'), '{"version":"v4","format":3,"bytes":3}')
+  writeFileSync(join(cat, 'watcher.db.zst'), 'v4z')
+  assert.equal(JSON.parse((await get('/v1/catalogue')).text).format, 3)
+  assert.equal((await get('/v1/catalogue/file?format=3')).text, 'v4z')
+  rmSync(join(cat, 'watcher.db.zst'))
 })
 
 test('apps update from what was published, and only from the files it lists', async () => {
@@ -2068,4 +2272,628 @@ test('the apps can ask for subtitles on their own, and older apps still get them
   assert.equal((await subtitles('type=movie&id=tt1:1:1')).status, 400)
   assert.equal((await subtitles('type=movie&id=tt2', {})).status, 401)
   assert.equal((await subtitles('type=movie&name=Nothing&year=2000')).status, 200)
+})
+
+test('password checks run a few at a time, in turn, and a crowd past the queue is turned away', async () => {
+  const { gate, passwordChecks } = await import('../src/accounts.js')
+  const g = gate(2, 3)
+  let running = 0
+  let most = 0
+  const order = []
+  const releases = []
+  const job = (n) =>
+    g.run(async () => {
+      running++
+      most = Math.max(most, running)
+      await new Promise((done) => releases.push(done))
+      running--
+      order.push(n)
+      return n
+    })
+  const jobs = [1, 2, 3, 4, 5].map(job)
+  const turnedAway = await job(6).then(() => null, (error) => error)
+  assert.equal(turnedAway?.status, 429)
+  assert.equal(g.running, 2)
+  assert.equal(g.waiting, 3)
+  while (order.length < 5) {
+    await new Promise((done) => setImmediate(done))
+    releases.shift()?.()
+  }
+  assert.deepEqual(await Promise.all(jobs), [1, 2, 3, 4, 5])
+  assert.equal(most, 2)
+  assert.equal(g.running, 0)
+  // A job that throws still gives its place up.
+  await assert.rejects(g.run(async () => { throw new Error('boom') }), /boom/)
+  assert.equal(g.running, 0)
+
+  // Sign-ins at once, for real and made-up names, never run more than two scrypt checks.
+  await signUp()
+  let peak = 0
+  let watching = true
+  const watch = (async () => {
+    while (watching) {
+      peak = Math.max(peak, passwordChecks.running)
+      await new Promise((done) => setImmediate(done))
+    }
+  })()
+  const names = ['ravi', 'nobody1', 'nobody2', 'nobody3', 'nobody4', 'nobody5', 'nobody6', 'nobody7']
+  const tries = await Promise.all(names.map((n) => signIn(n, pc())))
+  watching = false
+  await watch
+  assert.equal(tries[0].status, 200)
+  assert.ok(peak >= 1 && peak <= 2, `peak ${peak}`)
+})
+
+test('limits count IPv6 by its /64 and IPv4 whole', async () => {
+  const { limitKey } = await import('../src/viewer.js')
+  assert.equal(limitKey('1.2.3.4'), '1.2.3.4')
+  assert.equal(limitKey('2001:db8:1:2:3:4:5:6'), '2001:db8:1:2::/64')
+  assert.equal(limitKey('2001:0DB8:0001:0002:ffff::1'), '2001:db8:1:2::/64')
+  assert.equal(limitKey('2001:db8::1'), '2001:db8:0:0::/64')
+  assert.equal(limitKey('2001:db8::abcd:1234:5678:9abc'), '2001:db8:0:0::/64')
+  assert.equal(limitKey('2001:db8:0:0:1::'), '2001:db8:0:0::/64')
+  assert.equal(limitKey('::1'), '0:0:0:0::/64')
+  assert.equal(limitKey('fe80::1%eth0'), 'fe80:0:0:0::/64')
+  assert.equal(limitKey('::ffff:9.8.7.6'), '9.8.7.6')
+  assert.equal(limitKey('64:ff9b::1.2.3.4'), '64:ff9b:0:0::/64')
+  assert.equal(limitKey('local'), 'local')
+  assert.equal(limitKey('1:2:3:4:5:6:7:8:9'), '1:2:3:4:5:6:7:8:9')
+  assert.equal(limitKey('1::2::3'), '1::2::3')
+
+  // Guesses from new addresses in one /64 add up; another /64 has its own count.
+  now = 1_000_000_000_000
+  const proxySecret = 'p'.repeat(40)
+  s = build({ ...settings(), WATCHER_PROXY_SECRET: proxySecret }, net, clock)
+  await signUp()
+  const from = (ip, password) =>
+    viewer('POST', '/v1/signin', { username: 'ravi', password, device: pc() }, {
+      'x-real-ip': ip,
+      'x-watcher-proxy': proxySecret,
+    }).then(read)
+  for (let i = 1; i <= 5; i++) assert.equal((await from(`2001:db8:1:2::${i}`, 'wrong password')).status, 401)
+  assert.equal((await from('2001:db8:1:2:ffff::9', 'correct horse')).status, 429, 'one /64 is one guesser')
+  assert.equal((await from('2001:db8:1:3::1', 'correct horse')).status, 200, 'the next /64 is someone else')
+  const rows = s.db.prepare("SELECT name FROM limits WHERE name LIKE 'signin-ip:%'").all().map((r) => r.name)
+  assert.deepEqual(rows, ['signin-ip:2001:db8:1:2::/64'])
+})
+
+test('renewals are limited per address', async () => {
+  now = 1_000_000_000_000
+  const { body } = await signUp()
+  let renewal = body.renewal
+  for (let i = 0; i < 60; i++) {
+    const r = await renew(renewal)
+    assert.equal(r.status, 200, `renewal ${i}`)
+    renewal = r.body.renewal
+    await viewer('GET', '/v1/me', null, bearer(r.body.session))
+  }
+  assert.equal((await renew(renewal)).status, 429)
+  now += 10 * 60 * 1000 + 1
+  assert.equal((await renew(renewal)).status, 200, 'ten minutes later it starts again')
+})
+
+test('one person never makes a group, and only a trusted person’s sure match counts alone', async () => {
+  const { settle } = await import('../src/segments.js')
+  const r = (username, start, more = {}) =>
+    ({ username, start_sec: start, end_sec: start + 60, method: 'matched', confidence: 0.95, at: start, ...more })
+  // The same person twice (as an older row could be) isn't two people.
+  assert.equal(settle([r('ravi', 30), r('ravi', 31)], 'intro'), null)
+  assert.equal(settle([r('ravi', 30)], 'intro'), null)
+  assert.deepEqual(settle([r('ravi', 30), r('sita', 32)], 'intro'), [31, 91])
+  assert.deepEqual(settle([r('arzero4', 30)], 'intro', new Set(['arzero4'])), [30, 90])
+  assert.equal(settle([r('arzero4', 30, { confidence: 0.5 })], 'intro', new Set(['arzero4'])), null)
+  assert.deepEqual(settle([r('arzero4', 40, { method: 'hand', confidence: null }), r('ravi', 30), r('sita', 30)], 'intro', new Set(['arzero4'])), [40, 100])
+})
+
+test('a series fetched in the background keeps an episode a lookup found meanwhile', async () => {
+  const { segmentFinder } = await import('../src/segments.js')
+  let release
+  const held = new Promise((done) => (release = done))
+  const get = async (url) => {
+    const episode = Number(new URL(url).searchParams.get('episode'))
+    if (episode === 1) await held
+    if (episode === 2) return new Response('', { status: 404 })
+    return Response.json({ intro: { start_sec: episode, end_sec: episode + 40 } })
+  }
+  const finder = segmentFinder({ store: s.store, get, gap: 0, log: () => {} })
+  const first = await finder.lookup('tt0000401', [[1, 1], [1, 2]])
+  assert.equal(first.state, 'fetching')
+  // While the background asks for 1:1, an app playing 1:3 (new in its catalogue) has it asked
+  // for at once; the background job doesn't know of 1:3, so only that lookup keeps it.
+  // It waits its turn (one IntroDB request at a time), which comes once 1:1 is answered.
+  setTimeout(release, 50)
+  const playing = await finder.lookup('tt0000401', [[1, 1], [1, 2], [1, 3]], [1, 3])
+  assert.deepEqual(playing.episodes['1:3'].intro, [3, 43])
+  await finder.idle()
+  const kept = await s.store.read('segments:tt0000401')
+  assert.equal(kept.has, true)
+  assert.ok(kept.at > 0)
+  assert.deepEqual(kept.episodes['1:1'].intro, [1, 41])
+  assert.equal(kept.episodes['1:2'].none, true)
+  assert.deepEqual(kept.episodes['1:3'].intro, [3, 43])
+})
+
+test('the hourly tidy-up prunes old activity, stale torrents waiting, and the oldest reports', async () => {
+  const { KEEP_REPORTS } = await import('../src/db.js')
+  now = 1_000_000_000_000
+  await signUp()
+  const user = s.db.prepare("SELECT id FROM users WHERE username = 'ravi'").get().id
+  const log = s.db.prepare('INSERT INTO activity (at, type, person_id, username, detail) VALUES (?,?,?,?,?)')
+  log.run(now - 400 * DAY, 'old', null, null, null)
+  log.run(now - 10 * DAY, 'recent', null, null, null)
+  const torrent = s.db.prepare(
+    `INSERT INTO torrents (hash, name, addon, sources, seen, first_at, last_at, decision)
+     VALUES (?, 't', 'a', '[]', 1, ?, ?, ?)`
+  )
+  torrent.run('1'.repeat(40), now - 200 * DAY, now - 100 * DAY, null)
+  torrent.run('2'.repeat(40), now - 200 * DAY, now - 100 * DAY, 'rejected')
+  torrent.run('3'.repeat(40), now - 20 * DAY, now - 10 * DAY, null)
+  const put = s.db.prepare('INSERT INTO segment_reports VALUES (?, 1, ?, ?, ?, 30, 90, ?, null, ?)')
+  s.db.exec('BEGIN')
+  for (let i = 0; i < KEEP_REPORTS.perPerson + 5; i++) put.run('tt0000501', i + 1, 'intro', user, 'hand', now - 1e6 + i)
+  s.db.exec('COMMIT')
+  s.store.tidy()
+  const types = s.db.prepare('SELECT type FROM activity').all().map((r) => r.type)
+  assert.ok(!types.includes('old') && types.includes('recent'))
+  const hashes = s.db.prepare('SELECT hash FROM torrents ORDER BY hash').all().map((r) => r.hash[0])
+  assert.deepEqual(hashes, ['2', '3'], 'decided ones stay, whatever their age')
+  assert.equal(s.db.prepare('SELECT count(*) n FROM segment_reports').get().n, KEEP_REPORTS.perPerson)
+  assert.equal(s.db.prepare('SELECT min(episode) n FROM segment_reports').get().n, 6, 'the oldest went')
+})
+
+test('a deploy leaves the VPS’s catalogue alone, and swaps one in under its lock', () => {
+  const ps = serverFile('deploy/deploy.ps1')
+  assert.match(ps, /^param\(\[switch\]\$Catalogue\)$/m)
+  assert.match(ps, /daily-vps\/daily\.sh'/)
+  assert.match(ps, /\$Daily --status/)
+  assert.match(ps, /if \(\$VpsPublishes -and -not \$Catalogue\)/)
+  const sh = serverFile('deploy/deploy.sh')
+  const swap = sh.slice(sh.indexOf('if [ -f "$UPLOAD/watcher.db.json" ]'), sh.indexOf("echo 'catalogue unchanged'"))
+  assert.ok(swap.indexOf('flock -w 3600 8') > 0, 'takes publish.lock')
+  assert.match(sh, /exec 8>"\$DAILY_ROOT\/publish\.lock"/)
+  assert.ok(swap.indexOf('flock -w 3600 8') < swap.indexOf('install -m 644'))
+  assert.ok(swap.indexOf('mv -f "$CAT/watcher.db.gz.next" "$CAT/watcher.db.gz"') < swap.indexOf('mv -f "$CAT/watcher.db.json.next"'))
+  assert.doesNotMatch(swap, /\bcp "\$UPLOAD/)
+  const site = serverFile('deploy/api.abhiman.dev.conf')
+  assert.match(site, /limit_req_zone \$watcher_client zone=watcher_auth:10m rate=10r\/m;/)
+  assert.ok(site.indexOf('^/v1/(signin|signup|reset|renew)$') < site.indexOf('location ~ ^/v1/ {'), 'the strict one is matched first')
+  assert.doesNotMatch(site, /limit_req_zone \$binary_remote_addr/)
+})
+
+const askFor = (h, body) => viewer('POST', '/v1/requests', body, h).then(read)
+const myRequests = async (h) => (await read(await viewer('GET', '/v1/requests', null, h))).body.items
+
+test('a person asks for a title; the same title asked again is one request, counting who asked', async () => {
+  const ravi = await reporter('ravi', 'a')
+  const sita = await reporter('sita', 'c')
+  const bad = [
+    {},
+    { kind: 'film', name: 'Heat' },
+    { kind: 'movie' },
+    { kind: 'movie', name: '   ' },
+    { kind: 'movie', imdb: 'nm0000123' },
+    { kind: 'movie', name: 'Heat', year: 1700 },
+    { kind: 'movie', name: 'Heat', season: 2 },
+    { kind: 'series', name: 'Dark', season: 0 },
+    { kind: 'series', name: 'Dark', note: 5 },
+  ]
+  for (const body of bad) assert.equal((await askFor(ravi, body)).status, 400, JSON.stringify(body))
+  assert.equal((await askFor(null, { kind: 'movie', name: 'Heat' })).status, 401)
+
+  const first = await askFor(ravi, { kind: 'movie', name: 'Heat', year: 1995, note: 'the Mann one' })
+  assert.equal(first.status, 201)
+  assert.equal(first.body.request.status, 'asked')
+  assert.equal(first.body.request.askers, 1)
+  assert.equal(first.body.request.note, 'the Mann one')
+  // Spelt differently, it's the same request; a season of a series is a request of its own.
+  const again = await askFor(sita, { kind: 'movie', name: '  HEAT! ', year: 1995 })
+  assert.equal(again.body.request.id, first.body.request.id)
+  assert.equal(again.body.request.askers, 2)
+  await askFor(sita, { kind: 'series', imdb: 'tt5753856', season: 3 })
+  await askFor(sita, { kind: 'series', imdb: 'tt5753856', season: 3, name: 'Dark' })
+  await askFor(sita, { kind: 'series', imdb: 'tt5753856', season: 2 })
+  assert.equal(s.db.prepare('SELECT count(*) n FROM requests').get().n, 3)
+  assert.equal(s.db.prepare("SELECT name FROM requests WHERE key = 'tt5753856:s3'").get().name, 'Dark')
+
+  // Each sees only their own.
+  assert.deepEqual((await myRequests(ravi)).map((r) => r.name), ['Heat'])
+  assert.deepEqual((await myRequests(sita)).map((r) => [r.imdb ?? r.name, r.season]), [
+    ['tt5753856', 2],
+    ['tt5753856', 3],
+    ['Heat', null],
+  ])
+
+  // 20 a day each.
+  now = Date.now()
+  // Asking again counts too: Sita has asked 4 times.
+  for (let i = 5; i <= 20; i++) assert.equal((await askFor(sita, { kind: 'movie', name: `Film ${i}` })).status, 201, `ask ${i}`)
+  assert.equal((await askFor(sita, { kind: 'movie', name: 'One more' })).status, 429)
+  assert.equal((await askFor(ravi, { kind: 'movie', name: 'One more' })).status, 201)
+  now += 24 * 60 * 60 * 1000 + 1
+  const later = bearer((await signIn('sita', pc('c'))).body.session)
+  assert.equal((await askFor(later, { kind: 'movie', name: 'One more' })).status, 201)
+})
+
+test('the admin approves, declines with a note, or marks a request done; whoever asked is told once', async () => {
+  const ravi = await reporter('ravi', 'a')
+  const sita = await reporter('sita', 'c')
+  const heat = (await askFor(ravi, { kind: 'movie', name: 'Heat', year: 1995, note: 'please' })).body.request
+  await askFor(sita, { kind: 'movie', name: 'Heat', year: 1995 })
+  const dark = (await askFor(ravi, { kind: 'series', imdb: 'tt5753856', season: 3 })).body.request
+
+  const queue = await read(await admin('GET', '/requests'))
+  assert.equal(queue.status, 200)
+  assert.deepEqual(queue.body.items.map((r) => r.id), [dark.id, heat.id])
+  const listed = queue.body.items.find((r) => r.id === heat.id)
+  assert.deepEqual(listed.askedBy.map((a) => [a.username, a.note]), [['ravi', 'please'], ['sita', null]])
+  assert.equal((await read(await admin('GET', '/overview'))).body.requestsWaiting, 2)
+  assert.equal((await admin('GET', '/requests?status=maybe')).status, 400)
+  assert.equal((await read(await admin('GET', '/requests', null, null))).status, 401)
+  assert.equal((await viewer('GET', '/admin/v1/requests')).status, 404)
+
+  assert.equal((await admin('PATCH', `/requests/${heat.id}`, { action: 'maybe' })).status, 400)
+  assert.equal((await admin('PATCH', '/requests/nope', { action: 'approve' })).status, 404)
+  const approved = await read(await admin('PATCH', `/requests/${heat.id}`, { action: 'approve' }))
+  assert.equal(approved.body.status, 'approved')
+  const declined = await read(await admin('PATCH', `/requests/${dark.id}`, { action: 'decline', note: 'No copy anywhere yet.' }))
+  assert.equal(declined.body.status, 'declined')
+  assert.equal((await read(await admin('GET', '/requests?status=declined'))).body.items.length, 1)
+  const mine = await myRequests(ravi)
+  assert.deepEqual(mine.map((r) => [r.status, r.reply]), [['declined', 'No copy anywhere yet.'], ['approved', null]])
+
+  const done = await read(await admin('PATCH', `/requests/${heat.id}`, { action: 'done' }))
+  assert.equal(done.body.status, 'added')
+  assert.ok(done.body.addedAt)
+  assert.equal((await admin('PATCH', `/requests/${heat.id}`, { action: 'decline' })).status, 409)
+  assert.equal(logged('request_added').length, 1)
+
+  // Told once, on any device, and only of what was added.
+  assert.equal((await myRequests(sita))[0].told, false)
+  const told = await viewer('POST', '/v1/requests/told', { ids: [heat.id, dark.id] }, sita)
+  assert.equal(told.status, 200)
+  assert.deepEqual((await myRequests(sita)).map((r) => r.told), [true])
+  assert.equal((await myRequests(ravi)).find((r) => r.id === heat.id).told, false)
+  assert.equal((await viewer('POST', '/v1/requests/told', { ids: 'x' }, sita)).status, 400)
+})
+
+// A small catalogue in format 2, as tool/build-db.mjs makes it: details and episodes packed.
+async function writeCatalogue(version, titles) {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { deflateSync, gzipSync } = await import('node:zlib')
+  const words = '{"tconst":"tt","overview":"'
+  const path = join(dir, `built-${version}.db`)
+  const cat = new DatabaseSync(path)
+  cat.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE titles (at INTEGER PRIMARY KEY, slug TEXT, title TEXT, year INTEGER, type INTEGER, episodes INTEGER, seasons INTEGER);
+    CREATE TABLE details (slug TEXT PRIMARY KEY, packed BLOB NOT NULL);
+    CREATE TABLE episodes (slug TEXT PRIMARY KEY, packed BLOB NOT NULL);`)
+  cat.prepare("INSERT INTO meta VALUES ('words', ?)").run(words)
+  for (const [i, t] of titles.entries()) {
+    cat.prepare('INSERT INTO titles VALUES (?,?,?,?,?,?,?)').run(i, t.slug, t.title, t.year, t.seasons ? 1 : 0, t.seasons ? 10 : null, t.seasons?.length ?? null)
+    cat.prepare('INSERT INTO details VALUES (?,?)').run(t.slug, deflateSync(JSON.stringify({ tconst: t.imdb, overview: 'x' }), { dictionary: Buffer.from(words) }))
+    if (t.seasons) cat.prepare('INSERT INTO episodes VALUES (?,?)').run(t.slug, deflateSync(JSON.stringify(t.seasons.map((n) => [n, [[1, 'One']]]))))
+  }
+  cat.close()
+  writeFileSync(join(dir, 'catalogue/watcher.db.gz'), gzipSync(readFileSync(path)))
+  writeFileSync(join(dir, 'catalogue/watcher.db.json'), JSON.stringify({ version }))
+}
+
+test('requests the catalogue now has become Added, by id, season or name and year', async () => {
+  const ravi = await reporter('ravi', 'a')
+  const ask = async (body) => (await askFor(ravi, body)).body.request.id
+  const byId = await ask({ kind: 'movie', imdb: 'tt0113277' })
+  const season2 = await ask({ kind: 'series', imdb: 'tt5753856', season: 2 })
+  const season3 = await ask({ kind: 'series', imdb: 'tt5753856', season: 3 })
+  const byName = await ask({ kind: 'movie', name: 'Amélie', year: 2001 })
+  const wrongYear = await ask({ kind: 'movie', name: 'Amelie', year: 1999 })
+  const notThere = await ask({ kind: 'movie', imdb: 'tt9999999' })
+  await writeCatalogue('v1', [
+    { slug: 'heat-1995', title: 'Heat', year: 1995, imdb: 'tt0113277' },
+    { slug: 'dark-2017', title: 'Dark', year: 2017, imdb: 'tt5753856', seasons: [1, 2] },
+    { slug: 'amelie-2001', title: 'Amelie', year: 2001, imdb: 'tt0211915' },
+  ])
+  assert.equal(await s.requests.checkCatalogue(), 3)
+  const status = Object.fromEntries((await myRequests(ravi)).map((r) => [r.id, r.status]))
+  assert.deepEqual(
+    [byId, season2, season3, byName, wrongYear, notThere].map((id) => status[id]),
+    ['added', 'added', 'asked', 'added', 'asked', 'asked']
+  )
+  assert.equal(readdirSync(dir).filter((f) => f.startsWith('.requests')).length, 0, 'the unpacked copy is gone')
+  // The same catalogue isn't read again for requests already looked at; a newer one is.
+  assert.equal(await s.requests.checkCatalogue(), 0)
+  await writeCatalogue('v2', [{ slug: 'dark-2017', title: 'Dark', year: 2017, imdb: 'tt5753856', seasons: [1, 2, 3] }])
+  assert.equal((await read(await admin('POST', '/requests/check'))).body.added, 1)
+  assert.equal((await myRequests(ravi)).find((r) => r.id === season3).status, 'added')
+  // A catalogue that can't be read leaves everything as it was.
+  writeFileSync(join(dir, 'catalogue/watcher.db.gz'), 'not gzip')
+  writeFileSync(join(dir, 'catalogue/watcher.db.json'), '{"version":"v3"}')
+  const lines = []
+  const quiet = (await import('../src/requests.js')).titleRequests({ db: s.db, store: s.store, config: { catalogue: join(dir, 'catalogue'), work: dir }, log: (l) => lines.push(l) })
+  assert.equal(await quiet.checkCatalogue(), 0)
+  assert.match(lines[0], /request check failed/)
+})
+
+test('the requests tables come with an upgrade, and a deleted account takes its requests with it', async () => {
+  const { MIGRATIONS } = await import('../src/db.js')
+  assert.equal(s.db.prepare('SELECT version FROM schema_version').get().version, MIGRATIONS.length)
+  const columns = (table) => s.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name)
+  assert.deepEqual(columns('requests'), ['id', 'key', 'kind', 'imdb', 'name', 'year', 'season', 'status', 'reply', 'asked_at', 'updated_at', 'added_at'])
+  assert.deepEqual(columns('request_askers'), ['request_id', 'user_id', 'note', 'asked_at', 'told_at'])
+  const ravi = await reporter('ravi', 'a')
+  await askFor(ravi, { kind: 'movie', name: 'Heat' })
+  const { body: people } = await read(await admin('GET', '/people'))
+  assert.equal((await admin('DELETE', `/people/${people.items[0].id}`, { confirm: 'ravi' })).status, 200)
+  assert.equal(s.db.prepare('SELECT count(*) n FROM request_askers').get().n, 0)
+})
+
+// ---- Play on another device, and watch together (together.js) ----
+
+// The events of a live stream as they come: next(name) waits a moment for the next of that name.
+function listen(response) {
+  assert.equal(response.status, 200)
+  assert.match(response.headers.get('content-type'), /^text\/event-stream/)
+  const events = []
+  const waiting = []
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  const wake = () => waiting.splice(0).forEach((w) => w())
+  ;(async () => {
+    try {
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        let at
+        while ((at = buffer.indexOf('\n\n')) >= 0) {
+          const block = buffer.slice(0, at)
+          buffer = buffer.slice(at + 2)
+          const name = /^event: (.+)$/m.exec(block)?.[1]
+          const data = /^data: (.+)$/m.exec(block)?.[1]
+          if (name) events.push({ name, data: JSON.parse(data) })
+        }
+        wake()
+      }
+    } catch {
+      // Cancelled.
+    }
+    wake()
+  })()
+  return {
+    async next(name, ms = 1000) {
+      const end = Date.now() + ms
+      for (;;) {
+        const i = events.findIndex((e) => e.name === name)
+        if (i >= 0) return events.splice(i, 1)[0].data
+        if (Date.now() >= end) return null
+        await new Promise((resolve) => {
+          waiting.push(resolve)
+          setTimeout(resolve, end - Date.now())
+        })
+      }
+    },
+    // The latest of a name that came, the rest let go.
+    async last(name, ms = 200) {
+      let found = null
+      for (let e = await this.next(name, ms); e; e = await this.next(name, 30)) found = e
+      return found
+    },
+    close: () => reader.cancel(),
+  }
+}
+
+const live = async (session, kind = '') =>
+  listen(await viewer('GET', `/v1/live${kind ? `?kind=${kind}` : ''}`, null, bearer(session)))
+const post = (session, path, body) => viewer('POST', path, body, bearer(session)).then(read)
+
+test('a person’s devices see each other on, and one steers the other', async () => {
+  const pcSession = (await signUp('ravi', pc())).body.session
+  const tvSession = (await signIn('ravi', phone())).body.session
+  const sita = (await signUp('sita', pc('c'))).body.session
+  const desk = await live(pcSession)
+  const hello = await desk.next('hello')
+  assert.ok(hello.device)
+  const tv = await live(tvSession, 'tv')
+  const tvId = (await tv.next('hello')).device
+  // The PC is told the TV came on, as a TV.
+  const seen = await desk.last('devices')
+  assert.deepEqual(seen.devices.map((d) => [d.id, d.kind, d.label]), [[tvId, 'tv', 'Pixel']])
+  // Open a title on the TV at a place, then pause it.
+  assert.equal((await post(pcSession, '/v1/live/command', { to: tvId, type: 'open', slug: 'dark', ep: '1:2', position: 301.5 })).status, 200)
+  const opened = await tv.next('command')
+  assert.deepEqual(opened.command, { type: 'open', slug: 'dark', ep: '1:2', title: '', position: 301.5 })
+  assert.equal(opened.fromLabel, 'Desk')
+  await post(pcSession, '/v1/live/command', { to: tvId, type: 'skip', by: -10 })
+  assert.deepEqual((await tv.next('command')).command, { type: 'skip', by: -10 })
+  // Odd commands, devices that aren't on and other people's devices are refused.
+  assert.equal((await post(pcSession, '/v1/live/command', { to: tvId, type: 'format' })).status, 400)
+  assert.equal((await post(pcSession, '/v1/live/command', { to: tvId, type: 'seek', at: -4 })).status, 400)
+  assert.equal((await post(pcSession, '/v1/live/command', { to: 'nobody', type: 'play' })).status, 404)
+  assert.equal((await post(sita, '/v1/live/command', { to: tvId, type: 'play' })).status, 404)
+  // The TV says how it's playing, which the PC shows as its remote.
+  await post(tvSession, '/v1/live/status', { slug: 'dark', ep: '1:2', position: 310, duration: 3000, playing: true, volume: 0.5, extra: 'x' })
+  const status = await desk.next('status')
+  assert.equal(status.from, tvId)
+  assert.equal(status.status.position, 310)
+  assert.equal(status.status.playing, true)
+  assert.equal(status.status.extra, undefined)
+  // Its own skip size, the intro it offers to skip, and its sound and subtitle choices.
+  await post(tvSession, '/v1/live/status', {
+    slug: 'dark', position: 320, playing: true, skip: 30, skipOffer: 'intro',
+    sounds: [{ id: '1', label: 'Hindi' }, { id: '2', label: 'English' }, { id: 'bad id!', label: 'x' }],
+    sound: '2', subtitleLangs: [{ id: 'eng', label: 'English' }], subtitleLang: '',
+  })
+  const more = (await desk.next('status')).status
+  assert.deepEqual([more.skip, more.skipOffer, more.sounds.length, more.sound, more.subtitleLang], [30, 'intro', 2, '2', ''])
+  await post(pcSession, '/v1/live/command', { to: tvId, type: 'sound', id: '1' })
+  assert.deepEqual((await tv.next('command')).command, { type: 'sound', id: '1' })
+  await post(pcSession, '/v1/live/command', { to: tvId, type: 'skipPart' })
+  assert.deepEqual((await tv.next('command')).command, { type: 'skipPart' })
+  assert.equal((await post(pcSession, '/v1/live/command', { to: tvId, type: 'subtitleLang', lang: 'x y' })).status, 400)
+  // The TV goes off: the PC is told.
+  await tv.close()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.deepEqual((await desk.last('devices')).devices, [])
+  assert.equal((await post(pcSession, '/v1/live/command', { to: tvId, type: 'play' })).status, 404)
+  await desk.close()
+})
+
+test('a room keeps friends on different accounts at the same place', async () => {
+  const ravi = (await signUp('ravi', pc())).body.session
+  const sita = (await signUp('sita', pc('c'))).body.session
+  const ravisLive = await live(ravi)
+  const sitasLive = await live(sita)
+  const made = await post(ravi, '/v1/rooms', { slug: 'heat', title: 'Heat', position: 60, playing: false })
+  assert.equal(made.status, 201)
+  const { code } = made.body.room
+  assert.match(code, /^[A-Z2-9]{6}$/)
+  assert.equal(made.body.room.host, 'ravi')
+  // Wrong codes are counted; the right one, read out in lower case, works.
+  assert.equal((await post(sita, '/v1/rooms/join', { code: 'AAAAAA' })).status, 404)
+  const joined = await post(sita, '/v1/rooms/join', { code: code.toLowerCase() })
+  assert.equal(joined.status, 200)
+  assert.deepEqual(joined.body.room.members.map((m) => [m.name, m.on]), [['ravi', true], ['sita', true]])
+  assert.equal((await ravisLive.last('room')).room.members.length, 2)
+  // Sita plays from 75 s: Ravi is told, with when it was so.
+  const played = await post(sita, '/v1/rooms/state', { code, playing: true, position: 75 })
+  assert.equal(played.body.room.version, 2)
+  const told = await ravisLive.last('room')
+  assert.deepEqual([told.room.playing, told.room.position, told.room.by, told.room.version], [true, 75, 'sita', 2])
+  assert.equal(typeof told.room.at, 'number')
+  // On to another title together.
+  await post(ravi, '/v1/rooms/state', { code, playing: false, position: 0, slug: 'dark', ep: '1:1' })
+  assert.deepEqual([(await sitasLive.last('room')).room.slug, (await sitasLive.last('room', 50))], ['dark', null])
+  assert.equal((await post(ravi, '/v1/rooms/state', { code, playing: 'yes', position: 1 })).status, 400)
+  // Reactions, one at a time each.
+  assert.equal((await post(sita, '/v1/rooms/react', { code, reaction: '😂' })).status, 200)
+  assert.deepEqual(await ravisLive.next('reaction').then((r) => [r.name, r.reaction]), ['sita', '😂'])
+  assert.equal((await post(sita, '/v1/rooms/react', { code, reaction: '😂' })).status, 429)
+  assert.equal((await post(ravi, '/v1/rooms/react', { code, reaction: 'spam' })).status, 400)
+  // Someone not in it can't steer it.
+  const tom = (await signUp('tom', pc('d'))).body.session
+  assert.equal((await post(tom, '/v1/rooms/state', { code, playing: true, position: 5 })).status, 404)
+  // The host leaves: the room carries on with Sita.
+  await post(ravi, '/v1/rooms/leave', { code })
+  const after = await sitasLive.last('room')
+  assert.deepEqual([after.room.host, after.room.members.map((m) => m.name)], ['sita', ['sita']])
+  assert.equal((await read(await viewer('GET', '/v1/rooms/mine', null, bearer(ravi)))).body.room, null)
+  // The last to leave closes it.
+  await post(sita, '/v1/rooms/leave', { code })
+  assert.equal((await post(ravi, '/v1/rooms/join', { code })).status, 404)
+  await ravisLive.close()
+  await sitasLive.close()
+})
+
+test('room codes can’t be found by trying, and rooms nobody is in go', async () => {
+  const ravi = (await signUp('ravi', pc())).body.session
+  const sita = (await signUp('sita', pc('c'))).body.session
+  const { code } = (await post(ravi, '/v1/rooms', { slug: 'heat', position: 0 })).body.room
+  for (let i = 0; i < 30; i++) assert.equal((await post(sita, '/v1/rooms/join', { code: `ZZZZ${String(i).padStart(2, '2')}`.slice(0, 6) })).status, 404)
+  // Past 30 wrong codes in an hour, even the right one waits.
+  assert.equal((await post(sita, '/v1/rooms/join', { code })).status, 429)
+  // A room with nobody's stream open goes after half an hour.
+  now = Date.now() + 31 * 60 * 1000
+  const tom = (await signUp('tom', pc('d'))).body.session
+  assert.equal((await post(tom, '/v1/rooms/join', { code })).status, 404)
+})
+
+test('IntroDB is asked one request at a time; an app’s quick ask goes next, or gives up after a wait', async () => {
+  const { segmentFinder } = await import('../src/segments.js')
+  let release
+  let held = new Promise((done) => (release = done))
+  let going = 0
+  let most = 0
+  const asked = []
+  const get = async (url) => {
+    const episode = Number(new URL(url).searchParams.get('episode'))
+    asked.push(episode)
+    going++
+    most = Math.max(most, going)
+    if (episode === 1) await held
+    await new Promise((done) => setTimeout(done, 5))
+    going--
+    return Response.json({ intro: { start_sec: episode, end_sec: episode + 40 } })
+  }
+  const finder = segmentFinder({ store: s.store, get, gap: 0, log: () => {} })
+  const all = [[1, 1], [1, 2], [1, 3], [1, 4], [1, 5]]
+  await finder.lookup('tt0000601', all)
+  await new Promise((done) => setTimeout(done, 20))
+  // While the background waits on 1:1, an app playing 1:5 asks: it waits for 1:1, then goes
+  // before the background's 1:2.
+  setTimeout(release, 50)
+  const playing = await finder.lookup('tt0000601', all, [1, 5])
+  assert.deepEqual(playing.episodes['1:5'].intro, [5, 45])
+  await finder.idle()
+  assert.equal(most, 1, 'never two at once')
+  assert.deepEqual(asked.slice(0, 3), [1, 5, 2])
+
+  // A quick ask that can't have a turn within 3 s gives up: the app gets its answer without it.
+  held = new Promise((done) => (release = done))
+  await finder.lookup('tt0000602', [[1, 1], [1, 2]])
+  await new Promise((done) => setTimeout(done, 20))
+  const started = Date.now()
+  const waited = await finder.lookup('tt0000602', [[1, 1], [1, 2]], [1, 2])
+  assert.ok(Date.now() - started >= 2900 && Date.now() - started < 6000)
+  assert.equal(waited.episodes['1:2'], undefined)
+  release()
+  await finder.idle()
+  assert.equal(most, 1)
+})
+
+test('an app’s quick ask and the background’s for the same episode share one IntroDB request', async () => {
+  const { segmentFinder } = await import('../src/segments.js')
+  let release
+  const held = new Promise((done) => (release = done))
+  const asked = []
+  const get = async (url) => {
+    const episode = Number(new URL(url).searchParams.get('episode'))
+    asked.push(episode)
+    if (episode === 1) await held
+    return Response.json({ intro: { start_sec: episode, end_sec: episode + 40 } })
+  }
+  const finder = segmentFinder({ store: s.store, get, gap: 0, log: () => {} })
+  const all = [[1, 1], [1, 2], [1, 3]]
+  await finder.lookup('tt0000603', all)
+  await new Promise((done) => setTimeout(done, 20))
+  // The background is asking for 1:1. Two apps playing it ask too: both wait on that request.
+  // One playing 1:3 has it asked next, and the background doesn't ask for it again.
+  setTimeout(release, 50)
+  const [a, b, c] = await Promise.all([
+    finder.lookup('tt0000603', all, [1, 1]),
+    finder.lookup('tt0000603', all, [1, 1]),
+    finder.lookup('tt0000603', all, [1, 3]),
+  ])
+  assert.deepEqual(a.episodes['1:1'].intro, [1, 41])
+  assert.deepEqual(b.episodes['1:1'].intro, [1, 41])
+  assert.deepEqual(c.episodes['1:3'].intro, [3, 43])
+  await finder.idle()
+  assert.deepEqual(asked, [1, 3, 2])
+  const kept = await s.store.read('segments:tt0000603')
+  assert.deepEqual(Object.keys(kept.episodes).sort(), ['1:1', '1:2', '1:3'])
+})
+
+test('a name nobody found can be linked to a title: kept, written for the daily build, and added', async () => {
+  const ravi = await reporter('ravi', 'a')
+  const dub = (await askFor(ravi, { kind: 'movie', name: 'Arya Ek Deewana', note: 'the Hindi one' })).body.request
+  const byId = (await askFor(ravi, { kind: 'movie', imdb: 'tt0000777' })).body.request
+  const link = (id, body) => admin('PATCH', `/requests/${id}`, { action: 'link', ...body })
+  assert.equal((await link(dub.id, { target: 'Arya 2' })).status, 400)
+  assert.equal((await link(byId.id, { target: 'tt1449283' })).status, 400, 'only a name can be linked')
+  const linked = await read(await link(dub.id, { target: 'https://www.imdb.com/title/tt1449283/' }))
+  assert.equal(linked.status, 200)
+  assert.equal(linked.body.status, 'added')
+  // A Watcher address or a slug works too, and the same link twice is kept once.
+  await link(dub.id, { target: 'https://watcher.vercel.app/title/arya-2-2009' })
+  await link(dub.id, { target: 'arya-2-2009' })
+  const file = JSON.parse(readFileSync(join(dir, 'hand-names.json'), 'utf8'))
+  assert.deepEqual(file, { 'arya-2-2009': ['Arya Ek Deewana'], tt1449283: ['Arya Ek Deewana'] })
+  const listed = (await read(await admin('GET', '/hand-names'))).body.items
+  assert.deepEqual(listed.map((h) => h.target).sort(), ['arya-2-2009', 'tt1449283'])
+  assert.equal(listed[0].requestId, dub.id)
+  assert.equal((await myRequests(ravi)).find((r) => r.id === dub.id).status, 'added')
+  assert.equal(logged('request_linked').length, 3)
+  // Written again at start, from what's kept.
+  writeFileSync(join(dir, 'hand-names.json'), '{}')
+  s = build(settings(), net, clock)
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(dir, 'hand-names.json'), 'utf8'))).sort(), ['arya-2-2009', 'tt1449283'])
 })

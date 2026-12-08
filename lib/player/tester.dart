@@ -1,5 +1,5 @@
 // The one stream tester. A copy is asked for a stretch from its middle (a web file), or its list
-// and a segment or two from the middle of it (HLS and DASH), and timed: how long until the first
+// and a few segments from the middle of it (HLS and DASH), and timed: how long until the first
 // byte, and how fast the rest came. What it found is a verdict: whether the copy is there, how fast
 // it comes, what it needs to play, and the sound languages its list names. Verdicts are kept for
 // ten minutes per copy and fed to each host's memory (hosts.dart), so the player, Auto, the switch
@@ -14,12 +14,13 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:xml/xml.dart';
 
 import '../downloads/playlists.dart';
-import 'fast_lane.dart' show debridHost;
+import 'fast_lane.dart' show accountOf, landingKnown, noteLanding, rememberList;
 import 'hosts.dart';
 import 'probe.dart';
 import 'stream_info.dart';
@@ -46,9 +47,13 @@ class Verdict {
     this.atLeast = false,
     this.live = false,
     this.drm = false,
+    this.landed,
   });
 
   final DateTime at;
+  // Where the test's request ended up after redirects, when it was sent on: a resolver's link
+  // that lands on a debrid host is that service's (fast_lane.dart's accountOf).
+  final String? landed;
   // The test stopped at its byte limit within moments: the host may well be faster, so the
   // speed is only "at least this", never a reason to call the copy slow.
   final bool atLeast;
@@ -155,6 +160,7 @@ class Verdict {
     atLeast: true,
     live: live,
     drm: drm,
+    landed: landed,
   );
 
   // A newer, plainer reading over an older, fuller one: what the older one measured stays,
@@ -176,6 +182,7 @@ class Verdict {
       atLeast: speed != null ? atLeast : before.atLeast,
       live: live || before.live,
       drm: drm || before.drm,
+      landed: landed ?? before.landed,
     );
   }
 }
@@ -268,29 +275,62 @@ String _resolve(String base, String url) => Uri.parse(base).resolve(url.trim()).
 List<T> _middle<T>(List<T> all) {
   if (all.isEmpty) return const [];
   final at = all.length ~/ 2;
-  return all.sublist(at, min(all.length, at + 2));
+  return all.sublist(at, min(all.length, at + 3));
 }
 
-// An HLS list: a main list names the pictures on offer and the sound languages, and the sharpest
-// picture (the one the player wants) is read next; a picture's own list names its segments.
-ManifestRead readHls(String text, String url) {
+// The picture the fast lane would start on (lane_hls.dart's _choose), from [pictures] as bits a
+// second and height: the sharpest the screen ([height]) shows that takes no more than [share] of
+// the connection's speed ([bits], bits a second), or with no speed known, the sharpest the screen
+// shows. Null when there are none.
+T? pictureFor<T>(
+  List<T> pictures, {
+  required int Function(T) bitsOf,
+  required int? Function(T) heightOf,
+  int? height,
+  int? bits,
+  double share = 0.7,
+}) {
+  if (pictures.isEmpty) return null;
+  final byRate = [...pictures]..sort((a, b) => bitsOf(a) - bitsOf(b));
+  var fits = [
+    for (final p in byRate)
+      if (height == null || heightOf(p) == null || heightOf(p)! <= height) p,
+  ];
+  if (fits.isEmpty) fits = [byRate.first];
+  if (bits == null || bits <= 0) return fits.last;
+  return fits.lastWhere((p) => bitsOf(p) <= bits * share, orElse: () => fits.first);
+}
+
+// An HLS list: a main list names the pictures on offer and the sound languages, and the picture
+// the fast lane would play for this screen ([height]) and speed ([bits], bits a second) is read
+// next (with neither known, the sharpest, as a player chooses); a picture's own list names its
+// segments.
+ManifestRead readHls(String text, String url, {int? height, int? bits}) {
   final lines = const LineSplitter().convert(text).map((l) => l.trim()).toList();
   if (lines.any(_lockedKey)) return const ManifestRead(drm: true);
   if (lines.any((l) => l.startsWith('#EXT-X-STREAM-INF'))) {
-    var best = -1;
-    String? variant;
+    final pictures = <({int bits, int? height, String url})>[];
     for (var i = 0; i < lines.length; i++) {
       if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
       final a = _attributes(lines[i]);
-      final bits = int.tryParse(a['AVERAGE-BANDWIDTH'] ?? a['BANDWIDTH'] ?? '') ?? 0;
       final next = lines.skip(i + 1).where((l) => l.isNotEmpty && !l.startsWith('#')).firstOrNull;
-      if (next != null && bits > best) {
-        best = bits;
-        variant = _resolve(url, next);
-      }
+      if (next == null) continue;
+      pictures.add((
+        bits: int.tryParse(a['AVERAGE-BANDWIDTH'] ?? a['BANDWIDTH'] ?? '') ?? 0,
+        height: int.tryParse(a['RESOLUTION']?.split('x').last ?? ''),
+        url: _resolve(url, next),
+      ));
     }
+    final chosen = pictureFor(
+      pictures,
+      bitsOf: (p) => p.bits,
+      heightOf: (p) => p.height,
+      height: height,
+      bits: bits,
+    );
+    final best = chosen?.bits ?? 0;
     return ManifestRead(
-      variant: variant,
+      variant: chosen?.url,
       need: best > 0 ? best / 8 : null,
       languages: {
         for (final l in lines)
@@ -330,10 +370,11 @@ ManifestRead readHls(String text, String url) {
   return ManifestRead(samples: _middle(samples), live: live);
 }
 
-// A DASH list: the sharpest picture and the best sound (what the player wants) say what the copy
-// needs, every sound set names its language, and the picture's segments are found as a download
-// finds them (playlists.dart).
-Future<ManifestRead> readDash(String text, String url) async {
+// A DASH list: the picture the fast lane would play for this screen ([height]) and speed ([bits],
+// bits a second; with neither known, the sharpest) and the best sound say what the copy needs,
+// every sound set names its language, and the picture's segments are found as a download finds
+// them (playlists.dart).
+Future<ManifestRead> readDash(String text, String url, {int? height, int? bits}) async {
   final XmlDocument mpd;
   try {
     mpd = XmlDocument.parse(text);
@@ -364,7 +405,25 @@ Future<ManifestRead> readDash(String text, String url) async {
       .expand((p) => p.findElements('AdaptationSet'))
       .toList();
   final audio = sets.where((s) => kind(s) == 'audio');
-  final bits = top(sets.where((s) => kind(s) == 'video')) + top(audio);
+  // A DASH stream's picture doesn't step, so the lane starts it with more room (half the speed).
+  final picture = pictureFor(
+    [
+      for (final r
+          in sets.where((s) => kind(s) == 'video').expand((s) => s.findElements('Representation')))
+        (
+          bits: int.tryParse(r.getAttribute('bandwidth') ?? '') ?? 0,
+          height: int.tryParse(
+            r.getAttribute('height') ?? r.parentElement?.getAttribute('height') ?? '',
+          ),
+        ),
+    ],
+    bitsOf: (p) => p.bits,
+    heightOf: (p) => p.height,
+    height: height,
+    bits: bits,
+    share: 0.5,
+  );
+  final need = (picture?.bits ?? 0) + top(audio);
   var samples = const <Sample>[];
   try {
     final plan = await planDash(url, (_) async => (text: text, url: url));
@@ -377,7 +436,7 @@ Future<ManifestRead> readDash(String text, String url) async {
     // A live or protected stream still answered; it just isn't timed.
   }
   return ManifestRead(
-    need: bits > 0 ? bits / 8 : null,
+    need: need > 0 ? need / 8 : null,
     languages: {
       for (final s in audio)
         ?languageCode(
@@ -402,9 +461,14 @@ class TestOrder {
     this.cap = Tester.perTest,
     this.window = const Duration(milliseconds: 2500),
     this.limit = const Duration(seconds: 8),
+    this.height,
+    this.bits,
   });
 
   final String url, kind;
+  // The screen's height and the connection's speed (bits a second), when known: an HLS or DASH
+  // copy is judged by the picture the fast lane would choose with them.
+  final int? height, bits;
   final Map<String, String> headers;
   // The file's size, when already known: the test then reads from its middle at once.
   final int? bytes;
@@ -433,6 +497,8 @@ class _Timed {
   bool unreachable = false, timedOut = false, ranged = false, fromStart = false;
   // Stopped at the byte limit rather than the time limit.
   bool capped = false;
+  // Where the first answer came from after redirects; null when it wasn't sent on.
+  Uri? landed;
 
   // Whether the read went on long enough past the warm-up to time what came after it.
   bool get warm {
@@ -458,6 +524,7 @@ Future<_Timed> _timeRead(
   required int cap,
   required Duration window,
   required Duration limit,
+  BytesBuilder? keep,
 }) async {
   final http = HttpClient()
     ..connectionTimeout = limit
@@ -480,6 +547,7 @@ Future<_Timed> _timeRead(
       }
       final response = await request.close().timeout(limit);
       if (out.status == null) {
+        out.landed = _landedAt(s.uri, response);
         out.status = response.statusCode;
         out.firstByte = asked.elapsed;
         out.type = response.headers.contentType?.mimeType;
@@ -501,6 +569,7 @@ Future<_Timed> _timeRead(
         if (done.isCompleted) break;
         if (!clock.isRunning) clock.start();
         out.bytes += chunk.length;
+        keep?.add(chunk);
         if (out.warmAt == null && clock.elapsed >= _warmUp) {
           out.warmAt = clock.elapsed;
           out.warmBytes = out.bytes;
@@ -527,6 +596,16 @@ Future<_Timed> _timeRead(
   } finally {
     http.close(force: true);
   }
+}
+
+// Where a request to [asked] ended up after its redirects; null when it wasn't sent on.
+Uri? _landedAt(Uri asked, HttpClientResponse response) {
+  if (response.redirects.isEmpty) return null;
+  var to = asked;
+  for (final hop in response.redirects) {
+    to = to.resolveUri(hop.location);
+  }
+  return to;
 }
 
 double? _speedOf(int bytes, Duration took) {
@@ -621,11 +700,12 @@ Future<Verdict> _testFile(TestOrder o, DateTime Function() now) async {
     firstByte: first?.waited ?? t.firstByte,
     read: spent + t.bytes,
     answer: answer,
+    landed: t.landed?.toString(),
   );
 }
 
-// An HLS or DASH copy: its list (how long that took is the host's answer), then at most two of
-// the picture's segments from the middle, one after another as a player fetches them.
+// An HLS or DASH copy: its list (how long that took is the host's answer), then up to three of
+// the picture's segments from the middle, read at once as the fast lane fetches them.
 Future<Verdict> _testList(TestOrder o, DateTime Function() now) async {
   const listCap = 2 * 1024 * 1024;
   Future<(_Timed, String)> list(String url) async {
@@ -638,6 +718,7 @@ Future<Verdict> _testList(TestOrder o, DateTime Function() now) async {
       final request = await http.getUrl(Uri.parse(url)).timeout(o.limit);
       o.headers.forEach(request.headers.set);
       final response = await request.close().timeout(o.limit);
+      t.landed = _landedAt(Uri.parse(url), response);
       t.status = response.statusCode;
       t.firstByte = asked.elapsed;
       t.type = response.headers.contentType?.mimeType;
@@ -672,7 +753,9 @@ Future<Verdict> _testList(TestOrder o, DateTime Function() now) async {
   if (!answer.answered || answer.status! >= 400) return plain(null);
   final looksRight = o.kind == 'hls' ? text.contains('#EXTM3U') : text.contains('<MPD');
   if (!looksRight) return plain(false);
-  var read = o.kind == 'hls' ? readHls(text, o.url) : await readDash(text, o.url);
+  var read = o.kind == 'hls'
+      ? readHls(text, o.url, height: o.height, bits: o.bits)
+      : await readDash(text, o.url, height: o.height, bits: o.bits);
   final languages = read.languages;
   final need = read.need;
   if (read.variant != null) {
@@ -691,32 +774,34 @@ Future<Verdict> _testList(TestOrder o, DateTime Function() now) async {
       answer: answer,
     );
   }
-  var bytes = 0, got = 0, segmentNeed = 0.0;
+  // The segments are read at once, each over a connection of its own, as the fast lane fetches
+  // a stream's segments several at once: one at a time would show one connection's speed.
+  final samples = read.samples;
+  var bytes = 0, got = 0;
   var took = Duration.zero;
   var capped = false, warm = false;
+  double? segmentNeed;
   Duration? firstSegment;
-  for (final s in read.samples) {
-    final left = o.cap - got;
-    if (left < 64 * 1024) break;
+  if (samples.isNotEmpty && o.cap >= 64 * 1024) {
     final t = await _timeRead(
-      [(uri: Uri.parse(s.url), from: s.from, to: s.to)],
+      [for (final s in samples) (uri: Uri.parse(s.url), from: s.from, to: s.to)],
       o.headers,
-      cap: left,
+      cap: o.cap,
       window: o.window,
       limit: o.limit,
     );
-    firstSegment ??= t.firstByte;
-    if (t.status == null || t.status! >= 400) break;
-    final m = t.measured;
-    bytes += m.bytes;
-    got += t.bytes;
-    took += m.took;
-    warm = warm || t.warm;
-    capped = t.capped;
-    // A segment read whole, with its length known, says what the picture needs.
-    final whole = t.total == null || t.bytes >= t.total!;
-    if (whole && s.seconds != null && s.seconds! > 0) {
-      segmentNeed = max(segmentNeed, t.bytes / s.seconds!);
+    firstSegment = t.firstByte;
+    if (t.status != null && t.status! < 400) {
+      final m = t.measured;
+      bytes = m.bytes;
+      took = m.took;
+      got = t.bytes;
+      warm = t.warm;
+      capped = t.capped;
+      // Segments all read whole, their lengths known, say what the picture needs.
+      final seconds = samples.fold(0.0, (n, s) => n + (s.seconds ?? 0));
+      final whole = !t.capped && t.took < o.window && samples.every((s) => (s.seconds ?? 0) > 0);
+      if (whole && seconds > 0) segmentNeed = t.bytes / seconds;
     }
   }
   return Verdict(
@@ -727,11 +812,12 @@ Future<Verdict> _testList(TestOrder o, DateTime Function() now) async {
     // Waiting for a segment is what starting and skipping ahead feel like; the list's own wait
     // when there was none.
     firstByte: firstSegment ?? head.firstByte,
-    need: need ?? (segmentNeed > 0 ? segmentNeed : null),
+    need: need ?? segmentNeed,
     languages: languages,
     read: spent + got,
     answer: answer,
     live: read.live,
+    landed: head.landed?.toString(),
   );
 }
 
@@ -811,15 +897,22 @@ class Tester extends ChangeNotifier {
   }
 
   // Tests [copies] (the one playing first, then those after it): up to [count] of them, at once
-  // across hosts and [perHost] at a time on each host (one on a debrid host, which allows few
-  // connections), each reading at most [cap] bytes (less when [need] says the copy needs less to
-  // be judged) and all of them no more than [budget]. Copies with a fresh verdict that's timed
-  // or dead aren't tested again. Gives what was spent.
+  // across hosts and [perHost] at a time on each host (one on a debrid account, which allows few
+  // connections, wherever its links land), each reading at most [cap] bytes (less when [need]
+  // says the copy needs less to be judged) and all of them no more than [budget]. Copies with a
+  // fresh verdict that's timed or dead aren't tested again. Gives what was spent. An HLS or DASH
+  // copy is judged by the picture the fast lane would choose for [viewing]'s screen and speed.
   //
   // Tests side by side share the line, so each sees only its part of it. The order stays right
   // (a host slower than its share shows its own speed, one given its share shows the share), so
-  // when several were timed, those that came near the fastest are kept as "at least this fast",
-  // never a reason to call the copy slow, and only the slower ones' speeds go to the host.
+  // when several were timed, they're kept as "at least this fast", never a reason to call the
+  // copy slow, unless one came far below its share of the line's speed ([viewing]'s): only those
+  // speeds are the host's own.
+  //
+  // [alongside]: a film plays meanwhile, so every speed found is shared with it and only "at
+  // least this fast". The copy playing ([playing]) isn't tested at all: what the player measures
+  // of it ([playingSpeed], bytes a second) stands for it. Nor is any other copy on its debrid
+  // account, whose few connections the film is using.
   Future<int> ahead(
     List<Stream> copies, {
     int budget = 16 * 1024 * 1024,
@@ -827,23 +920,35 @@ class Tester extends ChangeNotifier {
     int cap = perTest,
     double? Function(Stream)? need,
     int perHost = 1,
+    Viewing? viewing,
+    bool alongside = false,
+    String? playing,
+    double playingSpeed = 0,
   }) async {
+    if (playing != null && playingSpeed > 0) {
+      heard(playing, Verdict(at: now(), alive: true, speed: playingSpeed, atLeast: true));
+    }
+    final busy = playing == null ? null : debridOf(playing);
     final picked = <Stream>[];
     for (final s in copies) {
       if (picked.length >= count) break;
-      if (!testable(s) || _testing.contains(s.url)) continue;
+      if (!testable(s) || _testing.contains(s.url) || s.url == playing) continue;
+      if (alongside && busy != null && debridOf(s.url) == busy) continue;
       final known = of(s.url);
       if (known != null && (known.dead || known.speed != null)) continue;
       picked.add(s);
     }
+    // By host, and a debrid account's links together, whichever hosts they come from.
     final byHost = <String, List<Stream>>{};
     for (final s in picked) {
-      (byHost[Hosts.hostOf(s.url) ?? s.url] ??= []).add(s);
+      (byHost[debridOf(s.url) ?? Hosts.hostOf(s.url) ?? s.url] ??= []).add(s);
     }
     var left = budget;
     _testing.addAll(picked.map((s) => s.url));
     final together = byHost.length > 1 || (perHost > 1 && picked.length > 1);
     final timed = <Stream>[];
+    final speed = viewing?.speed;
+    final bits = speed == null || speed <= 0 ? null : (speed * 8).round();
     Future<void> one(Stream s) async {
       try {
         // Each test takes its share up front and gives back what it didn't use.
@@ -852,10 +957,18 @@ class Tester extends ChangeNotifier {
         left -= share;
         final known = of(s.url);
         final v = await _run(
-          TestOrder(s.url, s.kind, headers: s.headers, bytes: known?.bytes ?? s.bytes, cap: share),
+          TestOrder(
+            s.url,
+            s.kind,
+            headers: s.headers,
+            bytes: known?.bytes ?? s.bytes,
+            cap: share,
+            height: viewing?.screen,
+            bits: bits,
+          ),
         );
         left += max(0, share - v.read);
-        _found(s, v, toHost: !together);
+        _found(s, v, toHost: !together && !alongside, floor: alongside);
         if (v.speed != null) timed.add(s);
       } on Object {
         // Nothing learnt; the copy plays or not as before.
@@ -866,7 +979,12 @@ class Tester extends ChangeNotifier {
 
     Future<void> host(List<Stream> list) async {
       final waiting = [...list];
-      final lanes = debridHost(Uri.parse(list.first.url)) ? 1 : max(1, perHost);
+      // Where links from a host land isn't known until one is asked: its first test goes alone,
+      // so a resolver's links that land on a debrid host aren't tested several at once.
+      if (perHost > 1 && waiting.length > 1 && !landingKnown(Uri.parse(waiting.first.url))) {
+        await one(waiting.removeAt(0));
+      }
+      final lanes = debridOf(list.first.url) != null ? 1 : max(1, perHost);
       Future<void> next() async {
         while (waiting.isNotEmpty) {
           await one(waiting.removeAt(0));
@@ -877,22 +995,26 @@ class Tester extends ChangeNotifier {
     }
 
     await Future.wait([...byHost.values.map(host), _peekTorrents(copies)]);
-    if (together) _shared(timed);
+    if (together && !alongside) _shared(timed, speed);
     return budget - left;
   }
 
-  // After tests that ran side by side: see [ahead].
-  void _shared(List<Stream> timed) {
+  // After tests that ran side by side: see [ahead]. [line] is the line's speed, when known.
+  void _shared(List<Stream> timed, double? line) {
     final speeds = {for (final s in timed) s.url: ?of(s.url)?.speed};
     if (speeds.isEmpty) return;
     final best = speeds.values.reduce(max);
+    // Each test's fair share of the line; a copy far under it was held back by its own host.
+    final share = line == null || line <= 0 ? null : line / speeds.length;
     for (final s in timed) {
       final speed = speeds[s.url];
       if (speed == null) continue;
-      if (speeds.length > 1 && speed >= best * 0.5) {
-        _verdicts[s.url] = of(s.url)!.asFloor();
-      } else {
+      final own =
+          share != null && speed < share * 0.5 && (speeds.length == 1 || speed < best * 0.5);
+      if (own) {
         hosts?.measured(s.url, speed);
+      } else {
+        _verdicts[s.url] = of(s.url)!.asFloor();
       }
     }
     notifyListeners();
@@ -922,10 +1044,16 @@ class Tester extends ChangeNotifier {
     await Future.wait(torrents.map(one));
   }
 
-  // [toHost]: the speed is the host's own, not a share of the line (see [ahead]).
-  void _found(Stream s, Verdict v, {bool toHost = true}) {
+  // [toHost]: the speed is the host's own, not a share of the line (see [ahead]). [floor]: it's
+  // only "at least this fast" (a film played meanwhile).
+  void _found(Stream s, Verdict v, {bool toHost = true, bool floor = false}) {
     final a = v.answer;
     if (a != null) hosts?.heard(s.url, a);
+    // Where its link lands says which debrid account, if any, counts its connections.
+    final uri = Uri.tryParse(s.url);
+    final landed = v.landed == null ? null : Uri.tryParse(v.landed!);
+    if (uri != null && (landed != null || a?.answered == true)) noteLanding(uri, landed ?? uri);
+    if (floor && v.speed != null) v = v.asFloor();
     final speed = v.speed;
     if (speed != null && toHost) hosts?.measured(s.url, speed);
     // What the host said goes on the copy itself, for "Best for you" and the sound language.
@@ -963,13 +1091,20 @@ Future<Verdict> quickRead(
   if (uri == null) return Verdict(at: now());
   try {
     final list = s.kind == 'hls' || s.kind == 'dash';
+    final kept = list ? BytesBuilder(copy: false) : null;
     final t = await _timeRead(
       [(uri: uri, from: list ? null : 0, to: list ? null : bytes - 1)],
       s.headers,
       cap: bytes,
       window: const Duration(seconds: 2),
       limit: limit,
+      keep: kept,
     );
+    // A list read whole is handed to the lane with the stream (fast_lane.dart's takeList), so
+    // opening it doesn't ask for it again.
+    if (kept != null && t.status == 200 && !t.capped && kept.isNotEmpty) {
+      rememberList(s.url, utf8.decode(kept.takeBytes(), allowMalformed: true), t.landed ?? uri);
+    }
     final answer = _answerOf(t);
     final html = t.type == 'text/html';
     final bool? alive = answer.gone || html
@@ -998,33 +1133,56 @@ Future<Verdict> quickRead(
 // Play pressed with nothing tested yet: the best copies are asked at once, Happy Eyeballs
 // fashion (RFC 8305): the first straight away, the next [gap] later, the one after [gap] after
 // that, each with a small read ([look]). The first that answers well plays; copies not yet asked
-// by then aren't. Each answer goes to [found], the winner's or not. Null when none answers well
-// within [limit]: the film then opens as it always has.
+// by then aren't. The first copy, the best of them, has a head start of [lead]: another that
+// answers well sooner plays only if the first hasn't answered well by then (a debrid link sent on
+// through a redirect is often slower to answer than a worse copy on a nearby host). Each answer
+// goes to [found], the winner's or not. Null when none answers well within [limit]: the film then
+// opens as it always has.
 Future<Stream?> race(
   List<Stream> copies,
   Future<Verdict> Function(Stream) look, {
   Duration gap = const Duration(milliseconds: 250),
   Duration limit = const Duration(seconds: 5),
+  Duration lead = const Duration(seconds: 1),
   void Function(Stream, Verdict)? found,
 }) {
   if (copies.isEmpty) return Future.value();
   final won = Completer<Stream?>();
+  final clock = Stopwatch()..start();
   var left = copies.length;
+  // The first to answer well after the first copy, while that one still has its head start.
+  Stream? next;
+  var firstDone = false;
+  void win(Stream? s) {
+    if (!won.isCompleted) won.complete(s);
+  }
+
   void lost() {
-    if (--left == 0 && !won.isCompleted) won.complete(null);
+    if (--left == 0) win(next);
   }
 
   for (final (i, s) in copies.indexed) {
     Future<void>.delayed(gap * i, () async {
-      if (won.isCompleted) return lost();
-      Verdict v;
+      if (won.isCompleted || next != null) return lost();
+      Verdict? v;
       try {
         v = await look(s);
       } on Object {
-        return lost();
+        v = null;
       }
-      found?.call(s, v);
-      if (v.alive == true && !won.isCompleted) won.complete(s);
+      if (v != null) found?.call(s, v);
+      final good = v?.alive == true;
+      if (i == 0) {
+        firstDone = true;
+        if (good || next != null) win(good ? s : next);
+      } else if (good) {
+        if (firstDone || clock.elapsed >= lead) {
+          win(s);
+        } else if (next == null) {
+          next = s;
+          Timer(lead - clock.elapsed, () => win(next));
+        }
+      }
       lost();
     });
   }
@@ -1054,6 +1212,39 @@ List<T> byVerdicts<T>(
   ];
   kept.sort((a, b) => a.$3 != b.$3 ? a.$3 - b.$3 : a.$1 - b.$1);
   return [for (final k in kept) k.$2];
+}
+
+// The debrid service a copy's link belongs to, by its address or where links from it land
+// (fast_lane.dart's accountOf); null for any other.
+String? debridOf(String url) {
+  final uri = Uri.tryParse(url);
+  return uri == null ? null : accountOf(uri);
+}
+
+// What a first-byte check before Play is counted under, so only one runs at a time for it: its
+// debrid account, wherever its link comes from; or, for a web link whose address hasn't been
+// seen to land anywhere yet, that address (`?` and its origin), so a resolver's links aren't
+// checked several at once before the first says whether they land on a debrid host. Null for
+// any other, which needn't wait.
+String? checkKey(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null || !uri.isScheme('http') && !uri.isScheme('https')) return null;
+  final account = accountOf(uri);
+  if (account != null) return account;
+  return landingKnown(uri) ? null : '?${uri.scheme}://${uri.host}:${uri.port}';
+}
+
+// Of the first-byte checks waiting before Play ([urls], in the player's order), the one to start
+// next: the first whose [checkKey] has no check under way already ([running], by key), as a
+// debrid service counts every connection and bans an account that opens too many. The checks
+// themselves go through the fast lane, which also keeps them within the account's budget beside
+// the films' connections (FastLane.check). Null when every one waiting has to wait.
+int? nextCheck(List<String> urls, Map<String, int> running) {
+  for (final (i, url) in urls.indexed) {
+    final key = checkKey(url);
+    if (key == null || (running[key] ?? 0) <= 0) return i;
+  }
+  return null;
 }
 
 // --- Keeping up while a film plays ---

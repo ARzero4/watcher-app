@@ -3,6 +3,7 @@ package dev.abhiman.watcher
 import android.Manifest
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ContentResolver
@@ -28,6 +29,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.StatFs
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -105,6 +107,8 @@ class MainActivity : FlutterActivity() {
     private var fileWaiting: Map<String, Any>? = null
     // Hears Data Saver turned on or off for Watcher while it's open.
     private var saverWatch: BroadcastReceiver? = null
+    // Hears the downloads notification's Pause all and Resume, for Dart.
+    private var downloadButtons: BroadcastReceiver? = null
     // A folder being chosen for downloads, and storage access being asked for: each answered when
     // the picker, the settings page or the permission question comes back.
     private var choosing: MethodChannel.Result? = null
@@ -160,6 +164,16 @@ class MainActivity : FlutterActivity() {
                 // The kind of processor this device's system runs on first (arm64-v8a,
                 // armeabi-v7a, x86_64), so an update fetches the APK built for it alone.
                 "primaryAbi" -> result.success(Build.SUPPORTED_ABIS.firstOrNull())
+                // Whether anything here opens a web link (a trailer's): a TV may have no browser
+                // or YouTube app at all.
+                "linksOpen" -> result.success(
+                    try {
+                        Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=0"))
+                            .resolveActivity(packageManager) != null
+                    } catch (e: Exception) {
+                        true
+                    }
+                )
                 "openLink" -> {
                     val url = call.argument<String>("url") ?: ""
                     try {
@@ -219,6 +233,14 @@ class MainActivity : FlutterActivity() {
                     askedPlace = true
                     result.success(placeWaiting)
                     placeWaiting = null
+                }
+                // Watcher's own row on a TV's home screen: My list.
+                "tvChannel" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val entries = (call.argument<List<Any?>>("entries") ?: emptyList())
+                        .filterIsInstance<Map<String, Any?>>()
+                    TvChannel.publish(this, entries)
+                    result.success(null)
                 }
                 // Android TV's Continue watching row, as Watcher's own is now.
                 "watchNext" -> {
@@ -306,13 +328,66 @@ class MainActivity : FlutterActivity() {
                         call.argument<Boolean>("busy") != false,
                         call.argument<Boolean>("idle") == true,
                         call.argument<Boolean>("wifiOnly") == true,
+                        call.argument<Boolean>("pause") == true,
+                    )
+                    // Everything paused from the notification: it stays, with Resume.
+                    if (call.argument<Boolean>("paused") == true) {
+                        DownloadService.paused(
+                            this,
+                            call.argument<String>("title") ?: "",
+                            call.argument<String>("text") ?: "",
+                        )
+                    }
+                    result.success(null)
+                }
+                // A download finished while Watcher was away from the screen.
+                "downloadDone" -> {
+                    DownloadService.finished(
+                        this,
+                        call.argument<String>("key") ?: "",
+                        call.argument<String>("title") ?: "",
+                        call.argument<String>("place") ?: "",
                     )
                     result.success(null)
                 }
+                // New episodes of followed series: looked for daily while Watcher runs in the
+                // background (EpisodeJob), and told here when found.
+                "watchEpisodes" -> {
+                    EpisodeJob.schedule(this)
+                    result.success(null)
+                }
+                "newEpisodes" -> {
+                    EpisodeJob.show(
+                        this,
+                        call.argument<String>("title") ?: "",
+                        call.argument<String>("text") ?: "",
+                        call.argument<String>("place") ?: "",
+                    )
+                    result.success(null)
+                }
+                // The bytes free where a download is saved, so one that can't fit isn't started.
+                "freeSpace" -> result.success(
+                    try {
+                        StatFs(call.argument<String>("path") ?: "").availableBytes
+                    } catch (e: Exception) {
+                        null
+                    }
+                )
                 else -> result.notImplemented()
             }
         }
         watchNetwork()
+        hearDownloadButtons()
+        // The daily look for new episodes asks Dart, which says when it's done.
+        EpisodeJob.look = { done ->
+            val dart = channel
+            if (dart == null) done()
+            else dart.invokeMethod("checkEpisodes", null, object : MethodChannel.Result {
+                override fun success(result: Any?) = done()
+                override fun error(code: String, message: String?, details: Any?) = done()
+                override fun notImplemented() = done()
+            })
+        }
         // The downloads' job, started by Android once its network is there, has Dart look at the
         // network again, so the queue moves at once.
         if (Build.VERSION.SDK_INT >= 34) {
@@ -342,6 +417,15 @@ class MainActivity : FlutterActivity() {
             }
         }
         saverWatch = null
+        downloadButtons?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (e: Exception) {
+                // Already gone.
+            }
+        }
+        downloadButtons = null
+        EpisodeJob.look = null
         // The player went with Dart: its files are let go.
         for (id in files.keys.toList()) closeFile(id)
         fileWaiting = null
@@ -365,23 +449,37 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
-    // Hands a downloaded update to Android's installer. The first time, Android asks to allow
-    // installs from Watcher; after that it asks to confirm, and from Android 12 an app that
-    // installed itself updates without asking at all. The update (tens of megabytes) is copied to
-    // the installer off the main thread, which would otherwise hold the screen still meanwhile.
+    // Hands a downloaded update to Android's installer, at the viewer's tap on Install. The first
+    // time, Android asks to allow installs from Watcher, and to confirm the update. From Android
+    // 12, once Watcher has installed itself, the tap is all an update takes: Android doesn't ask
+    // again (copyToInstaller). Before that, it asks to confirm each one. The update (tens of
+    // megabytes) is copied to the installer off the main thread, which would otherwise hold the
+    // screen still meanwhile.
     private fun installApk(path: String, result: MethodChannel.Result) {
         val file = java.io.File(path)
         if (!file.isFile) return result.success("missing")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
-            startActivity(
-                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
-            )
-            return result.success("permission")
+            // Some TVs have no such screen, or only the general one: the viewer is told where to
+            // allow it by hand ("permission-manual").
+            val shown = listOf(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")),
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
+            ).any { opened(it) }
+            return result.success(if (shown) "permission" else "permission-manual")
         }
         Thread {
             val said = copyToInstaller(file)
             main.post { result.success(said) }
         }.start()
+    }
+
+    private fun opened(intent: Intent): Boolean = try {
+        startActivity(intent)
+        true
+    } catch (e: ActivityNotFoundException) {
+        false
+    } catch (e: SecurityException) {
+        false
     }
 
     private fun copyToInstaller(file: java.io.File): String {
@@ -390,7 +488,13 @@ class MainActivity : FlutterActivity() {
         return try {
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
             params.setAppPackageName(packageName)
-            // Android asks the viewer to confirm each update: Watcher never installs silently.
+            // Started only by the viewer's tap on Install. From Android 12 that tap is enough when
+            // Watcher installed the version being replaced (the manifest holds the right to it);
+            // otherwise, the first time, Android still shows its screen to confirm. Either way the
+            // answer is checked as before (installStatus: its token, and the system's installer).
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
             val id = installer.createSession(params)
             created = id
             installer.openSession(id).use { session ->
@@ -629,10 +733,21 @@ class MainActivity : FlutterActivity() {
     // A title tapped in the TV's Continue watching row (WatchNext) opens where it was left. On a
     // cold start Dart isn't listening yet, so it waits until Dart asks. Dart checks the place is
     // one of its own before going there, as any app could send this.
+    // Also a result of the system's search (its address as the intent's data, SearchProvider),
+    // and a search itself, typed or spoken, which opens Watcher's search with those words; and a
+    // room's link, watcher://join/<CODE>, which Dart turns into joining the room.
     private fun openPlace(intent: Intent?) {
-        if (intent?.action != WatchNext.OPEN_PLACE) return
-        val place = intent.getStringExtra(WatchNext.PLACE) ?: return
-        intent.removeExtra(WatchNext.PLACE)
+        val place = when (intent?.action) {
+            WatchNext.OPEN_PLACE ->
+                intent.getStringExtra(WatchNext.PLACE)?.also { intent.removeExtra(WatchNext.PLACE) }
+                    ?: intent.dataString
+            Intent.ACTION_SEARCH -> intent.getStringExtra(SearchManager.QUERY)?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { "/all?q=" + Uri.encode(it.take(100)) }
+            // A room's link (the manifest's watcher://join filter), as it came.
+            Intent.ACTION_VIEW -> intent.dataString?.takeIf { intent.data?.scheme == "watcher" }
+            else -> null
+        } ?: return
         val dart = channel
         if (askedPlace && dart != null) dart.invokeMethod("openPlace", place)
         else placeWaiting = place
@@ -1065,7 +1180,26 @@ class MainActivity : FlutterActivity() {
     private fun onWifi(): Boolean {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return false
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
-        return wifiLike(caps)
+        return wifiNow(cm, caps)
+    }
+
+    // Wi-Fi as far as downloads are concerned. A VPN that says it's metered (VPN apps do by
+    // default from Android 10) would otherwise hide the Wi-Fi it runs over, and "Only on Wi-Fi"
+    // would wait for ever: the network under it is looked at instead.
+    private fun wifiNow(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean =
+        wifiLike(caps) || (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && underVpn(cm) == true)
+
+    // Under a VPN: true when it runs over Wi-Fi or a cable that isn't metered, false over mobile
+    // data (or a metered Wi-Fi), and null when Android shows no network under it.
+    private fun underVpn(cm: ConnectivityManager): Boolean? = try {
+        @Suppress("DEPRECATION")
+        val under = cm.allNetworks.mapNotNull { cm.getNetworkCapabilities(it) }.filter {
+            !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+        if (under.any { wifiLike(it) }) true else if (under.isNotEmpty()) false else null
+    } catch (e: Exception) {
+        null
     }
 
     // What the player weighs about the connection: whether Android counts it as metered (its
@@ -1112,6 +1246,10 @@ class MainActivity : FlutterActivity() {
             "metered" to !free,
             "dataSaver" to (!free && dataSaverOn(cm)),
             "down" to caps.linkDownstreamBandwidthKbps,
+            // A metered VPN over a network Android doesn't show: downloads waiting for Wi-Fi
+            // say the VPN is why.
+            "vpnMetered" to (!free && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                underVpn(cm) == null),
         )
     }
 
@@ -1130,11 +1268,41 @@ class MainActivity : FlutterActivity() {
                 (Build.VERSION.SDK_INT >= 30 &&
                     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED)))
 
+    // The downloads notification's buttons. Registered while Dart runs, as the downloads are
+    // in Dart; a press without the token this run of the app made isn't Watcher's own.
+    private fun hearDownloadButtons() {
+        val heard = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.getStringExtra(DownloadService.TOKEN) != DownloadService.token) return
+                val what = when (intent.action) {
+                    DownloadService.PAUSE_ALL -> "pause"
+                    DownloadService.RESUME_ALL -> "resume"
+                    else -> return
+                }
+                channel?.invokeMethod("downloadsButton", what)
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(DownloadService.PAUSE_ALL)
+            addAction(DownloadService.RESUME_ALL)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(heard, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(heard, filter)
+            }
+            downloadButtons = heard
+        } catch (e: Exception) {
+            // The buttons do nothing; the Downloads page still has them.
+        }
+    }
+
     private fun watchNetwork() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(n: Network, caps: NetworkCapabilities) {
-                val wifi = wifiLike(caps)
+                val wifi = wifiNow(cm, caps)
                 val info = networkInfo(cm, n, caps)
                 main.post {
                     channel?.invokeMethod("network", wifi)

@@ -1,7 +1,7 @@
 // Recent searches, kept on this device, and the panel that offers them under the search box.
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/data/recent_searches.dart';
 import 'package:watcher/shell/header.dart';

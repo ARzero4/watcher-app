@@ -70,9 +70,10 @@ const STARTING_SITES: [&str; 2] = ["archive.org", "download.blender.org"];
 
 // Peers from the DHT, the network of peers that tell each other who has a torrent: on (the owner
 // said yes on 11 Nov). It only asks: with no listening port the helper never announces itself,
-// and it says it's a read-only node (vendor/librqbit-dht), so other nodes never send it questions
-// of their own. Only answers to what it asked arrive, which the system firewall doesn't ask about,
-// as with UDP trackers. Private torrents never use it. Nothing of it is kept between runs.
+// and it says it's a read-only node (vendor/librqbit-dht), so other nodes don't send it questions
+// of their own; any that come anyway are dropped unanswered, and an announce is never stored.
+// Only answers to what it asked arrive, which the system firewall doesn't ask about, as with UDP
+// trackers. Private torrents never use it. Nothing of it is kept between runs.
 const USE_DHT: bool = true;
 // A listening port for peers to connect in, opened on the router (UPnP), and discovery on the
 // local network: off. Off, nothing waits for connections from peers, and no port is opened on
@@ -86,8 +87,10 @@ const TRACKERS: &str = include_str!("trackers.txt");
 const METADATA_TIME: Duration = Duration::from_secs(40);
 const START_TIME: Duration = Duration::from_secs(15);
 // Descriptions already fetched, by info hash (or .torrent address), so a peek and the open after
-// it don't fetch one twice: this many, for this long.
+// it don't fetch one twice: this many, at most this many bytes of them together (each may be up
+// to MOST), for this long.
 const KNOWN_MOST: usize = 32;
+const KNOWN_BYTES: usize = 64 * 1024 * 1024;
 const KNOWN_TIME: Duration = Duration::from_secs(30 * 60);
 
 // The film's first and last bytes (its header and index), fetched before the rest, and which must
@@ -288,6 +291,12 @@ struct Known {
 }
 
 impl Known {
+    fn bytes(&self) -> usize {
+        self.entries.values().map(|(_, b)| b.len()).sum()
+    }
+}
+
+impl Known {
     fn recall(&self, key: &str, now: Instant) -> Option<bytes::Bytes> {
         let (at, bytes) = self.entries.get(key)?;
         (now.saturating_duration_since(*at) < KNOWN_TIME).then(|| bytes.clone())
@@ -296,7 +305,7 @@ impl Known {
     fn remember(&mut self, key: String, bytes: bytes::Bytes, now: Instant) {
         self.entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < KNOWN_TIME);
         self.entries.insert(key, (now, bytes));
-        while self.entries.len() > KNOWN_MOST {
+        while self.entries.len() > KNOWN_MOST || self.bytes() > KNOWN_BYTES {
             let oldest = self.entries.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone());
             match oldest {
                 Some(k) => self.entries.remove(&k),
@@ -1545,29 +1554,28 @@ pub async fn run(
 
 // On Android the app loads this as a library and calls this, rather than starting a program:
 // the helper runs on threads of its own inside the app, until it has been idle a while (see
-// IDLE_TIME). Returns its port, or 0 if it wouldn't start. Called again while it runs, it gives
-// the port it already has; once it has ended, it starts a new one (on a new port, with the token
-// given), first waiting for the last one to finish ending. [sites] may be empty (the starting
-// ones); [home] is where the torrent library may keep its few files.
-#[derive(Clone, Copy, PartialEq)]
-enum InApp {
-    Off,
-    Running(u16),
-    // Idle and ending: its port takes no more requests, and its folder is being emptied.
-    Ending,
-}
-
-static IN_APP: Mutex<InApp> = Mutex::new(InApp::Off);
-static IN_APP_CHANGED: Condvar = Condvar::new();
-
+// IDLE_TIME). Returns its port, or 0 if it wouldn't start in time, and writes the token it keeps
+// to (NUL-terminated, in [token_out], [token_out_len] bytes long) and which run of the helper it
+// is (its generation, in [generation_out]; see watcher_torrent_running). Called again while it
+// runs (from a new Flutter engine, say, after the app was closed with Back and opened again), it
+// gives the port, token and generation it already has, not the token given. Once it has ended, it
+// starts a new one with the token given, first waiting for the last one to finish ending or one
+// still starting to finish starting. [sites] may be empty (the starting ones).
+//
+// The torrent library reads no home folder: nothing of it is kept (persistence is off), so no
+// environment variable is set for it while the app's other threads run.
+///
 /// # Safety
-/// Each argument is a NUL-terminated UTF-8 string that stays valid for the call.
+/// [folder], [token] and [sites] are each a NUL-terminated UTF-8 string that stays valid for the
+/// call; [token_out] has room for [token_out_len] bytes, and [generation_out] for a u64.
 #[no_mangle]
 pub unsafe extern "C" fn watcher_torrent_start(
     folder: *const std::ffi::c_char,
     token: *const std::ffi::c_char,
     sites: *const std::ffi::c_char,
-    home: *const std::ffi::c_char,
+    token_out: *mut std::ffi::c_char,
+    token_out_len: usize,
+    generation_out: *mut u64,
 ) -> u16 {
     let text = |p: *const std::ffi::c_char| -> Option<String> {
         if p.is_null() {
@@ -1578,60 +1586,184 @@ pub unsafe extern "C" fn watcher_torrent_start(
     let (Some(folder), Some(token)) = (text(folder), text(token)) else {
         return 0;
     };
+    if token_out.is_null() || generation_out.is_null() {
+        return 0;
+    }
     let sites = site_list(text(sites).as_deref());
-    let home = text(home);
     // Nothing may unwind into the app: a panic here is a helper that didn't start.
-    std::panic::catch_unwind(move || start_in_app(folder, token, sites, home)).unwrap_or(0)
-}
-
-fn set_in_app(state: InApp) {
-    *IN_APP.lock().unwrap_or_else(|e| e.into_inner()) = state;
-    IN_APP_CHANGED.notify_all();
-}
-
-fn start_in_app(folder: String, token: String, sites: Vec<String>, home: Option<String>) -> u16 {
-    let state = IN_APP.lock().unwrap_or_else(|e| e.into_inner());
-    // One ending empties the folder the next would use: it finishes first (a second or so).
-    let (mut state, waited) = IN_APP_CHANGED
-        .wait_timeout_while(state, Duration::from_secs(15), |s| *s == InApp::Ending)
-        .unwrap_or_else(|e| e.into_inner());
-    if waited.timed_out() {
+    let started = std::panic::catch_unwind(move || IN_APP.start(PathBuf::from(folder), token, sites));
+    let Ok(Some(Started { port, token, generation })) = started else {
+        return 0;
+    };
+    if token.len() >= token_out_len || token.contains('\0') {
         return 0;
     }
-    if let InApp::Running(port) = *state {
-        return port;
+    unsafe {
+        std::ptr::copy_nonoverlapping(token.as_ptr(), token_out.cast::<u8>(), token.len());
+        *token_out.add(token.len()) = 0;
+        *generation_out = generation;
     }
-    if let Some(home) = home.filter(|h| !h.is_empty()) {
-        std::env::set_var("HOME", home);
-    }
-    let (tell, port) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name("watcher-torrent".into()).spawn(move || {
-        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else {
-            return;
-        };
-        let _ = runtime.block_on(run(
-            PathBuf::from(folder),
-            token,
-            sites,
-            move |port| {
-                let _ = tell.send(port);
-            },
-            std::future::pending(),
-            || set_in_app(InApp::Ending),
-        ));
-        // Whatever of it still runs stops here, and the next start may begin.
-        runtime.shutdown_timeout(Duration::from_secs(5));
-        set_in_app(InApp::Off);
-    });
-    if spawned.is_err() {
-        return 0;
-    }
-    match port.recv_timeout(Duration::from_secs(15)) {
-        Ok(port) => {
-            *state = InApp::Running(port);
-            port
+    port
+}
+
+// The generation of the helper running inside the app now, or 0 when none is (starting, ending
+// or ended). Quick, and never waits: the app asks before each request, so it never sends a token
+// to a port its helper no longer holds (another app may have it by then).
+#[no_mangle]
+pub extern "C" fn watcher_torrent_running() -> u64 {
+    IN_APP.running.load(Ordering::SeqCst)
+}
+
+// Each start inside the app is a run of its own, numbered from 1. A run changes the state only
+// while the state is its own, so a run that took too long to start, or ends late, can't overwrite
+// a newer one's state; and a new run starts (and empties the folder) only once the state is Off,
+// which the last run sets itself once it has ended and emptied the folder.
+#[derive(Clone, PartialEq, Debug)]
+enum InApp {
+    Off,
+    // Setting up, not yet listening: a start meanwhile waits for it.
+    Starting(u64),
+    Running { generation: u64, port: u16, token: String },
+    // Idle and ending: its port takes no more requests, and its folder is being emptied.
+    Ending(u64),
+}
+
+impl InApp {
+    fn generation(&self) -> Option<u64> {
+        match self {
+            InApp::Off => None,
+            InApp::Starting(g) | InApp::Ending(g) | InApp::Running { generation: g, .. } => Some(*g),
         }
-        Err(_) => 0,
+    }
+}
+
+// What a start inside the app gives back.
+#[derive(Debug, PartialEq)]
+struct Started {
+    port: u16,
+    token: String,
+    generation: u64,
+}
+
+struct InAppState {
+    state: Mutex<InApp>,
+    changed: Condvar,
+    // The generation Running now, else 0 (see watcher_torrent_running).
+    running: std::sync::atomic::AtomicU64,
+    next: std::sync::atomic::AtomicU64,
+}
+
+static IN_APP: InAppState = InAppState::new();
+
+// How long a start waits for one ending or starting, and for its own to listen.
+const IN_APP_WAIT: Duration = Duration::from_secs(15);
+
+impl InAppState {
+    const fn new() -> Self {
+        InAppState {
+            state: Mutex::new(InApp::Off),
+            changed: Condvar::new(),
+            running: std::sync::atomic::AtomicU64::new(0),
+            next: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, InApp> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Run [generation] is listening on [port], unless the state is no longer its own.
+    fn ready(&self, generation: u64, port: u16, token: String) {
+        let mut state = self.lock();
+        if *state == InApp::Starting(generation) {
+            *state = InApp::Running { generation, port, token };
+            self.running.store(generation, Ordering::SeqCst);
+        }
+        self.changed.notify_all();
+    }
+
+    // Run [generation] is ending: its port takes nothing more.
+    fn ending(&self, generation: u64) {
+        let mut state = self.lock();
+        if state.generation() == Some(generation) {
+            *state = InApp::Ending(generation);
+            let _ = self.running.compare_exchange(generation, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        self.changed.notify_all();
+    }
+
+    // Run [generation] has ended (or never started, or panicked), its folder emptied: the next
+    // start may begin.
+    fn ended(&self, generation: u64) {
+        let mut state = self.lock();
+        if state.generation() == Some(generation) {
+            *state = InApp::Off;
+            let _ = self.running.compare_exchange(generation, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        self.changed.notify_all();
+    }
+
+    fn running_now(state: &InApp) -> Option<Started> {
+        match state {
+            InApp::Running { generation, port, token } => {
+                Some(Started { port: *port, token: token.clone(), generation: *generation })
+            }
+            _ => None,
+        }
+    }
+
+    fn start(&'static self, folder: PathBuf, token: String, sites: Vec<String>) -> Option<Started> {
+        let state = self.lock();
+        // One ending empties the folder the next would use, and one starting would use it too:
+        // either finishes first (a second or so).
+        let (mut state, waited) = self
+            .changed
+            .wait_timeout_while(state, IN_APP_WAIT, |s| matches!(s, InApp::Starting(_) | InApp::Ending(_)))
+            .unwrap_or_else(|e| e.into_inner());
+        if waited.timed_out() {
+            return None;
+        }
+        if let Some(running) = Self::running_now(&state) {
+            return Some(running);
+        }
+        let generation = self.next.fetch_add(1, Ordering::SeqCst);
+        *state = InApp::Starting(generation);
+        let kept = token.clone();
+        let spawned = std::thread::Builder::new().name("watcher-torrent".into()).spawn(move || {
+            // Last of all, even after a panic: the state, if still this run's, goes back to Off.
+            struct Ended(&'static InAppState, u64);
+            impl Drop for Ended {
+                fn drop(&mut self) {
+                    self.0.ended(self.1);
+                }
+            }
+            let _ended = Ended(self, generation);
+            let Ok(runtime) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else {
+                return;
+            };
+            let _ = runtime.block_on(run(
+                folder,
+                token,
+                sites,
+                move |port| self.ready(generation, port, kept),
+                std::future::pending(),
+                move || self.ending(generation),
+            ));
+            // Whatever of it still runs stops here, and the next start may begin.
+            runtime.shutdown_timeout(Duration::from_secs(5));
+        });
+        if spawned.is_err() {
+            *state = InApp::Off;
+            self.changed.notify_all();
+            return None;
+        }
+        // Waits for it to listen. One that takes longer stays Starting, and becomes Running when
+        // it does: the next start then gives it, rather than starting another beside it.
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, IN_APP_WAIT, |s| *s == InApp::Starting(generation))
+            .unwrap_or_else(|e| e.into_inner());
+        Self::running_now(&state).filter(|r| r.generation == generation)
     }
 }
 
@@ -1733,11 +1865,25 @@ mod tests {
         use std::io::{Read, Write};
         let folder = std::env::temp_dir().join(format!("watcher-torrent-test-{}", std::process::id()));
         let arg = |s: &str| CString::new(s).unwrap();
-        let (f, t, s, h) = (arg(folder.to_str().unwrap()), arg("0123456789abcdef0123"), arg(""), arg(""));
-        let port = unsafe { watcher_torrent_start(f.as_ptr(), t.as_ptr(), s.as_ptr(), h.as_ptr()) };
+        let (f, s) = (arg(folder.to_str().unwrap()), arg(""));
+        let start = |token: &str| {
+            let t = arg(token);
+            let mut out = [0 as std::ffi::c_char; 64];
+            let mut generation = 0u64;
+            let port = unsafe {
+                watcher_torrent_start(f.as_ptr(), t.as_ptr(), s.as_ptr(), out.as_mut_ptr(), out.len(), &mut generation)
+            };
+            let kept = unsafe { std::ffi::CStr::from_ptr(out.as_ptr()) }.to_str().unwrap().to_string();
+            (port, kept, generation)
+        };
+        let (port, token, generation) = start("0123456789abcdef0123");
         assert_ne!(port, 0);
-        // Asked again, the same helper.
-        assert_eq!(unsafe { watcher_torrent_start(f.as_ptr(), t.as_ptr(), s.as_ptr(), h.as_ptr()) }, port);
+        assert_eq!(token, "0123456789abcdef0123");
+        assert_ne!(generation, 0);
+        assert_eq!(watcher_torrent_running(), generation);
+        // Asked again (a new Flutter engine, with a token of its own), the same helper, which
+        // keeps its token and says which it is.
+        assert_eq!(start("fedcba9876543210fedc"), (port, token.clone(), generation));
         let ask = |path: &str| {
             let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             write!(socket, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
@@ -1746,8 +1892,45 @@ mod tests {
             answer
         };
         assert!(ask("/health?id=0&file=0&token=wrong").starts_with("HTTP/1.1 403"));
+        assert!(ask("/health?id=0&file=0&token=fedcba9876543210fedc").starts_with("HTTP/1.1 403"));
         assert!(ask("/health?id=0&file=0&token=0123456789abcdef0123").starts_with("HTTP/1.1 404"));
         assert!(folder.is_dir());
+    }
+
+    // A run changes the state only while it's its own: one that ends late can't overwrite a newer
+    // one's, and a start waits for one still starting rather than starting another beside it.
+    #[test]
+    fn in_app_runs_change_only_their_own_state() {
+        let app = InAppState::new();
+        let running = |g: u64| InApp::Running { generation: g, port: 9, token: "t".into() };
+        *app.state.lock().unwrap() = InApp::Starting(2);
+        app.ready(1, 8, "old".into());
+        assert_eq!(*app.lock(), InApp::Starting(2), "an older run listening late");
+        app.ready(2, 9, "t".into());
+        assert_eq!(*app.lock(), running(2));
+        assert_eq!(app.running.load(Ordering::SeqCst), 2);
+        app.ending(1);
+        app.ended(1);
+        assert_eq!(*app.lock(), running(2), "an older run ending late");
+        assert_eq!(app.running.load(Ordering::SeqCst), 2);
+        app.ending(2);
+        assert_eq!(*app.lock(), InApp::Ending(2));
+        assert_eq!(app.running.load(Ordering::SeqCst), 0, "not asked once ending");
+        app.ended(2);
+        assert_eq!(*app.lock(), InApp::Off);
+
+        // A start while one is starting waits for it, and gives it once it listens.
+        let app: &'static InAppState = Box::leak(Box::new(InAppState::new()));
+        *app.state.lock().unwrap() = InApp::Starting(7);
+        let later = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            app.ready(7, 9, "t".into());
+        });
+        let folder = std::env::temp_dir().join("watcher-torrent-never-used");
+        let started = app.start(folder.clone(), "0123456789abcdef0123".into(), Vec::new());
+        later.join().unwrap();
+        assert_eq!(started, Some(Started { port: 9, token: "t".into(), generation: 7 }));
+        assert!(!folder.exists(), "no second helper started");
     }
 
     // Idle only after IDLE_TIME with nothing being answered and nothing open or peeked at.
@@ -1962,6 +2145,17 @@ mod tests {
         assert_eq!(known.entries.len(), KNOWN_MOST);
         assert!(known.recall(&a, now + Duration::from_secs(100)).is_none());
         assert!(known.recall("k0", now + Duration::from_secs(100)).is_some());
+
+        // And no more than KNOWN_BYTES of them together, the oldest let go.
+        let mut known = Known::default();
+        let big = || bytes::Bytes::from(vec![0u8; MOST]);
+        for i in 0..KNOWN_BYTES / MOST + 2 {
+            known.remember(format!("b{i}"), big(), now + Duration::from_secs(i as u64));
+        }
+        assert!(known.bytes() <= KNOWN_BYTES);
+        assert_eq!(known.entries.len(), KNOWN_BYTES / MOST);
+        assert!(known.recall("b0", now).is_none() && known.recall("b1", now).is_none());
+        assert!(known.recall(&format!("b{}", KNOWN_BYTES / MOST + 1), now).is_some());
     }
 
     // The changed librqbit (vendor/librqbit), with a real peer on this computer: nothing leaves

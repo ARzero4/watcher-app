@@ -1,13 +1,15 @@
 // Starts the two listeners: the apps' API, which nginx exposes, and the admin API, which only
 // the SSH tunnel reaches. Refuses to start without its secrets.
 import { randomBytes } from 'node:crypto'
+import { dirname } from 'node:path'
 import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
-import { accounts as makeAccounts } from './accounts.js'
+import { accounts as makeAccounts, usernameOf } from './accounts.js'
 import { adminApi } from './admin.js'
 import { openDb } from './db.js'
+import { titleRequests } from './requests.js'
 import { shareLinks } from './shares.js'
 import { torrentLedger } from './torrents.js'
 import { viewerApi } from './viewer.js'
@@ -31,6 +33,9 @@ export function build(env, net, clock = Date.now) {
     posters: env.WATCHER_POSTERS ?? '/data/posters',
     // The pause between skip-time requests to IntroDB (segments.js).
     segmentGap: Number(env.WATCHER_SEGMENT_GAP ?? 600),
+    // Usernames, comma-separated, whose hand-marked skip times (or sure matches) are served at
+    // once, with no one else's to agree: the owner's. Anyone else's need a second person's.
+    skipMarkers: (env.WATCHER_SKIP_MARKERS ?? '').split(',').map(usernameOf).filter(Boolean),
     // The newest apps, for the apps to update themselves: tool/publish-update.ps1 puts them here.
     releases: env.WATCHER_RELEASES ?? '/data/releases',
     // Where friends open a share link.
@@ -38,16 +43,21 @@ export function build(env, net, clock = Date.now) {
     // nginx sends it with each request, so X-Real-IP is believed only from nginx.
     proxySecret: (env.WATCHER_PROXY_SECRET ?? '').length >= MIN_SECRET ? env.WATCHER_PROXY_SECRET : '',
   }
-  const { db, store } = openDb(env.WATCHER_DB ?? '/data/watcher-server.db', clock)
+  const dbPath = env.WATCHER_DB ?? '/data/watcher-server.db'
+  // Room for work files, beside the database: the container's /tmp is memory.
+  config.work = dirname(dbPath)
+  const { db, store } = openDb(dbPath, clock)
   const accounts = makeAccounts({ db, secret, clock })
   const torrents = torrentLedger({ db, clock })
   const shares = shareLinks({ db, clock })
+  const requests = titleRequests({ db, store, config, clock })
   return {
-    viewer: viewerApi({ db, accounts, store, config, net, clock, torrents, shares }),
-    admin: adminApi({ db, accounts, store, config, net, clock, torrents, shares }),
+    viewer: viewerApi({ db, accounts, store, config, net, clock, torrents, shares, requests }),
+    admin: adminApi({ db, accounts, store, config, net, clock, torrents, shares, requests }),
     store,
     db,
     accounts,
+    requests,
   }
 }
 
@@ -120,12 +130,16 @@ export function serve(handle, port, host = '0.0.0.0', log = console.log) {
 }
 
 if (process.argv[1]?.endsWith('main.js')) {
-  const { viewer, admin, store } = build(process.env)
+  const { viewer, admin, store, requests } = build(process.env)
   // 0.0.0.0 inside Docker, where compose keeps both ports on the VPS's loopback. Local runs
   // set 127.0.0.1, so nothing else on the network reaches them.
   const host = process.env.WATCHER_HOST || '0.0.0.0'
   await serve(viewer, Number(process.env.WATCHER_PORT ?? 8100), host)
   await serve(admin, Number(process.env.WATCHER_ADMIN_PORT ?? 8101), host)
   setInterval(() => tidyUp(store), TIDY_MS).unref()
+  // Requests the catalogue now has become Added: hourly, so a catalogue published by the VPS's
+  // daily build is seen within the hour, and once a minute after starting.
+  setInterval(() => requests.checkCatalogue(), TIDY_MS).unref()
+  setTimeout(() => requests.checkCatalogue(), 60 * 1000).unref()
   console.log('watcher-api is listening')
 }

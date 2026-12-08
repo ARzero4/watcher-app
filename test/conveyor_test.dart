@@ -1,7 +1,8 @@
 // A moving shelf can be pushed by hand, forwards and back, without losing or repeating titles.
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/access/access_screen.dart';
 import 'package:watcher/data/catalogue.dart' as data;
@@ -20,7 +21,35 @@ data.Title film(int i) => data.Title(
   poster: null,
 );
 
+Widget shelfOf(int count, Trail trail, {ValueChanged<data.Title>? onOpen}) => MaterialApp(
+  home: Scaffold(
+    body: SingleChildScrollView(
+      child: Conveyor(
+        shelf: data.Shelf(
+          title: 'Shelf',
+          href: null,
+          rows: [for (var i = 0; i < count; i++) film(i)],
+        ),
+        seen: {},
+        direction: 1,
+        trail: trail,
+        onOpen: onOpen ?? (_) {},
+        onHead: null,
+      ),
+    ),
+  ),
+);
+
+Set<String> shownTitles(WidgetTester tester) => tester
+    .widgetList<Text>(find.byType(Text))
+    .map((t) => t.data)
+    .whereType<String>()
+    .where((t) => t.startsWith('Film'))
+    .toSet();
+
 void main() {
+  setUp(forgetShelves);
+
   testWidgets('the eye shows and hides a password', (tester) async {
     final text = TextEditingController(text: 'correct horse');
     addTearDown(text.dispose);
@@ -140,5 +169,115 @@ void main() {
     final w = paired.shown!.width, h = paired.shown!.height;
     expect(shown[3], 0);
     expect(shown[((h ~/ 2) * w + w ~/ 4) * 4 + 3], greaterThan(0));
+  });
+
+  testWidgets('a shelf that runs out of titles goes round them again, and never stops', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(14, trail));
+    await tester.pump(const Duration(milliseconds: 16));
+    // Two minutes at its own speed: far past the end of 14 titles.
+    for (var n = 0; n < 1200; n++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(shownTitles(tester), isNotEmpty);
+    // Still moving by itself: a card shown now moves along.
+    await tester.pump(const Duration(seconds: 3));
+    final card = find.text(shownTitles(tester).first).first;
+    final before = tester.getTopLeft(card).dx;
+    for (var n = 0; n < 30; n++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(tester.getTopLeft(card).dx, lessThan(before));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a shelf with fewer titles than fit the screen still keeps moving', (tester) async {
+    tester.view.physicalSize = const Size(1920, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(4, trail));
+    await tester.pump(const Duration(milliseconds: 16));
+    final shelf = find.byType(Conveyor);
+    await tester.drag(shelf, const Offset(-3000, 0));
+    await tester.pump(const Duration(seconds: 1));
+    expect(shownTitles(tester), hasLength(4));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a card reached with the keyboard slides into view, all along the shelf', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(40, trail));
+    await tester.pump(const Duration(milliseconds: 16));
+    final first = shownTitles(tester);
+    final reached = <String>{};
+    for (var n = 0; n < 16; n++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      for (var f = 0; f < 40; f++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final focus = FocusManager.instance.primaryFocus!;
+      final rect = focus.rect;
+      expect(rect.left, greaterThanOrEqualTo(0), reason: 'card ${n + 1} in view');
+      expect(rect.right, lessThanOrEqualTo(1280), reason: 'card ${n + 1} in view');
+      final title = tester
+          .widgetList<Text>(
+            find.descendant(of: find.byWidget(focus.context!.widget), matching: find.byType(Text)),
+          )
+          .map((t) => t.data)
+          .whereType<String>()
+          .firstWhere((t) => t.startsWith('Film'));
+      reached.add(title);
+    }
+    expect(reached, hasLength(16));
+    expect(reached.difference(first), isNotEmpty, reason: 'past the first screenful');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a shelf held still stops drawing once its trail has settled', (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(40, trail));
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    for (var f = 0; f < 20 * 15; f++) {
+      await tester.pump(const Duration(milliseconds: 66));
+    }
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a shelf comes back where it was left, as Back finds it', (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(40, trail));
+    await tester.pump(const Duration(milliseconds: 16));
+    await tester.drag(find.byType(Conveyor), const Offset(-900, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    final left = shownTitles(tester);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(shelfOf(40, trail));
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(shownTitles(tester).intersection(left), hasLength(greaterThan(left.length - 2)));
+    await tester.pumpWidget(const SizedBox());
   });
 }

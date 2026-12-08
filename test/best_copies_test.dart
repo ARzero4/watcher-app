@@ -10,6 +10,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/data/catalogue.dart' as data;
 import 'package:watcher/player/best_copies.dart';
 import 'package:watcher/player/decoders.dart';
+import 'package:watcher/player/fast_lane.dart' show forgetLandings, noteLanding;
 import 'package:watcher/player/hosts.dart';
 import 'package:watcher/player/prefs.dart';
 import 'package:watcher/player/stream_info.dart';
@@ -360,7 +361,12 @@ void main() {
         for (var i = 0; i < 9; i++) copy('https://h$i.example/$i', '1080p Hindi'),
         copy('https://cam.example/c', 'HDCAM Hindi'),
       ];
-      final spent = await testBeforePlay(copies, tester: tester);
+      // A line of 320 Mbps: a tenth each, of which h3 came far short.
+      final spent = await testBeforePlay(
+        copies,
+        tester: tester,
+        weighing: Weighing(viewing: const Viewing(speed: 4e7), verdictOf: tester.of),
+      );
       expect(asked, hasLength(10));
       expect(most, 10);
       expect(asked, isNot(contains('/films/mine.mkv')));
@@ -369,6 +375,12 @@ void main() {
       // Each had a share of the line: the fast ones are "at least", the slow one as it was.
       expect(tester.of('https://h0.example/0')!.atLeast, isTrue);
       expect(tester.of('https://h3.example/3')!.atLeast, isFalse);
+      // With the line's speed unknown, nothing says h3 wasn't only held back by the others.
+      tester.forget(asked);
+      asked.clear();
+      caps.clear();
+      await testBeforePlay(copies, tester: tester);
+      expect(tester.of('https://h3.example/3')!.atLeast, isTrue);
       final phone = Tester(
         clock: () => _at,
         run: (o) async {
@@ -381,6 +393,35 @@ void main() {
       expect(caps, hasLength(10));
       expect(caps, everyElement(6 * mb ~/ 10));
     });
+
+    test(
+      'beside a film: every speed a floor, and the copy playing and its account left alone',
+      () async {
+        final asked = <String>[];
+        final tester = Tester(
+          clock: () => _at,
+          run: (o) async {
+            asked.add(o.url);
+            return Verdict(at: _at, alive: true, speed: 5e5, read: o.cap);
+          },
+        );
+        await testBeforePlay(
+          [
+            copy('https://a.example/1', '1080p Hindi'),
+            copy('https://b.example/2', '1080p Hindi'),
+            copy('https://x.real-debrid.com/d/3', '1080p Hindi'),
+            copy('https://y.real-debrid.com/d/4', '1080p Hindi'),
+          ],
+          tester: tester,
+          weighing: Weighing(viewing: const Viewing(speed: 4e7), verdictOf: tester.of),
+          alongside: true,
+          playing: 'https://y.real-debrid.com/d/4',
+        );
+        expect(asked..sort(), ['https://a.example/1', 'https://b.example/2']);
+        expect(tester.of('https://a.example/1')!.atLeast, isTrue);
+        expect(tester.of('https://b.example/2')!.atLeast, isTrue);
+      },
+    );
 
     test('two at a time on one host, one at a time on a debrid host', () async {
       final running = <String, int>{}, most = <String, int>{};
@@ -401,6 +442,37 @@ void main() {
       ], tester: tester);
       expect(most['one.example'], 2);
       expect(most['x.real-debrid.com'], 1);
+    });
+
+    test('a resolver whose links land on a debrid host is tested one at a time', () async {
+      addTearDown(forgetLandings);
+      final running = <String, int>{}, most = <String, int>{};
+      final tester = Tester(
+        clock: () => _at,
+        run: (o) async {
+          final h = Uri.parse(o.url).host;
+          running[h] = (running[h] ?? 0) + 1;
+          most[h] = max(most[h] ?? 0, running[h]!);
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          running[h] = running[h]! - 1;
+          // Every link of this add-on is sent on to the debrid service's download host.
+          final landed = h == 'resolve.example'
+              ? 'https://dl.real-debrid.com/d/${o.url.hashCode}'
+              : null;
+          return Verdict(at: _at, alive: true, read: o.cap, landed: landed);
+        },
+      );
+      // Known already: the lane saw one of its links land there.
+      noteLanding(Uri.parse('https://known.example/a'), Uri.parse('https://x.rdeb.io/d/a'));
+      await testBeforePlay([
+        for (var i = 0; i < 4; i++) copy('https://resolve.example/r/$i', '1080p Hindi'),
+        for (var i = 0; i < 3; i++) copy('https://known.example/r/$i', '1080p Hindi'),
+      ], tester: tester);
+      // The first of an add-on not known yet goes alone; it lands on the debrid host, so the
+      // rest follow one at a time. One known to land there never had two at once.
+      expect(most['resolve.example'], 1);
+      expect(most['known.example'], 1);
+      expect(running.values.every((n) => n == 0), isTrue);
     });
 
     test(
@@ -473,5 +545,22 @@ void main() {
     expect(describe(info('720p Tamil'), const ['hin', 'eng']), '720p, Tamil');
     expect(describe(info('1080p Tamil Telugu'), const ['hin', 'eng']), '1080p');
     expect(describe(info('Plain'), const ['hin', 'eng']), isNull);
+  });
+
+  test('quality lists go by bitrate, highest first, ties in score order', () {
+    Listed at(int i, String name, int? bytes) {
+      final s = copy('https://h$i.example/$i', name);
+      if (bytes != null) s.raw['size'] = bytes;
+      return (index: i, stream: s, info: StreamInfo.of(s), why: null);
+    }
+
+    final scored = [
+      at(0, '1080p WEB-DL', 2000000000),
+      at(1, '2160p WEB-DL', 9000000000),
+      at(2, '720p WEB-DL', null),
+      at(3, '1080p BluRay', 4000000000),
+      at(4, '1080p WEBRip', 2000000000),
+    ];
+    expect([for (final c in inBitrateOrder(scored)) c.index], [1, 3, 0, 4, 2]);
   });
 }

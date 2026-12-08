@@ -36,28 +36,42 @@ class Torrents {
   }
 
   // One helper at a time for the whole visit, started the first time a torrent plays. Null if
-  // it's missing, or if it wouldn't start (no cache folder, the system refused it, no answer),
-  // which is tried again the next time rather than remembered.
+  // it's missing, or if it wouldn't start (no cache folder, the system refused it, no answer in
+  // time), which is tried again the next time rather than remembered.
   static Future<Torrents?> get shared => _started ??= _launch()
-      .then((link) => link == null ? null : Torrents._(link))
+      .then((link) {
+        if (link == null) {
+          _started = null;
+          return null;
+        }
+        return Torrents._(link).._toldSites(link);
+      })
       .catchError((Object _) {
         _started = null;
         return null;
       });
 
-  // The secret every request carries, the same for each helper this visit starts: inside the app
-  // (Android), asking a helper still running to start gives its port, and it keeps the token it
-  // was first given.
-  static final _token = List.generate(
+  // The secret every request carries: a new one for each helper started. Inside the app
+  // (Android), a helper still running (started before Flutter restarted, say) keeps its own, and
+  // the start gives it back.
+  static String _newToken() => List.generate(
     24,
     (_) => Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0'),
   ).join();
+
+  // A helper inside the app may have been started before (by an earlier Flutter engine, the app
+  // closed with Back) with other sites: it's told the ones known now.
+  void _toldSites(_Link link) {
+    final list = _sites;
+    if (link.generation == 0 || list == null) return;
+    unawaited(_ask('/sites', {'list': list.join(',')}, const Duration(seconds: 5)));
+  }
 
   static Future<_Link?> _launch() async {
     // The app's own cache, not the shared temporary folder other accounts can see into; the
     // helper empties it each start and keeps it to this account.
     final cache = '${(await getApplicationCacheDirectory()).path}/watcher-torrents';
-    final token = _token;
+    final token = _newToken();
     if (Platform.isAndroid) return _startInApp(cache, token);
     final folder = File(Platform.resolvedExecutable).parent.path;
     final program = '$folder/watcher-torrent${Platform.isWindows ? '.exe' : ''}';
@@ -86,7 +100,11 @@ class Torrents {
           cancelOnError: false,
         );
     try {
-      final link = _Link(await port.future.timeout(const Duration(seconds: 15)), token, helper);
+      final link = _Link(
+        await port.future.timeout(const Duration(seconds: 15)),
+        token,
+        helper: helper,
+      );
       // A program that has ended (idle, or closed) isn't asked again: the next request starts
       // another.
       unawaited(helper.exitCode.then((_) => link.gone = true));
@@ -99,26 +117,88 @@ class Torrents {
 
   // On Android the helper is a library in the APK, loaded into the app and started on threads of
   // its own: no program is unpacked or started. Started off the main thread, as the torrent
-  // library takes a moment to set up. Asked again while it runs, it gives the port it has (with
-  // the token it was first given); once it has ended, it starts afresh with this one.
+  // library takes a moment to set up. Asked again while it runs, it gives the port, token and
+  // generation it has (it keeps the token it was first given); once it has ended, it starts
+  // afresh with this one.
   static Future<_Link?> _startInApp(String cache, String token) async {
-    // An Android app has no home folder, and the torrent library keeps a few files under one.
-    final home = (await getApplicationSupportDirectory()).path;
     final list = sites?.join(',') ?? '';
-    final port = await Isolate.run(() {
-      final start = DynamicLibrary.open('libwatcher_torrent.so')
+    final started = await Isolate.run(() {
+      final library = DynamicLibrary.open(_library);
+      // A helper built before its start took these arguments: not called with them.
+      if (!library.providesSymbol('watcher_torrent_running')) return null;
+      final start = library
           .lookupFunction<
-            Uint16 Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>),
-            int Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>)
+            Uint16 Function(
+              Pointer<Utf8>,
+              Pointer<Utf8>,
+              Pointer<Utf8>,
+              Pointer<Utf8>,
+              Size,
+              Pointer<Uint64>,
+            ),
+            int Function(
+              Pointer<Utf8>,
+              Pointer<Utf8>,
+              Pointer<Utf8>,
+              Pointer<Utf8>,
+              int,
+              Pointer<Uint64>,
+            )
           >('watcher_torrent_start');
-      final args = [cache, token, list, home].map((s) => s.toNativeUtf8()).toList();
+      const room = 128;
+      final args = [cache, token, list].map((s) => s.toNativeUtf8()).toList();
+      final kept = malloc<Uint8>(room);
+      final generation = malloc<Uint64>();
       try {
-        return start(args[0], args[1], args[2], args[3]);
+        final port = start(args[0], args[1], args[2], kept.cast(), room, generation);
+        if (port == 0) return null;
+        return (port: port, token: kept.cast<Utf8>().toDartString(), generation: generation.value);
       } finally {
         args.forEach(malloc.free);
+        malloc.free(kept);
+        malloc.free(generation);
       }
     });
-    return port == 0 ? null : _Link(port, token);
+    if (started == null) return null;
+    return _Link(started.port, started.token, generation: started.generation);
+  }
+
+  static const _library = 'libwatcher_torrent.so';
+
+  // Inside the app: which run of the helper is running now, 0 if none is (see [_Link.generation]).
+  // A quick read that never waits. Null where there's no such library.
+  static final int Function()? _runningNow = () {
+    if (!Platform.isAndroid) return null;
+    try {
+      return DynamicLibrary.open(
+        _library,
+      ).lookupFunction<Uint64 Function(), int Function()>('watcher_torrent_running', isLeaf: true);
+    } on Object {
+      return null;
+    }
+  }();
+
+  // Whether no helper runs for this app now, or is starting: its folder then holds only
+  // leftovers (data/tidy.dart). Inside the app, one an earlier Flutter engine started counts.
+  static bool get resting => _started == null && (_runningNow?.call() ?? 0) == 0;
+
+  // Whether the helper of [link] is still the one running. A program's end is seen as it exits;
+  // inside the app it's asked before each request, so the token never goes to a port its helper
+  // has let go of (and another app may have taken since).
+  static bool _alive(_Link link) {
+    if (link.gone) return false;
+    if (link.helper != null || link.generation == 0) return true;
+    final running = _runningNow;
+    return running == null || running() == link.generation;
+  }
+
+  // Whether the helper of [link] has ended (or is ending). A program is given a moment to exit.
+  static Future<bool> _ended(_Link link) async {
+    final helper = link.helper;
+    if (helper == null) return !_alive(link);
+    return helper.exitCode
+        .timeout(const Duration(seconds: 5))
+        .then((_) => true, onError: (Object _) => false);
   }
 
   // The helper [was] has ended, or took no connection: another in its place. True if there is
@@ -140,7 +220,10 @@ class Torrents {
           }
         }
         final link = await _launch();
-        if (link != null) _link = link;
+        if (link != null) {
+          _link = link;
+          _toldSites(link);
+        }
         return link;
       } on Object {
         return null;
@@ -289,9 +372,9 @@ class Torrents {
     return at.length == 3 && at[0] == 'film' ? at : null;
   }
 
-  // Asks the helper; null if it didn't answer in [wait]. One that takes no connection has ended
-  // (idle, or closed by the system): a new one is started, and asked too when [again] (a request
-  // that names none of the old one's films).
+  // Asks the helper; null if it didn't answer in [wait]. One that has ended, or takes no
+  // connection, or drops it unanswered as it ends (idle, or closed by the system): a new one is
+  // started, and asked too, once, when [again] (a request that names none of the old one's films).
   Future<({int status, String body})?> _ask(
     String path,
     Map<String, String> query,
@@ -299,6 +382,7 @@ class Torrents {
     bool again = false,
   }) async {
     final link = _link;
+    if (!_alive(link)) link.gone = true;
     if (link.gone) {
       if (!again || !await _restart(link)) return null;
       return _ask(path, query, wait);
@@ -316,9 +400,14 @@ class Torrents {
       final response = await request.close().timeout(wait);
       final body = await response.transform(utf8.decoder).join().timeout(wait);
       return (status: response.statusCode, body: body);
-    } on Object {
+    } on Object catch (e) {
       // Hung up, so the helper drops work nobody waits for.
       request.abort();
+      // Reset with no answer: a helper ending (idle) just as this came in does that.
+      final reset = e is SocketException || e is HttpException;
+      if (again && reset && await _ended(link) && await _restart(link)) {
+        return _ask(path, query, wait);
+      }
       return null;
     }
   }
@@ -333,11 +422,13 @@ class Torrents {
 // One run of the helper: its port and token, and on a computer its program (null on Android,
 // where it runs inside the app).
 class _Link {
-  _Link(this.port, this.token, [this.helper]);
+  _Link(this.port, this.token, {this.helper, this.generation = 0});
 
   final int port;
   final String token;
   final Process? helper;
+  // Inside the app (Android), which run of the helper this is, from 1; 0 for a program.
+  final int generation;
   // The program has ended.
   bool gone = false;
 }

@@ -44,8 +44,9 @@ foreach ($needed in 'libmpv-2.dll', 'watcher-torrent.exe') {
 
 # media_kit's ANGLE package brings these, and nothing loads them (windows\CMakeLists.txt leaves
 # them out; this catches a Release folder from an older build): a 2022 developer build of the
-# Vulkan loader, SwiftShader, and zlib 1.2.12 built against the debug runtime.
-foreach ($stray in 'vulkan-1.dll', 'vk_swiftshader.dll', 'zlib.dll') {
+# Vulkan loader, SwiftShader, and zlib 1.2.12 built against the debug runtime; and its 2022
+# d3dcompiler_47.dll, which Windows 10 and 11 have in System32 (Flutter ships none either).
+foreach ($stray in 'vulkan-1.dll', 'vk_swiftshader.dll', 'zlib.dll', 'd3dcompiler_47.dll') {
   $file = Join-Path $app $stray
   if (Test-Path $file) { Remove-Item -Force $file; Write-Host "Left out $stray" }
 }
@@ -151,17 +152,29 @@ if ($SignThumbprint) {
 
 $zip = Join-Path $out 'Watcher-windows.zip'
 if (Test-Path $zip) { Remove-Item -Force $zip }
-# Entry by entry, because Windows PowerShell's ZipFile.CreateFromDirectory writes backslashes
-# into entry names, which other unzip tools turn into odd file names.
-Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-$archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
-try {
-  foreach ($file in Get-ChildItem $app -Recurse -File) {
-    $name = 'Watcher/' + $file.FullName.Substring($app.Length + 1).Replace('\', '/')
-    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $name,
-      [IO.Compression.CompressionLevel]::Optimal) | Out-Null
-  }
-} finally { $archive.Dispose() }
+# Deflate at its maximum (level 9) through Windows' own tar (libarchive), as .NET Framework's
+# "Optimal" is zlib's default level 6 (about 150 KB larger). Entry names use forward slashes.
+$tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+$zipped = $false
+if (Test-Path $tar) {
+  Push-Location $stage
+  try { & $tar -a -cf $zip --options zip:compression-level=9 Watcher; $zipped = $LASTEXITCODE -eq 0 }
+  finally { Pop-Location }
+  if (-not $zipped -and (Test-Path $zip)) { Remove-Item -Force $zip }
+}
+if (-not $zipped) {
+  # Entry by entry, because Windows PowerShell's ZipFile.CreateFromDirectory writes backslashes
+  # into entry names, which other unzip tools turn into odd file names.
+  Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+  $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+  try {
+    foreach ($file in Get-ChildItem $app -Recurse -File) {
+      $name = 'Watcher/' + $file.FullName.Substring($app.Length + 1).Replace('\', '/')
+      [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $name,
+        [IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    }
+  } finally { $archive.Dispose() }
+}
 Write-Host ("Made {0} ({1:N1} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
 
 if (-not $NoInstaller) {

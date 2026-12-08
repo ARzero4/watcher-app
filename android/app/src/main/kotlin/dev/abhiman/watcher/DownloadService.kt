@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -39,6 +40,19 @@ class DownloadService : Service() {
         private var instance: DownloadService? = null
         // The notification channel, made once in the app's life rather than with every update.
         @Volatile private var channelMade = false
+        // Finished downloads are told on a channel of their own, which the viewer can turn off
+        // apart from the progress.
+        private const val DONE_CHANNEL = "finished"
+        @Volatile private var doneChannelMade = false
+        // The notification's buttons, sent to MainActivity's receiver as these broadcasts.
+        const val PAUSE_ALL = "dev.abhiman.watcher.DOWNLOADS_PAUSE"
+        const val RESUME_ALL = "dev.abhiman.watcher.DOWNLOADS_RESUME"
+        const val TOKEN = "token"
+        // A press carries this, made afresh each time the app starts: a broadcast from another
+        // app, which can't know it, is ignored.
+        val token: String = java.util.UUID.randomUUID().toString()
+        // Whether the notification shows Pause all: while anything downloads or waits its turn.
+        @Volatile private var canPause = false
 
         // [idle]: nothing can move until something outside the app changes (Wi-Fi coming back).
         fun show(
@@ -50,7 +64,9 @@ class DownloadService : Service() {
             busy: Boolean,
             idle: Boolean = false,
             wifiOnly: Boolean = false,
+            pause: Boolean = false,
         ) {
+            canPause = pause
             if (!active) {
                 manager(context).cancel(WAIT_ID)
                 if (Build.VERSION.SDK_INT >= 34) DownloadJob.stop(context)
@@ -61,7 +77,7 @@ class DownloadService : Service() {
             // no daily limit, and waits for Wi-Fi by itself (DownloadJob). The service is only
             // for when Android won't take the job.
             if (Build.VERSION.SDK_INT >= 34 &&
-                DownloadJob.show(context, title, text, progress, busy, idle, wifiOnly)
+                DownloadJob.show(context, title, text, progress, idle, wifiOnly)
             ) {
                 stop(context)
                 return
@@ -70,13 +86,14 @@ class DownloadService : Service() {
             // while it only waits too, so waiting for Wi-Fi all afternoon would leave nothing for
             // the downloads once it's back. The service stops while nothing can move, and an
             // ordinary notification says what waits. Android won't start the service again from
-            // the background, so they carry on when Watcher is opened on Wi-Fi (or at once, if
-            // it's open when Wi-Fi comes back).
+            // the background, so they carry on when Watcher is opened on Wi-Fi, or with any
+            // connection (or at once, if it's open when that comes back).
             if (idle && Build.VERSION.SDK_INT >= 35) {
                 stop(context)
+                val back = if (wifiOnly) "on Wi-Fi" else "once it's back"
                 manager(context).notify(
                     WAIT_ID,
-                    build(context, title, "$text. They carry on when you open Watcher on Wi-Fi.", -2, false),
+                    build(context, title, "$text. They carry on when you open Watcher $back.", -2, false),
                 )
                 return
             }
@@ -127,6 +144,66 @@ class DownloadService : Service() {
         fun manager(context: Context) =
             context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+        private fun button(context: Context, what: String, label: String, icon: Int): Notification.Action {
+            val press = PendingIntent.getBroadcast(
+                context,
+                what.hashCode(),
+                Intent(what).setPackage(context.packageName).putExtra(TOKEN, token),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            return Notification.Action.Builder(Icon.createWithResource(context, icon), label, press).build()
+        }
+
+        // Everything was paused from the notification: an ordinary one stays, with Resume, so
+        // they can be carried on from there too. Swiped away, nothing changes.
+        fun paused(context: Context, title: String, text: String) {
+            val n = build(context, title, text, -2, false)
+            manager(context).notify(
+                WAIT_ID,
+                Notification.Builder.recoverBuilder(context, n)
+                    .setSmallIcon(android.R.drawable.ic_media_pause)
+                    .setActions(button(context, RESUME_ALL, "Resume", android.R.drawable.ic_media_play))
+                    .build(),
+            )
+        }
+
+        // A download finished: "Downloaded: <title>", which opens its player ([place], checked by
+        // Dart as a tap on the TV's row is) and goes once tapped.
+        fun finished(context: Context, key: String, title: String, place: String) {
+            if (Build.VERSION.SDK_INT >= 26 && !doneChannelMade) {
+                manager(context).createNotificationChannel(
+                    NotificationChannel(DONE_CHANNEL, "Finished downloads", NotificationManager.IMPORTANCE_DEFAULT)
+                        .apply { description = "A film or episode has finished downloading" }
+                )
+                doneChannelMade = true
+            }
+            val open = PendingIntent.getActivity(
+                context,
+                key.hashCode(),
+                Intent(context, MainActivity::class.java)
+                    .setAction(WatchNext.OPEN_PLACE)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(WatchNext.PLACE, place),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            @Suppress("DEPRECATION")
+            val b = if (Build.VERSION.SDK_INT >= 26) {
+                Notification.Builder(context, DONE_CHANNEL)
+            } else {
+                Notification.Builder(context)
+            }
+            b.setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("Downloaded: $title")
+                .setContentText("Tap to play it.")
+                .setContentIntent(open)
+                .setAutoCancel(true)
+            try {
+                manager(context).notify("done:$key", ID, b.build())
+            } catch (e: Exception) {
+                // Notifications not allowed: the Downloads page shows it all the same.
+            }
+        }
+
         fun build(
             context: Context,
             title: String,
@@ -164,6 +241,9 @@ class DownloadService : Service() {
                 .setShowWhen(false)
             // -1 is a bar with no end known yet; below that, no bar, as nothing is moving.
             if (progress >= -1) b.setProgress(100, progress.coerceIn(0, 100), progress < 0)
+            if (ongoing && canPause) {
+                b.addAction(button(context, PAUSE_ALL, "Pause all", android.R.drawable.ic_media_pause))
+            }
             return b.build()
         }
     }
@@ -206,7 +286,9 @@ class DownloadService : Service() {
     }
 
     // The screen going off mustn't stop the connection. Nothing is held while the queue only
-    // waits.
+    // waits. The Wi-Fi lock only before Android 14, where the high-performance one still keeps
+    // Wi-Fi out of power saving; from 14 it does nothing (and the service is only the fallback
+    // for when Android won't take the downloads' job there).
     private fun hold() {
         if (!busy) {
             release()
@@ -219,6 +301,7 @@ class DownloadService : Service() {
             .apply { setReferenceCounted(false) }
             .also { wake = it }
         if (!w.isHeld) w.acquire(6 * 60 * 60 * 1000L)
+        if (Build.VERSION.SDK_INT >= 34) return
         @Suppress("DEPRECATION")
         val f = wifi ?: (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "watcher:downloads")

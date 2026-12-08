@@ -1,5 +1,5 @@
-// The device's own volume, which the player's volume is: moving the player's slider moves the
-// phone's or computer's volume, and the device's volume keys move the slider. Android and
+// The device's own volume (the phone's media volume, the computer's output): followed, and moved
+// by the player only once its own volume is at an end (volume_boost.dart). Android and
 // Windows answer through the app's own channels, Linux through wpctl or pactl, and a Mac
 // through osascript. Where none of them answers, the player keeps a volume of its own.
 //
@@ -34,6 +34,13 @@ class DeviceVolume {
   final _sinceRead = Stopwatch();
   static const _readEvery = Duration(seconds: 3);
 
+  // Whether the device itself is muted, as last seen. The player's own mute is kept apart, in
+  // the player.
+  bool get muted => _seen?.muted ?? false;
+
+  // The device's volume as last seen (0 to 1), or null where it can't be followed.
+  double? get level => linked ? _seen?.level : null;
+
   // The device's volume when the player opens, or null when it can't be followed here.
   Future<Level?> start() async {
     final now = await _read();
@@ -46,8 +53,18 @@ class DeviceVolume {
   // dragging the slider doesn't queue up dozens.
   void write({double? level, bool? muted}) {
     if (!linked) return;
-    if (level != null) _wantLevel = level.clamp(0.0, 1.0);
-    if (muted != null) _wantMuted = muted;
+    if (level != null) {
+      _wantLevel = level.clamp(0.0, 1.0);
+      // Shown at once ([level]); what the device settles on is read once it's written.
+      final seen = _seen;
+      if (seen != null) _seen = (level: _wantLevel!, muted: seen.muted);
+    }
+    if (muted != null) {
+      _wantMuted = muted;
+      // Shown at once ([muted]); what the device settles on is read once it's written.
+      final seen = _seen;
+      if (seen != null) _seen = (level: seen.level, muted: muted);
+    }
     if (!_writing) unawaited(_flush());
   }
 

@@ -10,6 +10,7 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart' show Listenable;
 
 import 'fast_lane.dart';
+import 'probe.dart';
 
 export 'fast_lane.dart' show LaneOpen, StreamHint;
 
@@ -57,6 +58,8 @@ class Lane {
     try {
       // Found here: the folder plugin answers only on this thread.
       final folder = await FastLane.diskFolder();
+      // Where links were seen to land, kept on this device, for this thread's own judging.
+      unawaited(FastLane.loadLandings());
       final answers = ReceivePort();
       final ready = Completer<SendPort>();
       answers.listen((message) {
@@ -73,13 +76,15 @@ class Lane {
       });
       await Isolate.spawn(
         _run,
-        [answers.sendPort, folder?.path],
+        [answers.sendPort, folder?.path, _network],
         debugName: 'fast lane',
         errorsAreFatal: false,
       );
       return await ready.future.timeout(const Duration(seconds: 10));
     } on Object {
       // No thread of its own: the lane runs here.
+      final network = _network;
+      if (network != null) unawaited(FastLane.setNetwork(network));
       return null;
     }
   }
@@ -98,13 +103,30 @@ class Lane {
           );
   }
 
-  Future<Object?> _call(String method, List<Object?> args) async {
+  // A call and its answer. One that hasn't answered within [limit] throws a TimeoutException,
+  // and its answer, if it comes later, goes to [late].
+  Future<Object?> _call(
+    String method,
+    List<Object?> args, {
+    Duration limit = const Duration(seconds: 60),
+    void Function(Object?)? late,
+  }) async {
     final worker = await _started;
-    if (worker == null) return _here(method, args);
-    final id = ++_next;
-    final answer = _waiting[id] = Completer<Object?>();
-    worker.send([id, method, args]);
-    return answer.future;
+    final Future<Object?> answer;
+    if (worker == null) {
+      answer = _here(method, args);
+    } else {
+      final id = ++_next;
+      final waiting = _waiting[id] = Completer<Object?>();
+      worker.send([id, method, args]);
+      answer = waiting.future;
+    }
+    try {
+      return await answer.timeout(limit);
+    } on TimeoutException {
+      unawaited(answer.then((a) => late?.call(a), onError: (Object _) {}));
+      rethrow;
+    }
   }
 
   // Calls with no answer, sent in order with the rest.
@@ -137,14 +159,61 @@ class Lane {
   }) async => (await open(url, headers, mirrors: mirrors, known: known, resume: resume)).address;
 
   // As FastLane.open: the address to play, and what the host said to the lane's first request,
-  // which is the copy's check (see LaneOpen).
+  // which is the copy's check (see LaneOpen). One that takes longer than [deadline] (a host that
+  // trickles its answer) plays directly instead, and what the lane opened meanwhile is let go.
   Future<LaneOpen> open(
     String url,
     Map<String, String> headers, {
     List<({String url, Map<String, String> headers})> mirrors = const [],
     ({int total, String? type})? known,
     double? resume,
-  }) async => await _call('open', [url, headers, mirrors, known, resume]) as LaneOpen;
+  }) async {
+    final LaneOpen opened;
+    try {
+      opened = await _call(
+        'open',
+        [url, headers, mirrors, known, resume],
+        limit: deadline,
+        late: (a) {
+          final address = (a as LaneOpen?)?.address;
+          if (address != null && address != url) discard(address);
+        },
+      ) as LaneOpen;
+    } on TimeoutException {
+      return (address: url, heard: null, landed: null);
+    }
+    // Where its link lands says whether a debrid service counts its connections (accountOf).
+    final uri = Uri.tryParse(url);
+    if (uri != null && opened.heard?.answered == true) noteLanding(uri, opened.landed ?? uri);
+    if (opened.address != url) _urls[opened.address] = url;
+    return opened;
+  }
+
+  // As FastLane.check: a copy's first-byte check before Play, on the lane's connections and
+  // under its budget for a debrid account, which counts the films' connections too. Where its
+  // link landed is noted here as well, for this thread's own judging (accountOf).
+  Future<HostAnswer> check(
+    String url,
+    Map<String, String> headers, {
+    Duration limit = const Duration(seconds: 6),
+  }) async {
+    final ({HostAnswer heard, Uri? landed}) answer;
+    try {
+      answer = await _call('check', [
+        url,
+        headers,
+        limit,
+      ], limit: limit + const Duration(seconds: 2)) as ({HostAnswer heard, Uri? landed});
+    } on TimeoutException {
+      return const HostAnswer(timedOut: true);
+    }
+    final uri = Uri.tryParse(url), landed = answer.landed;
+    if (uri != null && landed != null) noteLanding(uri, landed);
+    return answer.heard;
+  }
+
+  // The longest opening a copy may take through the lane before it plays directly instead.
+  static Duration deadline = const Duration(seconds: 12);
 
   // As FastLane.warm.
   Future<bool> warm(
@@ -154,16 +223,69 @@ class Lane {
     required int bytesPerSecond,
     int seconds = 20,
     Duration limit = const Duration(seconds: 25),
-  }) async => await _call('warm', [url, headers, fraction, bytesPerSecond, seconds, limit]) as bool;
+  }) async {
+    try {
+      return await _call(
+        'warm',
+        [url, headers, fraction, bytesPerSecond, seconds, limit],
+        // Its own limit, and the host's first answer before it.
+        limit: limit + const Duration(seconds: 15),
+      ) as bool;
+    } on TimeoutException {
+      return false;
+    }
+  }
 
   // As FastLane.wrapHls: an HLS or DASH stream, offered as one picture and one sound track
-  // chosen by [hint].
-  Future<String> wrapHls(String url, Map<String, String> headers, {StreamHint? hint}) async =>
-      await _call('wrapHls', [url, headers, hint]) as String;
+  // chosen by [hint]. The lane gives up on lists that take too long itself
+  // (FastLane.hlsDeadline); past a little more, it plays directly anyway.
+  Future<String> wrapHls(String url, Map<String, String> headers, {StreamHint? hint}) async {
+    try {
+      final address = await _call(
+        'wrapHls',
+        // Its main list as the race at Play read it, when that was a moment ago.
+        [url, headers, hint, takeList(url)],
+        limit: deadline + const Duration(seconds: 3),
+        late: (a) {
+          if (a is String && a != url) discard(a);
+        },
+      ) as String;
+      if (address != url) _urls[address] = url;
+      return address;
+    } on TimeoutException {
+      return url;
+    }
+  }
+
+  // As FastLane.warmHls: an HLS or DASH stream got ready ahead of Play.
+  Future<bool> warmHls(String url, Map<String, String> headers, {StreamHint? hint}) async {
+    try {
+      return await _call('warmHls', [
+        url,
+        headers,
+        hint,
+        takeList(url),
+      ], limit: deadline + const Duration(seconds: 3)) as bool;
+    } on TimeoutException {
+      return false;
+    }
+  }
+
+  // The copy each lane address plays (its own address), for [playingUrl].
+  final _urls = <String, String>{};
+
+  // The copy the player is playing (its own address, not the lane's), from the last [keepOnly],
+  // until that player lets go: tests beside it leave it alone, and so do tests on its debrid
+  // account. Null while no film plays.
+  String? get playingUrl {
+    final kept = _kept;
+    return kept == null ? null : _urls[kept.address] ?? kept.address;
+  }
 
   // The rules for this connection (see [laneRules]), sent again whenever [watch] changes, until
   // the player follows something else.
   void follow(Listenable watch, ({bool full, bool ahead}) Function() rules) {
+    _follows++;
     _unfollow?.call();
     var said = rules();
     _tell('rules', [said.full, said.ahead]);
@@ -179,15 +301,47 @@ class Lane {
   }
 
   void Function()? _unfollow;
+  // How many times a player has followed (each load), and the address last kept with how many
+  // follows there had been then: while no player has loaded since, that film is the one the
+  // player closing played.
+  int _follows = 0;
+  ({String address, int follows})? _kept;
+
+  // The network the device is on (NetworkNow.key): the lane takes up what it learned of hosts on
+  // it before, kept on this device (FastLane.setNetwork). Said once the lane is running, and
+  // whenever it changes.
+  void onNetwork(String key) {
+    if (key == _network) return;
+    _network = key;
+    if (_worker != null) _tell('network', [key]);
+  }
+
+  String? _network;
 
   void unwarm(String url) => _tell('unwarm', [url]);
-  void keepOnly(String address) => _tell('keepOnly', [address]);
+  void keepOnly(String address) {
+    _kept = (address: address, follows: _follows);
+    _urls.removeWhere((a, _) => a != address);
+    _tell('keepOnly', [address]);
+  }
+
   void discard(String address) => _tell('discard', [address]);
-  void release() {
-    _used = 0;
-    _unfollow?.call();
-    _unfollow = null;
-    _tell('release', const []);
+
+  // A player closing lets go of its own film: [address], the one it last handed the engine,
+  // and the one last kept when no other player has loaded since. A copy warmed for the next
+  // episode or on a title page stays (each lets go of itself when it isn't taken). With no
+  // player loading since, the rules stop following it too.
+  void release([String? address]) {
+    final kept = _kept;
+    final mine = kept != null && kept.follows == _follows;
+    final films = {?address, if (mine) kept.address};
+    if (mine || (kept != null && kept.address == address)) _kept = null;
+    if (mine) {
+      _used = 0;
+      _unfollow?.call();
+      _unfollow = null;
+    }
+    _tell('release', [films.toList()]);
   }
 }
 
@@ -231,7 +385,7 @@ Future<Object?> _do(FastLane lane, String method, List<Object?> a) async {
         );
       } on Object {
         // Read directly instead.
-        return (address: a[0] as String, heard: null) as LaneOpen;
+        return (address: a[0] as String, heard: null, landed: null) as LaneOpen;
       }
     case 'wrapHls':
       try {
@@ -239,12 +393,36 @@ Future<Object?> _do(FastLane lane, String method, List<Object?> a) async {
           a[0] as String,
           (a[1] as Map).cast<String, String>(),
           hint: a[2] as StreamHint?,
+          list: a[3] as ({String text, Uri base})?,
         );
       } on Object {
         return a[0] as String;
       }
+    case 'warmHls':
+      try {
+        return await lane.warmHls(
+          a[0] as String,
+          (a[1] as Map).cast<String, String>(),
+          hint: a[2] as StreamHint?,
+          list: a[3] as ({String text, Uri base})?,
+        );
+      } on Object {
+        return false;
+      }
+    case 'check':
+      try {
+        return await lane.check(
+          a[0] as String,
+          (a[1] as Map).cast<String, String>(),
+          limit: a[2] as Duration,
+        );
+      } on Object {
+        return (heard: const HostAnswer(), landed: null);
+      }
     case 'rules':
       lane.setRules(full: a[0] as bool, ahead: a[1] as bool);
+    case 'network':
+      await FastLane.setNetwork(a[0] as String);
     case 'warm':
       try {
         return await lane.warm(
@@ -265,7 +443,7 @@ Future<Object?> _do(FastLane lane, String method, List<Object?> a) async {
     case 'discard':
       lane.discard(a[0] as String);
     case 'release':
-      lane.release();
+      lane.release((a.firstOrNull as List?)?.cast<String>());
   }
   return null;
 }
@@ -278,6 +456,8 @@ void _run(List<Object?> start) {
   final reply = start[0] as SendPort;
   final folder = start[1] as String?;
   FastLane.diskFolder = () async => folder == null ? null : Directory(folder);
+  final network = start[2] as String?;
+  if (network != null) unawaited(FastLane.setNetwork(network));
   final lane = FastLane.shared;
   final calls = ReceivePort();
   reply.send(calls.sendPort);

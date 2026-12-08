@@ -1,6 +1,7 @@
 // Changed for Watcher (see torrent/Cargo.toml): every question Watcher asks says it is a
 // read-only node (BEP 43, "ro": 1), so other nodes neither add it to their routing tables nor
 // send it questions. It only asks; nothing unasked arrives for the system firewall to ask about.
+// Nodes that ignore the mark and ask anyway get no answer (dht.rs drops every question).
 
 use std::{
     io::Write,
@@ -193,7 +194,6 @@ impl<A: Into<SocketAddr> + Copy> Node<A> {
 }
 
 pub type CompactNodeInfo<Buf, A> = CompactListInBuffer<Buf, Node<A>>;
-pub type CompactNodeInfoOwned<A> = CompactNodeInfo<ByteBufOwned, A>;
 
 impl CompactSerialize for Node<SocketAddrV4> {
     type Slice = [u8; 26];

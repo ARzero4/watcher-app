@@ -64,6 +64,19 @@ const ease = Cubic(0.2, 0.7, 0.2, 1);
 double edge(double width) => (width * 0.04).clamp(16, 64);
 double gutter(double width) => max(edge(width), (width - 1600) / 2);
 
+// A shelf's or a section's heading: 30 on a wide window, smaller as it narrows, 22 on a phone,
+// 28 on a TV. Bold and a little tight, the same white as the rest.
+double headingSize(double width) => onTv
+    ? 28
+    : width <= phoneWidth
+    ? 22
+    : (width * 0.021).clamp(24.0, 30.0);
+
+TextStyle headingStyle(double width) {
+  final size = headingSize(width);
+  return textStyle(size: size, weight: 700, height: 1.2).copyWith(letterSpacing: size * -0.015);
+}
+
 // The site's two header breakpoints.
 const headerWraps =
     1400.0; // the site wraps at 1240, but the app has Downloads and window buttons too

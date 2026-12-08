@@ -1,10 +1,11 @@
 // The change from one catalogue to the next, so a device on the one before downloads that
 // (about a fifth of the whole) instead of the whole file.
 //   node tool/build-patch.mjs <previous watcher.db> <folder of the new one>
-// Writes watcher.db.patch.gz beside the new watcher.db and adds `patch: { from, bytes }` to its
-// watcher.db.json. A device further behind, or one whose patch fails, downloads the whole file.
+// Writes watcher.db.patch.gz beside the new watcher.db (watcher.db.patch.zst for format 3, zstd
+// as its watcher.db.zst) and adds `patch: { from, bytes }` to its watcher.db.json. A device
+// further behind, or one whose patch fails, downloads the whole file.
 //
-// The file is gzipped JSON, one object a line:
+// The file is gzipped (or zstd) JSON, one object a line:
 //   { from, to, format }                         first
 //   { t, clear: true }                           empty this table (it is sent whole)
 //   { t, key: [...], delete: [[...], ...] }      rows gone, by their key columns
@@ -16,12 +17,26 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
-import { createGzip } from 'node:zlib'
+import { constants as zlib, createGzip, createZstdCompress } from 'node:zlib'
 
 // Rows all move when popularity changes (a title's place, the shelves, the country rankings),
 // so these are sent whole. The others are compared row by row, by their key.
 const WHOLE = ['meta', 'titles', 'ranks', 'pages']
-const KEYED = { details: ['slug'], episodes: ['slug'], segments: ['slug', 'season', 'episode'] }
+const KEYED = {
+  details: ['slug'],
+  episodes: ['slug'],
+  segments: ['slug', 'season', 'episode'],
+  people: ['slug', 'role', 'ord'],
+  // Format 3's (tool/build-db.mjs): ids that last from build to build, so only what changed goes.
+  persons: ['id'],
+  credits: ['title', 'role', 'ord'],
+}
+// Tables whose key isn't a primary key on the device (people), so "insert or replace" wouldn't
+// replace: a changed row is deleted by its key first, then put in. (An app that doesn't know the
+// people table refuses a patch naming it and downloads the whole file, as with any patch it can't
+// apply; the first catalogue with the table goes whole to everyone, as the one before has no
+// table to patch.)
+const NO_KEY = new Set(['people'])
 const CHUNK = 500
 
 const [before, out] = process.argv.slice(2)
@@ -29,11 +44,13 @@ if (!before || !out) {
   console.error('node tool/build-patch.mjs <previous watcher.db> <folder of the new one>')
   process.exit(2)
 }
-const patchFile = join(out, 'watcher.db.patch.gz')
 const infoFile = join(out, 'watcher.db.json')
 const info = JSON.parse(readFileSync(infoFile, 'utf8'))
+// Format 3 apps read zstd, at build-db.mjs's settings; info.bytes counts the .zst then.
+const zstd = (info.format ?? 1) >= 3
+const patchFile = join(out, zstd ? 'watcher.db.patch.zst' : 'watcher.db.patch.gz')
 delete info.patch
-rmSync(patchFile, { force: true })
+for (const name of ['watcher.db.patch.gz', 'watcher.db.patch.zst']) rmSync(join(out, name), { force: true })
 
 const finish = (why) => {
   writeFileSync(infoFile, JSON.stringify(info))
@@ -76,6 +93,7 @@ const put = (t, columns, rows) => {
 }
 const counts = {}
 
+const wholeTables = () => {
 for (const t of WHOLE) {
   if (!newTables.has(t)) continue
   const columns = columnsOf(newDb, t)
@@ -84,7 +102,9 @@ for (const t of WHOLE) {
   put(t, columns, rows)
   counts[t] = `${rows.length} whole`
 }
+}
 
+const keyedTables = () => {
 for (const [t, key] of Object.entries(KEYED)) {
   if (!newTables.has(t)) continue
   const columns = columnsOf(newDb, t)
@@ -95,23 +115,35 @@ for (const [t, key] of Object.entries(KEYED)) {
   if (columnsOf(oldDb, t).join() !== columns.join()) finish(`The ${t} table changed shape: no patch.`)
   for (const r of oldDb.prepare(`SELECT * FROM ${t}`).iterate()) seen.set(keyOf(r), JSON.stringify(columns.map((c) => cell(r[c]))))
   const changed = []
+  const replaced = []
   for (const r of newDb.prepare(`SELECT * FROM ${t}`).iterate()) {
     const k = keyOf(r)
     const row = columns.map((c) => cell(r[c]))
-    if (seen.get(k) !== JSON.stringify(row)) changed.push(row)
+    if (seen.get(k) !== JSON.stringify(row)) {
+      changed.push(row)
+      if (NO_KEY.has(t) && seen.has(k)) replaced.push(JSON.parse(k))
+    }
     seen.delete(k)
   }
-  const gone = [...seen.keys()].map((k) => JSON.parse(k))
+  const gone = [...seen.keys()].map((k) => JSON.parse(k)).concat(replaced)
   for (let i = 0; i < gone.length; i += CHUNK) lines.push({ t, key, delete: gone.slice(i, i + CHUNK) })
   put(t, columns, changed)
   counts[t] = `${changed.length} changed, ${gone.length} gone`
 }
+}
+
+// The whole tables (meta, with the new version, among them) first, then the rest row by row.
+wholeTables()
+keyedTables()
 lines.push({ end: true, lines: lines.length + 1 })
 
 const text = Readable.from((function* () {
   for (const l of lines) yield `${JSON.stringify(l)}\n`
 })())
-await pipeline(text, createGzip({ level: 9 }), createWriteStream(patchFile))
+const packer = zstd
+  ? createZstdCompress({ params: { [zlib.ZSTD_c_compressionLevel]: Number(process.env.CATALOGUE_ZSTD_LEVEL ?? 19), [zlib.ZSTD_c_checksumFlag]: 1 } })
+  : createGzip({ level: 9 })
+await pipeline(text, packer, createWriteStream(patchFile))
 const bytes = statSync(patchFile).size
 // A patch nearly as big as the whole file saves nothing.
 if (bytes > info.bytes * 0.8) {

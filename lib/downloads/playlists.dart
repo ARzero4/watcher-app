@@ -247,10 +247,19 @@ Track _hlsTrack(String url, String text) {
       final a = _attributes(line);
       final range = a['BYTERANGE'];
       final (f, t) = range == null ? (null, null) : _range(range, 0);
+      final at = _resolve(url, a['URI']!);
+      // A track has one start piece, given before its pieces. The same one said again (after
+      // a break in the list) changes nothing; another one part way (an advert spliced in, a
+      // change of format) would need its own start, and joined it makes a broken file.
+      if (start != null && (start.url != at || start.from != f || start.to != t) ||
+          start == null && pieces.isNotEmpty) {
+        throw const PlaylistError('This stream changes format part way, so it can’t be saved.');
+      }
+      if (start != null) continue;
       // A key given before the start piece encrypts it too, and it's decrypted like the rest.
       // The list must say its IV; one that doesn't gets the first piece's number, as a piece's.
       start = Piece(
-        _resolve(url, a['URI']!),
+        at,
         from: f,
         to: t,
         key: key,
@@ -466,14 +475,27 @@ Track _dashTrack(String base, XmlElement set, XmlElement rep, double length) {
   final list =
       rep.findElements('SegmentList').firstOrNull ?? set.findElements('SegmentList').firstOrNull;
   if (list != null) {
-    final init = list.findElements('Initialization').firstOrNull?.getAttribute('sourceURL');
+    // A piece, or the start, may be a byte range of the file (mediaRange, range) rather than a
+    // file of its own, or of the track's one file when it names none.
+    Piece piece(String? media, String? range) {
+      final m = range == null ? null : RegExp(r'^\s*(\d+)\s*-\s*(\d+)\s*$').firstMatch(range);
+      if (range != null && m == null) throw _unreadable;
+      return Piece(
+        _resolve(at, media ?? ''),
+        from: m == null ? null : int.parse(m[1]!),
+        to: m == null ? null : int.parse(m[2]!),
+      );
+    }
+
+    final init = list.findElements('Initialization').firstOrNull;
+    final initUrl = init?.getAttribute('sourceURL'), initRange = init?.getAttribute('range');
     return Track(
       [
         for (final s in list.findElements('SegmentURL'))
-          Piece(_resolve(at, s.getAttribute('media') ?? '')),
+          piece(s.getAttribute('media'), s.getAttribute('mediaRange')),
       ],
       type,
-      start: init == null ? null : Piece(_resolve(at, init)),
+      start: initUrl == null && initRange == null ? null : piece(initUrl, initRange),
     );
   }
   // One whole file per track.

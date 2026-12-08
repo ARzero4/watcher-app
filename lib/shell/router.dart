@@ -2,10 +2,11 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show BuildContext, InheritedWidget;
 
-// The top-level places. History never retraces the way the viewer came: Back from the player
-// goes to where Play was pressed, from a page to the place it was opened from, from a place to
-// Home, and from Home out of the app. Films watched and pages passed on the way aren't stepped
-// through again.
+// The top-level places. Back from the player goes to where Play was pressed, from a page to the
+// page it was opened from (Coming soon, a franchise, the title before), back to the place the
+// way started from, then Home, and from Home out of the app. The way between places isn't kept,
+// films watched aren't stepped through again, and a page opened a second time cuts the way back
+// to it.
 const sections = {'/movies', '/series', '/anime', '/all', '/list', '/downloads', '/settings'};
 
 // The app's router, for a widget deep in a page that goes somewhere (a poster's options).
@@ -20,6 +21,9 @@ class RouterScope extends InheritedWidget {
   @override
   bool updateShouldNotify(RouterScope old) => old.router != router;
 }
+
+// How many pages back the way is kept.
+const _trailMost = 10;
 
 class AppRouter extends ChangeNotifier {
   final List<Uri> _entries = [Uri.parse('/')];
@@ -58,18 +62,24 @@ class AppRouter extends ChangeNotifier {
         ..add(uri);
       _at++;
     } else {
-      final from = here;
-      final place = uri.path == '/' || sections.contains(uri.path)
-          ? null
-          : _entries.take(_at + 1).where((e) => sections.contains(e.path)).lastOrNull;
-      final player = uri.path.startsWith('/watch/');
+      final kept = _entries.take(_at + 1).toList();
+      final isPlace = uri.path == '/' || sections.contains(uri.path);
+      final placeAt = kept.lastIndexWhere((e) => sections.contains(e.path));
+      final place = isPlace || placeAt < 0 ? null : kept[placeAt];
+      // The pages opened since that place, players left out.
+      var trail = isPlace
+          ? <Uri>[]
+          : [
+              for (final e in kept.skip(placeAt + 1))
+                if (e.path != '/' && !e.path.startsWith('/watch/')) e,
+            ];
+      final again = trail.indexWhere((e) => e.path == uri.path);
+      if (again >= 0) trail = trail.sublist(0, again);
+      if (trail.length > _trailMost) trail = trail.sublist(trail.length - _trailMost);
       _entries
         ..clear()
         ..add(Uri.parse('/'))
-        ..addAll([?place])
-        ..addAll([
-          if (player && from.path != '/' && from != place && !from.path.startsWith('/watch/')) from,
-        ]);
+        ..addAll([?place, ...trail]);
       if (uri.path != '/') _entries.add(uri);
       _at = _entries.length - 1;
     }

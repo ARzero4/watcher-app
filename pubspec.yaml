@@ -19,7 +19,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 version: 1.0.18+19
 
 environment:
-  sdk: ^3.13.7
+  sdk: ^3.14.2
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions
@@ -35,7 +35,9 @@ dependencies:
   media_kit_video: ^2.0.1
   media_kit_libs_video: ^1.0.7
   flutter_secure_storage: ^11.2.0
-  sqlite3: ^3.8.0
+  sqlite3: ^3.9.3
+  # zstd, in Dart, for the catalogue's download and patches (lib/data/catalogue_file.dart).
+  archive: ^4.7.1
   path: ^1.9.1
   # Strings for the torrent helper, which Android loads as a library (lib/player/torrents.dart).
   ffi: ^2.2.0
@@ -45,24 +47,27 @@ dependencies:
   file_selector: ^1.1.0
   screen_retriever: 0.2.2
   pointycastle: ^4.0.0
-  xml: ^7.1.0
+  xml: ^7.2.0
   # Linux media keys and media controls (MPRIS), in lib/player/system_media.dart.
-  dbus: ^0.8.0
+  dbus: ^0.8.1
   package_info_plus: ^10.2.2
+  # Flutter's Material widgets, which Flutter 3.50 moved out of the SDK into this package.
+  material_ui: ^1.13.0
 
-# media_kit's main branch at a pinned commit, for two fixes merged there but not yet released:
-# Linux frames stalling (#1440) and memory leaks (#1446). An override, as media_kit_video asks
+# media_kit's main branch at a pinned commit, for fixes merged there but not yet released:
+# Linux frames stalling (#1440), memory leaks (#1446), and media_kit_video's Android plugin in
+# Kotlin and the Kotlin DSL, as Flutter 3.50 expects (#1435). An override, as media_kit_video asks
 # for media_kit from pub.dev. Remove with the next release (after media_kit 1.2.6 / video 2.0.1).
 dependency_overrides:
   media_kit:
     git:
       url: https://github.com/media-kit/media-kit
-      ref: c533e446755f51cf53c7e57aea873f2aa5355f81
+      ref: 16ea5564266ae7e6a53df62c6cff4ba69e9288d9
       path: media_kit
   media_kit_video:
     git:
       url: https://github.com/media-kit/media-kit
-      ref: c533e446755f51cf53c7e57aea873f2aa5355f81
+      ref: 16ea5564266ae7e6a53df62c6cff4ba69e9288d9
       path: media_kit_video
 
 dev_dependencies:
@@ -99,6 +104,8 @@ flutter:
   # Licence texts for the engine, the fonts and the torrent helper (lib/shell/licences.dart).
   assets:
     - assets/licences/
+    # Picture enhancement shaders (engine.dart's enhanceFor), with their licence beside them.
+    - assets/shaders/anime4k/
 
   # To add assets to your application, add an assets section, like this:
   # assets:

@@ -117,10 +117,21 @@ class StreamsAhead {
     );
   }
 
+  // With a film playing meanwhile (the episode before this one, or a film in the mini player),
+  // the tests share its line: what they find is only "at least this fast", and the copy playing
+  // and others on its debrid account are left alone (best_copies.dart's testBeforePlay).
   static Future<void> _test(data.Title movie, String? ep, List<Stream> copies) async {
     if (app.offline.value) return;
     final weighing = Weighing.here(movie.slug, ep);
-    await testBeforePlay(copies, tester: app.tester, weighing: weighing, metered: meteredNow());
+    final playing = Lane.shared.playingUrl;
+    await testBeforePlay(
+      copies,
+      tester: app.tester,
+      weighing: weighing,
+      metered: meteredNow(),
+      alongside: playing != null || app.playersOpen.value > 0,
+      playing: playing,
+    );
     await _warmStart(movie, ep, copies, weighing);
   }
 
@@ -166,9 +177,12 @@ class StreamsAhead {
 
   // Once the copies are tested, the one Play would start on (the best tested and found good,
   // Weighing.startOn, as the player chooses) gets ready in the fast lane: its start, its end
-  // (where a film keeps its index) and the stretch where it resumes. Play then opens it in a
+  // (where a film keeps its index) and the stretch where it resumes; an HLS or DASH stream, its
+  // lists and its first segments from where it resumes, for this screen, speed and the sound
+  // languages wanted (FastLane.warmHls). Play then opens it in a
   // moment rather than a second or more. Not where data costs. Let go after [warmFor] unless a
-  // player has taken it (the player lets go of whatever it doesn't play).
+  // player has taken it: also while another film plays (the mini player, or the episode before
+  // this one), as the lane keeps a copy a player opened and lets go only of one nobody did.
   static Future<void> _warmStart(
     data.Title movie,
     String? ep,
@@ -182,27 +196,40 @@ class StreamsAhead {
     ]);
     unawaited(_peekStart(movie, ep, ranked, weighing));
     final start = weighing.startOn(ranked);
-    if (start == null || start.kind != 'file' || !start.url.startsWith('http') || start.live) {
-      return;
-    }
+    const kinds = {'file', 'hls', 'dash'};
+    if (start == null || !kinds.contains(start.kind) || !start.url.startsWith('http')) return;
+    if (start.live) return;
     final saved = app.store.resumeOf(ep == null ? movie.slug : '${movie.slug}/$ep');
     final time = (saved?['time'] as num?)?.toDouble() ?? 0;
     final length = (saved?['duration'] as num?)?.toDouble() ?? 0;
     final minutes = movie.runtime ?? 0;
     final bytes = StreamInfo.of(start).bytes;
     try {
-      await Lane.shared.warm(
-        start.url,
-        start.headers,
-        fraction: length > 0 ? time / length : 0,
-        bytesPerSecond: bytes != null && minutes > 0 ? bytes ~/ (minutes * 60) : 1024 * 1024,
-      );
+      if (start.kind == 'file') {
+        await Lane.shared.warm(
+          start.url,
+          start.headers,
+          fraction: length > 0 ? time / length : 0,
+          bytesPerSecond: bytes != null && minutes > 0 ? bytes ~/ (minutes * 60) : 1024 * 1024,
+        );
+      } else {
+        final speed = weighing.viewing.speed;
+        final ready = await Lane.shared.warmHls(
+          start.url,
+          start.headers,
+          hint: StreamHint(
+            bitsPerSecond: speed == null ? null : (speed * 8).round(),
+            height: weighing.viewing.screen,
+            languages: app.playerPrefs.trackLanguages,
+            start: Duration(milliseconds: (time * 1000).round()),
+          ),
+        );
+        if (!ready) return;
+      }
     } on Object {
       return;
     }
-    Timer(warmFor, () {
-      if (app.playersOpen.value == 0) Lane.shared.unwarm(start.url);
-    });
+    Timer(warmFor, () => Lane.shared.unwarm(start.url));
   }
 
   // The answer asked for ahead, if there's one still fresh; it's used once.

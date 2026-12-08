@@ -10,7 +10,9 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import 'fast_lane.dart' show accountOf;
 import 'hosts.dart';
+import 'lane_worker.dart';
 import 'prefs.dart';
 import 'streams.dart';
 
@@ -83,9 +85,15 @@ class _DataSaver extends ChangeNotifier implements ValueListenable<bool> {
 typedef _Reading = ({double v, DateTime at});
 
 class NetSpeed extends ChangeNotifier {
-  NetSpeed(this.prefs, [this.hosts, DateTime Function()? clock, ValueListenable<NetworkNow>? on])
-    : now = clock ?? DateTime.now,
-      on = on ?? network {
+  NetSpeed(
+    this.prefs, [
+    this.hosts,
+    DateTime Function()? clock,
+    ValueListenable<NetworkNow>? on,
+    String? Function()? playing,
+  ]) : now = clock ?? DateTime.now,
+       on = on ?? network,
+       playing = playing ?? (() => Lane.shared.playingUrl) {
     final saved = prefs.values['netSpeeds'];
     if (saved is Map) {
       for (final e in saved.entries) {
@@ -103,6 +111,8 @@ class NetSpeed extends ChangeNotifier {
       if (old > 0) _known['here'] = (v: old, at: now());
     }
     this.on.addListener(_moved);
+    // The lane keeps what it learns of hosts for each network (FastLane.setNetwork).
+    Lane.shared.onNetwork(this.on.value.key);
   }
 
   final PlayerPrefs prefs;
@@ -110,6 +120,10 @@ class NetSpeed extends ChangeNotifier {
   final Hosts? hosts;
   final DateTime Function() now;
   final ValueListenable<NetworkNow> on;
+  // The copy a film plays from now (its own address), or null with none playing. A test beside a
+  // film shares its line, so it can only raise the speed; it leaves that copy, and others on its
+  // debrid account, alone; and on metered data the first test is all.
+  final String? Function() playing;
   final _known = <String, _Reading>{};
   bool testing = false;
   DateTime _tested = DateTime(2000);
@@ -130,6 +144,7 @@ class NetSpeed extends ChangeNotifier {
 
   // Another network: its own speed, and a test when a list next opens.
   void _moved() {
+    Lane.shared.onNetwork(on.value.key);
     _tested = DateTime(2000);
     notifyListeners();
   }
@@ -210,16 +225,19 @@ class NetSpeed extends ChangeNotifier {
 
   void keepTesting(Object who, Iterable<Stream> Function() hosts) {
     unawaited(test(hosts()));
-    // Under Data Saver the first test is all: the speed isn't measured again and again.
-    if (on.value.dataSaver) return;
+    // Under Data Saver the first test is all: the speed isn't measured again and again. Nor
+    // beside a film on metered data, where each test costs data the film may need.
+    if (on.value.dataSaver || (playing() != null && _metered)) return;
     _watchers[who] = hosts;
     _again ??= Timer.periodic(const Duration(seconds: 4), (_) {
       final asked = _watchers.values.lastOrNull;
-      if (asked != null && _test == null) {
-        _test = _run(asked(), quick: true).whenComplete(() => _test = null);
-      }
+      if (asked == null || _test != null || (playing() != null && _metered)) return;
+      _test = _run(asked(), quick: true).whenComplete(() => _test = null);
     });
   }
+
+  // Data costs on this network (as best_copies' meteredNow, without the app's own Wi-Fi check).
+  bool get _metered => on.value.dataSaver || on.value.metered || on.value.mobile;
 
   void stopTesting(Object who) {
     _watchers.remove(who);
@@ -232,8 +250,14 @@ class NetSpeed extends ChangeNotifier {
   String? _best;
 
   Future<void> _run(Iterable<Stream> streams, {bool quick = false, bool alongside = false}) async {
+    final film = playing();
+    alongside = alongside || film != null;
+    final busy = film == null ? null : _accountOf(film);
     final web = streams
         .where((s) => s.kind == 'file' && !s.live && s.url.startsWith('http'))
+        // Not the copy playing, whose connections are the film's, nor another on its debrid
+        // account, which counts every connection together.
+        .where((s) => s.url != film && (busy == null || _accountOf(s.url) != busy))
         .toList();
     if (web.isEmpty) return;
     testing = value == null;
@@ -254,7 +278,8 @@ class NetSpeed extends ChangeNotifier {
           most: 4 * 1024 * 1024,
         );
         if (seen != null) {
-          this.hosts?.measured(s.url, seen.speed);
+          // A reading that shared the line with a film isn't the host's own.
+          if (!alongside) this.hosts?.measured(s.url, seen.speed);
           fastest = seen.speed;
           floor = seen.atLeast;
           break;
@@ -265,7 +290,7 @@ class NetSpeed extends ChangeNotifier {
       final found = await Future.wait(hosts.map(_time));
       for (final (i, seen) in found.indexed) {
         if (seen == null) continue;
-        this.hosts?.measured(hosts[i].url, seen.speed);
+        if (!alongside) this.hosts?.measured(hosts[i].url, seen.speed);
         if (seen.speed > fastest) {
           fastest = seen.speed;
           floor = seen.atLeast;
@@ -293,6 +318,11 @@ class NetSpeed extends ChangeNotifier {
   // added up. One connection alone would show the cap, not the line.
   static const _connections = 6;
 
+  static String? _accountOf(String url) {
+    final uri = Uri.tryParse(url);
+    return uri == null ? null : accountOf(uri);
+  }
+
   // Bytes a second from one host over several connections, timed from the first byte so the wait
   // for an answer doesn't count, and leaving out the first moments while the connections get
   // going. Null when too little arrived to tell. [atLeast]: the test reached [most] before it got
@@ -305,14 +335,16 @@ class NetSpeed extends ChangeNotifier {
     Duration window = _window,
     int most = _most,
   }) async {
+    // A debrid account bans one that opens many connections at once: as few as the lane uses.
+    final connections = _accountOf(s.url) != null ? 3 : _connections;
     final http = HttpClient()
       ..connectionTimeout = const Duration(seconds: 4)
-      ..maxConnectionsPerHost = _connections
+      ..maxConnectionsPerHost = connections
       ..userAgent = 'libmpv';
     final clock = Stopwatch();
     var bytes = 0, warmBytes = 0;
     Duration? warmAt;
-    final share = (most / _connections).ceil();
+    final share = (most / connections).ceil();
     final size = s.bytes;
     final from = size != null && size > most * 4 ? size ~/ 3 : 0;
     final done = Completer<void>();
@@ -352,7 +384,7 @@ class NetSpeed extends ChangeNotifier {
     }
 
     try {
-      final all = Future.wait([for (var k = 0; k < _connections; k++) one(k)]).whenComplete(stop);
+      final all = Future.wait([for (var k = 0; k < connections; k++) one(k)]).whenComplete(stop);
       await done.future.timeout(window + const Duration(seconds: 5), onTimeout: () {});
       clock.stop();
       unawaited(all.catchError((Object _) => <void>[]));

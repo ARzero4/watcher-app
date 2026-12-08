@@ -10,6 +10,10 @@
 #include "media_controls.h"
 #include "win32_window.h"
 
+// WM_COPYDATA's tag for a room's link (watcher://join/<CODE>) that a Watcher opened with one
+// hands to the one already open (main.cpp), as UTF-16 without an ending zero.
+constexpr ULONG_PTR kOpenLink = 0x57415443;
+
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
  public:
@@ -37,6 +41,10 @@ class FlutterWindow : public Win32Window {
   // "watcher/screen": the monitor the window is on and the window's own place, in pixels, for
   // fullscreen, picture in picture and remembering the window.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> screen_channel_;
+
+  // "watcher/link": a room's link handed over by a later Watcher, which Dart joins
+  // (room_link.dart).
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> link_channel_;
 
   // "watcher/media": Windows' media keys and controls for the film playing.
   std::unique_ptr<MediaControls> media_;

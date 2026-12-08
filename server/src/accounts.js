@@ -4,7 +4,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
 
-const derive = promisify(scrypt)
 const SCRYPT = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
 const KEY_BYTES = 32
 const MINUTE = 60 * 1000
@@ -53,6 +52,43 @@ function makeCode(groups = 4, size = 4) {
   }
   return code.match(new RegExp(`.{${size}}`, 'g')).join('-')
 }
+// Runs at most [most] jobs at a time; the rest wait their turn, in order. Past [waitMost]
+// waiting, a new one is turned away as busy rather than queued.
+export function gate(most, waitMost = Infinity) {
+  let running = 0
+  const waiting = []
+  return {
+    get running() {
+      return running
+    },
+    get waiting() {
+      return waiting.length
+    },
+    async run(work) {
+      if (running < most) running++
+      else if (waiting.length >= waitMost)
+        throw new AccountError(429, 'TOO_MANY', 'Too many sign-ins at once. Try again in a moment.')
+      // A job that ends hands its place straight to the next, so running never goes over.
+      else await new Promise((go) => waiting.push(go))
+      try {
+        return await work()
+      } finally {
+        const next = waiting.shift()
+        if (next) next()
+        else running--
+      }
+    },
+  }
+}
+
+// Password checks and hashes, a few at a time for the whole service. Each takes 32 MB and one
+// of Node's 16 pool threads, which DNS lookups and files need too, so a burst of sign-ins (also
+// for names that don't exist, as those are checked against DUMMY) would otherwise fill the
+// container's 512 MB and stall everything else.
+export const passwordChecks = gate(2, 64)
+const deriveNow = promisify(scrypt)
+const derive = (...args) => passwordChecks.run(() => deriveNow(...args))
+
 const cleanCode = (text) => String(text ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '')
 const codeHash = (text) => sha(cleanCode(text))
 

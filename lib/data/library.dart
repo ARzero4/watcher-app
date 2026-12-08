@@ -30,8 +30,20 @@ class Library extends ChangeNotifier {
 
   final String path;
   Catalogue catalogue;
+  // The titles offered: search, filters, browsing, a person's titles, More like this. A title
+  // released with no source (Title.noSource) isn't among them.
   List<Title>? rows;
+  // Every title, those with no source too, for what the person already has (My list, Continue
+  // watching, history) and a title page's facts. Not for offering titles: use [rows], or
+  // [shownBySlug].
   Map<String, Title> bySlug = const {};
+  // Every title in index order (a title's position is its `at`), for ranking.
+  List<Title> _all = const [];
+  // A title by its slug, only if it's offered (in [rows]).
+  Title? shownBySlug(String slug) => switch (bySlug[slug]) {
+    final Title m when !m.noSource => m,
+    _ => null,
+  };
   String? _ranked;
   Future<void>? _loading;
   // Changes when the rows or their order do, so anything worked out from them is redone.
@@ -50,6 +62,7 @@ class Library extends ChangeNotifier {
     _generation++;
     catalogue = next;
     rows = null;
+    _all = const [];
     bySlug = const {};
     _ranked = null;
     _loading = null;
@@ -76,7 +89,11 @@ class Library extends ChangeNotifier {
     final generation = _generation;
     final list = await Isolate.run(() => Catalogue.readAll(path));
     if (generation != _generation) return;
-    rows = list;
+    _all = list;
+    rows = [
+      for (final m in list)
+        if (!m.noSource) m,
+    ];
     bySlug = {for (final m in list) m.slug: m};
     rank(_wanted ?? '');
   }
@@ -85,8 +102,8 @@ class Library extends ChangeNotifier {
   // global order.
   void rank(String region) {
     _wanted = region;
-    final list = rows;
-    if (list == null || region == _ranked || catalogue.closed) return;
+    final list = _all;
+    if (rows == null || region == _ranked || catalogue.closed) return;
     _ranked = region;
     final order = catalogue.rankOf(region);
     // Everything starts in the global order, after the ranked titles, so nothing keeps a place

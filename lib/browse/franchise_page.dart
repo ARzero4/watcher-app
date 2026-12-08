@@ -1,7 +1,7 @@
 // Franchise folders: one folder's films in the order they came out, and every folder.
 import 'dart:math';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 import '../data/catalogue.dart' as data;
@@ -63,7 +63,7 @@ class _FranchisePageState extends State<FranchisePage> {
     final width = MediaQuery.sizeOf(context).width;
     final phone = width <= phoneWidth;
     final line = Intro(
-      '${f.count}, in the order they came out.',
+      '${films.length} film${films.length == 1 ? '' : 's'}, in the order they came out.',
       action: saved ? 'Remove from my list' : 'Add to my list',
       onAction: () => app.store.toggleList(f.slug),
     );

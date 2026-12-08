@@ -1,7 +1,7 @@
 // Display titles are balanced across their lines without ever breaking a word, and a word too
 // long for the space makes the title smaller instead. The test font gives every letter a width
 // equal to the font size.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/home/widgets.dart';
 

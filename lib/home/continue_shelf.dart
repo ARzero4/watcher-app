@@ -1,0 +1,258 @@
+// Continue watching: a still row, in the order things were left, as a list of what to resume.
+// A card plays straight on from where it was left (its options keep Details), says where
+// ("S2 E4 · 18 min left") and has an × to take it out, with Undo. See all lists every one.
+import 'package:flutter/gestures.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../app.dart';
+import '../browse/browse_page.dart' show Intro, PageColumn, PageHeading;
+import '../data/catalogue.dart' as data;
+import '../design/picture.dart';
+import '../design/tap.dart';
+import '../design/tokens.dart';
+import '../player/streams.dart' show watchHref;
+import '../shell/note.dart';
+import '../shell/router.dart';
+import '../title/title_page.dart' show episodeName, upNext;
+import 'widgets.dart';
+
+const _shown = 7;
+
+// "S2 E4 · 18 min left", "18 min left", or "Next: S2 E5" for an episode waiting at its start.
+String placeLine(Map<String, dynamic> place) {
+  final ep = place['ep'] as String?;
+  if (ep != null && upNext(place)) return 'Next: ${episodeName(ep)}';
+  final left = ((place['duration'] as num) - (place['time'] as num)) / 60;
+  final minutes = left < 1 ? '1 min left' : '${left.round()} min left';
+  return ep == null ? minutes : '${episodeName(ep)} · $minutes';
+}
+
+// Where a place plays from.
+String placeHref(Map<String, dynamic> place) =>
+    watchHref(place['slug'] as String, place['ep'] as String?);
+
+double? placePart(Map<String, dynamic> place) {
+  final duration = (place['duration'] as num).toDouble();
+  if (duration <= 1) return null;
+  return ((place['time'] as num) / duration).clamp(0.0, 1.0);
+}
+
+// Out of Continue watching, with Undo putting its places back.
+void removeFromContinue(BuildContext context, data.Title m) {
+  final store = app.store;
+  final before = store.placesOf(m.slug);
+  store.forgetResume(m.slug);
+  showNote(
+    context,
+    'Removed ${m.title} from Continue watching.',
+    duration: const Duration(seconds: 6),
+    action: 'Undo',
+    onAction: () => store.putBack(before),
+  );
+}
+
+// The titles of these places, looked up once each while Watcher runs.
+final _titles = <String, data.Title?>{};
+Object? _titlesFrom;
+
+data.Title? titleOfPlace(Map<String, dynamic> place) {
+  final catalogue = app.catalogue;
+  if (!identical(_titlesFrom, catalogue)) {
+    _titles.clear();
+    _titlesFrom = catalogue;
+  }
+  final slug = place['slug'] as String;
+  return _titles.putIfAbsent(slug, () {
+    try {
+      return catalogue.title(slug);
+    } on Object {
+      return null;
+    }
+  });
+}
+
+class ContinueShelf extends StatelessWidget {
+  const ContinueShelf({super.key, required this.places, required this.router});
+
+  final List<Map<String, dynamic>> places;
+  final AppRouter router;
+
+  Widget card(BuildContext context, Map<String, dynamic> place, data.Title m, double w) => Stack(
+    children: [
+      PosterCard(
+        movie: m,
+        width: w,
+        progress: placePart(place),
+        caption: placeLine(place),
+        onTap: () => router.go(placeHref(place)),
+      ),
+      Positioned(
+        top: Space.s1,
+        right: Space.s1,
+        child: Tap(
+          label: 'Remove ${m.title} from Continue watching',
+          onTap: () => removeFromContinue(context, m),
+          builder: (_, hover) => Container(
+            width: 28,
+            height: 28,
+            decoration: BoxDecoration(
+              color: hover ? Tone.surface3 : const Color(0xB3000000),
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(Icons.close, size: 16, color: Tone.print),
+          ),
+        ),
+      ),
+    ],
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final g = gutter(width);
+    final shown = [
+      for (final p in places.take(_shown))
+        if (titleOfPlace(p) case final m?) (p, m),
+    ];
+    if (shown.isEmpty) return const SizedBox.shrink();
+    final wide = width > 1100;
+    final w = wide
+        ? (width - 2 * g - 6 * Space.s5) / 7
+        : width <= phoneWidth
+        ? width * 0.3
+        : (width * 0.22).clamp(150.0, double.infinity);
+    final cards = [
+      for (final (i, (p, m)) in shown.indexed) ...[
+        if (i > 0) const SizedBox(width: Space.s5),
+        SizedBox(width: w, child: card(context, p, m, w)),
+      ],
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: EdgeInsets.only(left: g, right: g, bottom: shelfHeadGap(width)),
+          child: Row(
+            children: [
+              const Expanded(child: ShelfHeading(title: 'Continue watching')),
+              if (places.length > _shown)
+                LinkButton(label: 'See all', onTap: () => router.go('/continue')),
+            ],
+          ),
+        ),
+        if (wide)
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: g),
+            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: cards),
+          )
+        else
+          ScrollConfiguration(
+            behavior: ScrollConfiguration.of(context)
+                .copyWith(dragDevices: PointerDeviceKind.values.toSet()),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: EdgeInsets.fromLTRB(g, 0, g, Space.s3),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: cards),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+// Every place to resume from, in the order they were left.
+class ContinuePage extends StatelessWidget {
+  const ContinuePage({super.key, required this.router});
+
+  final AppRouter router;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: app.store,
+    builder: (context, _) {
+      final places = app.store.continueWatching;
+      return Padding(
+        padding: const EdgeInsets.only(bottom: Space.s24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            PageHeading(
+              title: 'Continue watching',
+              intro: places.isEmpty ? const Intro('Nothing to carry on with.') : null,
+            ),
+            PageColumn(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final p in places)
+                    if (titleOfPlace(p) case final m?) _Row(place: p, movie: m, router: router),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+}
+
+class _Row extends StatelessWidget {
+  const _Row({required this.place, required this.movie, required this.router});
+
+  final Map<String, dynamic> place;
+  final data.Title movie;
+  final AppRouter router;
+
+  @override
+  Widget build(BuildContext context) {
+    final m = movie;
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: Space.s3),
+      decoration: const BoxDecoration(
+        border: Border(bottom: BorderSide(color: Tone.rule)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Tap(
+              onTap: () => router.go(placeHref(place)),
+              ring: 0,
+              builder: (_, hover) => Row(
+                children: [
+                  SizedBox(
+                    width: 44,
+                    child: m.poster != null
+                        ? Picture(url: data.posterUrl(m.poster!, 92), aspect: 2 / 3)
+                        : ThumbTitle(movie: m),
+                  ),
+                  const SizedBox(width: Space.s4),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          m.title,
+                          style: textStyle(weight: 600).copyWith(
+                            decoration: hover ? TextDecoration.underline : TextDecoration.none,
+                            decorationColor: Tone.print,
+                          ),
+                        ),
+                        Text(
+                          placeLine(place),
+                          style: textStyle(size: TypeSize.fs15, color: Tone.silver),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          LinkButton(label: 'Details', onTap: () => router.go(data.hrefOf(m))),
+          const SizedBox(width: Space.s4),
+          LinkButton(label: 'Remove', onTap: () => removeFromContinue(context, m)),
+        ],
+      ),
+    );
+  }
+}

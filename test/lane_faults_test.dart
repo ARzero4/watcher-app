@@ -2,11 +2,14 @@
 // token), a picture stepped to whose segments are refused, a 403 in the middle of a film, a host
 // slow to send its first byte, and DASH tracks kept as one file with no index. Nothing here
 // reaches the internet.
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/player/fast_lane.dart';
+import 'package:watcher/player/tester.dart';
+import 'package:watcher/player/streams.dart';
 
 import 'fake_hosts.dart';
 
@@ -19,12 +22,14 @@ List<String> addresses(String list) => [
 
 Future<String> textOf(String url) async => String.fromCharCodes(await readAll(url));
 
-// The status the lane answers [url] with, its body read through.
-Future<int> statusOf(String url) async {
+// The status the lane answers [url] with (from byte [from], when given), its body read through.
+Future<int> statusOf(String url, {int? from}) async {
   final http = HttpClient();
   try {
-    final response = await (await http.getUrl(Uri.parse(url))).close();
-    await response.drain<void>();
+    final request = await http.getUrl(Uri.parse(url));
+    if (from != null) request.headers.set('range', 'bytes=$from-');
+    final response = await request.close();
+    await response.drain<void>().catchError((Object _) {});
     return response.statusCode;
   } finally {
     http.close(force: true);
@@ -38,6 +43,82 @@ void main() {
   });
 
   group('HLS', () {
+    test('warmed on a title page: a few seconds from where it resumes, taken up at Play', () async {
+      final host = await StreamHost.start(segments: 40);
+      addTearDown(host.close);
+      final received = FastLane.shared.received, used = FastLane.shared.used;
+      final ready = await FastLane.shared.warmHls(
+        host.url,
+        const {},
+        hint: const StreamHint(start: Duration(seconds: 80)),
+      );
+      expect(ready, isTrue);
+      await Future<void>.delayed(const Duration(seconds: 2));
+      final fetched = host.asked.where((p) => p.startsWith('/v3/s')).toSet();
+      // Where it resumes (segment 20), a few seconds on, and the opening two the player reads
+      // first; nothing far ahead.
+      expect(fetched, contains('/v3/s20.ts'));
+      expect(fetched, isNot(contains('/v3/s30.ts')));
+      expect(fetched.length, lessThanOrEqualTo(8));
+      // Not counted towards how fast a film arrives, only towards what it costs.
+      expect(FastLane.shared.received, received);
+      expect(FastLane.shared.used, greaterThan(used));
+      // Play opens it: the same film, its lists not asked for again.
+      final lists = host.listsRead;
+      final lane = await FastLane.shared.wrapHls(host.url, const {});
+      FastLane.shared.keepOnly(lane);
+      expect(FastLane.shared.films, 1);
+      final list = addresses(await textOf(addresses(await textOf(lane)).single));
+      expect(await readAll(list[20]), host.segment('v3', 20));
+      expect(host.listsRead, lists);
+      expect(host.asked.where((p) => p == '/main.m3u8'), hasLength(1));
+    }, timeout: const Timeout(Duration(seconds: 40)));
+
+    test('one warmed that Play didn’t take is let go', () async {
+      final host = await StreamHost.start(segments: 20);
+      addTearDown(host.close);
+      expect(await FastLane.shared.warmHls(host.url, const {}), isTrue);
+      expect(FastLane.shared.films, 1);
+      FastLane.shared.unwarm(host.url);
+      expect(FastLane.shared.films, 0);
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('a main list read a moment ago is handed over, not asked for again', () async {
+      final host = await StreamHost.start(segments: 20);
+      addTearDown(host.close);
+      final copy = Stream({'url': host.url, 'kind': 'hls'});
+      final v = await quickRead(copy);
+      expect(v.alive, isTrue);
+      expect(host.asked.where((p) => p == '/main.m3u8'), hasLength(1));
+      final lane = await FastLane.shared.wrapHls(host.url, const {}, list: takeList(host.url));
+      expect(lane, isNot(host.url));
+      expect(host.asked.where((p) => p == '/main.m3u8'), hasLength(1));
+      // Used once: the next open asks.
+      expect(takeList(host.url), isNull);
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('a signed segment address that expires is renewed from the list, once', () async {
+      final host = await StreamHost.start(segments: 40)
+        ..token = 1;
+      addTearDown(host.close);
+      final lane = await FastLane.shared.wrapHls(host.url, const {});
+      FastLane.shared.keepOnly(lane);
+      final list = addresses(await textOf(addresses(await textOf(lane)).single));
+      expect(await readAll(list[0]), host.segment('v3', 0));
+      final read = host.listsRead;
+      // The signature expires: every address the lane has is refused, the list names new ones.
+      host.token = 2;
+      for (final i in [12, 13]) {
+        expect(await statusOf(list[i]), 200, reason: 'segment $i');
+        expect(await readAll(list[i]), host.segment('v3', i));
+      }
+      // The picture's list was read again a few times at most, not once a segment.
+      expect(host.listsRead - read, inInclusiveRange(1, 3));
+      // An address refused even fresh is the player's to hear.
+      host.refuse = (path) => path == '/v3/s38.ts';
+      expect(await statusOf(list[38]), 403);
+    }, timeout: const Timeout(Duration(seconds: 40)));
+
     test('a refused segment isn’t asked again until the player asks, then backs off', () async {
       final host = await StreamHost.start(segments: 20)
         ..refuse = (path) => path == '/v3/s3.ts';
@@ -92,6 +173,168 @@ void main() {
     }, timeout: const Timeout(Duration(seconds: 40)));
   });
 
+  group('what the lane learns of hosts, kept on this device', () {
+    late Directory dir;
+    final folder = FastLane.diskFolder;
+    setUp(() async {
+      dir = await Directory.systemTemp.createTemp('lane-memory');
+      FastLane.diskFolder = () async => dir;
+      FastLane.forgetHosts();
+      forgetLandings();
+    });
+    tearDown(() async {
+      FastLane.diskFolder = folder;
+      FastLane.forgetHosts();
+      forgetLandings();
+      FastLane.shared.release();
+      // The store's files close a moment after their films.
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await dir.delete(recursive: true).catchError((Object _) => dir);
+    });
+
+    Map<String, Object?> kept() =>
+        jsonDecode(File('${dir.path}/hosts.json').readAsStringSync()) as Map<String, Object?>;
+
+    test('is written for the network it was learned on, and taken up after a restart', () async {
+      final host = await FakeHost.start(length: 64 * _mb, perConnection: 2 * _mb);
+      addTearDown(host.close);
+      await FastLane.setNetwork('home');
+      final address = await FastLane.shared.wrap(host.url(), const {});
+      FastLane.shared.keepOnly(address);
+      await readSome(address, 0, 24 * _mb);
+      final learned = FastLane.shared.playing!.connections;
+      // A host that caps each connection: more were worth having.
+      expect(learned, greaterThan(FastLane.atOnce));
+      noteLanding(Uri.parse('https://resolver.example/a'), Uri.parse('https://x.rdeb.io/d'));
+      FastLane.shared.release();
+      await FastLane.saveHosts();
+      final origin = 'http://127.0.0.1:${host.server.port}';
+      final networks = kept()['networks']! as Map;
+      expect(((networks['home'] as Map)[origin] as Map)['a'], learned);
+      // A restart: nothing in memory, then the network is named and the memory taken up.
+      FastLane.forgetHosts();
+      forgetLandings();
+      await FastLane.setNetwork('home');
+      final again = await FastLane.shared.wrap(host.url(), const {});
+      expect(FastLane.shared.films, 1);
+      FastLane.shared.keepOnly(again);
+      expect(FastLane.shared.playing!.connections, learned);
+      expect(accountOf(Uri.parse('https://resolver.example/b')), 'realdebrid');
+      FastLane.shared.release();
+      // Another network starts afresh.
+      FastLane.forgetHosts();
+      await FastLane.setNetwork('cafe');
+      final elsewhere = await FastLane.shared.wrap(host.url(), const {});
+      FastLane.shared.keepOnly(elsewhere);
+      expect(FastLane.shared.playing!.connections, FastLane.atOnce);
+    }, timeout: const Timeout(Duration(seconds: 60)));
+
+    test('nothing older than a week is taken up', () async {
+      final host = await FakeHost.start(length: 64 * _mb);
+      addTearDown(host.close);
+      final origin = 'http://127.0.0.1:${host.server.port}';
+      int ago(int days) => DateTime.now().subtract(Duration(days: days)).millisecondsSinceEpoch;
+      File('${dir.path}/hosts.json').writeAsStringSync(
+        jsonEncode({
+          'networks': {
+            'old': {
+              origin: {'a': 7, 'at': ago(8)},
+            },
+            'new': {
+              origin: {'a': 7, 'at': ago(2)},
+            },
+          },
+          'landings': {
+            'https://gone.example:443': ['realdebrid', ago(9)],
+          },
+        }),
+      );
+      await FastLane.setNetwork('old');
+      FastLane.shared.keepOnly(await FastLane.shared.wrap(host.url(), const {}));
+      expect(FastLane.shared.playing!.connections, FastLane.atOnce);
+      expect(accountOf(Uri.parse('https://gone.example/x')), isNull);
+      FastLane.shared.release();
+      await FastLane.setNetwork('new');
+      FastLane.shared.keepOnly(await FastLane.shared.wrap(host.url(), const {}));
+      expect(FastLane.shared.playing!.connections, 7);
+    }, timeout: const Timeout(Duration(seconds: 30)));
+  });
+
+  group('the store on this device', () {
+    final free = FastLane.freeSpace;
+    tearDown(() {
+      FastLane.freeSpace = free;
+      FastLane.breakStore = false;
+      FastLane.storeShrunk = false;
+    });
+
+    test('the room left on this disk can be told', () async {
+      expect(await free(Directory.systemTemp), greaterThan(0));
+    });
+
+    test('takes no more than half the room left past what\'s kept spare', () async {
+      // Room for 10 parts.
+      FastLane.freeSpace = (_) async => FastLane.spare + 2 * 10 * FastLane.part;
+      final host = await FakeHost.start(length: 160 * _mb);
+      addTearDown(host.close);
+      final address = await FastLane.shared.wrap(host.url(), const {});
+      FastLane.shared.keepOnly(address);
+      final (_, got) = await readSome(address, 0, 120 * _mb);
+      expect(got, filmBytes(0, 120 * _mb));
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(FastLane.shared.onDisk.single, inInclusiveRange(1, 10));
+      FastLane.shared.release();
+      // Room for too few to be worth it: none kept.
+      FastLane.freeSpace = (_) async => FastLane.spare + 2 * 5 * FastLane.part;
+      final small = await FastLane.shared.wrap(host.url(), const {});
+      FastLane.shared.keepOnly(small);
+      await readSome(small, 0, 40 * _mb);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(FastLane.shared.onDisk.single, 0);
+    }, timeout: const Timeout(Duration(seconds: 60)));
+
+    test('a write that fails shrinks the store, and the ones after it', () async {
+      FastLane.breakStore = true;
+      final host = await FakeHost.start(length: 64 * _mb);
+      addTearDown(host.close);
+      final address = await FastLane.shared.wrap(host.url(), const {});
+      FastLane.shared.keepOnly(address);
+      final (_, got) = await readSome(address, 0, 40 * _mb);
+      // The film still plays, from memory and the host.
+      expect(got, filmBytes(0, 40 * _mb));
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(FastLane.storeShrunk, isTrue);
+      expect(FastLane.shared.onDisk.single, 0);
+    }, timeout: const Timeout(Duration(seconds: 60)));
+  });
+
+  test('DASH lengths written with years and months are read', () {
+    expect(isoSecondsOf('PT16S'), 16);
+    expect(isoSecondsOf('P0Y0M0DT1H2M3.5S'), 3723.5);
+    expect(isoSecondsOf('P0Y0M1DT0H0M1S'), 86401);
+    expect(isoSecondsOf('PT1H'), 3600);
+    expect(isoSecondsOf('P1W'), 7 * 86400);
+    expect(isoSecondsOf('1H'), isNull);
+    expect(isoSecondsOf(null), isNull);
+  });
+
+  test('an HLS stream whose list trickles plays directly after a while', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    // The list's first line, then nothing.
+    server.listen((r) async {
+      r.response.write('#EXTM3U\n');
+      await r.response.flush();
+    });
+    final deadline = FastLane.hlsDeadline;
+    FastLane.hlsDeadline = const Duration(seconds: 1);
+    addTearDown(() => FastLane.hlsDeadline = deadline);
+    final url = 'http://127.0.0.1:${server.port}/main.m3u8';
+    final clock = Stopwatch()..start();
+    expect(await FastLane.shared.wrapHls(url, const {}), url);
+    expect(clock.elapsed, lessThan(const Duration(seconds: 4)));
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
   group('DASH', () {
     late StreamHost host;
     setUp(() async {
@@ -99,6 +342,22 @@ void main() {
         ..addDash();
     });
     tearDown(() => host.close());
+
+    test('a list whose lengths say years and months still plays through the lane', () async {
+      // Segments counted from each Period's length: one not read would have none.
+      final periods = host.dash['periods.mpd']! as String;
+      host.dash['ym.mpd'] = periods
+          .replaceFirst('duration="PT8S"', 'duration="P0Y0M0DT0H0M8S"')
+          .replaceFirst('duration="PT12S"', 'duration="P0Y0M0DT0H0M12.000S"')
+          .replaceFirst(
+            'mediaPresentationDuration="PT20S"',
+            'mediaPresentationDuration="P0Y0M0DT20S"',
+          );
+      final lane = await FastLane.shared.wrapHls(host.mpd('ym'), const {});
+      expect(lane, isNot(host.mpd('ym')));
+      final pictures = addresses(await textOf(lane));
+      expect(addresses(await textOf(pictures.first)), hasLength(5));
+    }, timeout: const Timeout(Duration(seconds: 30)));
 
     test('a track kept as one file with no index plays directly', () async {
       // As the player reads it, not as one segment the size of the film held in memory.
@@ -139,18 +398,117 @@ void main() {
   });
 
   group('web files', () {
-    test('a 403 isn’t taken as too many connections', () async {
+    test('a 403 from the host’s own address fails the film at once, with no retries', () async {
       final host = await FakeHost.start(length: 96 * _mb);
       addTearDown(host.close);
       final opened = await FastLane.shared.open(host.url(), const {});
       FastLane.shared.keepOnly(opened.address);
       await readSome(opened.address, 0, 8 * _mb);
-      final before = FastLane.shared.playing!.connections;
-      host.forbidNext = 4;
-      await readSome(opened.address, 40 * _mb, 8 * _mb);
-      expect(host.forbidden, greaterThan(0));
-      expect(FastLane.shared.playing!.connections, greaterThanOrEqualTo(before));
+      // The link expires: every range from now on is refused.
+      host.forbidNext = 1 << 30;
+      final clock = Stopwatch()..start();
+      try {
+        await readSome(opened.address, 60 * _mb, 8 * _mb);
+      } on Object {
+        // The connection ends: the part can't be had.
+      }
+      expect(clock.elapsed, lessThan(const Duration(seconds: 5)));
+      // Asked again, the player hears the host's own answer at once, and the host isn't asked.
+      final asked = host.forbidden;
+      expect(await statusOf(opened.address, from: 70 * _mb), 403);
+      expect(await statusOf(opened.address, from: 80 * _mb), 403);
+      await Future<void>.delayed(const Duration(seconds: 2));
+      expect(host.forbidden, asked, reason: 'nothing asked of the host after its final word');
+      // Each part under way heard it once, not four times each.
+      expect(host.forbidden, lessThan(16));
+      // What was here already still plays.
+      final (_, start) = await readSome(opened.address, 0, _mb);
+      expect(start, filmBytes(0, _mb));
+      // Opened again (with a fresh link, as the player asks the add-ons for), it's a new copy.
+      host.forbidNext = 0;
+      final again = await FastLane.shared.open(host.url(), const {});
+      expect(again.address, isNot(opened.address));
+      final (_, got) = await readSome(again.address, 60 * _mb, _mb);
+      expect(got, filmBytes(60 * _mb, 61 * _mb));
     }, timeout: const Timeout(Duration(seconds: 40)));
+
+    test('a 404 on a copy opened with a size known already fails it at once', () async {
+      final host = await FakeHost.start(length: 32 * _mb);
+      addTearDown(host.close);
+      host.forbidNext = 1 << 30;
+      final address = await FastLane.shared.wrap(
+        host.url(),
+        const {},
+        known: (total: 32 * _mb, type: 'video/mp4'),
+      );
+      FastLane.shared.keepOnly(address);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(await statusOf(address, from: 0), 403);
+      // The start, the part after it: each asked once.
+      expect(host.forbidden, lessThanOrEqualTo(4));
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('a host that says how long to wait is waited for that long', () async {
+      FastLane.loadAhead = false;
+      addTearDown(() => FastLane.loadAhead = true);
+      final host = await FakeHost.start(length: 96 * _mb);
+      addTearDown(host.close);
+      final opened = await FastLane.shared.open(host.url(), const {});
+      FastLane.shared.keepOnly(opened.address);
+      await readSome(opened.address, 0, 4 * _mb);
+      // Everything near the start is here; then the host is busy for 2 s.
+      await Future<void>.delayed(const Duration(seconds: 2));
+      host
+        ..tooManyNext = 1
+        ..retryAfter = 2;
+      final clock = Stopwatch()..start();
+      final (_, got) = await readSome(opened.address, 80 * _mb, _mb);
+      expect(got, filmBytes(80 * _mb, 81 * _mb));
+      expect(host.refused, 1);
+      expect(clock.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 1800)));
+      expect(clock.elapsed, lessThan(const Duration(seconds: 10)));
+    }, timeout: const Timeout(Duration(seconds: 40)));
+
+    test('Retry-After is read as seconds or a date', () {
+      expect(retryAfterOf('2'), const Duration(seconds: 2));
+      expect(retryAfterOf(' 30 '), const Duration(seconds: 30));
+      final later = HttpDate.format(DateTime.now().toUtc().add(const Duration(seconds: 90)));
+      expect(retryAfterOf(later)!.inSeconds, inInclusiveRange(85, 90));
+      expect(retryAfterOf(HttpDate.format(DateTime.utc(2000))), Duration.zero);
+      expect(retryAfterOf('soon'), isNull);
+      expect(retryAfterOf(null), isNull);
+    });
+
+    test('a player closing lets go of its own film, not a copy warmed for the next', () async {
+      final a = await FakeHost.start(length: 32 * _mb);
+      final b = await FakeHost.start(length: 32 * _mb);
+      addTearDown(a.close);
+      addTearDown(b.close);
+      final first = await FastLane.shared.wrap(a.url(), const {});
+      FastLane.shared.keepOnly(first);
+      await readSome(first, 0, _mb);
+      // The next episode warmed while the first plays.
+      expect(
+        await FastLane.shared.warm(b.url(), const {}, fraction: 0, bytesPerSecond: _mb),
+        isTrue,
+      );
+      expect(FastLane.shared.films, 2);
+      FastLane.shared.release([first]);
+      expect(FastLane.shared.films, 1);
+      // The next player opens the warmed copy, already here.
+      int fromStart() => b.starts.where((at) => at == 0).length;
+      final asked = fromStart();
+      final next = await FastLane.shared.wrap(b.url(), const {});
+      FastLane.shared.keepOnly(next);
+      final (_, got) = await readSome(next, 0, _mb);
+      expect(got, filmBytes(0, _mb));
+      expect(fromStart(), asked, reason: 'its start was here already');
+      // A player that opened the same film again before the one before it closed keeps it.
+      final again = await FastLane.shared.wrap(b.url(), const {});
+      expect(again, next);
+      FastLane.shared.release([next]);
+      expect(FastLane.shared.films, 1);
+    }, timeout: const Timeout(Duration(seconds: 30)));
 
     test('a part isn’t asked again while the host is still finding it', () async {
       // A host that takes 5 s to send its first byte, as some take to find a place far into a

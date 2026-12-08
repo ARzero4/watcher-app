@@ -1386,4 +1386,187 @@ void main() {
     expect(fetched.toSet(), {'/tok/T2/p2.ts', '/tok/T2/p3.ts'});
     d.dispose();
   });
+
+  test(
+    'without a connection, nothing uses up a try, and it starts again once one is back',
+    () async {
+      Downloads.retryUnit = const Duration(milliseconds: 1);
+      Downloads.retryDelays = const [Duration(minutes: 10)];
+      final d = Downloads(File('${folder.path}/list.json'))
+        ..setSettings(boost: 2, folder: folder.path);
+      final item = await start(d, '$base/broken.mkv', 'file');
+      for (var i = 0; i < 300 && !item.error.contains('Trying again'); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(d.retrying, [item]);
+      // The connection goes just after it failed: it waits for one, with its try given back.
+      d.setConnection('none');
+      expect(d.online, isFalse);
+      expect(item.state, DownloadState.queued);
+      expect(d.retrying, isEmpty);
+      final asked = requests.length;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(item.state, DownloadState.queued, reason: 'nothing starts without a connection');
+      expect(requests.length, asked);
+      // Back: it starts at once, and fails as before, with its one wait still to come.
+      d.setConnection('wifi:1');
+      await settle(item);
+      expect(requests.length, greaterThan(asked));
+      expect(item.state, DownloadState.failed);
+      expect(item.error, 'The host stopped answering. Trying again in 10 min.');
+      d.dispose();
+    },
+  );
+
+  test('a film whose name is held by a file it can’t see is saved under the next name', () async {
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..setSettings(boost: 2, folder: folder.path);
+    // A folder of the film's name stands for a file left by Watcher before it was installed
+    // again: not seen as a file, and nothing can be put in its place.
+    final named = '${folder.path}${Platform.pathSeparator}A Film (1940).mkv';
+    await Directory(named).create();
+    final item = await save(d, '$base/film.mkv', 'file');
+    expect(item.file, '${folder.path}${Platform.pathSeparator}A Film (1940) (2).mkv');
+    expect(await File(item.file).readAsBytes(), film);
+    d.dispose();
+  });
+
+  test('a film that clearly won’t fit isn’t started, and says how much it needs', () async {
+    final was = Downloads.freeSpace;
+    Downloads.freeSpace = (_) async => 1000;
+    addTearDown(() => Downloads.freeSpace = was);
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..setSettings(boost: 2, folder: folder.path);
+    final item = await settle(await start(d, '$base/film.mkv', 'file'));
+    expect(item.state, DownloadState.failed);
+    expect(item.cause, 'disk');
+    expect(item.error, startsWith('Needs about '));
+    expect(item.error, contains(', 1000 B free.'));
+    expect(File('${item.file}.part').existsSync(), isFalse);
+    d.dispose();
+  });
+
+  group('a whole series queued at once', () {
+    final eps = [
+      for (var season = 1; season <= 10; season++)
+        for (var n = 1; n <= 20; n++) '$season:$n',
+    ];
+
+    test('every episode is listed at once, and copies are looked up only as each starts', () async {
+      final d = Downloads(File('${folder.path}/list.json'))
+        ..setSettings(boost: 2, atOnce: 3, folder: folder.path);
+      addTearDown(d.dispose);
+      final looked = <String>[];
+      final wait = Completer<s.Stream?>();
+      d.copyFinder = (item, like) {
+        looked.add(item.ep!);
+        return wait.future;
+      };
+      final asked = requests.length;
+      final clock = Stopwatch()..start();
+      final added = await d.addEpisodes(
+        slug: 'show',
+        title: 'A Show',
+        like: stream('$base/film.mkv', 'file'),
+        eps: eps,
+        seasons: 10,
+      );
+      expect(added, 200);
+      expect(d.items, hasLength(200));
+      expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
+      expect(d.items.every((x) => x.url.isEmpty), isTrue, reason: 'no copy chosen yet');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(looked, ['1:1', '1:2', '1:3'], reason: 'only those starting now are looked up');
+      expect(requests.length, asked, reason: 'nothing asked of any host');
+      // Queued again: nothing twice.
+      expect(
+        await d.addEpisodes(slug: 'show', title: 'A Show', like: stream('x', 'file'), eps: eps),
+        0,
+      );
+    });
+
+    test('Remove all while copies are being looked up leaves nothing behind', () async {
+      final d = Downloads(File('${folder.path}/list.json'))
+        ..setSettings(boost: 2, atOnce: 3, folder: folder.path);
+      addTearDown(d.dispose);
+      final wait = Completer<s.Stream?>();
+      var looks = 0;
+      d.copyFinder = (item, like) {
+        looks++;
+        return wait.future;
+      };
+      await d.addEpisodes(
+        slug: 'show',
+        title: 'A Show',
+        like: stream('$base/film.mkv', 'file'),
+        eps: eps,
+        seasons: 10,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(looks, 3);
+      final removing = d.removeAll(d.items.where((x) => x.slug == 'show').toList());
+      // The lookups answer after: nothing is downloaded or added.
+      wait.complete(stream('$base/film.mkv', 'file'));
+      await removing;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(d.items, isEmpty);
+      expect(looks, 3, reason: 'nothing more looked up');
+      expect(requests.where((r) => r.startsWith('/film.mkv')), isEmpty);
+      final left = Directory(folder.path)
+          .listSync(recursive: true)
+          .whereType<File>()
+          .where((f) => !f.path.endsWith('list.json'));
+      expect(left, isEmpty);
+    });
+
+    test('a queued episode downloads from the copy found for it', () async {
+      final d = Downloads(File('${folder.path}/list.json'))
+        ..setSettings(boost: 2, folder: folder.path);
+      addTearDown(d.dispose);
+      d.copyFinder = (item, like) async => stream('$base/film.mkv', 'file');
+      await d.addEpisodes(
+        slug: 'show',
+        title: 'A Show',
+        like: stream('$base/other.mp4', 'file'),
+        eps: ['1:1'],
+      );
+      final item = await settle(d.items.single);
+      expect(item.state, DownloadState.done, reason: item.error);
+      expect(item.url, '$base/film.mkv');
+      expect(item.file, endsWith('A Show S01E01.mkv'));
+      expect(await File(item.file).readAsBytes(), film);
+    });
+  });
+
+  test('finished downloads move with the download folder, and watched ones can go', () async {
+    final from = Directory('${folder.path}/old')..createSync();
+    final to = '${folder.path}${Platform.pathSeparator}new';
+    final d = Downloads(File('${folder.path}/list.json'))..setSettings(boost: 2, folder: from.path);
+    addTearDown(d.dispose);
+    final item = await save(d, '$base/film.mkv', 'file');
+    expect(item.file, startsWith(from.path));
+    d.setSettings(folder: to);
+    expect(await d.moveAll(from.path, to), 1);
+    expect(item.file, startsWith(to));
+    expect(await File(item.file).readAsBytes(), film);
+    expect(from.listSync(), isEmpty);
+    expect(d.watched((key) => key == 'film'), [item]);
+    expect(d.watched((key) => false), isEmpty);
+  });
+
+  test('a download with nothing saved comes back with Undo, where it was', () async {
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..setSettings(folder: folder.path)
+      ..setNetwork(false)
+      ..wifiOnly = true;
+    addTearDown(d.dispose);
+    await d.add(slug: 'a', title: 'A', stream: stream('$base/film.mkv', 'file'), year: 1);
+    await d.add(slug: 'b', title: 'B', stream: stream('$base/film.mkv?b', 'file'), year: 1);
+    final first = d.items.first;
+    expect(Downloads.nothingSaved(first), isTrue);
+    await d.remove(first);
+    expect(d.items.map((x) => x.slug), ['b']);
+    d.putBack(first, 0);
+    expect(d.items.map((x) => x.slug), ['a', 'b']);
+  });
 }

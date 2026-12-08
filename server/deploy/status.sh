@@ -56,6 +56,8 @@ admin /addons | grep -oE '"(name|offersTorrents|torrentsTrusted|torrentLicence)"
 
 echo '=== database'
 ls -l "$HOME_DIR"/data/watcher-server.db*
+# What grows: the database, the TMDB pictures kept for good, the posters and the catalogue.
+du -sh "$HOME_DIR"/data/watcher-server.db* "$HOME_DIR/data/posters" "$HOME_DIR/data/art" "$HOME_DIR/data/catalogue" 2>/dev/null
 docker exec watcher-api node -e '
   const { DatabaseSync } = require("node:sqlite")
   const db = new DatabaseSync("/data/watcher-server.db", { readOnly: true })

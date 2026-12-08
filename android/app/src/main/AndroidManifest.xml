@@ -5,6 +5,7 @@
     <!-- Downloads keep going in the background, with their progress in a notification. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- From Android 14 the downloads run as a job the viewer started (DownloadJob), which
@@ -12,6 +13,9 @@
     <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
     <!-- Watcher installs its own updates, fetched from Watcher's service and checked whole. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- From Android 12, an update of Watcher that Watcher itself installed goes in at the tap on
+         Install, with no second screen of Android's to confirm it (MainActivity's installApk). -->
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <!-- Downloads saved to a folder chosen in Downloads' settings, outside Watcher's own storage:
          asked for only then. Android 7 to 10 take the storage permission (10 with legacy
          storage), and later ones "All files access". -->
@@ -74,13 +78,46 @@
                 <data android:mimeType="application/mp4"/>
                 <data android:mimeType="application/x-mpegts"/>
             </intent-filter>
+            <!-- A room's link (watcher://join/<CODE>, which the website's join page opens):
+                 Watcher joins the room (room_link.dart). Dart checks the code. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="watcher" android:host="join"/>
+            </intent-filter>
+            <!-- The system's search and a TV's voice search (xml/searchable.xml): a search opens
+                 Watcher's own, and a result its title. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEARCH"/>
+            </intent-filter>
+            <meta-data
+                android:name="android.app.searchable"
+                android:resource="@xml/searchable" />
         </activity>
+        <!-- Titles in Watcher's catalogue, for the system's search (SearchProvider). Only the
+             system's search may read it. -->
+        <provider
+            android:name=".SearchProvider"
+            android:authorities="dev.abhiman.watcher.search"
+            android:exported="true"
+            android:readPermission="android.permission.GLOBAL_SEARCH" />
+        <!-- A film's sound carrying on with the screen off, when asked for (PlaybackService). -->
+        <service
+            android:name=".PlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
         <service
             android:name=".DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
         <service
             android:name=".DownloadJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <!-- The daily look for new episodes of followed series (EpisodeJob). -->
+        <service
+            android:name=".EpisodeJob"
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
         <!-- Don't delete the meta-data below.

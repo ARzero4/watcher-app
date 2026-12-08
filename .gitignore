@@ -73,3 +73,6 @@ dist/linux/*.AppImage
 
 # IntroDB skip times fetched by tool/build-segments.mjs
 tool/cache/
+
+# Gradle reports written outside the build folder Flutter uses
+/android/build/

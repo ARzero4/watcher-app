@@ -1,6 +1,6 @@
 // Which pages a screen gets (phone, computer or TV), the phone's one bar height, and the search
 // chips that moved out of the bar into the search page.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/access/access_screen.dart';
 import 'package:watcher/design/tokens.dart';

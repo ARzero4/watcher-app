@@ -347,6 +347,11 @@ class WindowMemory with WindowListener {
 // (it hears [appClosing]), so the wait and the shutting down after it aren't seen.
 final appClosing = ValueNotifier<bool>(false);
 
+// Asked first: false keeps the window open (quit_guard.dart asks while downloads run). And done
+// last, once what's waiting is saved: an update chosen for when Watcher closes is installed.
+Future<bool> Function()? mayClose;
+Future<void> Function()? whenClosed;
+
 Future<void> saveBeforeClosing(Future<void> Function() save) async {
   if (!_ownButtons && !Platform.isMacOS) return;
   await windowManager.setPreventClose(true);
@@ -363,6 +368,18 @@ class _SaveOnClose with WindowListener {
   Future<void> onWindowClose() async {
     if (closing) return;
     closing = true;
+    if (mayClose case final ask?) {
+      var go = true;
+      try {
+        go = await ask();
+      } on Object {
+        // Closed as asked.
+      }
+      if (!go) {
+        closing = false;
+        return;
+      }
+    }
     try {
       await WindowMemory.flush();
     } on Object {
@@ -378,6 +395,11 @@ class _SaveOnClose with WindowListener {
       await save().timeout(const Duration(seconds: 4));
     } on Object {
       // Closed anyway: the change goes with the next start.
+    }
+    try {
+      await whenClosed?.call();
+    } on Object {
+      // Nothing to install, or it couldn't start: Watcher closes as usual.
     }
     await windowManager.destroy();
   }

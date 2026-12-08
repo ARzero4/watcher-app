@@ -119,6 +119,9 @@ class Heard {
 // away ([margin]). [cues] is how many of its cues fell where the film was heard.
 typedef SubFit = ({double delay, double ratio, double fit, double margin, int cues});
 
+// The search over delays: every 4th tenth of a second first, then around the best 6 of those.
+const _coarse = 4, _peaks = 6;
+
 // Frame rates subtitles are made for, as ratios between them; 1 first.
 const ratios = [1.0, 25 / 23.976, 23.976 / 25, 25 / 24, 24 / 25, 24 / 23.976, 23.976 / 24];
 
@@ -156,8 +159,10 @@ SubFit? subFitOf(
       }
     }
     if (inside < fewest) continue;
-    final scores = List<double>.filled(2 * reach + 1, -1);
-    for (var s = -reach; s <= reach; s++) {
+    // Each delay's score, the cues shown s tenths later; null where it wasn't worked out.
+    final scores = List<double?>.filled(2 * reach + 1, null);
+    void score(int s) {
+      if (s < -reach || s > reach || scores[s + reach] != null) return;
       // Shown s tenths later: the film's place k shows the cue that was at k - s.
       var sumY = 0, sumXY = 0.0;
       for (var i = 0; i < n; i++) {
@@ -166,24 +171,44 @@ SubFit? subFitOf(
         sumY++;
         sumXY += x[i];
       }
-      if (sumY == 0 || sumY == n) continue;
+      if (sumY == 0 || sumY == n) {
+        scores[s + reach] = -1;
+        return;
+      }
       final meanY = sumY / n;
       final sy = sqrt(sumY * (1 - meanY) * (1 - meanY) + (n - sumY) * meanY * meanY);
       scores[s + reach] = (sumXY - meanX * sumY) / (sx * sy);
     }
+
+    // Coarse to fine: every [_coarse]th delay first (a cue lasts a second or more, so a fit shows
+    // across several), then every delay around the best few of those: under a third of the
+    // work, which weighed on a phone, each subtitle tried at seven frame rates.
+    for (var s = -reach; s <= reach; s += _coarse) {
+      score(s);
+    }
+    final peaks = [
+      for (var s = -reach; s <= reach; s += _coarse)
+        if (scores[s + reach]! > -1) s,
+    ]..sort((a, b) => scores[b + reach]!.compareTo(scores[a + reach]!));
+    for (final s in peaks.take(_peaks)) {
+      for (var d = 1 - _coarse; d < _coarse; d++) {
+        score(s + d);
+      }
+    }
     var top = 0;
     for (var i = 1; i < scores.length; i++) {
-      if (scores[i] > scores[top]) top = i;
+      if ((scores[i] ?? -1) > (scores[top] ?? -1)) top = i;
     }
     var other = -1.0;
     for (var i = 0; i < scores.length; i++) {
-      if ((i - top).abs() > 20) other = max(other, scores[i]);
+      if ((i - top).abs() > 20) other = max(other, scores[i] ?? -1);
     }
+    final topScore = scores[top] ?? -1;
     final fit = (
       delay: (top - reach) * Heard.step,
       ratio: ratio,
-      fit: scores[top],
-      margin: scores[top] - other,
+      fit: topScore,
+      margin: topScore - other,
       cues: inside,
     );
     // Another frame rate only when it fits clearly better.

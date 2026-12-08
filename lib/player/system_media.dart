@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dbus/dbus.dart';
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/services.dart';
 
 enum MediaKey { play, pause, toggle, next, previous, forward, rewind, seek }
@@ -47,6 +48,7 @@ class NowPlaying {
     this.playing = false,
     this.hasNext = false,
     this.hasPrevious = false,
+    this.rate = 1,
   });
 
   final String title;
@@ -54,6 +56,16 @@ class NowPlaying {
   final String subtitle;
   final Duration duration, position;
   final bool playing, hasNext, hasPrevious;
+  // The playing speed (1.5 for 1.5×), by which the system moves the position on by itself.
+  final double rate;
+
+  // Where the film is [later] after this was told: moved on at its speed while playing, and no
+  // further than its end.
+  Duration positionAfter(Duration later) {
+    if (!playing || later <= Duration.zero) return position;
+    final at = position + later * rate;
+    return duration > Duration.zero && at > duration ? duration : at;
+  }
 
   Map<String, Object> toMap() => {
     'title': title,
@@ -63,6 +75,7 @@ class NowPlaying {
     'playing': playing,
     'hasNext': hasNext,
     'hasPrevious': hasPrevious,
+    'rate': rate,
   };
 
   bool sameAs(NowPlaying o) =>
@@ -71,7 +84,8 @@ class NowPlaying {
       duration == o.duration &&
       playing == o.playing &&
       hasNext == o.hasNext &&
-      hasPrevious == o.hasPrevious;
+      hasPrevious == o.hasPrevious &&
+      rate == o.rate;
 }
 
 abstract class SystemMedia {
@@ -98,11 +112,16 @@ abstract class SystemMedia {
   DateTime _at = DateTime(0);
 
   // What's playing. The same thing again is sent only as the position drifts (every 10 s), since
-  // the system works the position out from when it was told.
+  // the system works the position out from when it was told, or when it's somewhere else than
+  // that works out to (a seek, a pause to load), so the system's position is never far off.
   Future<void> show(NowPlaying now) async {
     final last = _shown;
-    final drift = DateTime.now().difference(_at) > const Duration(seconds: 10);
-    if (last != null && last.sameAs(now) && !drift) return;
+    final since = DateTime.now().difference(_at);
+    final drift = since > const Duration(seconds: 10);
+    final jumped =
+        last != null &&
+        (last.positionAfter(since) - now.position).abs() > const Duration(seconds: 2);
+    if (last != null && last.sameAs(now) && !drift && !jumped) return;
     _shown = now;
     _at = DateTime.now();
     await send(now);
@@ -116,6 +135,13 @@ abstract class SystemMedia {
 
   Future<void> send(NowPlaying now);
   Future<void> remove();
+
+  // Another app's short sound plays over the film, which should be quieter meanwhile.
+  final ducked = ValueNotifier<bool>(false);
+
+  // A notification, "Tap to play <title>", that opens Watcher at [place]: for a film another of
+  // the person's devices asked for while Watcher wasn't showing (Android only).
+  Future<void> askToOpen(String title, String place) async {}
 
   void heard(MediaCommand c) => _commands.add(c);
   void out() => _out.add(null);
@@ -139,6 +165,10 @@ class _Channel extends SystemMedia {
           if (c != null) heard(c);
         case 'headphonesOut':
           out();
+        // Android 7 and before: another app's short sound, which the player plays quieter for
+        // (Android 8 on does that by itself).
+        case 'duck':
+          ducked.value = call.arguments == true;
       }
       return null;
     });
@@ -161,6 +191,11 @@ class _Channel extends SystemMedia {
 
   @override
   Future<void> send(NowPlaying now) => _call('show', now.toMap());
+
+  @override
+  Future<void> askToOpen(String title, String place) async {
+    if (Platform.isAndroid) await _call('askToOpen', {'title': title, 'place': place});
+  }
 
   @override
   Future<void> remove() => _call('clear');
@@ -219,8 +254,14 @@ class _Player extends DBusObject {
   static const _player = 'org.mpris.MediaPlayer2.Player';
   static final _track = DBusObjectPath('/dev/abhiman/watcher/film');
 
+  // When [now] was told, so the position asked for later is where the film is by then.
+  DateTime _told = DateTime.now();
+
+  Duration get _position => now?.positionAfter(DateTime.now().difference(_told)) ?? Duration.zero;
+
   Future<void> update(NowPlaying? next) async {
     now = next;
+    _told = DateTime.now();
     await emitPropertiesChanged(_player, changedProperties: _playerProperties());
   }
 
@@ -244,11 +285,11 @@ class _Player extends DBusObject {
             ? 'Playing'
             : 'Paused',
       ),
-      'Rate': const DBusDouble(1),
-      'MinimumRate': const DBusDouble(1),
-      'MaximumRate': const DBusDouble(1),
+      'Rate': DBusDouble(n?.rate ?? 1),
+      'MinimumRate': const DBusDouble(0.25),
+      'MaximumRate': const DBusDouble(4),
       'Volume': const DBusDouble(1),
-      'Position': DBusInt64((n?.position ?? Duration.zero).inMicroseconds),
+      'Position': DBusInt64(_position.inMicroseconds),
       'Metadata': DBusDict.stringVariant({
         'mpris:trackid': _track,
         if (n != null) 'xesam:title': DBusString(n.title),
@@ -318,7 +359,7 @@ class _Player extends DBusObject {
     }
     if (call.name == 'Seek' && call.values.isNotEmpty) {
       final by = Duration(microseconds: call.values.first.asInt64());
-      final at = (now?.position ?? Duration.zero) + by;
+      final at = _position + by;
       owner.heard(MediaCommand(MediaKey.seek, at < Duration.zero ? Duration.zero : at));
       return DBusMethodSuccessResponse();
     }
