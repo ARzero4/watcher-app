@@ -17,6 +17,15 @@
 // It never writes the service's database (it opens it read-only) and caches nothing there. It
 // reads an answer a viewer's look left in the cache, rather than asking again.
 //
+// The add-ons are asked in turn, the likeliest first: by their share of answers with a source in
+// the last run that had enough of them (none known yet: the admin's order, after those known to
+// find some and before those known to find none). Not asked at all: an add-on that can't give an
+// answer that counts, by the rule above (it says it serves torrents, the admin trusts it with none
+// and has approved no torrent, and it found nothing last time), and, from the point it's seen, one
+// that has found nothing in AVAILABILITY_DEAD_AFTER answers this run and nothing in its last run
+// either (links only, say). Neither can give a source, so a title still counts "no source" when
+// every other add-on that could answered without one.
+//
 // Settings, from the environment:
 //   AVAILABILITY_PER_HOST      requests in flight to one add-on host at once (6). A 429 or 503
 //                              halves it for that host and waits (Retry-After when given, else 5,
@@ -24,13 +33,16 @@
 //   AVAILABILITY_MINUTES       the run's time budget (120). Titles not reached keep their result
 //   AVAILABILITY_MAX_SEASONS   seasons asked about for one series at most (20)
 //   AVAILABILITY_RETRIES       a busy answer is asked again this many times (3)
+//   AVAILABILITY_DEAD_AFTER    answers with no source after which an add-on that found none last
+//                              time either isn't asked again this run (200; 0: always asked)
 //   The guard: a run that looks wrong marks nothing "no source" (it still records sources found),
 //   and says why (daily.sh warns and alerts):
 //   AVAILABILITY_HOLD_ERRORS   an add-on's errors and timeouts over this share of its asks (0.2)
 //   AVAILABILITY_HOLD_FLIPS    of titles that had a source last time, over this share with none
 //                              now (0.3)
 //   AVAILABILITY_HOLD_DROP     an add-on's share of answers with a source down by more than this
-//                              against its last run (0.5: under half)
+//                              against its last run (0.5: under half), when it's asked no later
+//                              in turn than then (a later turn leaves it the harder titles)
 //   AVAILABILITY_MIN_PLAYABLE  films, or series, with a source under this share of those checked
 //                              (0.02)
 // Exit: 0 done (held or not), 1 failed (nothing written), 75 another check is running.
@@ -61,6 +73,7 @@ export function settingsFrom(env = {}) {
     minutes: number('AVAILABILITY_MINUTES', 120, 0.01, 24 * 60),
     maxSeasons: Math.round(number('AVAILABILITY_MAX_SEASONS', 20, 1, 200)),
     retries: Math.round(number('AVAILABILITY_RETRIES', 3, 0, 10)),
+    deadAfter: Math.round(number('AVAILABILITY_DEAD_AFTER', 200, 0, 1e9)),
     holdErrors: number('AVAILABILITY_HOLD_ERRORS', 0.2, 0, 1),
     holdFlips: number('AVAILABILITY_HOLD_FLIPS', 0.3, 0, 1),
     holdDrop: number('AVAILABILITY_HOLD_DROP', 0.5, 0, 1),
@@ -224,19 +237,70 @@ export function hostLimiter(perHost, { now = Date.now, sleep = (ms) => new Promi
   }
 }
 
+// What the past runs (oldest first) say of an add-on: `rate`, its share of answers with a source
+// in the latest run with at least SAMPLE answers (null: none), and `found`, whether the latest
+// run it answered in found it a source.
+export function pastOf(key, runs = []) {
+  let rate = null
+  let found = null
+  for (let i = runs.length - 1; i >= 0 && (rate === null || found === null); i--) {
+    const a = runs[i]?.addons?.find((x) => x?.key === key)
+    const answers = (a?.answered ?? 0) + (a?.cached ?? 0)
+    if (!answers) continue
+    if (found === null) found = (a.playable ?? 0) > 0
+    if (rate === null && answers >= SAMPLE) rate = (a.playable ?? 0) / answers
+  }
+  return { rate, found: found === true }
+}
+
+// Why an add-on can't give an answer that counts for this check (playableIn's rule), or null.
+// One that says it serves torrents can only count with a torrent the admin approved, or trusts
+// it with; with neither, and no source from it last time, it isn't asked.
+export function cannotPlay(addon, torrents, past) {
+  if (!addon.manifest?.behaviorHints?.p2p || past.found) return null
+  if (!torrents) return 'serves torrents, and torrents aren’t counted here'
+  if (torrents.trustOf(addon.key) || typeof torrents.anyApproved !== 'function' || torrents.anyApproved()) return null
+  return 'serves torrents, and the admin trusts it with none and has approved none'
+}
+
+// The add-ons in the order they're asked: those that found a source last time, the likeliest
+// first; then those with too few answers to tell, in the admin's order; then those that found
+// none. Each with its `rank` (its turn, from 0) and `skipped` (why it isn't asked, or null; those
+// go last, with no rank).
+export function askingOrder(addons, runs, torrents) {
+  const all = addons.map((addon, index) => {
+    const past = pastOf(addon.key, runs)
+    return { addon, index, ...past, skipped: cannotPlay(addon, torrents, past) }
+  })
+  const group = (a) => (a.rate === null ? 1 : a.rate > 0 ? 0 : 2)
+  const asked = all
+    .filter((a) => !a.skipped)
+    .sort((a, b) => group(a) - group(b) || (group(a) === 0 ? b.rate - a.rate : 0) || a.index - b.index)
+  return [...asked.map((a, rank) => ({ ...a, rank })), ...all.filter((a) => a.skipped).map((a) => ({ ...a, rank: null }))]
+}
+
 // Every title asked about, `perHost` at a time for each add-on host, until the budget runs out.
 // deps: { addons (shared, enabled), net, store (the cache, read only), torrents (decisionOf,
-// trustOf), settings, now, sleep, deadline, log }. Gives each title's result ('ok', 'none' or
-// 'unknown'), each add-on's counts and how many titles weren't reached.
+// trustOf, anyApproved), history (the past runs, oldest first), settings, now, sleep, deadline,
+// log }. Gives each title's result ('ok', 'none' or 'unknown'), each add-on's counts (in the
+// order asked) and how many titles weren't reached.
 export async function checkTitles(titles, deps) {
   const { addons, settings, now = Date.now } = deps
   const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
   const limiter = hostLimiter(settings.perHost, { now, sleep })
   const stopAt = deps.deadline + OVERTIME_MS
+  const order = askingOrder(addons, deps.history ?? [], deps.torrents)
+  deps.onOrder?.(order)
   const counts = new Map(
-    addons.map((a) => [a.key, { key: a.key, name: addonName(a), host: hostOf(a.url), asked: 0, requests: 0, answered: 0, playable: 0, errors: 0, busy: 0, cached: 0 }])
+    order.map(({ addon: a, rank, rate, found, skipped }) => [
+      a.key,
+      { key: a.key, name: addonName(a), host: hostOf(a.url), rank, rateBefore: rate, foundBefore: found, skipped, skips: 0, asked: 0, requests: 0, answered: 0, playable: 0, errors: 0, busy: 0, cached: 0 },
+    ])
   )
   const ask = deps.ask ?? askStreams
+  // Found nothing in this many answers, and nothing last time: not asked again this run.
+  const dead = (count) =>
+    settings.deadAfter > 0 && !count.skipped && !count.foundBefore && count.playable === 0 && count.answered + count.cached >= settings.deadAfter
 
   async function askAddon(addon, type, id, count) {
     const host = hostOf(addon.url)
@@ -261,7 +325,8 @@ export async function checkTitles(titles, deps) {
     }
   }
 
-  // One id (a film, or a series' episode), each add-on in the admin's order until one has a copy.
+  // One id (a film, or a series' episode), each add-on in turn until one has a copy. One that
+  // can't give a source is passed over; "none" needs every other to have answered without one.
   const seen = new Map()
   const idResult = (type, id) => {
     const key = `${type}|${id}`
@@ -270,9 +335,13 @@ export async function checkTitles(titles, deps) {
   }
   async function askAll(type, id) {
     let unknown = false
-    for (const addon of addons) {
+    for (const { addon } of order) {
       if (!supports(addon.manifest, 'stream', type, id)) continue
       const count = counts.get(addon.key)
+      if (count.skipped) {
+        count.skips++
+        continue
+      }
       count.asked++
       let streams = deps.store ? await cachedStreams(deps.store, addon, type, id).catch(() => null) : null
       if (streams) count.cached++
@@ -289,6 +358,10 @@ export async function checkTitles(titles, deps) {
       if (playableIn(streams, addon, deps)) {
         count.playable++
         return 'ok'
+      }
+      if (dead(count)) {
+        count.skipped = `no source in ${count.answered + count.cached} answers, nor last run`
+        deps.log?.(`  ${count.name}: ${count.skipped}; not asked again this run`)
       }
     }
     return unknown ? 'unknown' : 'none'
@@ -346,18 +419,24 @@ export async function checkTitles(titles, deps) {
 
 // Whether this run's "no source" results can be trusted: reasons not to, or none. `before` is the
 // last run's record; `known` the titles' results before this run; `types` each checked title's
-// type.
+// type. An add-on's share with a source is held against last run's only when it was asked no later
+// in turn than then: a later turn leaves it only the titles the ones before had nothing for. (A
+// run from before turns were kept asked in the order its add-ons are listed.)
 export function guard(found, before, known, types, settings) {
   const reasons = []
   const share = (a, b) => (b ? a / b : 0)
   const pct = (x) => `${Math.round(x * 100)}%`
+  const rankIn = (list, a) => (a && 'rank' in a ? a.rank : (list?.indexOf(a) ?? -1))
   for (const a of found.addons) {
     if (a.asked - a.cached >= SAMPLE && share(a.errors, a.asked - a.cached) > settings.holdErrors)
       reasons.push(`${a.name} failed or timed out on ${a.errors} of ${a.asked - a.cached} asks (${pct(share(a.errors, a.asked - a.cached))})`)
     const last = before?.addons?.find((b) => b.key === a.key)
     const answers = a.answered + a.cached
     const lastAnswers = (last?.answered ?? 0) + (last?.cached ?? 0)
-    if (last && answers >= SAMPLE && lastAnswers >= SAMPLE) {
+    const rank = rankIn(found.addons, a)
+    const lastRank = rankIn(before?.addons, last)
+    const sameTurn = Number.isInteger(rank) && Number.isInteger(lastRank) && rank >= 0 && rank <= lastRank
+    if (last && sameTurn && answers >= SAMPLE && lastAnswers >= SAMPLE) {
       const now = share(a.playable, answers)
       const then = share(last.playable, lastAnswers)
       if (then > 0 && now < then * (1 - settings.holdDrop))
@@ -503,9 +582,11 @@ export async function runCheck(env = process.env, { net, now = Date.now, sleep, 
     }
     const decision = db.prepare('SELECT decision FROM torrents WHERE hash = ?')
     const trust = db.prepare('SELECT licence FROM trusted_addons WHERE addon_key = ?')
+    const approved = db.prepare("SELECT 1 FROM torrents WHERE decision = 'approved' LIMIT 1")
     const torrents = {
       decisionOf: (hash) => ({ decision: decision.get(String(hash).toLowerCase())?.decision ?? null }),
       trustOf: (key) => trust.get(key) ?? null,
+      anyApproved: () => Boolean(approved.get()),
     }
     const addons = (await readAddons(store)).filter(
       (a) => a.enabled && (supports(a.manifest, 'stream', 'movie', 'tt1') || supports(a.manifest, 'stream', 'series', 'tt1'))
@@ -527,11 +608,19 @@ export async function runCheck(env = process.env, { net, now = Date.now, sleep, 
         net,
         store,
         torrents,
+        history: state.runs,
         settings,
         now,
         sleep,
         log,
         deadline: now() + settings.minutes * 60 * 1000,
+        onOrder: (order) => {
+          const pct = (r) => (r === null ? 'new' : `${Math.round(r * 100)}%`)
+          const asked = order.filter((o) => !o.skipped)
+          const left = order.filter((o) => o.skipped)
+          log(`  Asked in turn (share of answers with a source last run): ${asked.map((o) => `${addonName(o.addon)} ${pct(o.rate)}`).join(', ') || 'none'}`)
+          for (const o of left) log(`  Not asked: ${addonName(o.addon)} (${o.skipped})`)
+        },
       })
       reasons = guard(found, state.runs.at(-1), state.titles, types, settings)
     }
@@ -558,8 +647,11 @@ export async function runCheck(env = process.env, { net, now = Date.now, sleep, 
     }
     saveState(statePath, { version: 1, titles, runs: [...state.runs, run].slice(-RUNS_KEPT) })
     log(`Checked ${run.checked} titles: ${run.playable} with a source, ${run.none} without, ${run.unknown} unknown (kept as they were); ${run.left} not reached (kept as they were)`)
-    for (const a of found.addons)
-      log(`  ${a.name}: ${a.requests} requests, ${a.answered} answers (${a.playable} with a source), ${a.cached} from the cache, ${a.errors} errors, ${a.busy} busy, at most ${a.peak} at once`)
+    for (const a of found.addons) {
+      const turn = a.rank === null ? 'not asked' : `turn ${a.rank + 1}`
+      const why = a.skipped ? `; skipped: ${a.skipped} (${a.skips} asks saved)` : ''
+      log(`  ${a.name} (${turn}): ${a.asked} asks, ${a.requests} requests, ${a.answered} answers (${a.playable} with a source), ${a.cached} from the cache, ${a.errors} errors, ${a.busy} busy, at most ${a.peak} at once${why}`)
+    }
     for (const r of reasons) log(`WARNING: ${r}`)
     if (held) log('So no title was marked "no source" this time; the last results stay.')
     log(`Now ${marked} titles marked "no source" of ${run.known} with a result (${statePath})`)

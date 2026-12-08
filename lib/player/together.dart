@@ -14,6 +14,7 @@ import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:window_manager/window_manager.dart';
 
 import '../app.dart';
+import '../data/hidden.dart';
 import '../design/tokens.dart' show onTv;
 import '../shell/router.dart';
 import 'room_sync.dart';
@@ -359,6 +360,9 @@ class Live {
         room.value = Room.from(m['room']);
       case 'reaction':
         reactions.add((name: '${m['name']}', reaction: '${m['reaction']}'));
+      // The titles with no source changed, or this is the version as the stream opens.
+      case 'hidden':
+        HiddenTitles.shared.heard(m['version'] as String?);
     }
   }
 

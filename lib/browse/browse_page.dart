@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../data/filters.dart';
+import '../data/hidden.dart';
 import '../data/library.dart';
 import '../data/names.dart';
 import '../data/people.dart' show creditSearches;
@@ -274,7 +275,7 @@ class _BrowsePageState extends State<BrowsePage> {
   // A page's opening shelves, kept once read, and the catalogue they were read from. A newer
   // catalogue taking over empties them.
   static final _openings = <String, data.Opening>{};
-  static int _openingsFrom = 0;
+  static (int, int) _openingsFrom = (0, 0);
   bool failed = false;
 
   @override
@@ -333,9 +334,11 @@ class _BrowsePageState extends State<BrowsePage> {
 
   // Nothing found isn't kept, so the next visit asks again.
   data.Opening? openingFor(String kind) {
-    if (_openingsFrom != app.catalogueChanged.value) {
+    // Read again for a newer catalogue, or a change to the titles with no source.
+    final from = (app.catalogueChanged.value, HiddenTitles.shared.generation);
+    if (_openingsFrom != from) {
       _openings.clear();
-      _openingsFrom = app.catalogueChanged.value;
+      _openingsFrom = from;
     }
     final key = '${app.store.region}-$kind';
     final kept = _openings[key];

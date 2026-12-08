@@ -2,6 +2,8 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:watcher/access/access_client.dart' show Answer;
+import 'package:watcher/data/hidden.dart';
 import 'package:watcher/player/room_sync.dart';
 import 'package:watcher/player/together.dart';
 
@@ -122,4 +124,28 @@ void main() {
       await sub.cancel();
     },
   );
+
+  test('the stream saying the titles with no source changed fetches the new list', () async {
+    final asked = <Map<String, String>>[];
+    final hidden = HiddenTitles.shared
+      ..begin((headers) async {
+        asked.add(headers);
+        return const Answer(
+          http: 200,
+          data: {
+            'version': 'v2',
+            'slugs': ['heat'],
+          },
+        );
+      });
+    addTearDown(hidden.reset);
+    await hidden.refresh();
+    asked.clear();
+    Live.shared.heard('hidden', jsonEncode({'version': 'v2', 'now': 1}));
+    expect(asked, isEmpty);
+    Live.shared.heard('hidden', jsonEncode({'version': 'v3', 'now': 1}));
+    await hidden.refresh();
+    expect(asked.first, {'if-none-match': '"v2"'});
+    expect(hidden.slugs, {'heat'});
+  });
 }

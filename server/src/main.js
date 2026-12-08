@@ -1,7 +1,7 @@
 // Starts the two listeners: the apps' API, which nginx exposes, and the admin API, which only
 // the SSH tunnel reaches. Refuses to start without its secrets.
 import { randomBytes } from 'node:crypto'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -9,8 +9,10 @@ import { pipeline } from 'node:stream/promises'
 import { accounts as makeAccounts, usernameOf } from './accounts.js'
 import { adminApi } from './admin.js'
 import { openDb } from './db.js'
+import { CHECK_EVERY_MS, hiddenTitles } from './hidden.js'
 import { titleRequests } from './requests.js'
 import { shareLinks } from './shares.js'
+import { liveHub } from './together.js'
 import { torrentLedger } from './torrents.js'
 import { viewerApi } from './viewer.js'
 
@@ -46,18 +48,26 @@ export function build(env, net, clock = Date.now) {
   const dbPath = env.WATCHER_DB ?? '/data/watcher-server.db'
   // Room for work files, beside the database: the container's /tmp is memory.
   config.work = dirname(dbPath)
+  // The source check's results (availability.js), as it names its file.
+  config.availability = env.WATCHER_AVAILABILITY ?? join(config.work, 'availability.json')
   const { db, store } = openDb(dbPath, clock)
   const accounts = makeAccounts({ db, secret, clock })
   const torrents = torrentLedger({ db, clock })
   const shares = shareLinks({ db, clock })
   const requests = titleRequests({ db, store, config, clock })
+  // The apps' live streams, which the admin's changes to hidden titles go down too.
+  const live = liveHub({ clock })
+  const hidden = hiddenTitles({ db, config, clock, live })
+  hidden.refreshCheck()
   return {
-    viewer: viewerApi({ db, accounts, store, config, net, clock, torrents, shares, requests }),
-    admin: adminApi({ db, accounts, store, config, net, clock, torrents, shares, requests }),
+    viewer: viewerApi({ db, accounts, store, config, net, clock, torrents, shares, requests, live, hidden }),
+    admin: adminApi({ db, accounts, store, config, net, clock, torrents, shares, requests, hidden }),
     store,
     db,
     accounts,
     requests,
+    hidden,
+    live,
   }
 }
 
@@ -130,7 +140,7 @@ export function serve(handle, port, host = '0.0.0.0', log = console.log) {
 }
 
 if (process.argv[1]?.endsWith('main.js')) {
-  const { viewer, admin, store, requests } = build(process.env)
+  const { viewer, admin, store, requests, hidden } = build(process.env)
   // 0.0.0.0 inside Docker, where compose keeps both ports on the VPS's loopback. Local runs
   // set 127.0.0.1, so nothing else on the network reaches them.
   const host = process.env.WATCHER_HOST || '0.0.0.0'
@@ -141,5 +151,7 @@ if (process.argv[1]?.endsWith('main.js')) {
   // daily build is seen within the hour, and once a minute after starting.
   setInterval(() => requests.checkCatalogue(), TIDY_MS).unref()
   setTimeout(() => requests.checkCatalogue(), 60 * 1000).unref()
+  // A source check that finished reaches the apps within a minute (hidden.js).
+  setInterval(() => hidden.refreshCheck(), CHECK_EVERY_MS).unref()
   console.log('watcher-api is listening')
 }

@@ -76,3 +76,5 @@ tool/cache/
 
 # Gradle reports written outside the build folder Flutter uses
 /android/build/
+# Written by the service tests when run from server/
+/server/hand-names.json

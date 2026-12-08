@@ -283,7 +283,7 @@ export function limitKey(address) {
   return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`
 }
 
-export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests, live = liveHub({ clock }) }) {
+export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests, live = liveHub({ clock }), hidden = null }) {
   const over = async (name, limit) => (await store.hit(name, limit.seconds)) > limit.count
   // Skip times the apps report, served after IntroDB's once agreed enough.
   const reports = segmentReports({ db, clock, trusted: config.skipMarkers ?? [] })
@@ -431,7 +431,19 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       // A TV signs in as an Android device; it says it's a TV, so a phone can offer it.
       const kind = device?.platform === 'android' ? (asked === 'tv' ? 'tv' : 'phone') : 'pc'
       live.tidyRooms()
-      return live.open(me, { label: device?.label ?? '', kind })
+      // Hidden titles' version, so an app that missed a change (or was off) fetches the list.
+      const greet = hidden ? [['hidden', { version: hidden.version() }]] : []
+      return live.open(me, { label: device?.label ?? '', kind, greet })
+    },
+    // Titles the apps leave out for having no source (hidden.js): the source check's latest,
+    // and the admin's. Its version is its tag, so an app that has it is answered 304.
+    'GET /v1/hidden': async (request) => {
+      const list = hidden?.served() ?? { version: 'none', slugs: [], shown: [], checked: false }
+      const tag = `"${list.version}"`
+      const headers = { ETag: tag, 'Cache-Control': 'private, no-cache' }
+      const given = (request.headers.get('if-none-match') ?? '').split(',').map((t) => t.trim().replace(/^W\//, ''))
+      if (given.includes(tag)) return new Response(null, { status: 304, headers })
+      return json(list, 200, headers)
     },
     'POST /v1/live/command': async (request, me) => json(live.command(me, await readBody(request))),
     'POST /v1/live/status': async (request, me) => json(live.status(me, await readBody(request))),

@@ -34,7 +34,7 @@ function cursorOf(params, first) {
   return cursor
 }
 
-export function adminApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests }) {
+export function adminApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests, hidden }) {
   const started = clock()
   const once = idempotency({ db, secret: config.secret, clock })
   const devicesOf = (id) =>
@@ -296,6 +296,19 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
     // Names linked by hand to titles (action 'link' above), as the daily build reads them.
     ['GET', /^\/hand-names$/, async () => json({ items: requests.handNames() })],
     ['POST', /^\/requests\/check$/, async () => json({ added: await requests.checkCatalogue() })],
+    // Titles the apps leave out for having no source (hidden.js): what the admin hid and showed
+    // anyway, and what the source check found none for. Each change reaches the apps in seconds.
+    ['GET', /^\/hidden$/, async () => json(await hidden.overview())],
+    ['GET', /^\/hidden\/check$/, async (_, __, params) =>
+      json(await hidden.checkList(params.get('q'), cursorOf(params, 0)))],
+    // { slug, reason }: "Hide (no source)".
+    ['POST', /^\/hidden$/, async (request) => json(await hidden.set(await readBody(request), 'hide'), 201)],
+    // { slug, reason }: "Show anyway", against the source check.
+    ['POST', /^\/hidden\/shown$/, async (request) => json(await hidden.set(await readBody(request), 'show'), 201)],
+    // "Show again", or the source check's word again for a title shown anyway.
+    ['DELETE', /^\/hidden\/([a-z0-9-]+)$/, async (_, [slug]) => json(hidden.remove(slug))],
+    // Titles of the served catalogue by name (or slug), for picking one to hide.
+    ['GET', /^\/titles$/, async (_, __, params) => json(await hidden.search(params.get('q')))],
     ['GET', /^\/activity$/, async (_, __, params) => json(activityPage(params))],
     ['POST', /^\/limits\/clear$/, async () => json({ cleared: await store.clearLimits() })],
   ]

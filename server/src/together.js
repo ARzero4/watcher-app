@@ -153,7 +153,8 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
 
   // ---- Streams ----
 
-  function open(me, { label, kind }) {
+  // `greet`: more events ([name, data] pairs) to send as the stream opens, after hello.
+  function open(me, { label, kind, greet = [] }) {
     const encoder = new TextEncoder()
     let stream
     const body = new ReadableStream({
@@ -188,6 +189,7 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
         old?.close()
         controller.enqueue(encoder.encode(`retry: 3000\n\n`))
         stream.push('hello', { device: me.deviceId, name: me.user.username, now: clock() })
+        for (const [name, data] of greet) stream.push(name, { ...data, now: clock() })
         // The room this person is in, or none (one gone in a restart is let go of by the app).
         const room = rooms.get(roomOf.get(me.user.id))
         stream.push('room', { room: room ? view(room) : null, now: clock() })
@@ -400,6 +402,10 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
     react,
     room: mineNow,
     tidyRooms,
+    // To every stream open, whoever's: news for all the apps (hidden.js's new version, say).
+    everyone(name, data) {
+      for (const s of streams.values()) s.push(name, { ...data, now: clock() })
+    },
     // For tests and the admin: how much is open.
     get counts() {
       return { streams: streams.size, rooms: rooms.size }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, test } from 'node:test'
@@ -2896,4 +2896,116 @@ test('a name nobody found can be linked to a title: kept, written for the daily 
   writeFileSync(join(dir, 'hand-names.json'), '{}')
   s = build(settings(), net, clock)
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(dir, 'hand-names.json'), 'utf8'))).sort(), ['arya-2-2009', 'tt1449283'])
+})
+
+// ---- Titles hidden for having no source (hidden.js) ----
+
+let checkWrites = 0
+// The source check's file (availability.js), with its "no source" and "has a source" titles.
+const writeCheck = (titles, path = join(dir, 'availability.json')) => {
+  writeFileSync(path, typeof titles === 'string' ? titles : JSON.stringify({ version: 1, titles, runs: [{ finished: '2026-12-08T03:00:00Z', held: false, reasons: [] }] }))
+  // A new file is told by its time and size; tests write faster than the clock moves.
+  const at = new Date(Date.UTC(2026, 11, 8, 0, 0, ++checkWrites))
+  utimesSync(path, at, at)
+}
+const none = { ok: false, at: '2026-12-08T03:00:00Z' }
+const some = { ok: true, at: '2026-12-08T03:00:00Z' }
+const hiddenNow = async (h, headers = {}) => {
+  const r = await viewer('GET', '/v1/hidden', null, { ...h, ...headers })
+  return { status: r.status, tag: r.headers.get('etag'), body: r.status === 200 ? await r.json() : null }
+}
+
+test('the apps get the source check’s no-source titles as soon as its file changes, with a tag', async () => {
+  const ravi = bearer((await signUp('ravi', pc())).body.session)
+  assert.equal((await viewer('GET', '/v1/hidden')).status, 401, 'signed in only')
+  const first = await hiddenNow(ravi)
+  assert.equal(first.status, 200)
+  assert.deepEqual(first.body.slugs, [])
+  assert.equal(first.body.checked, false)
+  assert.equal(first.tag, `"${first.body.version}"`)
+  assert.equal((await hiddenNow(ravi, { 'if-none-match': first.tag })).status, 304)
+
+  writeCheck({ 'lost-film-2001': none, 'heat-1995': some, 'gone-show-2010': none })
+  assert.equal(s.hidden.refreshCheck(), true)
+  assert.equal(s.hidden.refreshCheck(), false, 'the same file isn’t read again')
+  const after = await hiddenNow(ravi, { 'if-none-match': first.tag })
+  assert.equal(after.status, 200)
+  assert.deepEqual(after.body.slugs, ['gone-show-2010', 'lost-film-2001'])
+  assert.equal(after.body.checked, true)
+  assert.notEqual(after.body.version, first.body.version)
+
+  // A damaged file keeps the last good list.
+  writeCheck('{"version":1,"titles":')
+  assert.equal(s.hidden.refreshCheck(), false)
+  assert.deepEqual((await hiddenNow(ravi)).body.slugs, ['gone-show-2010', 'lost-film-2001'])
+  // At a start, with the file damaged, its newest backup that reads is used.
+  writeFileSync(join(dir, 'availability.backup-20261206.json'), JSON.stringify({ version: 1, titles: { 'old-2000': none } }))
+  writeFileSync(join(dir, 'availability.backup-20261207.json'), JSON.stringify({ version: 1, titles: { 'lost-film-2001': none } }))
+  s = build(settings(), net, clock)
+  const restarted = bearer((await signIn('ravi', pc())).body.session)
+  assert.deepEqual((await hiddenNow(restarted)).body.slugs, ['lost-film-2001'])
+  // A check run the guard held marks nothing new: its file says so by itself (ok: false only
+  // from trusted runs), so only ok: false counts.
+  writeCheck({ 'lost-film-2001': some, 'x-2020': { ok: null } })
+  s.hidden.refreshCheck()
+  assert.deepEqual((await hiddenNow(restarted)).body.slugs, [])
+})
+
+test('the admin hides a title or shows one anyway, found by name, and every app is told at once', async () => {
+  await writeCatalogue('v1', [
+    { slug: 'heat-1995', title: 'Heat', year: 1995, imdb: 'tt0113277' },
+    { slug: 'dark-2017', title: 'Dark', year: 2017, imdb: 'tt5753856', seasons: [1, 2] },
+    { slug: 'lost-film-2001', title: 'Lost Film', year: 2001, imdb: 'tt0000001' },
+  ])
+  writeCheck({ 'lost-film-2001': none })
+  s.hidden.refreshCheck()
+  const session = (await signUp('ravi', pc())).body.session
+  const stream = await live(session)
+  const greeted = await stream.next('hidden')
+  assert.equal(greeted.version, s.hidden.version(), 'a stream opening is told the version')
+
+  const found = await read(await admin('GET', '/titles?q=dark'))
+  assert.deepEqual(found.body.items.map((t) => [t.slug, t.name, t.year, t.kind]), [['dark-2017', 'Dark', 2017, 'series']])
+  assert.equal((await read(await admin('GET', '/titles?q=lost'))).body.items[0].checkSaysNone, true)
+
+  assert.equal((await admin('POST', '/hidden', { slug: 'Not A Slug' })).status, 400)
+  const hid = await read(await admin('POST', '/hidden', { slug: 'dark-2017', reason: 'Every copy is gone' }))
+  assert.equal(hid.status, 201)
+  assert.deepEqual([hid.body.name, hid.body.reason, hid.body.by], ['Dark', 'Every copy is gone', 'admin'])
+  const told = await stream.next('hidden')
+  assert.equal(told.version, s.hidden.version())
+  assert.notEqual(told.version, greeted.version)
+  const h = bearer(session)
+  assert.deepEqual((await hiddenNow(h)).body.slugs, ['dark-2017', 'lost-film-2001'])
+  assert.equal(logged('title_hidden').length, 1)
+  assert.match(logged('title_hidden')[0].detail, /Dark \(dark-2017\): Every copy is gone/)
+
+  // Shown anyway: out of the hidden titles whatever the check says, and named for the apps, so
+  // the catalogue's own page doesn't hide it either.
+  await admin('POST', '/hidden/shown', { slug: 'lost-film-2001', reason: 'Plays fine' })
+  assert.ok(await stream.next('hidden'))
+  const list = (await hiddenNow(h)).body
+  assert.deepEqual([list.slugs, list.shown], [['dark-2017'], ['lost-film-2001']])
+  const overview = (await read(await admin('GET', '/hidden'))).body
+  assert.deepEqual(overview.hidden.map((t) => t.slug), ['dark-2017'])
+  assert.deepEqual(overview.shown.map((t) => [t.slug, t.checkSaysNone]), [['lost-film-2001', true]])
+  assert.deepEqual([overview.check.read, overview.check.count], [true, 1])
+  const checkList = (await read(await admin('GET', '/hidden/check?q=lost'))).body
+  assert.deepEqual(checkList.items.map((t) => [t.slug, t.name, t.shownAnyway]), [['lost-film-2001', 'Lost Film', true]])
+  assert.equal((await read(await admin('GET', '/hidden/check?q=heat'))).body.items.length, 0)
+
+  // Show again, and the check's word again: everything back as it was.
+  assert.equal((await admin('DELETE', '/hidden/dark-2017')).status, 200)
+  assert.equal((await admin('DELETE', '/hidden/lost-film-2001')).status, 200)
+  assert.equal((await admin('DELETE', '/hidden/heat-1995')).status, 404)
+  assert.deepEqual((await hiddenNow(h)).body.slugs, ['lost-film-2001'])
+  assert.equal(s.hidden.version(), greeted.version, 'the same list has the same version')
+  assert.equal(logged('title_unhidden').length, 1)
+  assert.equal(logged('title_show_anyway_undone').length, 1)
+  assert.equal(readdirSync(dir).filter((f) => f.startsWith('.hidden')).length, 0, 'the unpacked copy is gone')
+  stream.close()
+  // Kept across a restart.
+  await admin('POST', '/hidden', { slug: 'heat-1995' })
+  s = build(settings(), net, clock)
+  assert.deepEqual(s.hidden.served().slugs, ['heat-1995', 'lost-film-2001'])
 })

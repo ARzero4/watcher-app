@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:sqlite3/sqlite3.dart';
 
 import '../access/access_client.dart';
+import 'hidden.dart';
 import 'library.dart' show fold, sortKey;
 
 const _img = 'https://image.tmdb.org/t/p';
@@ -59,8 +60,8 @@ class Title {
     this.score,
     this.votes,
     this.added,
-    this.noSource = false,
-  });
+    bool noSource = false,
+  }) : _marked = noSource;
 
   final String slug, title, type;
   final int? year, runtime, episodes, at;
@@ -82,10 +83,14 @@ class Title {
   // The day it first came into Watcher's catalogue (days since 1970), for Recently added.
   final int? added;
   // Released, and the service's daily source check found nothing to play on its shared add-ons
-  // (the catalogue's `unplayable` page). Left out wherever titles are offered; still shown where
-  // the person already has it (My list, Continue watching, downloads, history), and its page
-  // still opens. A title not checked yet, or not out yet, is never marked.
-  final bool noSource;
+  // (the catalogue's `unplayable` page), or the service says so since (data/hidden.dart: the
+  // check's latest, the admin's "Hide (no source)", less "Show anyway"). Left out wherever titles
+  // are offered; still shown where the person already has it (My list, Continue watching,
+  // downloads, history), and its page still opens. A title not checked yet, or not out yet, is
+  // never marked by the check.
+  bool get noSource => HiddenTitles.shared.decide(slug, _marked);
+  // What the catalogue's own page says.
+  final bool _marked;
 
   // Enough votes for the score to mean something; an anime's own score always counts.
   bool get rated => score != null && score! > 0 && (votes == -1 || (votes ?? 0) >= 50);
@@ -260,7 +265,7 @@ class Catalogue {
   // The index positions of released titles with nothing to play (tool/build-db.mjs's
   // `unplayable` page, from the service's daily source check). None in a catalogue from before it,
   // or one that can't be read: then nothing is hidden.
-  late final Set<int> unplayable = () {
+  late final Set<int> _pageMarked = () {
     try {
       return {for (final at in _page('unplayable') as List? ?? const []) at as int};
     } on Object {
@@ -268,17 +273,51 @@ class Catalogue {
     }
   }();
   // The same titles by slug, for a title read on its own.
-  late final Set<String> _unplayableSlugs = unplayable.isEmpty
+  late final Set<String> _unplayableSlugs = _pageMarked.isEmpty
       ? const {}
       : {
           for (final r in db.select(
-            'SELECT slug FROM titles WHERE at IN (${unplayable.join(',')})',
+            'SELECT slug FROM titles WHERE at IN (${_pageMarked.join(',')})',
           ))
             r['slug'] as String,
         };
 
+  // The index positions of the titles with no source now: the page's, as the service's list
+  // since says (data/hidden.dart, Title.noSource). Worked out again when that list changes.
+  Set<int> get unplayable {
+    final hidden = HiddenTitles.shared;
+    if (!hidden.known || closed) return _pageMarked;
+    if (_unplayableFor == hidden.generation) return _unplayable;
+    final now = hidden.checked ? <int>{} : {..._pageMarked};
+    now
+      ..addAll(_positionsOf(hidden.slugs))
+      ..removeAll(_positionsOf(hidden.shown));
+    _unplayableFor = hidden.generation;
+    return _unplayable = now;
+  }
+
+  Set<int> _unplayable = const {};
+  int? _unplayableFor;
+
+  // The index positions of these titles, those in this catalogue.
+  Set<int> _positionsOf(Set<String> slugs) {
+    if (slugs.isEmpty) return const {};
+    try {
+      return {
+        for (final r in db.select(
+          'SELECT at FROM titles WHERE slug IN (SELECT value FROM json_each(?))',
+          [jsonEncode(slugs.toList())],
+        ))
+          r['at'] as int,
+      };
+    } on Object {
+      return const {};
+    }
+  }
+
   // Whether a title is released and has no source (see Title.noSource).
-  bool noSource(String slug) => !closed && _unplayableSlugs.contains(slug);
+  bool noSource(String slug) =>
+      !closed && HiddenTitles.shared.decide(slug, _unplayableSlugs.contains(slug));
 
   Title _row(Row r) {
     final credit = (r['credit'] as String).isEmpty
@@ -297,7 +336,7 @@ class Catalogue {
       director: count != null ? const [] : credit,
       cast: count != null ? credit : const [],
       poster: r['poster'] as String?,
-      noSource: unplayable.contains(r['at']),
+      noSource: _pageMarked.contains(r['at']),
     );
   }
 
@@ -370,7 +409,7 @@ class Catalogue {
             },
             votes: at(counts, m.at)?.toInt(),
             added: at(arrived, m.at)?.toInt(),
-            noSource: m.noSource,
+            noSource: m._marked,
           );
         }(),
     ];
@@ -441,7 +480,7 @@ class Catalogue {
   // this order.
   List<Title> folderCards(String region, {int? limit, List<String>? only}) {
     // The same folders asked for again come from what was worked out the last time.
-    final key = '$region|$limit|${only?.join(',')}';
+    final key = '$region|$limit|${only?.join(',')}|${HiddenTitles.shared.generation}';
     return _folderCards[key] ??= List.unmodifiable(_folderCards1(region, limit: limit, only: only));
   }
 
@@ -505,16 +544,24 @@ class Catalogue {
   }
 
   // How many titles of each kind (as the opening counts name them) have no source.
-  late final Map<String, int> _hiddenByKind = unplayable.isEmpty
-      ? const {}
-      : {
-          for (final r in db.select(
-            'SELECT type, count(*) AS n FROM titles WHERE at IN (${unplayable.join(',')}) '
-            'GROUP BY type',
-          ))
-            if (r['type'] case final int t when t >= 0 && t < _kinds.length)
-              _kinds[t]: r['n'] as int,
-        };
+  Map<String, int> get _hiddenByKind {
+    final marked = unplayable;
+    if (identical(marked, _countedFrom)) return _counted;
+    _countedFrom = marked;
+    return _counted = marked.isEmpty
+        ? const {}
+        : {
+            for (final r in db.select(
+              'SELECT type, count(*) AS n FROM titles WHERE at IN (${marked.join(',')}) '
+              'GROUP BY type',
+            ))
+              if (r['type'] case final int t when t >= 0 && t < _kinds.length)
+                _kinds[t]: r['n'] as int,
+          };
+  }
+
+  Set<int>? _countedFrom;
+  Map<String, int> _counted = const {};
   static const _kinds = ['movies', 'series', 'anime'];
 
   List<Season> seasons(String slug) {
@@ -583,26 +630,55 @@ class Catalogue {
     ];
   }
 
-  List<Shelf> _shelves(Object? list) => [
+  List<Shelf> _shelves(Object? list, {bool withHidden = false}) => [
     for (final s in (list as List? ?? const []).cast<Map<String, dynamic>>())
       Shelf(
         title: s['title'] as String? ?? s['genre'] as String? ?? '',
         href: s['href'] as String?,
         id: s['id'] as String?,
-        rows: titlesAt((s['rows'] as List).cast<int>()),
+        rows: titlesAt((s['rows'] as List).cast<int>(), withHidden: withHidden),
       ),
   ];
 
   // A country's home page, or nothing if it has none. Kept once read: its shelves are some
-  // 2,500 titles, and Home is drawn afresh at every visit.
-  HomePageData? home(String region) =>
-      _homes.containsKey(region) ? _homes[region] : _homes[region] = _readHome(region);
+  // 2,500 titles, and Home is drawn afresh at every visit. Kept with the titles that have no
+  // source, which are taken off as it's given, so a title the service shows again comes back.
+  HomePageData? home(String region) {
+    final all = _homes.containsKey(region) ? _homes[region] : _homes[region] = _readHome(region);
+    if (all == null) return null;
+    final generation = HiddenTitles.shared.generation;
+    if (_offeredHomes[region] case (final g, final offered) when g == generation) return offered;
+    List<Shelf> offered(List<Shelf> shelves) => [
+      for (final s in shelves)
+        Shelf(
+          title: s.title,
+          href: s.href,
+          id: s.id,
+          rows: [
+            for (final m in s.rows)
+              if (!m.noSource) m,
+          ],
+        ),
+    ];
+    bool any(List<Shelf> shelves) => shelves.any((s) => s.rows.any((m) => m.noSource));
+    // Nothing on it hidden: the page as read.
+    final home = any(all.moving) || any(all.rows)
+        ? HomePageData(offered(all.moving), offered(all.rows))
+        : all;
+    _offeredHomes[region] = (generation, home);
+    return home;
+  }
+
   final _homes = <String, HomePageData?>{};
+  final _offeredHomes = <String, (int, HomePageData)>{};
 
   HomePageData? _readHome(String region) {
     final page = _page('home:$region') as Map<String, dynamic>?;
     if (page == null) return null;
-    return HomePageData(_shelves(page['shelves']), _shelves(page['rows']));
+    return HomePageData(
+      _shelves(page['shelves'], withHidden: true),
+      _shelves(page['rows'], withHidden: true),
+    );
   }
 
   // A country's home page read from the file at [path] on another thread (App.readHomeAhead),
@@ -660,7 +736,7 @@ class Catalogue {
       seasons: d['seasons'] as int?,
       language: d['language'] as String?,
       fans: d['fans'] as num?,
-      noSource: noSource(slug),
+      noSource: _unplayableSlugs.contains(slug),
     );
   }
 }

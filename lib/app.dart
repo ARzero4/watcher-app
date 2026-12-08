@@ -15,6 +15,7 @@ import 'android/host.dart';
 import 'data/catalogue.dart';
 import 'data/catalogue_file.dart';
 import 'data/coming.dart';
+import 'data/hidden.dart';
 import 'data/library.dart';
 import 'data/store.dart';
 import 'data/tidy.dart';
@@ -217,6 +218,13 @@ class App {
     );
     // And a phone's notifications of new episodes (lib/android/new_episodes.dart).
     AndroidHost.watchNewEpisodes(store, () => catalogue, catalogueChanged, refresh: _freshen);
+    // Titles with no source, as the service says now (data/hidden.dart): fetched now (and so on
+    // coming back to the app, which pulls again), when the live stream says it changed, and
+    // every 6 hours. A change takes those titles out of (or back into) everything offered.
+    HiddenTitles.shared
+      ..removeListener(library.refilter)
+      ..addListener(library.refilter)
+      ..begin((headers) => api.send('GET', '/v1/hidden', headers: headers));
     // Coming back to the app takes in what the other device did meanwhile.
     _foreground ??= AppLifecycleListener(
       onResume: () {
@@ -573,6 +581,8 @@ class App {
     );
     final path = Platform.environment['WATCHER_DB'] ?? '${support.path}/watcher.db';
     final file = CatalogueFile(api, path);
+    // The service's list of titles with no source, as last fetched (data/hidden.dart).
+    HiddenTitles.shared.open(File('${File(path).parent.path}/hidden.json'));
     await file.adoptUpdate();
     await file.dropIfBroken();
     final saved = Platform.environment['WATCHER_STORE'] ?? '${support.path}/watcher.json';

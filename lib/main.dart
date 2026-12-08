@@ -46,6 +46,7 @@ import 'shell/window_bar.dart';
 import 'title/title_page.dart';
 import 'data/catalogue_file.dart' show newerCatalogueNeedsApp;
 import 'data/filters.dart' show browsePaths, phoneAddress;
+import 'data/hidden.dart';
 import 'data/dub_names.dart' show catalogueSource;
 import 'data/people.dart' show peopleSource;
 import 'design/tap.dart' show TouchWatch, bigTargets, touchDevice, typingInBox;
@@ -627,6 +628,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     Live.shared.begin(router);
     // A newer catalogue taking over redraws the page from it.
     app.catalogueChanged.addListener(onCatalogue);
+    // So does a change to the titles with no source (data/hidden.dart), without starting the page
+    // afresh: what it offers is worked out again.
+    HiddenTitles.shared.addListener(onCatalogue);
     // Directors and cast (data/people.dart) and Hindi dub names come from the catalogue in use.
     catalogueSource = () => app.catalogue;
     peopleSource = () {
@@ -874,6 +878,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       ..removeListener(onDock)
       ..close();
     app.catalogueChanged.removeListener(onCatalogue);
+    HiddenTitles.shared.removeListener(onCatalogue);
     router.dispose();
     scroll.dispose();
     // Back to the sign-in page mid-film (the session ran out): the player left the window as it

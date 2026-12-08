@@ -98,6 +98,18 @@ class Library extends ChangeNotifier {
     rank(_wanted ?? '');
   }
 
+  // The service's list of titles with no source changed (data/hidden.dart): the titles offered are
+  // picked again from those read, and everything worked out from them redone.
+  void refilter() {
+    if (rows == null) return;
+    rows = [
+      for (final m in _all)
+        if (!m.noSource) m,
+    ];
+    version++;
+    notifyListeners();
+  }
+
   // Order the catalogue by popularity in a country. A country with no ranking keeps the
   // global order.
   void rank(String region) {

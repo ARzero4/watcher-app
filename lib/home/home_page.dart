@@ -632,7 +632,10 @@ class _HomePageState extends State<HomePage> {
   Object? _heroFor;
 
   void onLibrary() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    // Home's shelves as offered now: the titles with no source may have changed with it
+    // (data/hidden.dart). Kept by the catalogue, so this costs nothing when nothing changed.
+    setState(() => home = app.catalogue.home(region));
   }
 
   void onStore() {

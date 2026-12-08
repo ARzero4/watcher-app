@@ -2521,6 +2521,11 @@ with the original). Today search knows only the original title plus a short hand
   data; "Did you mean…" on an empty search; a thumbs down hides the title from Home shelves.
 
 ## Waiting for the next release
+- 8 Dec, titles with no source reach the apps in seconds, not with the next catalogue: the service
+  serves GET /v1/hidden (the source check's latest no-source titles, read from availability.json
+  within 30 s of a run, plus the admin's "Hide (no source)", less "Show anyway"; VPS Dashboard,
+  Watcher > Hidden titles) and says so down /v1/live. The apps treat them as `unplayable` titles.
+  Deploy the service before this app goes out (new table: migration 9).
 - 8 Dec, a smaller catalogue (format 3): each person stored once (persons, credits) and the file
   sent zstd-compressed, 335 MB to 194 on a device and 163 MB to 111 to download; the app asks for
   it with ?format=3 and unpacks zstd in Dart (archive). The VPS builds formats 2 and 3 (format 3 in
@@ -2548,6 +2553,7 @@ with the original). Today search knows only the original title plus a short hand
   the bell and My list in place of Play (title page, poster options, Coming soon's new "Not out
   yet"). Needs a service deploy, `seed.ps1 -CodeOnly`, then `daily.sh --check-sources` and
   `daily.sh` on the VPS (docs in MoviePedia/docs/vps-daily.md).
+- 8 Dec: the source check asks add-ons likeliest first, skipping those that can't give a source.
 - 8 Dec: moved from Flutter's own Material to the material_ui package (1.13.0), as Flutter 3.50
   asks; no more deprecation ignores. Old looks kept: 54% dimming behind dialogs, sheets and
   drawers, the Add-ons address box's height, notes' text wrapping when the action drops below,

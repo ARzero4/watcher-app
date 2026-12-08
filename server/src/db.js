@@ -175,6 +175,16 @@ export const MIGRATIONS = [
      added_at INTEGER NOT NULL,
      PRIMARY KEY (name, target)
    ) WITHOUT ROWID;`,
+  // Titles the admin hid as having no source, or showed anyway against the source check
+  // (src/hidden.js): one or the other a title.
+  `CREATE TABLE IF NOT EXISTS hidden_titles (
+     slug TEXT PRIMARY KEY,
+     mode TEXT NOT NULL CHECK (mode IN ('hide', 'show')),
+     name TEXT,
+     reason TEXT,
+     added_by TEXT NOT NULL,
+     added_at INTEGER NOT NULL
+   ) WITHOUT ROWID;`,
 ]
 
 // Brings a database up to the newest version, one migration at a time, each with its version.

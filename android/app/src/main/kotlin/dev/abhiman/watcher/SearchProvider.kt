@@ -28,20 +28,46 @@ class SearchProvider : ContentProvider() {
             SearchManager.SUGGEST_COLUMN_INTENT_DATA,
         )
 
+        // The service's list of titles with no source since the catalogue (lib/data/hidden.dart
+        // keeps it beside watcher.db): hidden slugs, those shown anyway, and whether the list
+        // stands in for the catalogue's page. Null when there's none (or it can't be read).
+        class Hidden(val slugs: Set<String>, val shown: Set<String>, val checked: Boolean)
+
+        fun readHidden(file: File): Hidden? = try {
+            if (!file.isFile) null else {
+                val o = org.json.JSONObject(file.readText())
+                fun set(key: String): Set<String> {
+                    val a = o.optJSONArray(key) ?: return emptySet()
+                    return (0 until a.length())
+                        .mapNotNull { a.optString(it).takeIf { s -> s.isNotEmpty() } }
+                        .toSet()
+                }
+                Hidden(set("slugs"), set("shown"), o.optBoolean("checked", false))
+            }
+        } catch (_: Exception) {
+            null
+        }
+
         // The titles whose name has every word of [query] in it, the best known first. Titles with
         // no source (the catalogue's `unplayable` page: index positions, from the service's daily
-        // source check) are left out, as Watcher's own search leaves them out.
-        fun find(db: File, query: String, most: Int = MOST): List<Array<Any?>> {
+        // source check; and the service's list since, [hidden]) are left out, as Watcher's own
+        // search leaves them out.
+        fun find(
+            db: File,
+            query: String,
+            most: Int = MOST,
+            hidden: Hidden? = readHidden(File(db.parentFile, "hidden.json")),
+        ): List<Array<Any?>> {
             val words = query.lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }.take(6)
             if (words.isEmpty() || !db.isFile) return emptyList()
             val found = ArrayList<Array<Any?>>()
             SQLiteDatabase.openDatabase(db.path, null, SQLiteDatabase.OPEN_READONLY).use { d ->
-                val hidden = HashSet<Int>()
+                val marked = HashSet<Int>()
                 try {
                     d.rawQuery("SELECT page FROM pages WHERE key = 'unplayable'", null).use { c ->
                         if (c.moveToFirst()) {
                             val positions = org.json.JSONArray(c.getString(0))
-                            for (i in 0 until positions.length()) hidden.add(positions.getInt(i))
+                            for (i in 0 until positions.length()) marked.add(positions.getInt(i))
                         }
                     }
                 } catch (_: Exception) {
@@ -58,8 +84,17 @@ class SearchProvider : ContentProvider() {
                 ).use { c ->
                     var n = 0L
                     while (n < most && c.moveToNext()) {
-                        if (c.getInt(5) in hidden) continue
                         val slug = c.getString(0)
+                        // As lib/data/hidden.dart's decide: shown anyway wins, then the service's
+                        // list, then the page (unless the service's list stands in for it).
+                        val pageSays = c.getInt(5) in marked
+                        val none = when {
+                            hidden == null -> pageSays
+                            slug in hidden.shown -> false
+                            slug in hidden.slugs -> true
+                            else -> !hidden.checked && pageSays
+                        }
+                        if (none) continue
                         val series = !c.isNull(4)
                         val year = if (c.isNull(2)) null else c.getInt(2)
                         val poster = c.getString(3)

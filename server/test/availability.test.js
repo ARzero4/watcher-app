@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { beforeEach, test } from 'node:test'
 import { deflateSync, gzipSync, gunzipSync } from 'node:zlib'
 
-import { guard, hostLimiter, inOrder, merge, readState, runCheck, saveState, settingsFrom } from '../src/availability.js'
+import { askingOrder, guard, hostLimiter, inOrder, merge, readState, runCheck, saveState, settingsFrom } from '../src/availability.js'
 import { openDb } from '../src/db.js'
 
 const PUBLIC = async () => [{ address: '93.184.216.34', family: 4 }]
@@ -353,4 +353,123 @@ test('build-db puts released titles with no source in the unplayable page, by in
   for (const n of readdirSync(dir)) if (n.startsWith('availability')) rmSync(join(dir, n))
   assert.match(build(), /No source check file/)
   assert.deepEqual(page().value, [])
+})
+
+const p2p = (key, host) => ({ ...addon(key, host), manifest: { ...manifest(key), behaviorHints: { p2p: true } } })
+
+test('an add-on that serves torrents nobody approved or trusts isn\'t asked, and still lets a title be "no source"', async () => {
+  service([p2p('tor', 'tor.example'), addon('web', 'web.example')])
+  catalogue([{ slug: 'film', imdb: 'tt01', released: '2001-01-01' }, { slug: 'empty', imdb: 'tt02', released: '2001-01-01' }])
+  const { net, asked } = addonHost((host, id) => (id === 'tt01' ? [FILE] : []))
+  const lines = []
+  assert.equal(await runCheck(env(), { net, now: () => NOW, log: (l) => lines.push(l) }), 0)
+  assert.deepEqual(asked.sort(), ['web.example tt01', 'web.example tt02'])
+  assert.equal(state().titles.film.ok, true)
+  assert.equal(state().titles.empty.ok, false, 'the skipped add-on could give no source, so the title has none')
+  const tor = state().runs.at(-1).addons.find((a) => a.key === 'tor')
+  assert.equal(tor.rank, null)
+  assert.match(tor.skipped, /trusts it with none and has approved none/)
+  assert.equal(tor.skips, 1, 'only where its turn came: after web had nothing')
+  assert.ok(lines.some((l) => /Not asked: tor \(serves torrents/.test(l)))
+  assert.ok(lines.some((l) => /^ {2}tor \(not asked\): 0 asks, .* skipped: serves torrents.*\(1 asks saved\)/.test(l)))
+
+  // Trusted with torrents, or with a torrent approved anywhere: it can give a source, so it's asked.
+  const { db } = openDb(join(dir, 'watcher-server.db'), () => NOW)
+  db.prepare("INSERT INTO trusted_addons (addon_key, licence, trusted_at) VALUES ('tor', 'CC', 0)").run()
+  db.close()
+  const second = addonHost(() => [])
+  await runCheck(env(), { net: second.net, now: () => NOW, log: quiet })
+  assert.ok(second.asked.includes('tor.example tt02'))
+  const again = openDb(join(dir, 'watcher-server.db'), () => NOW).db
+  again.exec('DELETE FROM trusted_addons')
+  again.prepare("INSERT INTO torrents (hash, name, addon, seen, first_at, last_at, decision, licence) VALUES (?, 'x', 'other', 1, 0, 0, 'approved', 'CC')").run('b'.repeat(40))
+  again.close()
+  const third = addonHost(() => [])
+  await runCheck(env(), { net: third.net, now: () => NOW, log: quiet })
+  assert.ok(third.asked.includes('tor.example tt02'))
+})
+
+test('an add-on with no source in N answers, and none last run, isn\'t asked again this run; one that had some is', async () => {
+  service([addon('links', 'links.example'), addon('web', 'web.example')])
+  catalogue(Array.from({ length: 30 }, (_, i) => ({ slug: `t${i}`, imdb: `tt${100 + i}`, released: '2001-01-01' })))
+  const { net, asked } = addonHost((host, id) => (host === 'links.example' ? [LINK] : Number(id.slice(2)) % 2 ? [] : [FILE]))
+  const lines = []
+  assert.equal(await runCheck(env({ AVAILABILITY_DEAD_AFTER: '5', AVAILABILITY_PER_HOST: '1' }), { net, now: () => NOW, log: (l) => lines.push(l) }), 0)
+  const links = asked.filter((a) => a.startsWith('links.example')).length
+  assert.ok(links >= 5 && links <= 6, `asked ${links} times`)
+  const run = state().runs.at(-1)
+  const counted = run.addons.find((a) => a.key === 'links')
+  assert.match(counted.skipped, /no source in \d answers, nor last run/)
+  assert.equal(counted.asked + counted.skips, 30)
+  assert.ok(lines.some((l) => /links: no source in \d answers, nor last run; not asked again this run/.test(l)))
+  // Titles the other add-on had nothing for are "no source", not unknown.
+  assert.deepEqual([run.playable, run.none, run.unknown], [15, 15, 0])
+  assert.equal(state().titles.t1.ok, false)
+
+  // The next run: it found nothing last time, so it goes last, and still stops after 5. An add-on
+  // that found a source last time is asked on, however many answers come back empty.
+  const next = addonHost((host, id) => (host === 'links.example' ? [LINK] : Number(id.slice(2)) % 2 ? [] : [FILE]))
+  await runCheck(env({ AVAILABILITY_DEAD_AFTER: '5', AVAILABILITY_PER_HOST: '1' }), { net: next.net, now: () => NOW, log: quiet })
+  const second = state().runs.at(-1).addons
+  assert.deepEqual(second.map((a) => [a.key, a.rank]), [['web', 0], ['links', 1]])
+  assert.equal(second.find((a) => a.key === 'web').skipped, null)
+  assert.equal(next.asked.filter((a) => a.startsWith('web.example')).length, 30)
+})
+
+test('add-ons are asked the likeliest first, by their share with a source last run; new ones before those with none', () => {
+  const a = (key) => addon(key, `${key}.example`)
+  const runs = [
+    { addons: [{ key: 'gone', answered: 100, cached: 0, playable: 100 }, { key: 'low', answered: 100, cached: 0, playable: 99 }] },
+    {
+      addons: [
+        { key: 'low', answered: 90, cached: 10, playable: 10 },
+        { key: 'high', answered: 50, cached: 0, playable: 40 },
+        { key: 'none', answered: 300, cached: 0, playable: 0 },
+        { key: 'few', answered: 5, cached: 0, playable: 5 },
+      ],
+    },
+  ]
+  const order = askingOrder([a('none'), a('new'), a('low'), a('few'), a('high'), p2p('tor', 'tor.example')], runs, { trustOf: () => null, anyApproved: () => false })
+  assert.deepEqual(order.map((o) => [o.addon.key, o.rank]), [['high', 0], ['low', 1], ['new', 2], ['few', 3], ['none', 4], ['tor', null]])
+  assert.equal(order.find((o) => o.addon.key === 'low').rate, 0.1, 'the latest run with enough answers counts')
+  assert.equal(order.find((o) => o.addon.key === 'few').found, true)
+  // No history: the admin's order.
+  assert.deepEqual(askingOrder([a('x'), a('y'), a('z')], [], null).map((o) => o.addon.key), ['x', 'y', 'z'])
+})
+
+test('a run asks in the order the last run’s shares give, and an error still leaves a title unknown', async () => {
+  service([addon('one', 'one.example'), addon('two', 'two.example'), addon('three', 'three.example')])
+  catalogue([{ slug: 'film', imdb: 'tt01', released: '2001-01-01' }, { slug: 'broken', imdb: 'tt02', released: '2001-01-01' }])
+  saveState(join(dir, 'availability.json'), {
+    version: 1,
+    titles: {},
+    runs: [{ addons: [{ key: 'one', answered: 100, cached: 0, playable: 5 }, { key: 'two', answered: 100, cached: 0, playable: 90 }, { key: 'three', answered: 100, cached: 0, playable: 0 }] }],
+  })
+  const { net, asked } = addonHost((host, id) => {
+    if (id === 'tt01') return host === 'one.example' ? [FILE] : []
+    return host === 'one.example' ? new Response('down', { status: 500 }) : []
+  })
+  const lines = []
+  assert.equal(await runCheck(env(), { net, now: () => NOW, log: (l) => lines.push(l) }), 0)
+  assert.deepEqual(asked.filter((a) => a.endsWith(' tt01')), ['two.example tt01', 'one.example tt01'])
+  assert.deepEqual(asked.filter((a) => a.endsWith(' tt02')), ['two.example tt02', 'one.example tt02', 'three.example tt02'])
+  assert.equal(state().titles.film.ok, true)
+  assert.equal(state().titles.broken, undefined, 'one add-on that could have a source failed: unknown')
+  assert.ok(lines.some((l) => l === '  Asked in turn (share of answers with a source last run): two 90%, one 5%, three 0%'))
+  assert.ok(lines.some((l) => /^ {2}one \(turn 2\): 2 asks, 2 requests, 1 answers \(1 with a source\), 0 from the cache, 1 errors/.test(l)))
+})
+
+test('the guard holds an add-on’s share against last run only when it was asked no later in turn', () => {
+  const settings = settingsFrom({})
+  const types = new Map(Array.from({ length: 100 }, (_, i) => [`t${i}`, 'movie']))
+  const results = new Map(Array.from({ length: 100 }, (_, i) => [`t${i}`, i % 2 ? 'ok' : 'none']))
+  const before = { addons: [{ key: 'one', name: 'One', rank: 0, answered: 100, cached: 0, playable: 80 }] }
+  const now = (rank, more = {}) => ({ results, addons: [{ key: 'one', name: 'One', rank, asked: 100, cached: 0, answered: 100, playable: 10, errors: 0, ...more }] })
+  assert.match(guard(now(0), before, {}, types, settings)[0], /10% of its answers, against 80%/)
+  assert.deepEqual(guard(now(2), before, {}, types, settings), [], 'asked later: it gets the harder titles')
+  assert.deepEqual(guard(now(null, { asked: 0, answered: 0, playable: 0 }), before, {}, types, settings), [], 'not asked: nothing to judge')
+  // A run from before turns were kept: its list's order.
+  const old = { addons: [{ key: 'zero', answered: 100, cached: 0, playable: 0 }, { key: 'one', name: 'One', answered: 100, cached: 0, playable: 80 }] }
+  assert.match(guard(now(1), old, {}, types, settings)[0], /against 80%/)
+  assert.deepEqual(guard(now(2), old, {}, types, settings), [])
 })
