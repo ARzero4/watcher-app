@@ -13,7 +13,9 @@ import '../data/library.dart';
 import '../data/people.dart' show creditSearches, creditsPending;
 import '../data/source_checks.dart';
 import '../data/view_choice.dart';
+import '../design/empty_state.dart';
 import '../design/picture.dart';
+import '../design/stars.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/shelves.dart';
@@ -24,6 +26,7 @@ import '../shell/requests_page.dart' show AskForSearch;
 import '../shell/router.dart';
 import 'chosen_filters.dart';
 import 'filter_sheet.dart' show bringBackFilters;
+import 'my_list_page.dart' show ChipRow, ListChip;
 import 'person_page.dart' show PeopleRow;
 import 'dropdown.dart';
 import 'results_view.dart';
@@ -48,17 +51,17 @@ String _census(Map<String, int> counts) {
       : parts.first;
 }
 
-// .index-page's heading, its intro, and what's under them. On a phone the bar already names the
-// page, so the heading leaves its title out and puts its button in the bar; just the intro is
-// left, as one small line, and only if it says something.
-// The column a page's own content sits in under its heading: the page's margins and one reading
-// width, so Settings, Add-ons and the like line up with each other from page to page.
+// The column a page's own text sits in under its heading: one reading width, so Settings,
+// Add-ons and the like line up with each other from page to page.
 const pageColumnWidth = 720.0;
+// How wide a single-column page is (Controls, Requests, Downloads, Coming soon): centred in a
+// wide window, its text still starting at the column's left.
+const centredPageWidth = 960.0;
 
 class PageColumn extends StatelessWidget {
   const PageColumn({super.key, this.width = pageColumnWidth, required this.child});
 
-  // The column's widest, inside the page's margins: Settings' is narrower.
+  // The column's widest, inside the page's margins: Settings' is its own.
   final double width;
   final Widget child;
 
@@ -75,28 +78,63 @@ class PageColumn extends StatelessWidget {
   );
 }
 
-// A page that is one column (Controls, Requests, Downloads): its heading and its column
-// together in the middle of a wide window, rather than down the left of it with the rest empty.
+// A page that is one column: its heading and its column together in the middle of a wide window
+// ([width] across, 960 unless the page asks for its own), text left-aligned inside it, rather
+// than down the left of the window with the rest empty. With room either side, a few far-apart
+// stars in the empty margins ([seed] picks which, the same each visit); never behind the column.
 class CentredPage extends StatelessWidget {
-  const CentredPage({super.key, this.width = pageColumnWidth, required this.child});
+  const CentredPage({super.key, this.width = centredPageWidth, this.seed, required this.child});
 
   // The column's width, inside the page's margins.
   final double width;
+  // Which stars, for a page that wants them in its margins; none without (the shell's
+  // SingleColumnPage draws its own around this).
+  final int? seed;
   final Widget child;
+
+  // How wide each empty margin beside the column is in a window [window] wide.
+  static double marginBeside(double window, double width) =>
+      max(0.0, (window - width - 2 * gutter(window)) / 2);
 
   @override
   Widget build(BuildContext context) {
-    final side = gutter(MediaQuery.sizeOf(context).width);
-    return Align(
+    final window = MediaQuery.sizeOf(context).width;
+    final side = gutter(window);
+    final page = Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
         constraints: BoxConstraints(maxWidth: width + 2 * side),
         child: child,
       ),
     );
+    final margin = marginBeside(window, width);
+    final at = seed;
+    if (at == null || margin < 160 || !starsWanted(MediaQuery.sizeOf(context))) return page;
+    return Stack(
+      children: [
+        Positioned(
+          left: 0,
+          top: 0,
+          bottom: 0,
+          width: margin,
+          child: StarField(seed: at),
+        ),
+        Positioned(
+          right: 0,
+          top: 0,
+          bottom: 0,
+          width: margin,
+          child: StarField(seed: at + 1),
+        ),
+        page,
+      ],
+    );
   }
 }
 
+// .index-page's heading, its intro, and what's under them. On a phone the bar already names the
+// page, so the heading leaves its title out and puts its button in the bar; just the intro is
+// left, as one small line, and only if it says something.
 class PageHeading extends StatefulWidget {
   const PageHeading({
     super.key,
@@ -104,6 +142,7 @@ class PageHeading extends StatefulWidget {
     this.intro,
     this.bottom = Space.s8,
     this.action,
+    this.aside,
     this.phoneTitle = false,
   });
 
@@ -112,6 +151,9 @@ class PageHeading extends StatefulWidget {
   final double bottom;
   // A button across from the title, on the other side.
   final Widget? action;
+  // A short summary on the title's own line, after it ("23 titles · 6 watching"); not on a
+  // phone, whose bar has the title.
+  final String? aside;
   // Keeps the title on a phone too, for a page the bar doesn't name.
   final bool phoneTitle;
 
@@ -181,17 +223,37 @@ class _PageHeadingState extends State<PageHeading> {
           Row(
             children: [
               Expanded(
-                // A heading, for a screen reader to jump between.
-                child: Semantics(
-                  header: true,
-                  child: Text(
-                    widget.title,
-                    style: textStyle(
-                      size: size,
-                      weight: 700,
-                      height: 1.05,
-                    ).copyWith(letterSpacing: size * -0.015),
-                  ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    Flexible(
+                      // A heading, for a screen reader to jump between.
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          widget.title,
+                          style: textStyle(
+                            size: size,
+                            weight: 700,
+                            height: 1.05,
+                          ).copyWith(letterSpacing: size * -0.015),
+                        ),
+                      ),
+                    ),
+                    if (widget.aside case final aside? when aside.isNotEmpty) ...[
+                      const SizedBox(width: Space.s5),
+                      Expanded(
+                        child: Text(
+                          aside,
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.fade,
+                          style: textStyle(color: Tone.silver, height: 1.2),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
               if (widget.action != null) ...[const SizedBox(width: Space.s4), widget.action!],
@@ -249,6 +311,57 @@ class RecentSearchRow extends StatelessWidget {
       );
     },
   );
+}
+
+// Search's chips that narrow it by kind, each with how many it found of that kind (every other
+// filter applied): All 43, Movies 31, Series 9, Anime 3. A kind with none found isn't offered,
+// unless it's the one chosen.
+class KindChips extends StatelessWidget {
+  const KindChips({super.key, required this.view, required this.router});
+
+  final Browsed view;
+  final AppRouter router;
+
+  static const _kinds = {'movie': 'Movies', 'series': 'Series', 'anime': 'Anime'};
+
+  @override
+  Widget build(BuildContext context) {
+    final counts = typeCounts(view, app.store);
+    final chosen = view.active['type'] ?? const <String>[];
+    final lit = chosen.length == 1 && !isLeftOut(chosen.first) ? chosen.first : null;
+    final shown = [
+      for (final k in _kinds.keys)
+        if ((counts[k] ?? 0) > 0 || k == lit) k,
+    ];
+    if (shown.length < 2 && lit == null) return const SizedBox.shrink();
+    void narrow(String? type) {
+      final next = {...router.here.queryParameters}..remove('type');
+      if (type != null && type != lit) next['type'] = type;
+      router.go(Uri(path: '/all', queryParameters: next).toString(), replace: true);
+    }
+
+    final g = gutter(MediaQuery.sizeOf(context).width);
+    return Padding(
+      padding: EdgeInsets.fromLTRB(g, 0, g, Space.s6),
+      child: ChipRow(
+        children: [
+          ListChip(
+            label: 'All',
+            count: counts.values.fold<int>(0, (a, b) => a + b),
+            on: lit == null && chosen.isEmpty,
+            onTap: () => narrow(null),
+          ),
+          for (final k in shown)
+            ListChip(
+              label: _kinds[k]!,
+              count: counts[k] ?? 0,
+              on: k == lit,
+              onTap: () => narrow(k),
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 class Intro extends StatelessWidget {
@@ -446,7 +559,7 @@ class _BrowsePageState extends State<BrowsePage> {
       );
     }
 
-    final heading = q.isNotEmpty ? '${kind == 'all' ? 'Results' : label} for "$q"' : label;
+    final heading = q.isNotEmpty ? '${kind == 'all' ? 'Results' : label} for “$q”' : label;
     final rows = app.library.rows;
     if (rows == null) {
       if (!failed && asking == null) {
@@ -519,26 +632,33 @@ class _BrowsePageState extends State<BrowsePage> {
     final more = view.results.length > shown;
     // A search that found nothing, once the titles found through people are in too.
     final nothing = q.isNotEmpty && view.results.isEmpty && !filtered && !creditsPending(q);
-    // A phone's List or Posters is one small button at the end of the line under the bar, not a
-    // row of its own above the results.
+    // The count and List | Posters on one line (a phone's pill is its icons only).
     final introLine = intro.isEmpty && !filtered ? null : Intro(intro);
-    final toggle = phone && list.isNotEmpty;
+    final pill = list.isEmpty
+        ? null
+        : phone
+        ? const ViewToggle()
+        : ViewSwitch(place: 'results');
+    // A computer's search narrows by kind with chips that count each (a phone's are in its bar).
+    final kinds = !phone && widget.kind == 'all' && q.isNotEmpty;
     return SliverMainAxisGroup(
       slivers: [
         box(
           PageHeading(
             title: heading,
-            intro: toggle
-                ? Row(
+            bottom: kinds ? Space.s6 : Space.s8,
+            intro: pill == null
+                ? introLine
+                : Row(
                     children: [
                       Expanded(child: introLine ?? const SizedBox.shrink()),
                       const SizedBox(width: Space.s3),
-                      const ViewToggle(),
+                      pill,
                     ],
-                  )
-                : introLine,
+                  ),
           ),
         ),
+        if (kinds) box(KindChips(view: view, router: router)),
         // What the filters have chosen, each with an x, and Clear all.
         box(ChosenFilters(router: router, kind: widget.kind, view: view)),
         // People whose names answer the search, before the titles (person_page.dart).
@@ -546,50 +666,77 @@ class _BrowsePageState extends State<BrowsePage> {
         // A TV's search page offers its recent searches where the remote reaches them.
         if (onTv && widget.kind == 'all' && q.isEmpty && !filtered)
           box(RecentSearchRow(router: router)),
-        IndexSliver(
-          movies: list,
-          kind: kind,
-          empty: empty,
-          router: router,
-          why: view.why,
-          switchable: !toggle,
-        ),
-        // A search that found titles only with nothing to play: said so, rather than offered as
-        // not in Watcher (they're asked about again when due, data/source_checks.dart).
-        if (nothing && hiddenNear.isNotEmpty)
-          box(
-            Padding(
-              padding: EdgeInsets.fromLTRB(g, 0, g, Space.s8),
-              child: Intro(
-                '${hiddenNear.first.title}${hiddenNear.length > 1 ? ' and others are' : ' is'} '
-                'in Watcher, with nothing to play from right now. Watcher looks again soon.',
-              ),
-            ),
-          ),
-        // A search that found nothing: the title it may have meant, a few letters off.
-        if (nothing && hiddenNear.isEmpty)
-          if (meant(q, rows) case final name?)
-            box(
-              Padding(
-                padding: EdgeInsets.fromLTRB(g, 0, g, Space.s6),
-                child: Intro(
-                  'Did you mean $name?',
-                  action: 'Search for it',
-                  onAction: () => searchAgain(name, router),
-                ),
-              ),
-            ),
-        // A search that found nothing: ask for it (requests_page.dart).
-        if (nothing && hiddenNear.isEmpty)
+        if (q.isNotEmpty && list.isNotEmpty)
           box(
             Padding(
               padding: EdgeInsets.symmetric(horizontal: g),
+              child: Semantics(
+                header: true,
+                child: Text(
+                  'Titles',
+                  style: textStyle(size: TypeSize.fs15, weight: 600, color: Tone.silver),
+                ),
+              ),
+            ),
+          ),
+        if (list.isNotEmpty)
+          IndexSliver(
+            movies: list,
+            kind: kind,
+            empty: empty,
+            router: router,
+            why: view.why,
+            switchable: false,
+            // A search's rows of posters have a trail behind them, as Home's shelves do.
+            trails: q.isNotEmpty,
+          )
+        else if (!nothing)
+          box(
+            EmptyState(
+              icon: filtered ? Icons.filter_alt_off_outlined : Icons.movie_outlined,
+              text: empty,
+              seed: q.length + kind.length,
+            ),
+          )
+        // A search that found titles only with nothing to play: said so, rather than offered as
+        // not in Watcher (they're asked about again when due, data/source_checks.dart).
+        else if (hiddenNear.isNotEmpty)
+          box(
+            EmptyState(
+              icon: Icons.schedule,
+              seed: q.length,
+              text:
+                  '${hiddenNear.first.title}${hiddenNear.length > 1 ? ' and others are' : ' is'} '
+                  'in Watcher, with nothing to play from right now. Watcher looks again soon.',
+            ),
+          )
+        // A search that found nothing: the title it may have meant, a few letters off, and a way
+        // to ask for it (requests_page.dart).
+        else ...[
+          box(
+            EmptyState(
+              icon: Icons.search_off,
+              seed: q.length,
+              text: switch (meant(q, rows)) {
+                final name? => 'Nothing matches “$q”. Did you mean $name?',
+                null => empty,
+              },
+              action: meant(q, rows) == null ? null : 'Search for it',
+              onAction: switch (meant(q, rows)) {
+                final name? => () => searchAgain(name, router),
+                null => null,
+              },
+            ),
+          ),
+          box(
+            Center(
               child: AskForSearch(
                 words: q,
                 kind: const {'movies': 'movie', 'series': 'series'}[widget.kind],
               ),
             ),
           ),
+        ],
         SliverToBoxAdapter(
           // A phone keeps no empty footer above its tabs.
           child: Padding(
@@ -700,11 +847,19 @@ class IndexSliver extends StatelessWidget {
     this.place = 'results',
     this.switchable = true,
     this.why = const {},
+    this.trails = false,
+    this.chosen,
+    this.onChoose,
   });
 
   final List<data.Title> movies;
   final String kind;
   final String empty;
+  // A colour trail behind each row of posters (search's results).
+  final bool trails;
+  // Select mode (My list): the ones ticked, and what a tap does instead of opening one.
+  final Set<String>? chosen;
+  final ValueChanged<data.Title>? onChoose;
   final AppRouter router;
   // Why a search found each title through someone, for its row to say (Browsed.why); only a
   // search's own list has any.
@@ -747,7 +902,15 @@ class IndexSliver extends StatelessWidget {
     final g = gutter(width);
     final phone = width <= phoneWidth;
     if (movies.isNotEmpty && app.views.of(place) == ResultsView.posters) {
-      return PosterGrid(movies: movies, kind: kind, router: router, why: why);
+      return PosterGrid(
+        movies: movies,
+        kind: kind,
+        router: router,
+        why: why,
+        trails: trails,
+        chosen: chosen,
+        onChoose: onChoose,
+      );
     }
     if (movies.isEmpty) {
       return SliverToBoxAdapter(
@@ -810,7 +973,7 @@ class _Head extends StatelessWidget {
           ),
           const SizedBox(width: Space.s5),
           SizedBox(
-            width: 84,
+            width: _lengthWidth,
             child: Text(length, style: style, textAlign: TextAlign.right),
           ),
         ],
@@ -820,6 +983,8 @@ class _Head extends StatelessWidget {
 }
 
 const _typeLabel = {'series': 'Series', 'anime': 'Anime'};
+// The length column: room for "327 episodes" on one line.
+const _lengthWidth = 128.0;
 
 class IndexRow extends StatelessWidget {
   const IndexRow({
@@ -920,9 +1085,17 @@ class IndexRow extends StatelessWidget {
                     const SizedBox(width: Space.s5),
                     SizedBox(width: 64, child: year),
                     const SizedBox(width: Space.s5),
+                    // "327 episodes" on one line, never broken over two.
                     SizedBox(
-                      width: 84,
-                      child: Text(m.extent, textAlign: TextAlign.right, style: length),
+                      width: _lengthWidth,
+                      child: Text(
+                        m.extent,
+                        textAlign: TextAlign.right,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.fade,
+                        style: length,
+                      ),
                     ),
                   ],
                 ),

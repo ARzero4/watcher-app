@@ -2520,6 +2520,101 @@ with the original). Today search knows only the original title plus a short hand
   watched downloads"; moving downloads when the folder changes; update size shown on mobile
   data; "Did you mean…" on an empty search; a thumbs down hides the title from Home shelves.
 
+## Planned: the UI deep dive of 9 Dec, after 1.0.20 (asked 9 Dec; nothing below is built yet)
+
+Two visual reviews: every page and overlay rendered with real fonts and data, then looked at,
+at 1366x768, 1920x1080, 2560x1440 and TV 960x540 (computers), and at phone and tablet sizes
+(phones; its findings are added below as section 7). Done since 1.0.20 and waiting for the next
+release: all shelves but Continue watching move on every device and every shelf has a trail
+(Continue watching's still); Show on my Home in the poster menu, as an "On Home" mark in My list
+(its own chip beside Not started, Watching, Watched) rather than a separate list; notes up to
+720 px wide, and on phones the action on its own line under the words; the full source pass
+dropped (titles are checked only as they're about to be shown).
+
+### 1. Real bugs first
+- "More from <director>" overflows past 7 titles on windows over 1100 px wide; cards 8+ can't be
+  reached (person_page.dart:553 into CardShelf). Scroll when there are more than 7.
+- The filter sheet's People box draws as an error box once a catalogue has people (no Material
+  ancestor, person_page.dart:714).
+- The still trail paints after its row is gone (conveyor.dart:1013): a mounted check.
+- Poster captions take the director's last word: "Jr., 2024", "D., 2026" (catalogue.dart:125).
+  Use the surname rule from people.dart, skipping initials and suffixes.
+- The player's and the remote sheet's notes are still raw full-width bars; send them through the
+  one note style.
+
+### 2. Title page: the same hero as Home
+- Full-width backdrop from the window's top, behind the header, fading into the page, with
+  Home's shade; title, facts and Play over its lower left. No backdrop: the poster blurred behind
+  a darker shade, never an empty frame. TV: no black frame, buttons on one row.
+- The ⋯ list becomes a row of round icon buttons (44 px, 12 apart) under Play: My list,
+  Download, Trailer, Watched, Show on my Home, I like this, Not for me, Notify, Play on another
+  device; a short label under each (always on TV; on hover or focus on computers), filled when
+  on. Same actions as now. Phones keep one row of the most used and ⋯ for the rest.
+- Below the hero: the overview on the left (at most 720 wide), facts on the right with the
+  credits merged in; no glow line; episodes rows tighter, the season choice beside the
+  "Episodes" heading; an unreleased title shows its date and Notify.
+
+### 3. My list, Year in review and search on computers
+- My list: a heading line with a summary ("23 titles · 6 watching · 4 new episodes") and Coming
+  soon at the right; one 44 px toolbar: kind chips | state chips (Not started, Watching, Watched,
+  On Home), then Sort, List/Posters and Select at the right. Select mode keeps the grid with
+  checkboxes on the posters and a bar of actions at the bottom. List mode: real columns (title,
+  director or star, genre, progress, year, length, added) with thumbnails; length never wraps.
+- Year in review: a hero from the most-watched title's backdrop with four big numbers across
+  its foot; then two columns: most watched posters and 12 month bars on the left, genre bars
+  and the longest binge on the right. From data Watcher already keeps.
+- Search: the count and List/Posters on one line; chips to narrow by kind with counts; the
+  People row; then the titles with a still trail behind each row of posters; a proper empty
+  state. Grid captions in one order everywhere ("Nolan, 2014"), never cut mid-word.
+
+### 4. One layout system on computers
+- One rule for page columns: grids and shelves use the full width; single-column pages (My list's
+  list mode, Settings, Downloads, Controls, Requests, Coming soon, Licences) centre at 960 with
+  their text left-aligned. Settings on computers: sections on the left (240), the rows on the
+  right (640); a section with one row is folded into its neighbour; on/off settings are switches.
+- Dialogs as on computers: [Cancel] [Sign out] side by side at the right; a themed Licences page;
+  sign-in in two columns on computers (art left, a 420 form right).
+- Shelves start on the same left edge as their headings; gaps between shelves 72 on short
+  windows; poster hover grows slightly with a soft ring; the held poster stays lit above the
+  dimming; the 5-option arc never covers a heading on TV; the first arrow key lands on the page,
+  not the window's Maximise.
+- Small things: curly quotes everywhere, one control height on the Add-ons page, the player
+  Options popover without a second Close, one casing for summaries.
+
+### 5. Stars in empty black
+A few small glowing stars, far apart (about one per 90,000 px², at least 140 px apart), drawn
+only where nothing else is: below a page's content, in the margins beside a centred column and in
+empty states, never behind text. Seeded, so a page's stars don't move between visits; a slow
+twinkle at most, still with reduced motion or Data Saver; half as many on TV; none on phones.
+
+### 6. Notes
+Already done: up to 720 px wide on computers so a sentence stays on one line; on phones the
+action (Update, Undo) on its own line under the words. Every note through the one style.
+
+### 7. Phones and tablets
+- Chip rows never run off the screen: My list's chips (cut mid-chip at every width), the
+  header's type chips at the largest display size, the person page's mixed row (one row per
+  group), the title page's action row (My list as a round icon); a fade at the end while more
+  is off screen, and the chosen chip scrolled into view.
+- Segmented choices (Mobile data, Next episodes, speed limit, player) drawn the height of their
+  touch area, one-line labels, a list when tight; the filter sheet's Show button beside Clear.
+- Notes: the stacked action at the right, stacking only when one line won't fit; the update and
+  offline notes in the same style ([Not now] [Update] on their own line on phones); the player's
+  "isn't available" note above the tab bar.
+- Title page hero as Home's on phones and tablets; landscape heroes capped at 60% of the height;
+  icons-only tabs or a side rail in landscape; "No source right now" quiet, not a white Play.
+- Forms: one field height (the password box isn't taller), one button style, the button kept
+  above the keyboard; Settings sheets and margins consistent; Controls on a phone explains the
+  player's touch gestures; Downloads rows at large text; the player's Options full width in
+  portrait; Year in review in 2 columns on phones, 4 on tablets.
+
+### Order
+1. Section 1 bugs and the waiting items (half a day), released on their own if you like.
+2. Title page hero and icon row (2), stars (5) — about a day.
+3. My list, Year in review, search (3), and the layout system (4) — about 1.5 days.
+4. Phones and tablets (7) — about a day.
+Each page checked again with the screenshot sweep at every size before it's called done.
+
 ## Planned: the deep dive of 9 Dec, after 1.0.19 (asked 9 Dec; nothing below is built unless marked)
 
 Seven read-only reviews (Home, pages, player and streaming, data/Android/Windows, service, input

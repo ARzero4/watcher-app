@@ -10,6 +10,7 @@ import '../android/host.dart';
 import '../app.dart';
 import '../browse/browse_page.dart' show CentredPage, PageHeading, Intro;
 import '../data/catalogue.dart' as data;
+import '../design/empty_state.dart';
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
@@ -17,12 +18,14 @@ import '../home/widgets.dart' show ThumbTitle;
 import '../main.dart' show tvOverscan;
 import '../player/menu_parts.dart' show MenuSegments;
 import '../player/streams.dart' show watchHref;
+import '../shell/dialog_buttons.dart';
 import '../shell/note.dart' show showNote, showNoteWith;
 import '../shell/router.dart';
 import '../shell/settings_page.dart' show dialogWidth;
 import 'downloads.dart';
 
-const _limits = [0, 1, 5, 10, 25];
+// The speed limits to choose from, in MB/s; 0 is none.
+const downloadLimits = [0, 1, 5, 10, 25];
 final _phone = Platform.isAndroid || Platform.isIOS;
 
 // Downloading or waiting its turn: what Pause stops.
@@ -198,20 +201,12 @@ class _Empty extends StatelessWidget {
   final AppRouter router;
 
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 60 * 9.1),
-        child: Text(
-          'Nothing downloaded yet. Choose Download on a film or show’s page to watch it here '
-          'without the internet.',
-          style: textStyle(color: Tone.silver),
-        ),
-      ),
-      const SizedBox(height: Space.s5),
-      FilterButton(label: 'Find something to watch', onTap: () => router.go('/')),
-    ],
+  Widget build(BuildContext context) => EmptyState(
+    icon: Icons.download_outlined,
+    text: 'Nothing downloaded yet. Choose Download on a film or show’s page to watch it here without the internet.',
+    action: 'Find something to watch',
+    onAction: () => router.go('/'),
+    seed: 21,
   );
 }
 
@@ -537,25 +532,25 @@ Future<bool?> _askRemove(
               style: textStyle(color: Tone.silver),
             ),
             const SizedBox(height: Space.s6),
-            Wrap(
-              spacing: Space.s2,
-              runSpacing: Space.s2,
+            DialogButtons(
               children: [
-                FilterButton(
+                // On a TV, the remote starts on the choice that changes nothing.
+                _FocusFirst(
+                  child: DialogButton(label: 'Cancel', onTap: () => Navigator.of(context).pop()),
+                ),
+                if (keep)
+                  DialogButton(
+                    label: many ? 'Keep the files' : 'Keep the file',
+                    onTap: () => Navigator.of(context).pop(false),
+                  ),
+                DialogButton(
                   label: !keep
                       ? 'Remove'
                       : many
                       ? 'Delete the files'
                       : 'Delete the file',
+                  primary: true,
                   onTap: () => Navigator.of(context).pop(true),
-                ),
-                if (keep)
-                  FilterButton(
-                    label: many ? 'Keep the files' : 'Keep the file',
-                    onTap: () => Navigator.of(context).pop(false),
-                  ),
-                _FocusFirst(
-                  child: FilterButton(label: 'Cancel', onTap: () => Navigator.of(context).pop()),
                 ),
               ],
             ),
@@ -700,7 +695,7 @@ class DownloadSettings extends StatelessWidget {
     final advanced = MenuSegments<int>(
       label: 'Speed limit',
       value: d.limit ~/ (1024 * 1024),
-      options: _limits,
+      options: downloadLimits,
       onChange: (n) => d.setSettings(limit: n * 1024 * 1024),
       show: (n) => n == 0 ? 'None' : '$n MB/s',
     );
@@ -737,17 +732,7 @@ class DownloadSettings extends StatelessWidget {
               ),
               // An Android phone picks a folder with Android's own picker; a TV has none.
               if (!_phone || (Platform.isAndroid && !onTv))
-                FilterButton(
-                  label: 'Change folder',
-                  onTap: () async {
-                    if (Platform.isAndroid) return _chooseOnPhone(context, d);
-                    final chosen = await getDirectoryPath();
-                    if (chosen == null) return;
-                    final before = await d.place;
-                    d.setSettings(folder: chosen);
-                    if (context.mounted) await _offerMove(context, d, before);
-                  },
-                ),
+                FilterButton(label: 'Change folder', onTap: () => changeDownloadFolder(context, d)),
               if (Platform.isAndroid && d.folder.isNotEmpty)
                 FilterButton(
                   label: 'Use Watcher’s storage',
@@ -763,6 +748,17 @@ class DownloadSettings extends StatelessWidget {
       ],
     );
   }
+}
+
+// Another folder for downloads, chosen with the system's picker (Android's own on a phone),
+// with the offer to move what's already saved there.
+Future<void> changeDownloadFolder(BuildContext context, Downloads d) async {
+  if (Platform.isAndroid) return _chooseOnPhone(context, d);
+  final chosen = await getDirectoryPath();
+  if (chosen == null) return;
+  final before = await d.place;
+  d.setSettings(folder: chosen);
+  if (context.mounted) await _offerMove(context, d, before);
 }
 
 // A folder of the phone's own for downloads: chosen with Android's picker, and written to
@@ -872,14 +868,16 @@ Future<bool?> _askYesNo(
             const SizedBox(height: Space.s3),
             Text(text, style: textStyle(color: Tone.silver)),
             const SizedBox(height: Space.s6),
-            Wrap(
-              spacing: Space.s2,
-              runSpacing: Space.s2,
+            DialogButtons(
               children: [
-                FilterButton(label: yes, onTap: () => Navigator.of(context).pop(true)),
                 // On a TV, the remote starts on the choice that changes nothing.
                 _FocusFirst(
-                  child: FilterButton(label: no, onTap: () => Navigator.of(context).pop(false)),
+                  child: DialogButton(label: no, onTap: () => Navigator.of(context).pop(false)),
+                ),
+                DialogButton(
+                  label: yes,
+                  primary: true,
+                  onTap: () => Navigator.of(context).pop(true),
                 ),
               ],
             ),
@@ -919,12 +917,14 @@ Future<bool?> _askAccess(BuildContext context) => showDialog<bool>(
               style: textStyle(color: Tone.silver),
             ),
             const SizedBox(height: Space.s6),
-            Wrap(
-              spacing: Space.s2,
-              runSpacing: Space.s2,
+            DialogButtons(
               children: [
-                FilterButton(label: 'Continue', onTap: () => Navigator.of(context).pop(true)),
-                FilterButton(label: 'Cancel', onTap: () => Navigator.of(context).pop(false)),
+                DialogButton(label: 'Cancel', onTap: () => Navigator.of(context).pop(false)),
+                DialogButton(
+                  label: 'Continue',
+                  primary: true,
+                  onTap: () => Navigator.of(context).pop(true),
+                ),
               ],
             ),
           ],
@@ -1042,6 +1042,8 @@ class _Row extends StatelessWidget {
             label: 'Remove',
             onTap: () => _confirmRemove(context, d),
           ),
+        // Boxed as the others are, though the whole row plays too.
+        if (done) _IconButton(icon: Icons.play_arrow, label: 'Play', onTap: play),
       ];
       Widget row(bool hover) => Container(
         padding: const EdgeInsets.symmetric(vertical: Space.s3),
@@ -1049,16 +1051,47 @@ class _Row extends StatelessWidget {
           color: hover ? Tone.surface3 : null,
           border: const Border(bottom: BorderSide(color: Tone.rule)),
         ),
-        child: Row(
-          children: [
-            ...thumb,
-            Expanded(child: about),
-            for (final b in buttons) ...[const SizedBox(width: Space.s2), b],
-            if (done) ...[
-              const SizedBox(width: Space.s2),
-              const Icon(Icons.play_arrow, size: 26, color: Tone.print),
-            ],
-          ],
+        child: LayoutBuilder(
+          builder: (context, box) {
+            // A narrow screen or large text: the buttons go under the words rather than
+            // squeeze them into a thin column.
+            final room =
+                box.maxWidth -
+                (nested ? 0 : 44 + Space.s4) -
+                buttons.length * (controlHeight + Space.s2);
+            final under = room < 200 * MediaQuery.textScalerOf(context).scale(1);
+            if (!under) {
+              return Row(
+                children: [
+                  ...thumb,
+                  Expanded(child: about),
+                  for (final b in buttons) ...[const SizedBox(width: Space.s2), b],
+                ],
+              );
+            }
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ...thumb,
+                    Expanded(child: about),
+                  ],
+                ),
+                const SizedBox(height: Space.s2),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    for (final (i, b) in buttons.indexed) ...[
+                      if (i > 0) const SizedBox(width: Space.s2),
+                      b,
+                    ],
+                  ],
+                ),
+              ],
+            );
+          },
         ),
       );
       return _swipeToRemove(

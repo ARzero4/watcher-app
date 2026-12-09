@@ -224,9 +224,9 @@ void main() {
       final d = downloads([]);
       made.add(d);
       // How many at once, and in how many parts, are no longer choices, so not said.
-      expect(downloadSummary(d), 'no speed limit');
+      expect(downloadSummary(d), 'No speed limit');
       d.setSettings(limit: 5 * 1024 * 1024, smart: true);
-      expect(downloadSummary(d), 'up to 5 MB/s, next episodes by themselves');
+      expect(downloadSummary(d), 'Up to 5 MB/s, next episodes by themselves');
     });
 
     testWidgets('the version is said once', (tester) async {

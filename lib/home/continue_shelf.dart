@@ -1,7 +1,8 @@
-// Continue watching: a still row, in the order things were left, as a list of what to resume.
+// Continue watching: a still row, in the order things were left, as a list of what to resume. It
+// doesn't move, but has a colour trail behind it as the moving shelves do (StillTrail).
 // A card plays straight on from where it was left (its options keep Details, Remove and, for a
 // film, Mark as watched), says where ("S2 E4 · 18 min left"), and on a computer has an × to take
-// it out, with Undo. A phone or a TV leaves the poster clear: there Remove is in its options, held
+// it out, with Undo. A phone, tablet or TV leaves the poster clear: Remove is in its options, held
 // down. See all lists every one.
 import 'dart:math';
 
@@ -18,6 +19,7 @@ import '../player/streams.dart' show watchHref;
 import '../shell/note.dart';
 import '../shell/router.dart';
 import '../title/title_page.dart' show episodeIsOut, episodeName, upNext;
+import 'conveyor.dart' show StillTrail, Trail;
 import 'widgets.dart';
 
 const _shown = 7;
@@ -88,10 +90,12 @@ data.Title? titleOfPlace(Map<String, dynamic> place) {
 }
 
 class ContinueShelf extends StatelessWidget {
-  const ContinueShelf({super.key, required this.places, required this.router});
+  const ContinueShelf({super.key, required this.places, required this.router, this.trail});
 
   final List<Map<String, dynamic>> places;
   final AppRouter router;
+  // Its colour trail, shown under the page with the moving shelves' (MovingShelves, Trailed).
+  final Trail? trail;
 
   Widget card(BuildContext context, Map<String, dynamic> place, data.Title m, double w) => Stack(
     children: [
@@ -103,7 +107,8 @@ class ContinueShelf extends StatelessWidget {
         inContinue: true,
         onTap: () => router.go(placeHref(place)),
       ),
-      if (!onTv && !phoneLayout(MediaQuery.sizeOf(context)))
+      // Not on a TV, phone or tablet, where it would always show: Remove is in its options there.
+      if (!onTv && !handheld && !phoneLayout(MediaQuery.sizeOf(context)))
         Positioned(
           top: Space.s1,
           right: Space.s1,
@@ -142,10 +147,10 @@ class ContinueShelf extends StatelessWidget {
         : width <= phoneWidth
         ? width * 0.3
         : (width * 0.22).clamp(150.0, double.infinity);
-    final cards = [
+    List<Widget> cards(GlobalKey Function(int i) keyOf) => [
       for (final (i, (p, m)) in shown.indexed) ...[
         if (i > 0) const SizedBox(width: Space.s5),
-        SizedBox(width: w, child: card(context, p, m, w)),
+        SizedBox(key: keyOf(i), width: w, child: card(context, p, m, w)),
       ],
     ];
     // See all's target is taller than the heading's line on a touch screen: the gap under it is
@@ -156,39 +161,44 @@ class ContinueShelf extends StatelessWidget {
             touchTarget - headingSize(width) * 1.2 * MediaQuery.textScalerOf(context).scale(1),
           )
         : 0.0;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Padding(
-          padding: EdgeInsets.only(
-            left: g,
-            right: g,
-            bottom: max(0.0, shelfHeadGap(width) - over / 2),
-          ),
-          child: Row(
-            children: [
-              const Expanded(child: ShelfHeading(title: 'Continue watching')),
-              if (known.length > _shown)
-                LinkButton(label: 'See all', onTap: () => router.go('/continue')),
-            ],
-          ),
-        ),
-        if (wide)
+    return StillTrail(
+      trail: trail,
+      movies: [for (final (_, m) in shown) m],
+      pixels: (w * MediaQuery.devicePixelRatioOf(context)).round(),
+      builder: (context, keyOf) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
           Padding(
-            padding: EdgeInsets.symmetric(horizontal: g),
-            child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: cards),
-          )
-        else
-          ScrollConfiguration(
-            behavior: ScrollConfiguration.of(context)
-                .copyWith(dragDevices: PointerDeviceKind.values.toSet()),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: EdgeInsets.fromLTRB(g, 0, g, Space.s3),
-              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: cards),
+            padding: EdgeInsets.only(
+              left: g,
+              right: g,
+              bottom: max(0.0, shelfHeadGap(width) - over / 2),
+            ),
+            child: Row(
+              children: [
+                const Expanded(child: ShelfHeading(title: 'Continue watching')),
+                if (known.length > _shown)
+                  LinkButton(label: 'See all', onTap: () => router.go('/continue')),
+              ],
             ),
           ),
-      ],
+          if (wide)
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: g),
+              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: cards(keyOf)),
+            )
+          else
+            ScrollConfiguration(
+              behavior: ScrollConfiguration.of(context)
+                  .copyWith(dragDevices: PointerDeviceKind.values.toSet()),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: EdgeInsets.fromLTRB(g, 0, g, Space.s3),
+                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: cards(keyOf)),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

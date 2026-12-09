@@ -3,6 +3,28 @@ What's new in Watcher
 Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
 
 
+1.0.21  (9 December)
+
+- Home: every shelf moves except Continue watching, and every shelf has its glowing trail.
+- A title's page opens with a full-width picture like Home's, with its actions as a row of
+  icons.
+- Names in a title's credits open the person's page, and the facts sit beside the story.
+- My list has a summary line and one toolbar with Not started, Watching, Watched and On Home.
+  List view has real columns, and selecting keeps the posters.
+- "Show on my Home" is in a poster's hold menu, and puts the title in My list under On Home.
+- Year in review has a picture, big numbers, months and genres.
+- Search shows how many of each kind it found, and people too, with a trail behind the results.
+- Settings on computers shows its sections beside their options, with switches.
+- Sign-in on computers is in two columns.
+- Computers and TVs: a few soft stars in empty black spaces.
+- Notes are wider, and on phones their button sits on its own line.
+- Phones: rows of chips never run off the screen.
+- Esc (or a controller's B), a poster under the mouse and a held poster stay lit.
+- TVs: pictures reach the edges of the screen.
+- Many smaller fixes: captions name directors properly, "More from" scrolls past seven titles,
+  the People filter works, and the Licences page looks like the rest of Watcher.
+
+
 1.0.20  (9 December)
 
 - Films no longer freeze when a copy is slow to start, and Watcher gives busy hosts a rest

@@ -10,6 +10,7 @@ import 'package:watcher/access/code_field.dart';
 import 'package:watcher/access/invite_link.dart';
 import 'package:watcher/access/last_username.dart';
 import 'package:watcher/design/tokens.dart';
+import 'package:watcher/shell/wordmark.dart';
 
 // Answers the code check as told, and counts how often it was asked.
 class _Api implements Api {
@@ -300,4 +301,52 @@ void main() {
       }
     });
   }
+
+  group('sign-in on a computer', () {
+    for (final size in [const Size(1366, 768), const Size(1920, 1080)]) {
+      testWidgets('at ${size.width.toInt()}x${size.height.toInt()}: art left, a 420 form right', (
+        tester,
+      ) async {
+        await open(tester, 'valid', size: size);
+        expect(tester.takeException(), isNull);
+        final name = tester.getRect(find.byType(AccessField).first);
+        // The form, 420 across, on the right half.
+        expect(name.width, moreOrLessEquals(signInFormWidth, epsilon: 1));
+        expect(name.left, greaterThan(size.width / 2));
+        // The wordmark on the left, not over the form.
+        final mark = tester.getRect(find.byType(Wordmark));
+        expect(mark.right, lessThan(name.left));
+        expect(mark.center.dy, moreOrLessEquals(size.height / 2, epsilon: 2));
+        // Every part of the form on screen, nothing against the bottom edge.
+        final last = tester.getRect(find.text('I have an invite'));
+        expect(last.bottom, lessThan(size.height - Space.s10));
+        expect(tester.getRect(find.text('Welcome back.')).top, greaterThan(Space.s10));
+      });
+    }
+
+    testWidgets('a password box is as tall as a name box, its eye inside', (tester) async {
+      await open(tester, 'valid', size: const Size(1366, 768));
+      final boxes = [
+        for (final f in find.byType(TextField).evaluate())
+          tester
+              .getSize(
+                find.ancestor(of: find.byWidget(f.widget), matching: find.byType(Container)).first,
+              )
+              .height,
+      ];
+      expect(boxes, hasLength(2));
+      expect(boxes[0], boxes[1]);
+    });
+
+    testWidgets('a TV and a phone keep the one column', (tester) async {
+      onTv = true;
+      addTearDown(() => onTv = false);
+      await open(tester, 'valid', size: const Size(960, 540));
+      expect(signInColumns(const Size(960, 540)), isFalse);
+      final mark = tester.getRect(find.byType(Wordmark));
+      final name = tester.getRect(find.byType(AccessField).first);
+      expect(mark.left, moreOrLessEquals(name.left, epsilon: 1));
+      expect(signInColumns(const Size(412, 915)), isFalse);
+    });
+  });
 }

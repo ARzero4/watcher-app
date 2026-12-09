@@ -1,10 +1,12 @@
-// Settings, laid out as streaming apps do: a short page with the account on top and a row for
-// each kind of setting, its icon, its name and what it's set to, each opening a page of its own
-// (/settings/watching and the like) with the settings themselves in cards of rows: how films
-// play, downloads and data, notifications, the account, and about Watcher (its updates, its
-// version, its controls, and the licence page, which opens with the LGPL notice for the engine
-// and the credits for the film data and art). Add-ons opens its own page. The catalogue updates
-// by itself, so it has no row.
+// Settings, laid out as streaming apps do. On a phone, a TV and a narrow window: a short page
+// with the account on top and a row for each kind of setting, its icon, its name and what it's
+// set to, each opening a page of its own (/settings/watching and the like) with the settings
+// themselves in cards of rows: how films play, downloads and data, notifications, add-ons, the
+// account, and about Watcher (its updates, its version, its controls, and the licence page, which
+// opens with the credits for the film data and art). On a computer's wide window the two sit
+// side by side: the kinds down the left, the chosen one's settings on the right, a kind of a
+// single setting folded into its neighbour. On and off settings are switches in their rows. The
+// catalogue updates by itself, so it has no row.
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
@@ -14,7 +16,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 
 import '../android/notify_ask.dart';
 import '../app.dart';
-import '../browse/browse_page.dart' show CentredPage, PageColumn, PageHeading;
+import '../browse/addons_page.dart' show AddonsPage;
+import '../browse/browse_page.dart' show PageColumn, PageHeading;
 import '../data/library.dart' show regionName;
 import '../data/store.dart';
 import '../data/ui_memory.dart';
@@ -23,7 +26,8 @@ import '../design/display_size.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../downloads/downloads.dart' show Downloads, MobileData, mobileDataLines, mobileDataNames;
-import '../downloads/downloads_page.dart' show showDownloadSettings;
+import '../downloads/downloads_page.dart'
+    show changeDownloadFolder, downloadLimits, showDownloadSettings;
 import '../input/controller.dart' show Controllers;
 import '../main.dart' show tvOverscan;
 import '../player/net_speed.dart' show dataSaverOn, network;
@@ -31,13 +35,22 @@ import '../player/player_menu.dart' show LastInput;
 import '../player/prefs.dart' show PlayerPrefs, introChoices;
 import 'account_card.dart';
 import 'controls_page.dart' show controlsHere, controlsSummary;
+import 'licences_page.dart';
+import 'page_frame.dart';
 import 'router.dart';
 import 'update_check.dart';
 import 'year_page.dart' show yearReviewDue, yearReviewed;
 
-// Settings' column on a wide window: narrower than other pages', as a phone's settings are, in
-// the middle. A phone's is its whole width, less the margins.
+// Settings' column on a window too narrow for two panes: narrower than other pages', as a
+// phone's settings are, in the middle. A phone's is its whole width, less the margins.
 const settingsColumnWidth = 580.0;
+
+// A computer's wide window: the kinds of setting down the left, the chosen kind's settings on the
+// right, together the one column width of a single-column page.
+const settingsListWidth = 240.0, settingsRowsWidth = 640.0;
+// A tablet held sideways gets them too, from a little narrower, the rows' side giving way.
+bool settingsPanes(Size size) =>
+    !onTv && !phoneLayout(size) && size.width >= (handheld ? 900 : 1100);
 
 // What Settings reads and changes: the app's own, or a test's.
 class SettingsData {
@@ -72,12 +85,13 @@ SettingsData Function() settingsData = () => SettingsData(
   username: app.api.username,
 );
 
-// Settings' own pages, each opened from a row on the main page. Add-ons has a page elsewhere
-// (/addons), opened from a row between them.
+// Settings' own pages, each opened from a row on the main page. Add-ons' row there opens its own
+// page (/addons); beside the others on a wide window, it's one of them.
 enum SettingsSection {
   watching('Watching', Icons.play_circle_outline),
   data('Downloads & data', Icons.download_outlined),
   notifications('Notifications', Icons.notifications_none),
+  addons('Add-ons', Icons.extension_outlined),
   account('Account', Icons.manage_accounts_outlined),
   about('About', Icons.info_outline);
 
@@ -108,7 +122,8 @@ Listenable _changes(SettingsData d) => Listenable.merge([
   Controllers.shared,
 ]);
 
-// Settings' main page: who's signed in, then a row for each kind of setting.
+// Settings' main page: who's signed in, then a row for each kind of setting. On a wide window,
+// the two panes with Watching chosen.
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key, required this.router});
 
@@ -116,6 +131,9 @@ class SettingsPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (settingsPanes(MediaQuery.sizeOf(context))) {
+      return SettingsPanes(section: SettingsSection.watching, router: router);
+    }
     final d = settingsData();
     return SettingsColumn(
       title: 'Settings',
@@ -123,30 +141,18 @@ class SettingsPage extends StatelessWidget {
         listenable: _changes(d),
         builder: (context, _) {
           final rows = <(String, SettingsRow)>[
-            for (final s in SettingsSection.values) ...[
-              // Add-ons sits after Notifications, before the account.
-              if (s == SettingsSection.account)
-                (
-                  '/addons',
-                  SettingsRow(
-                    icon: Icons.extension_outlined,
-                    title: 'Add-ons',
-                    value: 'Where streams come from',
-                    valueLines: 1,
-                    onTap: () => router.go('/addons'),
-                  ),
-                ),
+            for (final s in SettingsSection.values)
               (
-                s.path,
+                // Add-ons opens its own page.
+                s == SettingsSection.addons ? '/addons' : s.path,
                 SettingsRow(
                   icon: s.icon,
                   title: s.title,
                   value: sectionSummary(s, d),
                   valueLines: 1,
-                  onTap: () => router.go(s.path),
+                  onTap: () => router.go(s == SettingsSection.addons ? '/addons' : s.path),
                 ),
               ),
-            ],
           ];
           // Back from one of them, the focus is on the row that opened it.
           final back = rows.indexWhere((r) => r.$1 == router.ahead?.path);
@@ -167,7 +173,8 @@ class SettingsPage extends StatelessWidget {
   }
 }
 
-// One of Settings' own pages: its settings, in cards.
+// One of Settings' own pages: its settings, in cards. On a wide window, the two panes with it
+// chosen.
 class SettingsSectionPage extends StatelessWidget {
   const SettingsSectionPage({super.key, required this.section, required this.router});
 
@@ -176,43 +183,211 @@ class SettingsSectionPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (settingsPanes(MediaQuery.sizeOf(context))) {
+      return SettingsPanes(section: section, router: router);
+    }
     final d = settingsData();
     return SettingsColumn(
       title: section.title,
       child: FocusStart(
         child: ListenableBuilder(
           listenable: _changes(d),
-          builder: (context, _) => switch (section) {
-            SettingsSection.watching => SettingsCard(rows: watchingRows(context, d)),
-            SettingsSection.data => SettingsCard(rows: dataRows(context, d)),
-            SettingsSection.notifications => SettingsCard(
-              rows: [
-                // The bell on a series' page follows or stops one series (series_alerts.dart).
-                SettingsRow(
-                  icon: Icons.notifications_none,
-                  title: 'New episodes',
-                  value: SeriesAlerts.shared.on
-                      ? 'Told for series in My list or watched lately'
-                      : 'Off: only in Coming soon',
-                  onTap: () => SeriesAlerts.shared.setOn(!SeriesAlerts.shared.on),
-                ),
-                if (NotifyAsk.shared.offLine) NotificationsOffRow(ask: NotifyAsk.shared),
-              ],
-            ),
-            SettingsSection.account => AccountCard(router: router, now: d.now()),
-            SettingsSection.about => Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                UpdatesCard(updates: d.updates),
-                const SizedBox(height: Space.s4),
-                AboutCard(router: router, version: d.version),
-              ],
-            ),
-          },
+          builder: (context, _) => sectionBody(context, d, section, router),
         ),
       ),
     );
   }
+}
+
+// The kinds shown down the left of a wide window: Notifications, a single switch there, is
+// folded into Watching.
+const panesSections = [
+  SettingsSection.watching,
+  SettingsSection.data,
+  SettingsSection.addons,
+  SettingsSection.account,
+  SettingsSection.about,
+];
+
+// Where a kind's settings are on a wide window: its own, or the kind it's folded into.
+SettingsSection paneOf(SettingsSection s) =>
+    s == SettingsSection.notifications ? SettingsSection.watching : s;
+
+// What a kind of setting holds, under its heading or beside the list of kinds. [panes] folds
+// Notifications into Watching and puts who's signed in at the top of Account.
+Widget sectionBody(
+  BuildContext context,
+  SettingsData d,
+  SettingsSection section,
+  AppRouter router, {
+  bool panes = false,
+}) => switch (section) {
+  SettingsSection.watching => SettingsCard(
+    rows: [...watchingRows(context, d), if (panes) ...notificationRows()],
+  ),
+  SettingsSection.data => SettingsCard(rows: dataRows(context, d)),
+  SettingsSection.notifications => SettingsCard(rows: notificationRows()),
+  SettingsSection.addons => const AddonsPage(inSettings: true),
+  SettingsSection.account => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      if (panes) ...[AccountLine(username: d.username), const SizedBox(height: Space.s4)],
+      AccountCard(router: router, now: d.now()),
+    ],
+  ),
+  SettingsSection.about => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      UpdatesCard(updates: d.updates),
+      const SizedBox(height: Space.s4),
+      AboutCard(router: router, version: d.version),
+    ],
+  ),
+};
+
+// Notifications: new episodes (the bell on a series' page follows or stops one series,
+// series_alerts.dart), and a way to Android's own switch while it keeps them off.
+List<Widget> notificationRows() => [
+  SettingsRow(
+    icon: Icons.notifications_none,
+    title: 'New episodes',
+    value: 'Told when series in My list or watched lately have new ones',
+    on: SeriesAlerts.shared.on,
+    onTap: () => SeriesAlerts.shared.setOn(!SeriesAlerts.shared.on),
+  ),
+  if (NotifyAsk.shared.offLine) NotificationsOffRow(ask: NotifyAsk.shared),
+];
+
+// A computer's wide window: the kinds down the left (240), the chosen one's settings on the
+// right (640). Choosing another kind changes the address in place (/settings/account), so Back
+// still leaves Settings.
+class SettingsPanes extends StatelessWidget {
+  const SettingsPanes({super.key, required this.section, required this.router});
+
+  final SettingsSection section;
+  final AppRouter router;
+
+  @override
+  Widget build(BuildContext context) {
+    final d = settingsData();
+    final shown = paneOf(section);
+    return SingleColumnPage(
+      seed: 3,
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: Space.s24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const PageHeading(title: 'Settings'),
+            PageColumn(
+              width: singleColumnWidth,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: settingsListWidth,
+                    // Kept on the kind just chosen with a key, as the page is drawn afresh.
+                    child: FocusStart(
+                      at: panesSections.indexOf(shown),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (final s in panesSections)
+                            SectionTab(
+                              section: s,
+                              chosen: s == shown,
+                              onTap: () => router.go(s.path, replace: true),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: Space.s8),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.topRight,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: settingsRowsWidth),
+                        child: ListenableBuilder(
+                          listenable: _changes(d),
+                          builder: (context, _) => Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Semantics(
+                                header: true,
+                                child: Text(
+                                  shown.title,
+                                  style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
+                                ),
+                              ),
+                              const SizedBox(height: Space.s4),
+                              sectionBody(context, d, shown, router, panes: true),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// One kind in the list down the left: lit while it's the one shown.
+class SectionTab extends StatelessWidget {
+  const SectionTab({super.key, required this.section, required this.chosen, required this.onTap});
+
+  final SettingsSection section;
+  final bool chosen;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: Space.s1),
+    child: Semantics(
+      selected: chosen,
+      child: Tap(
+        onTap: onTap,
+        label: section.title,
+        builder: (_, hover) => Container(
+          height: controlHeight,
+          padding: const EdgeInsets.symmetric(horizontal: Space.s3),
+          decoration: BoxDecoration(
+            color: chosen
+                ? Tone.surface3
+                : hover
+                ? Tone.surface1
+                : null,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Row(
+            children: [
+              Icon(section.icon, size: 20, color: chosen || hover ? Tone.print : Tone.silver),
+              const SizedBox(width: Space.s3),
+              Expanded(
+                child: Text(
+                  section.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: textStyle(
+                    size: TypeSize.fs15,
+                    weight: chosen ? 600 : 500,
+                    height: 1.2,
+                    color: chosen || hover ? Tone.print : Tone.silver,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 // A Settings page's heading and its column, the column narrower than other pages' and in the
@@ -224,9 +399,8 @@ class SettingsColumn extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => CentredPage(
-    width: settingsColumnWidth,
-    child: Padding(
+  Widget build(BuildContext context) {
+    final column = Padding(
       padding: const EdgeInsets.only(bottom: Space.s24),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -235,8 +409,12 @@ class SettingsColumn extends StatelessWidget {
           PageColumn(width: settingsColumnWidth, child: child),
         ],
       ),
-    ),
-  );
+    );
+    // A phone's bar names the page at the left, so its column starts there too (a phone held
+    // sideways), rather than in the middle under it.
+    if (phoneLayout(MediaQuery.sizeOf(context))) return column;
+    return SingleColumnPage(seed: 3, width: settingsColumnWidth, child: column);
+  }
 }
 
 // Whether a page should put the focus on a row as it shows: on a TV, and after a key, a remote
@@ -291,20 +469,21 @@ String sectionSummary(SettingsSection s, SettingsData d) {
   return switch (s) {
     SettingsSection.watching => [
       regionName(d.store.region),
-      '${displaySteps[displaySize.step]} size',
+      '${displaySteps[displaySize.step]!.toLowerCase()} size',
       _introSummary[d.prefs.intros] ?? '',
     ].where((p) => p.isNotEmpty).join(', '),
     SettingsSection.data => [
-      _capital(downloadSummary(d.downloads)),
-      if (phone) 'mobile data: ${mobileDataNames[d.downloads.mobileData]}',
-      if (phone && network.value.dataSaver) 'Data Saver is on',
+      downloadSummary(d.downloads),
+      if (phone) 'mobile data: ${mobileDataNames[d.downloads.mobileData]!.toLowerCase()}',
+      if (phone && network.value.dataSaver) 'Data Saver on',
     ].join(', '),
     SettingsSection.notifications =>
       NotifyAsk.shared.offLine
           ? 'Off in Android’s settings'
           : SeriesAlerts.shared.on
-          ? 'New episodes: on'
-          : 'New episodes: off',
+          ? 'New episodes on'
+          : 'New episodes off',
+    SettingsSection.addons => 'Where streams come from',
     SettingsSection.account => [
       'Password',
       'requests',
@@ -322,10 +501,12 @@ String sectionSummary(SettingsSection s, SettingsData d) {
   };
 }
 
+// Summaries are a sentence's case: the first word capitalised (a country's name, first, always
+// is), the rest small but for names.
 const _introSummary = {
-  'button': 'Skip button for intros',
-  'auto': 'Intros skipped',
-  'off': 'Intros play through',
+  'button': 'skip button for intros',
+  'auto': 'intros skipped',
+  'off': 'intros play through',
 };
 
 String _capital(String s) => s.isEmpty ? s : '${s[0].toUpperCase()}${s.substring(1)}';
@@ -417,16 +598,15 @@ List<Widget> watchingRows(BuildContext context, SettingsData d) {
       SettingsRow(
         icon: Icons.fullscreen,
         title: 'Open films in fullscreen',
-        value: full ? 'On' : 'Off',
+        on: full,
         onTap: () => prefs.set({'openFullscreen': !full}),
       ),
     if (phone)
       SettingsRow(
         icon: Icons.memory_outlined,
         title: 'Direct to screen',
-        value: direct
-            ? 'On: for phones that can’t play smoothly. Brightness doesn’t apply'
-            : 'Off. Turn on if films stutter or show no picture',
+        value: 'For phones where films stutter or show no picture. Brightness doesn’t apply',
+        on: direct,
         onTap: () => prefs.set({'directToScreen': !direct}),
       ),
     // Once a controller that can vibrate has been used or connected here (input/rumble.dart).
@@ -434,9 +614,8 @@ List<Widget> watchingRows(BuildContext context, SettingsData d) {
       SettingsRow(
         icon: Icons.vibration,
         title: 'Controller vibration',
-        value: Controllers.shared.vibration
-            ? 'On: a light tick as you move, a pulse as you choose'
-            : 'Off',
+        value: 'A light tick as you move, a pulse as you choose',
+        on: Controllers.shared.vibration,
         onTap: () => Controllers.shared.vibration = !Controllers.shared.vibration,
       ),
   ];
@@ -447,28 +626,60 @@ List<Widget> watchingRows(BuildContext context, SettingsData d) {
 List<Widget> dataRows(BuildContext context, SettingsData d) {
   final saver = network.value.dataSaver;
   final phone = Platform.isAndroid && !onTv;
+  final downloads = d.downloads;
+  final limit = downloads.limit ~/ (1024 * 1024);
   return [
-    SettingsRow(
-      icon: Icons.download_outlined,
-      title: 'Download settings',
-      value: downloadSummary(d.downloads),
-      onTap: () => showDownloadSettings(context),
-    ),
+    // A computer has the download settings as rows of their own; elsewhere they open together.
+    if (onComputer) ...[
+      SettingsRow(
+        icon: Icons.playlist_play,
+        title: 'Next episodes by themselves',
+        value: 'A series you’re watching downloads its next episodes, and watched ones go a week after',
+        on: downloads.smart,
+        onTap: () => downloads.setSettings(smart: !downloads.smart),
+      ),
+      SettingsRow(
+        icon: Icons.speed,
+        title: 'Speed limit',
+        value: speedLimitName(limit),
+        onTap: () => showChoices<int>(
+          context,
+          title: 'Speed limit',
+          lede: 'For a connection shared with others: downloads keep under it.',
+          choices: {for (final n in downloadLimits) n: speedLimitName(n)},
+          chosen: limit,
+          onChoose: (n) => downloads.setSettings(limit: n * 1024 * 1024),
+        ),
+      ),
+      SettingsRow(
+        icon: Icons.folder_outlined,
+        title: 'Download folder',
+        value: downloads.folder.isEmpty ? 'Watcher, in your Downloads folder' : downloads.folder,
+        valueLines: 1,
+        onTap: () => unawaited(changeDownloadFolder(context, downloads)),
+      ),
+    ] else
+      SettingsRow(
+        icon: Icons.download_outlined,
+        title: 'Download settings',
+        value: downloadSummary(downloads),
+        onTap: () => showDownloadSettings(context),
+      ),
     if (phone) ...[
       SettingsRow(
         icon: Icons.signal_cellular_alt,
         title: 'Mobile data',
         value: saver
-            ? '${mobileDataNames[d.downloads.mobileData]}, but Data Saver is on'
-            : mobileDataNames[d.downloads.mobileData],
+            ? '${mobileDataNames[downloads.mobileData]}, but Data Saver is on'
+            : mobileDataNames[downloads.mobileData],
         onTap: () => showChoices<MobileData>(
           context,
           title: 'Mobile data',
           lede: 'What Watcher may do when there’s no Wi-Fi.',
           choices: mobileDataNames,
           lines: mobileDataLines,
-          chosen: d.downloads.mobileData,
-          onChoose: (m) => d.downloads.setSettings(mobileData: m),
+          chosen: downloads.mobileData,
+          onChoose: (m) => downloads.setSettings(mobileData: m),
         ),
       ),
       if (saver)
@@ -484,11 +695,15 @@ List<Widget> dataRows(BuildContext context, SettingsData d) {
 }
 
 // Said as a person would: whether downloads wait for Wi-Fi, and how fast they may go.
-String downloadSummary(Downloads d) => [
-  if (Platform.isAndroid && !onTv) d.wifiOnly ? 'On Wi-Fi only' : 'On Wi-Fi and mobile data',
-  if (d.limit > 0) 'up to ${d.limit ~/ (1024 * 1024)} MB/s' else 'no speed limit',
-  if (d.smart) 'next episodes by themselves',
-].join(', ');
+String downloadSummary(Downloads d) => _capital(
+  [
+    if (Platform.isAndroid && !onTv) d.wifiOnly ? 'on Wi-Fi only' : 'on Wi-Fi and mobile data',
+    if (d.limit > 0) 'up to ${speedLimitName(d.limit ~/ (1024 * 1024))}' else 'no speed limit',
+    if (d.smart) 'next episodes by themselves',
+  ].join(', '),
+);
+
+String speedLimitName(int mb) => mb == 0 ? 'None' : '$mb MB/s';
 
 // A short list to choose one from, the chosen one ticked; a sheet on a phone, a box elsewhere.
 Future<void> showChoices<T>(
@@ -707,12 +922,7 @@ class _AboutCardState extends State<AboutCard> {
           icon: Icons.description_outlined,
           title: 'Licences',
           value: 'Credits, and everything Watcher is built with',
-          onTap: () => showLicensePage(
-            context: context,
-            applicationName: 'Watcher',
-            applicationVersion: version,
-            applicationLegalese: credits,
-          ),
+          onTap: () => showLicences(context, version: version),
         ),
       ],
     );
@@ -745,7 +955,8 @@ class SettingsCard extends StatelessWidget {
   );
 }
 
-// One setting: its icon, its name, what it's set to, and an arrow when it opens something.
+// One setting: its icon, its name, what it's set to, and an arrow when it opens something, or a
+// switch when it's on or off.
 class SettingsRow extends StatelessWidget {
   const SettingsRow({
     super.key,
@@ -753,6 +964,7 @@ class SettingsRow extends StatelessWidget {
     required this.title,
     this.value,
     this.valueLines = 3,
+    this.on,
     this.onTap,
   });
 
@@ -762,6 +974,8 @@ class SettingsRow extends StatelessWidget {
   // Room for a whole error message, which says what to do; a summary on Settings' main page
   // keeps to one.
   final int valueLines;
+  // A switch's state: the row turns it over.
+  final bool? on;
   final VoidCallback? onTap;
 
   @override
@@ -790,13 +1004,57 @@ class SettingsRow extends StatelessWidget {
               ],
             ),
           ),
-          if (onTap != null) const Icon(Icons.chevron_right, size: 22, color: Tone.silver),
+          if (on case final on?) ...[
+            const SizedBox(width: Space.s3),
+            SettingSwitch(on: on),
+          ] else if (onTap != null)
+            const Icon(Icons.chevron_right, size: 22, color: Tone.silver),
         ],
       ),
     );
     if (onTap == null) return row(false);
-    return Tap(onTap: onTap!, label: title, ring: 0, builder: (_, hover) => row(hover));
+    return Tap(
+      onTap: onTap!,
+      label: title,
+      toggled: on,
+      ring: 0,
+      builder: (_, hover) => row(hover),
+    );
   }
+}
+
+// A switch drawn in Watcher's own colours: a light track with a dark knob at the right when on,
+// a grey track with a lighter knob at the left when off. Its row does the pressing.
+class SettingSwitch extends StatelessWidget {
+  const SettingSwitch({super.key, required this.on});
+
+  final bool on;
+
+  static const width = 44.0, height = 24.0, _knob = 18.0;
+
+  @override
+  Widget build(BuildContext context) => ExcludeSemantics(
+    child: AnimatedContainer(
+      duration: const Duration(milliseconds: 150),
+      curve: ease,
+      width: width,
+      height: height,
+      padding: const EdgeInsets.all((height - _knob) / 2),
+      alignment: on ? Alignment.centerRight : Alignment.centerLeft,
+      decoration: BoxDecoration(
+        color: on ? Tone.print : Tone.ruleStrong,
+        borderRadius: BorderRadius.circular(height / 2),
+      ),
+      child: Container(
+        width: _knob,
+        height: _knob,
+        decoration: BoxDecoration(
+          color: on ? Tone.onSelected : Tone.silver,
+          shape: BoxShape.circle,
+        ),
+      ),
+    ),
+  );
 }
 
 // "Recommended, 85%": the step and how big it draws here.
@@ -810,74 +1068,16 @@ String displaySizeName(int step) =>
 HeroChoice heroChoiceIn(UiMemory memory) =>
     HeroChoice.values.asNameMap()[memory.get<String>('hero')] ?? HeroChoice.favourites;
 
-Future<void> showHeroChoices(BuildContext context) => showDialog<void>(
-  context: context,
-  barrierColor: Tone.veil,
-  builder: (dialog) => Padding(
-    padding: onTv ? tvOverscan : EdgeInsets.zero,
-    child: Center(
-      child: Container(
-        width: dialogWidth(dialog),
-        clipBehavior: Clip.antiAlias,
-        decoration: BoxDecoration(
-          color: Tone.surface2,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: Tone.edgeSide),
-        ),
-        child: Material(
-          type: MaterialType.transparency,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(Space.s5, Space.s4, Space.s5, Space.s1),
-                child: Text(
-                  'Top of Home',
-                  style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(Space.s5, 0, Space.s5, Space.s3),
-                child: Text(
-                  'On a title’s page, choose ⋯ then "Show on my Home" to make it one of your '
-                  'favourites. With several, they take turns, a day each.',
-                  style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
-                ),
-              ),
-              for (final choice in HeroChoice.values)
-                Tap(
-                  onTap: () {
-                    settingsData().memory.set('hero', choice.name);
-                    Navigator.of(dialog).pop();
-                  },
-                  label: heroChoiceNames[choice],
-                  ring: 0,
-                  builder: (_, hover) => Container(
-                    height: 48,
-                    color: hover ? Tone.surface3 : null,
-                    padding: const EdgeInsets.symmetric(horizontal: Space.s5),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            heroChoiceNames[choice]!,
-                            style: textStyle(size: TypeSize.fs15, height: 1.2),
-                          ),
-                        ),
-                        if (choice == heroChoiceIn(settingsData().memory))
-                          const Icon(Icons.check, size: 20, color: Tone.print),
-                      ],
-                    ),
-                  ),
-                ),
-              const SizedBox(height: Space.s4),
-            ],
-          ),
-        ),
-      ),
-    ),
-  ),
+// One of the short lists, as the others are: a sheet on a phone, a box elsewhere.
+Future<void> showHeroChoices(BuildContext context) => showChoices<HeroChoice>(
+  context,
+  title: 'Top of Home',
+  lede:
+      'Choose "Show on my Home" on a poster or a title’s page: it goes in My list, under On '
+      'Home. With several, they take turns, a day each.',
+  choices: {for (final c in HeroChoice.values) c: heroChoiceNames[c]!},
+  chosen: heroChoiceIn(settingsData().memory),
+  onChoose: (c) => settingsData().memory.set('hero', c.name),
 );
 
 Future<void> showDisplaySizes(BuildContext context) {
@@ -1029,8 +1229,9 @@ class _CountryListState extends State<_CountryList> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        // In line with the countries under it.
         Padding(
-          padding: const EdgeInsets.all(Space.s4),
+          padding: const EdgeInsets.fromLTRB(Space.s5, Space.s4, Space.s5, Space.s3),
           child: Container(
             height: 44,
             padding: const EdgeInsets.symmetric(horizontal: Space.s3),

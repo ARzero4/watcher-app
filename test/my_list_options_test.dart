@@ -66,7 +66,7 @@ void main() {
     expect(s.list, ['b', 'a', 'd', 'c']);
   });
 
-  test('a poster\'s options suit what it is, never more than four', () {
+  test('a poster\'s options suit what it is, never more than five', () {
     final s = store();
     final router = AppRouter();
     List<String> labels(Title m, {bool inContinue = false, bool onHome = false}) => [
@@ -80,11 +80,18 @@ void main() {
       ))
         o.label,
     ];
-    // Out, with a source: Play, My list, Details; Not for me only on Home's shelves.
-    expect(labels(title('heat', trailer: 'x')), ['Play', 'Add to my list', 'Details']);
+    // Out, with a source: Play, My list, Show on my Home, Details; Not for me only on Home's
+    // shelves.
+    expect(labels(title('heat', trailer: 'x')), [
+      'Play',
+      'Add to my list',
+      'Show on my Home',
+      'Details',
+    ]);
     expect(labels(title('heat'), onHome: true), [
       'Play',
       'Add to my list',
+      'Show on my Home',
       'Details',
       'Not for me',
     ]);
@@ -92,6 +99,7 @@ void main() {
     expect(labels(title('dark', type: 'series', episodes: 26), onHome: true), [
       'Details',
       'Add to my list',
+      'Show on my Home',
       'Not for me',
     ]);
     // One started resumes where it was left; in Continue watching it can leave it.

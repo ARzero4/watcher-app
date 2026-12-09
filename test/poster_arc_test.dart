@@ -1,4 +1,4 @@
-// Where a poster's options float: never more than four, a curve beside the poster on the side
+// Where a poster's options float: never more than five, a curve beside the poster on the side
 // with room, every button and every name on screen, clear of the bars, and no two rows (a button
 // and its name) touching, with the names measured in the app's own font at the largest options,
 // on every screen, at every text size, with the poster held at each edge. Holding OK to open them
@@ -29,6 +29,7 @@ final sets = {
   'film on Home': [
     _o('Resume'),
     _o('Remove from my list', on: true),
+    _o('Take off my Home', on: true),
     _o('Details'),
     _o('Not for me', on: true),
   ],
@@ -37,7 +38,12 @@ final sets = {
     _o('Stop notifying me', on: true),
     _o('Remove from my list', on: true),
   ],
-  'series not started': [_o('Details'), _o('Add to my list'), _o('Not for me')],
+  'series not started': [
+    _o('Details'),
+    _o('Add to my list'),
+    _o('Show on my Home'),
+    _o('Not for me'),
+  ],
   'folder': [_o('Open'), _o('Remove from my list', on: true)],
 };
 
@@ -94,9 +100,43 @@ void main() {
     }
   }
 
-  test('no more than four options on any card', () {
+  test('no more than five options on any card', () {
     for (final s in sets.values) {
-      expect(s.length, lessThanOrEqualTo(4));
+      expect(s.length, lessThanOrEqualTo(5));
+    }
+    expect(sets['film on Home'], hasLength(5));
+  });
+
+  test('on a TV the five never cover a shelf’s heading, above or below', () {
+    onTv = true;
+    addTearDown(() => onTv = false);
+    const screen = Size(960, 540);
+    const width = 128.0, height = width * 1.5;
+    // A Home shelf on a TV: the heading, 24 under it the poster (8 into the shelf), then the
+    // names under the poster, and the next shelf's heading 72 under them.
+    const heading = 28 * 1.2, caption = 12 + 19.5 + 4 + 20.8;
+    final names = measureNames(sets['film on Home']!, TextScaler.noScaling);
+    for (final x in [40.0, 400.0, 780.0]) {
+      for (final y in [100.0, 170.0, 250.0]) {
+        final poster = Rect.fromLTWH(x, y, width, height);
+        final card = Rect.fromLTRB(x, y, x + width, y + height + caption);
+        final band = Rect.fromLTRB(0, card.top - 24, 0, card.bottom + 24);
+        if (band.top < ArcLayout.margin || band.bottom > screen.height - ArcLayout.margin) {
+          continue;
+        }
+        final above = Rect.fromLTRB(0, y - 8 - 24 - heading, screen.width, y - 8 - 24);
+        final below = Rect.fromLTRB(0, card.bottom + 72, screen.width, card.bottom + 72 + heading);
+        final arc = ArcLayout.around(poster, screen, EdgeInsets.zero, names, band: band);
+        check(arc, screen, EdgeInsets.zero, 5, 'TV, poster at $x,$y');
+        for (var i = 0; i < 5; i++) {
+          for (final r in [arc.buttonAt(i), arc.labels[i]]) {
+            if (r.width == 0) continue;
+            expect(r.overlaps(above), isFalse, reason: 'row $i over the heading, poster at $x,$y');
+            expect(r.overlaps(below), isFalse, reason: 'row $i over the next, poster at $x,$y');
+          }
+          expect(arc.button, greaterThanOrEqualTo(48), reason: 'big enough for a TV');
+        }
+      }
     }
   });
 
@@ -129,7 +169,7 @@ void main() {
     double angle(int i) =>
         atan2(arc.centres[i].dy - arc.origin.dy, arc.centres[i].dx - arc.origin.dx);
     expect(angle(0) * 180 / pi, closeTo(-50, 1));
-    expect(angle(3) * 180 / pi, closeTo(50, 1));
+    expect(angle(4) * 180 / pi, closeTo(50, 1));
     expect((arc.origin.dy - poster.center.dy).abs(), lessThan(1));
     // At the right of the screen it goes to the left.
     final left = ArcLayout.around(
@@ -146,6 +186,7 @@ void main() {
     List<PosterOption> options() => [
       PosterOption('Play', Icons.play_arrow, () => picked.add('Play')),
       PosterOption('Remove from my list', Icons.bookmark, () {}, on: true, toggle: 'My list'),
+      PosterOption('Show on my Home', Icons.star_outline, () {}, toggle: 'Show on my Home'),
       PosterOption('Details', Icons.info_outline, () => picked.add('Details')),
       PosterOption('Not for me', Icons.thumb_down_outlined, () {}, toggle: 'Not for me'),
     ];
@@ -206,7 +247,7 @@ void main() {
         await tester.pumpAndSettle();
         final taps = find.descendant(of: find.byType(Stack).last, matching: find.byType(Tap));
         final rects = [for (final e in taps.evaluate()) tester.getRect(find.byWidget(e.widget))];
-        expect(rects, hasLength(4));
+        expect(rects, hasLength(5));
         for (var i = 0; i < rects.length; i++) {
           expect(Offset.zero & size, predicate<Rect>((r) => r.intersect(rects[i]) == rects[i]));
           for (var j = 0; j < i; j++) {
@@ -218,6 +259,34 @@ void main() {
         expect(picked, ['Details']);
       });
     }
+
+    testWidgets('the poster held stays lit over the dimming, 4% larger and ringed', (tester) async {
+      final at = await card(tester, const Size(1366, 768), 1);
+      showPosterOptions(
+        at,
+        movie,
+        given: options(),
+        poster: const ColoredBox(key: Key('poster'), color: Color(0xFF884422)),
+      );
+      await tester.pumpAndSettle();
+      // The card is 150 wide at 40,120: its poster 225 high from its top.
+      const poster = Rect.fromLTWH(40, 120, 150, 225);
+      final lit = tester.getRect(find.byKey(const Key('poster')));
+      expect(lit.center.dx, closeTo(poster.center.dx, 0.5));
+      expect(lit.center.dy, closeTo(poster.center.dy, 0.5));
+      expect(lit.width, closeTo(150 * LiftedPoster.scale, 0.5));
+      expect(lit.height, closeTo(225 * LiftedPoster.scale, 0.5));
+      final ring = tester.widget<DecoratedBox>(
+        find.descendant(of: find.byType(LiftedPoster), matching: find.byType(DecoratedBox)),
+      );
+      final border = (ring.decoration as BoxDecoration).border! as Border;
+      expect(border.top.width, 2);
+      expect(border.top.color, Tone.print);
+      // A tap on it closes them.
+      await tester.tapAt(lit.center);
+      await tester.pumpAndSettle();
+      expect(find.byType(LiftedPoster), findsNothing);
+    });
 
     testWidgets('holding OK opens them on the first, and picks nothing until OK again', (
       tester,

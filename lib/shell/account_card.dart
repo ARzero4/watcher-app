@@ -8,8 +8,8 @@ import 'package:material_ui/material_ui.dart';
 import '../access/access_client.dart' show Answer;
 import '../access/access_screen.dart' show AccessField;
 import '../app.dart';
-import '../design/tap.dart';
 import '../design/tokens.dart';
+import 'dialog_buttons.dart';
 import 'note.dart';
 import 'router.dart';
 import 'settings_page.dart';
@@ -75,13 +75,14 @@ Future<void> _confirmSignOut(BuildContext context) async {
           style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
         ),
         const SizedBox(height: Space.s6),
-        Wrap(
-          alignment: WrapAlignment.end,
-          spacing: Space.s3,
-          runSpacing: Space.s3,
+        DialogButtons(
           children: [
-            _Button(label: 'Cancel', onTap: () => Navigator.of(panel).pop(false)),
-            _Button(label: 'Sign out', primary: true, onTap: () => Navigator.of(panel).pop(true)),
+            DialogButton(label: 'Cancel', onTap: () => Navigator.of(panel).pop(false)),
+            DialogButton(
+              label: 'Sign out',
+              primary: true,
+              onTap: () => Navigator.of(panel).pop(true),
+            ),
           ],
         ),
       ],
@@ -191,14 +192,10 @@ class _PasswordFormState extends State<PasswordForm> {
           ),
         ],
         const SizedBox(height: Space.s6),
-        // On a narrow phone with large text the two drop one under the other.
-        Wrap(
-          alignment: WrapAlignment.end,
-          spacing: Space.s3,
-          runSpacing: Space.s3,
+        DialogButtons(
           children: [
-            _Button(label: 'Cancel', onTap: () => Navigator.of(context).pop(false)),
-            _Button(
+            DialogButton(label: 'Cancel', onTap: () => Navigator.of(context).pop(false)),
+            DialogButton(
               label: sending ? 'Changing…' : 'Change password',
               primary: true,
               onTap: ready ? () => unawaited(submit()) : null,
@@ -208,37 +205,6 @@ class _PasswordFormState extends State<PasswordForm> {
       ],
     );
   }
-}
-
-class _Button extends StatelessWidget {
-  const _Button({required this.label, this.onTap, this.primary = false});
-
-  final String label;
-  final VoidCallback? onTap;
-  final bool primary;
-
-  @override
-  Widget build(BuildContext context) => Tap(
-    onTap: onTap,
-    label: label,
-    builder: (_, hover) => Opacity(
-      opacity: onTap == null ? 0.45 : 1,
-      child: Container(
-        height: 44,
-        padding: const EdgeInsets.symmetric(horizontal: Space.s5),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: primary ? Tone.print : (hover ? Tone.controlHover : null),
-          borderRadius: BorderRadius.circular(22),
-          border: primary ? null : Border.all(color: hover ? Tone.print : Tone.controlEdge),
-        ),
-        child: Text(
-          label,
-          style: textStyle(weight: 600, height: 1.2, color: primary ? Tone.onSelected : Tone.print),
-        ),
-      ),
-    ),
-  );
 }
 
 // A sheet on a phone, a dialog on a computer, as Settings' other choices are.

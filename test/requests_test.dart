@@ -55,7 +55,7 @@ void main() {
     expect(searchAsk('blade runner 2049'), ('blade runner', 2049));
   });
 
-  testWidgets('asking needs a kind and a name, sends what was given, and says what went wrong', (
+  testWidgets('asking starts on Film, needs a name, sends what was given, and says what went wrong', (
     tester,
   ) async {
     final sent = <Map<String, Object?>>[];
@@ -99,12 +99,17 @@ void main() {
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
 
-    // Film or series isn't known from a search: nothing goes until it's chosen.
+    // Film is chosen to begin with, and Series can be chosen instead.
+    await tester.tap(find.text('Series'));
+    await tester.pump();
+    await tester.tap(find.text('Film'));
+    await tester.pump();
+    // Nothing goes without a name.
+    await tester.enterText(find.byType(TextField).first, '');
     await tester.tap(find.text('Ask'));
     await tester.pump();
     expect(sent, isEmpty);
-    await tester.tap(find.text('Film'));
-    await tester.pump();
+    await tester.enterText(find.byType(TextField).first, 'heat');
     await tester.enterText(find.byType(TextField).last, 'the Mann one');
     await tester.tap(find.text('Ask'));
     await tester.pumpAndSettle();

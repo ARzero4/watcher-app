@@ -1,7 +1,10 @@
 // The parts of the player's settings menu, as src/components/PlayerMenu.jsx: rows that open
 // another list, lists that show what's chosen with a check, and sliders.
+import 'dart:math';
+
 import 'package:material_ui/material_ui.dart';
 
+import '../design/display_size.dart' show displayScale;
 import '../design/tap.dart';
 import '../design/tokens.dart';
 
@@ -30,13 +33,63 @@ class MenuHead extends StatelessWidget {
   final bool? on;
   final ValueChanged<bool>? onSwitch;
 
+  static TextStyle get _titleStyle => textStyle(size: TypeSize.fs15, weight: 600, height: 1.2);
+  static TextStyle get _noteStyle =>
+      textStyle(size: TypeSize.fs13, weight: 500, color: Tone.silver, height: 1.2);
+
+  // Whether the title and the note fit side by side in [room], at this text size.
+  static bool _fits(BuildContext context, String title, String note, double room) {
+    double measure(String text, TextStyle style) {
+      final p = TextPainter(
+        text: TextSpan(text: text, style: style),
+        maxLines: 1,
+        textDirection: TextDirection.ltr,
+        textScaler: MediaQuery.textScalerOf(context),
+      )..layout();
+      final w = p.width;
+      p.dispose();
+      return w;
+    }
+
+    return measure(title, _titleStyle) + Space.s3 + measure(note, _noteStyle) + Space.s2 <= room;
+  }
+
   @override
-  Widget build(BuildContext context) => Container(
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      // Back, the switch and Close take about this much of the row.
+      final taken =
+          (onBack == null ? Space.s4 : Space.s1 + 32) + (on == null ? 0 : 56) + 76 + Space.s4;
+      final below = note != null && !_fits(context, title, note!, box.maxWidth - taken);
+      if (!below) return _row(context, note);
+      // Too narrow for both (a phone, a large text size): the note on its own line under them.
+      return Container(
+        decoration: const BoxDecoration(
+          border: Border(bottom: BorderSide(color: menuEdge)),
+        ),
+        padding: const EdgeInsets.only(bottom: Space.s2),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _row(context, null, edge: false),
+            Padding(
+              padding: EdgeInsets.only(left: onBack == null ? Space.s4 : Space.s1 + 32 + Space.s1),
+              child: Text(note!, style: _noteStyle),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+
+  Widget _row(BuildContext context, String? note, {bool edge = true}) => Container(
     constraints: const BoxConstraints(minHeight: 48),
     padding: EdgeInsets.only(left: onBack == null ? Space.s4 : Space.s1, right: Space.s2),
-    decoration: const BoxDecoration(
-      border: Border(bottom: BorderSide(color: menuEdge)),
-    ),
+    decoration: edge
+        ? const BoxDecoration(
+            border: Border(bottom: BorderSide(color: menuEdge)),
+          )
+        : null,
     child: Row(
       children: [
         if (onBack != null)
@@ -67,7 +120,7 @@ class MenuHead extends StatelessWidget {
                   maxLines: 1,
                   softWrap: false,
                   overflow: TextOverflow.ellipsis,
-                  style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2),
+                  style: _titleStyle,
                 ),
               ),
               if (on != null) ...[
@@ -80,16 +133,11 @@ class MenuHead extends StatelessWidget {
                   child: Padding(
                     padding: const EdgeInsets.only(right: Space.s2),
                     child: Text(
-                      note!,
+                      note,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.right,
-                      style: textStyle(
-                        size: TypeSize.fs13,
-                        weight: 500,
-                        color: Tone.silver,
-                        height: 1.2,
-                      ),
+                      style: _noteStyle,
                     ),
                   ),
                 ),
@@ -372,50 +420,70 @@ class MenuSegments<T> extends StatelessWidget {
   final ValueChanged<T> onChange;
   final String Function(T) show;
 
+  // Too little room for each choice's word on one line: they go one under another instead.
+  static const _leastEach = 76.0;
+
   @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Text(label, style: textStyle(size: TypeSize.fs15, height: 1.3)),
-      const SizedBox(height: Space.s2),
-      Container(
-        clipBehavior: Clip.antiAlias,
-        decoration: BoxDecoration(
-          border: Border.all(color: Tone.ruleStrong),
-          borderRadius: BorderRadius.circular(6),
-        ),
-        child: Row(
-          children: [
-            for (final o in options)
-              Expanded(
-                child: Tap(
-                  onTap: () => onChange(o),
-                  ring: 0,
-                  builder: (_, hover) => Container(
-                    padding: const EdgeInsets.symmetric(vertical: 7, horizontal: Space.s1),
-                    color: o == value ? Tone.print : null,
-                    alignment: Alignment.center,
-                    child: Text(
-                      show(o),
-                      style: textStyle(
-                        size: TypeSize.fs13,
-                        weight: 500,
-                        height: 1.2,
-                        color: o == value
-                            ? Tone.onSelected
-                            : hover
-                            ? Tone.print
-                            : Tone.silver,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-          ],
+  Widget build(BuildContext context) {
+    // A finger's whole target on a touch screen, whatever the display size; a pointer's less.
+    final tall = bigTargets ? touchTarget / min(1.0, displayScale) : 32.0;
+    Widget choice(T o, {required bool row}) => Tap(
+      onTap: () => onChange(o),
+      label: show(o),
+      toggled: o == value,
+      ring: 0,
+      builder: (_, hover) => Container(
+        constraints: BoxConstraints(minHeight: tall),
+        padding: const EdgeInsets.symmetric(vertical: Space.s1, horizontal: Space.s2),
+        color: o == value ? Tone.print : null,
+        alignment: row ? Alignment.center : Alignment.centerLeft,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            show(o),
+            maxLines: 1,
+            style: textStyle(
+              size: TypeSize.fs13,
+              weight: 500,
+              height: 1.2,
+              color: o == value
+                  ? Tone.onSelected
+                  : hover
+                  ? Tone.print
+                  : Tone.silver,
+            ),
+          ),
         ),
       ),
-    ],
-  );
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(label, style: textStyle(size: TypeSize.fs15, height: 1.3)),
+        const SizedBox(height: Space.s2),
+        LayoutBuilder(
+          builder: (context, box) {
+            final row = box.maxWidth / options.length >= _leastEach;
+            return Container(
+              clipBehavior: Clip.antiAlias,
+              // The choices inside the frame's line, not over it.
+              padding: const EdgeInsets.all(1),
+              decoration: BoxDecoration(
+                border: Border.all(color: Tone.ruleStrong),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: row
+                  ? Row(children: [for (final o in options) Expanded(child: choice(o, row: true))])
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [for (final o in options) choice(o, row: false)],
+                    ),
+            );
+          },
+        ),
+      ],
+    );
+  }
 }
 
 class MenuFacts extends StatelessWidget {

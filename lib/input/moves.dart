@@ -7,6 +7,7 @@
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 
+import '../design/tokens.dart' show Space;
 import 'controller.dart';
 
 // Around the whole app, under its navigator: the arrows' moves (FocusMoves), and a controller's
@@ -35,13 +36,54 @@ class FocusMoves extends Action<DirectionalFocusIntent> {
   void invoke(DirectionalFocusIntent intent) {
     final node = FocusManager.instance.primaryFocus;
     if (node == null) return;
-    var moved = holdsChoices(node) ? node.nextFocus() : node.focusInDirection(intent.direction);
+    var moved = holdsChoices(node) ? _first(node) : node.focusInDirection(intent.direction);
     final way = intent.direction;
     if (!moved && (way == TraversalDirection.up || way == TraversalDirection.down)) {
       moved = scrollInstead?.call(way) ?? false;
     }
     Controllers.shared.moved(moved);
   }
+}
+
+// What the first press passes over, with nothing on the page chosen yet: the header, the window's
+// own buttons, a hero's picture. Still reached by moving onto them.
+class SkipFirstMove extends StatelessWidget {
+  const SkipFirstMove({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => child;
+}
+
+// The first thing to choose in [area] (the pages as a whole): the topmost on screen, the leftmost
+// of those level with it, passing over what's marked [SkipFirstMove]. Flutter's own next would
+// go to whatever is highest in the window, the window's Maximize button.
+bool _first(FocusNode area) {
+  final context = area.context;
+  if (context == null) return area.nextFocus();
+  final view = View.maybeOf(context);
+  final screen = view == null
+      ? Rect.largest
+      : Offset.zero & view.physicalSize / view.devicePixelRatio;
+  final choices = [
+    for (final n in area.traversalDescendants)
+      if (n is! FocusScopeNode &&
+          n.canRequestFocus &&
+          n.context != null &&
+          !n.rect.isEmpty &&
+          n.context!.findAncestorWidgetOfExactType<SkipFirstMove>() == null)
+        n,
+  ];
+  final shown = choices.where((n) => screen.contains(n.rect.center)).toList();
+  final from = shown.isNotEmpty ? shown : choices;
+  if (from.isEmpty) return area.nextFocus();
+  final top = from.map((n) => n.rect.top).reduce((a, b) => a < b ? a : b);
+  // Level with the topmost: starting no more than 24 points below it.
+  final row = from.where((n) => n.rect.top <= top + Space.s6).toList()
+    ..sort((a, b) => a.rect.left.compareTo(b.rect.left));
+  row.first.requestFocus();
+  return true;
 }
 
 // A focus that is a whole area with things to choose inside it, rather than one of them.

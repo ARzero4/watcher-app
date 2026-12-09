@@ -122,10 +122,27 @@ class Title {
   String get shortCredit {
     if (note != null) return note!;
     if (series) return _withYear('Series');
-    return _withYear(director.isEmpty ? '' : director.first.trim().split(RegExp(r'\s+')).last);
+    return _withYear(director.isEmpty ? '' : surnameOf(director.first));
   }
 
   String get directedBy => _withYear(director.join(' and '));
+}
+
+// The word a name is known by in a caption: its last, past a suffix ("Jr.", "III") and initials
+// ("Sundar C", "Ashok D.", "J.J."), as people.dart's surnameKey files names past a suffix. A name
+// of initials alone keeps its last word.
+const nameSuffixes = {'jr', 'sr', 'ii', 'iii', 'iv'};
+final _initials = RegExp(r'^(\p{L}\.)+$', unicode: true);
+String surnameOf(String name) {
+  final words = name.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+  for (final w in words.reversed) {
+    final bare = w.replaceAll(RegExp(r'[,.]+$'), '');
+    if (bare.isEmpty || nameSuffixes.contains(bare.toLowerCase())) continue;
+    // "C", "D.", "J.J.": letters each standing for a name.
+    if (bare.length == 1 || _initials.hasMatch(w.replaceAll(',', ''))) continue;
+    return bare;
+  }
+  return words.isEmpty ? '' : words.last.replaceAll(RegExp(r',+$'), '');
 }
 
 // Franchise folders are kept in My list, and stand on shelves, as "franchise:<id>".

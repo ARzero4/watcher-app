@@ -1,6 +1,8 @@
-// Settings: a short main page whose rows open a page each, every setting reachable through one,
-// Back to the main page with the focus on the row that was opened, and a narrower column in the
-// middle of a wide window, its text starting at the left. Nothing here reaches the internet.
+// Settings: on a phone, a TV and a narrow window, a short main page whose rows open a page each,
+// every setting reachable through one, Back to the main page with the focus on the row that was
+// opened, and a narrower column in the middle, its text starting at the left. On a computer's
+// wide window, two panes: the kinds on the left, the chosen one's settings on the right, with
+// switches for what's on or off. Nothing here reaches the internet.
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -34,7 +36,7 @@ const _holds = {
     'Intros',
     'Open films in fullscreen',
   ],
-  SettingsSection.data: ['Download settings'],
+  SettingsSection.data: ['Next episodes by themselves', 'Speed limit', 'Download folder'],
   SettingsSection.notifications: ['New episodes'],
   SettingsSection.account: ['Change password', 'Requests', 'Your 2026 in review', 'Sign out'],
   SettingsSection.about: ['Updates', 'Version 1.2.3', 'Controls', 'Licences'],
@@ -71,7 +73,8 @@ void main() {
   setUp(() => folder = Directory.systemTemp.createTempSync('watcher-settings-'));
   tearDown(() => folder.deleteSync(recursive: true));
 
-  Future<AppRouter> show(WidgetTester tester, {double width = 1280, double height = 1600}) async {
+  // 1000 wide: a computer's window too narrow for two panes.
+  Future<AppRouter> show(WidgetTester tester, {double width = 1000, double height = 1600}) async {
     tester.view.physicalSize = Size(width, height);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -148,10 +151,10 @@ void main() {
       expect(find.text(title), findsNothing, reason: title);
     }
     // Each kind says what it's set to, in a line.
-    expect(find.text('Skip button for intros'), findsNothing);
-    expect(find.textContaining('Skip button for intros'), findsOneWidget);
+    // Every summary in a sentence's case.
+    expect(find.text('India, recommended size, skip button for intros'), findsOneWidget);
     expect(find.text('No speed limit'), findsOneWidget);
-    expect(find.text('New episodes: on'), findsOneWidget);
+    expect(find.text('New episodes on'), findsOneWidget);
     expect(find.text('Password, requests, your 2026 in review, sign out'), findsOneWidget);
   });
 
@@ -232,31 +235,34 @@ void main() {
     );
   });
 
-  testWidgets('a wide window: a narrow column in the middle, its text at the left', (tester) async {
-    final router = await show(tester);
-    for (final path in ['/settings', '/settings/watching']) {
-      router.go(path);
-      await tester.pumpAndSettle();
-      final card = tester.getRect(find.byType(SettingsCard).first);
-      expect(card.width, settingsColumnWidth);
-      expect(card.center.dx, 640, reason: 'in the middle of the window');
-      // The heading and every row's title start at the left, not centred.
-      final heading = path == '/settings' ? 'Settings' : 'Watching';
-      expect(tester.getTopLeft(find.text(heading).first).dx, card.left);
-      for (final row in tester.widgetList<SettingsRow>(find.byType(SettingsRow))) {
-        final at = find.byWidget(row);
-        final box = tester.getRect(at);
-        final title = tester.getTopLeft(find.descendant(of: at, matching: find.text(row.title)));
-        // Past the row's padding, the icon and the gap after it.
-        expect(title.dx, box.left + Space.s4 + 24 + Space.s4, reason: row.title);
-        final icon = tester.getTopLeft(find.descendant(of: at, matching: find.byIcon(row.icon)));
-        expect(icon.dx, lessThan(box.left + Space.s4 + 24));
-        expect(icon.dx, greaterThanOrEqualTo(box.left + Space.s4));
-        // Rows with room: not squeezed thin.
-        expect(box.height, greaterThanOrEqualTo(60), reason: row.title);
+  testWidgets(
+    'a window too narrow for two panes: a narrow column in the middle, its text at the left',
+    (tester) async {
+      final router = await show(tester);
+      for (final path in ['/settings', '/settings/watching']) {
+        router.go(path);
+        await tester.pumpAndSettle();
+        final card = tester.getRect(find.byType(SettingsCard).first);
+        expect(card.width, settingsColumnWidth);
+        expect(card.center.dx, 500, reason: 'in the middle of the window');
+        // The heading and every row's title start at the left, not centred.
+        final heading = path == '/settings' ? 'Settings' : 'Watching';
+        expect(tester.getTopLeft(find.text(heading).first).dx, card.left);
+        for (final row in tester.widgetList<SettingsRow>(find.byType(SettingsRow))) {
+          final at = find.byWidget(row);
+          final box = tester.getRect(at);
+          final title = tester.getTopLeft(find.descendant(of: at, matching: find.text(row.title)));
+          // Past the row's padding, the icon and the gap after it.
+          expect(title.dx, box.left + Space.s4 + 24 + Space.s4, reason: row.title);
+          final icon = tester.getTopLeft(find.descendant(of: at, matching: find.byIcon(row.icon)));
+          expect(icon.dx, lessThan(box.left + Space.s4 + 24));
+          expect(icon.dx, greaterThanOrEqualTo(box.left + Space.s4));
+          // Rows with room: not squeezed thin.
+          expect(box.height, greaterThanOrEqualTo(60), reason: row.title);
+        }
       }
-    }
-  });
+    },
+  );
 
   testWidgets('a phone: the whole width, less the margins', (tester) async {
     final router = await show(tester, width: 412, height: 915);
@@ -267,5 +273,123 @@ void main() {
       expect(card.left, gutter(412));
       expect(card.width, 412 - 2 * gutter(412));
     }
+  });
+
+  group('two panes on a computer', () {
+    for (final (w, h) in [(1366.0, 768.0), (1920.0, 1080.0)]) {
+      testWidgets('at ${w.toInt()}x${h.toInt()}: the kinds on the left, the rows on the right', (
+        tester,
+      ) async {
+        final router = await show(tester, width: w, height: h);
+        expect(find.byType(SettingsPanes), findsOneWidget);
+        // Notifications, a single switch, is folded into Watching.
+        final tabs = tester.widgetList<SectionTab>(find.byType(SectionTab)).toList();
+        expect(
+          [for (final t in tabs) t.section.title],
+          ['Watching', 'Downloads & data', 'Add-ons', 'Account', 'About'],
+        );
+        expect(tabs.first.chosen, isTrue);
+        final list = tester.getRect(find.byType(SectionTab).first);
+        final card = tester.getRect(find.byType(SettingsCard).first);
+        expect(list.width, settingsListWidth);
+        expect(card.width, settingsRowsWidth);
+        // Together the one column of a single-column page, in the middle, the heading at its
+        // left.
+        expect(card.right - list.left, 960);
+        expect((list.left + card.right) / 2, w / 2);
+        expect(tester.getTopLeft(find.text('Settings')).dx, list.left);
+        // Watching holds its own rows and New episodes.
+        for (final title in [..._holds[SettingsSection.watching]!, 'New episodes']) {
+          expect(find.text(title), findsOneWidget, reason: title);
+        }
+        // Another kind is chosen in place: the address changes, but Back still leaves Settings.
+        router.go('/');
+        router.go('/settings');
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('About'));
+        await tester.pumpAndSettle();
+        expect(router.path, '/settings/about');
+        expect(find.text('Version 1.2.3'), findsOneWidget);
+        expect(find.text('Country'), findsNothing);
+        router.back();
+        expect(router.path, '/');
+      });
+    }
+
+    testWidgets('an address of a kind chooses it; a folded one chooses its neighbour', (
+      tester,
+    ) async {
+      final router = await show(tester, width: 1366, height: 768);
+      for (final (path, chosen, holds) in [
+        ('/settings/account', 'Account', 'Signed in as sam'),
+        ('/settings/data', 'Downloads & data', 'Speed limit'),
+        ('/settings/notifications', 'Watching', 'New episodes'),
+      ]) {
+        router.go(path);
+        await tester.pumpAndSettle();
+        final lit = tester.widgetList<SectionTab>(find.byType(SectionTab)).where((t) => t.chosen);
+        expect([for (final t in lit) t.section.title], [chosen], reason: path);
+        expect(find.text(holds), findsOneWidget, reason: path);
+      }
+    });
+
+    testWidgets('on and off settings are switches in their rows, without an arrow', (tester) async {
+      await show(tester, width: 1366, height: 768);
+      SettingsRow row(String title) => tester.widget<SettingsRow>(
+        find.ancestor(of: find.text(title), matching: find.byType(SettingsRow)),
+      );
+      Finder inRow(String title, Finder what) => find.descendant(
+        of: find.ancestor(of: find.text(title), matching: find.byType(SettingsRow)),
+        matching: what,
+      );
+      for (final title in ['Open films in fullscreen', 'New episodes']) {
+        expect(row(title).on, isNotNull, reason: title);
+        expect(inRow(title, find.byType(SettingSwitch)), findsOneWidget);
+        expect(inRow(title, find.byIcon(Icons.chevron_right)), findsNothing);
+      }
+      // A choice still opens one, with its arrow.
+      expect(inRow('Country', find.byIcon(Icons.chevron_right)), findsOneWidget);
+      expect(inRow('Country', find.byType(SettingSwitch)), findsNothing);
+      // A press turns it over.
+      expect(row('Open films in fullscreen').on, isFalse);
+      await tester.tap(find.text('Open films in fullscreen'));
+      await tester.pumpAndSettle();
+      expect(row('Open films in fullscreen').on, isTrue);
+      expect(
+        tester.getSemantics(inRow('Open films in fullscreen', find.byType(SettingSwitch)).first),
+        isNotNull,
+      );
+    });
+
+    testWidgets('keys: the chosen kind keeps the focus as the page is drawn afresh', (
+      tester,
+    ) async {
+      FocusManager.instance.highlightStrategy = FocusHighlightStrategy.alwaysTraditional;
+      addTearDown(() => FocusManager.instance.highlightStrategy = FocusHighlightStrategy.automatic);
+      LastInput.pointer = false;
+      final router = await show(tester, width: 1366, height: 768);
+      await tester.pump();
+      String? focused() => FocusManager.instance.primaryFocus?.context
+          ?.findAncestorWidgetOfExactType<SectionTab>()
+          ?.section
+          .title;
+      expect(focused(), 'Watching');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(focused(), 'Downloads & data');
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(router.path, '/settings/data');
+      expect(focused(), 'Downloads & data');
+    });
+
+    testWidgets('a TV keeps the list and its pages', (tester) async {
+      onTv = true;
+      addTearDown(() => onTv = false);
+      await show(tester, width: 960, height: 540);
+      expect(find.byType(SettingsPanes), findsNothing);
+      expect(find.text('Signed in as sam'), findsOneWidget);
+      expect(find.byIcon(Icons.chevron_right), findsWidgets);
+    });
   });
 }

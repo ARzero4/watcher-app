@@ -8,6 +8,7 @@ import '../app.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/widgets.dart' show LinkButton;
+import '../shell/note.dart' show showNote;
 import '../title/title_page.dart' show formatClock;
 import 'streams.dart' show episodeLabel;
 import 'together.dart';
@@ -94,9 +95,7 @@ Future<void> showPlayOn(
   });
   if (!context.mounted) return;
   if (!ok) {
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text('${chosen.name} couldn’t be reached. Is Watcher open on it?')),
-    );
+    showNote(context, '${chosen.name} couldn’t be reached. Is Watcher open on it?');
     return;
   }
   sent?.call();
@@ -150,8 +149,7 @@ class _RemoteState extends State<_Remote> {
     unawaited(
       Live.shared.send(widget.device.id, command).then((ok) {
         if (!ok && mounted) {
-          ScaffoldMessenger.maybeOf(context)
-              ?.showSnackBar(SnackBar(content: Text('${widget.device.name} isn’t on any more.')));
+          showNote(context, '${widget.device.name} isn’t on any more.');
         }
       }),
     );

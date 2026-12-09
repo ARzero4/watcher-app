@@ -24,10 +24,12 @@ import '../design/display_size.dart' show displayScale;
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../data/coming.dart' show Following;
+import '../input/moves.dart' show SkipFirstMove;
 import 'router.dart';
 import 'settings_page.dart' show SettingsSection;
 import 'window_bar.dart';
 import 'wordmark.dart';
+import 'year_page.dart' show yearReviewed;
 
 // Search (/all) is the box beside them, and Add-ons and the country are in Settings.
 const links = [
@@ -166,8 +168,11 @@ class Header extends StatelessWidget {
   // only 16 while its controls (44 high, centred) start below the buttons (32).
   static const _band = 72.0, _bandWithButtons = 64.0, _roomAbove = 24.0;
 
+  // The first arrow press with nothing chosen lands on the page, not up here (input/moves.dart).
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => SkipFirstMove(child: _build(context));
+
+  Widget _build(BuildContext context) {
     if (onTv) return _TvBar(router: router, raised: raised, pointer: pointer);
     final phone = phoneLayout(MediaQuery.sizeOf(context));
     // A phone keeps one slim bar up here; its places are in the bar along the bottom.
@@ -223,7 +228,9 @@ class Header extends StatelessWidget {
             SizedBox(
               width: arrow,
               height: backArrowWidth,
-              child: router.canGoBack ? BackArrow(onTap: router.back) : null,
+              child: router.canGoBack
+                  ? BackArrow(onTap: router.back, round: pictureOnTop(router.path))
+                  : null,
             ),
             SizedBox(width: gap),
           ],
@@ -343,7 +350,9 @@ class _TvBar extends StatelessWidget {
               SizedBox(
                 width: backArrowWidth,
                 height: backArrowWidth,
-                child: router.canGoBack ? BackArrow(onTap: router.back) : null,
+                child: router.canGoBack
+                    ? BackArrow(onTap: router.back, round: pictureOnTop(router.path))
+                    : null,
               ),
               const SizedBox(width: backArrowGap),
               Wordmark(size: TypeSize.fs28, pointer: pointer, onTap: () => router.go('/')),
@@ -409,29 +418,42 @@ class Frosted extends StatelessWidget {
 
 // Back to the previous page: just the arrow, a little dimmer until the pointer is on it.
 class BackArrow extends StatelessWidget {
-  const BackArrow({super.key, required this.onTap});
+  const BackArrow({super.key, required this.onTap, this.round = false});
 
   final VoidCallback onTap;
+  // Over a picture (Home's, a title's): the arrow in its dark circle, which shows on anything.
+  final bool round;
 
   @override
-  Widget build(BuildContext context) => Tap(
-    onTap: onTap,
-    label: 'Back',
-    builder: (_, hover) => SizedBox(
-      width: backArrowWidth,
-      height: backArrowWidth,
-      child: Icon(
-        Icons.arrow_back,
-        size: 24,
-        color: hover ? Tone.print : Tone.print.withValues(alpha: 0.8),
-      ),
-    ),
-  );
+  Widget build(BuildContext context) => round
+      ? _RoundBack(onTap: onTap)
+      : Tap(
+          onTap: onTap,
+          label: 'Back',
+          builder: (_, hover) => SizedBox(
+            width: backArrowWidth,
+            height: backArrowWidth,
+            child: Icon(
+              Icons.arrow_back,
+              size: 24,
+              color: hover ? Tone.print : Tone.print.withValues(alpha: 0.8),
+            ),
+          ),
+        );
 }
 
 // A phone's top bar is one row: the bar along the bottom holds its places.
 const phoneBarHeight = 56.0;
-const phoneNavHeight = 60.0;
+// The tabs along the bottom: 60 high with their names; 44 on a phone held sideways, where height
+// is short and the tabs are icons only (their names still read out).
+double get phoneNavHeight => phoneSideways ? 44 : 60;
+
+bool get phoneSideways {
+  if (!handheld) return false;
+  final view = PlatformDispatcher.instance.views.firstOrNull;
+  if (view == null) return false;
+  return view.physicalSize.width > view.physicalSize.height;
+}
 
 // Home and a title page open with a picture, which runs up under a phone's bar and the status
 // bar. The bar is see-through over it until the page scrolls on.
@@ -497,6 +519,7 @@ final phoneBarAction = ValueNotifier<Widget?>(null);
 // What a phone's bar calls a page, so the page needs no heading of its own.
 const _barNames = {
   '/list': 'My list',
+  '/continue': 'Continue watching',
   '/downloads': 'Downloads',
   '/settings': 'Settings',
   '/addons': 'Add-ons',
@@ -504,7 +527,6 @@ const _barNames = {
   '/controls': 'Controls',
   '/requests': 'Requests',
   '/coming': 'Coming soon',
-  '/year': 'Year in review',
 };
 // The tabs' own pages. Back from one goes Home, so they need no Back arrow.
 const _tabPages = {'/', '/list', '/downloads', '/settings'};
@@ -605,15 +627,17 @@ class _PhoneBarState extends State<_PhoneBar> {
     } else if (pictureOnTop(path)) {
       row = Row(
         children: [
-          over
-              ? _RoundBack(onTap: router.back)
-              : _IconTap(icon: Icons.arrow_back, label: 'Back', onTap: router.back),
+          // Always the round one over a picture, scrolled or not.
+          _RoundBack(onTap: router.back),
           const Spacer(),
           const WindowButtons(),
         ],
       );
     } else {
-      final name = _barNames[path] ?? SettingsSection.at(path)?.title;
+      // Year in review is called what its page says, "Your 2026".
+      final name = path == '/year'
+          ? 'Your ${yearReviewed(DateTime.now())}'
+          : _barNames[path] ?? SettingsSection.at(path)?.title;
       final action = phoneBarAction.value;
       row = Row(
         children: [
@@ -749,22 +773,32 @@ class _ChipRowState extends State<_ChipRow> {
     if (old.type != widget.type) WidgetsBinding.instance.addPostFrameCallback((_) => reveal());
   }
 
+  // The last chip clear of the row's end, and the row fading out there, so a chip cut short by
+  // large text reads as more to scroll to rather than a word cut off.
   @override
-  Widget build(BuildContext context) => ListView(
-    scrollDirection: Axis.horizontal,
-    children: [
-      for (final (type, label) in _chips) ...[
-        Center(
-          child: _Chip(
-            key: type == widget.type ? lit : null,
-            label: label,
-            current: type == widget.type,
-            onTap: () => widget.onPick(type),
+  Widget build(BuildContext context) => ShaderMask(
+    blendMode: BlendMode.dstIn,
+    shaderCallback: (r) => LinearGradient(
+      colors: const [Color(0xFF000000), Color(0xFF000000), Color(0x00000000)],
+      stops: [0, r.width <= 0 ? 1 : max(0.0, 1 - Space.s5 / r.width), 1],
+    ).createShader(r),
+    child: ListView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.only(right: Space.s5),
+      children: [
+        for (final (type, label) in _chips) ...[
+          Center(
+            child: _Chip(
+              key: type == widget.type ? lit : null,
+              label: label,
+              current: type == widget.type,
+              onTap: () => widget.onPick(type),
+            ),
           ),
-        ),
-        const SizedBox(width: Space.s2),
+          const SizedBox(width: Space.s2),
+        ],
       ],
-    ],
+    ),
   );
 }
 
@@ -787,7 +821,7 @@ class _Chip extends StatelessWidget {
         height: 34,
         // Tighter on a small phone, so all three fit beside the wordmark.
         padding: EdgeInsets.symmetric(
-          horizontal: MediaQuery.sizeOf(context).width < 380 ? Space.s3 : Space.s4,
+          horizontal: MediaQuery.sizeOf(context).width < 400 ? Space.s3 : Space.s4,
         ),
         alignment: Alignment.center,
         decoration: BoxDecoration(
@@ -1011,24 +1045,26 @@ class _NavItem extends StatelessWidget {
                   ),
               ],
             ),
-            const SizedBox(height: 3),
-            // A narrow phone or large text shrinks the label to fit rather than cutting it.
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 2),
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  style: textStyle(
-                    size: 11,
-                    weight: current ? 600 : 500,
-                    color: current ? Tone.print : Tone.silver,
-                    height: 1.2,
+            if (!phoneSideways) ...[
+              const SizedBox(height: 3),
+              // A narrow phone or large text shrinks the label to fit rather than cutting it.
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    style: textStyle(
+                      size: 11,
+                      weight: current ? 600 : 500,
+                      color: current ? Tone.print : Tone.silver,
+                      height: 1.2,
+                    ),
                   ),
                 ),
               ),
-            ),
+            ],
           ],
         ),
       ),

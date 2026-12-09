@@ -1,11 +1,16 @@
 // Home's hero on a computer and a TV: the picture across the window from its very top, behind the
 // header, the words over its lower left on the shelves' edge; and its words, and those over the
 // poster's glow, readable over any picture: white, pale or garish.
+import 'dart:io';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:watcher/design/tap.dart';
 import 'package:watcher/design/tokens.dart';
 import 'package:watcher/home/home_page.dart';
 import 'package:watcher/home/widgets.dart';
+import 'package:watcher/main.dart' show tvOverscan;
 
 const pictures = {
   'white': Color(0xFFFFFFFF),
@@ -21,6 +26,27 @@ const pictures = {
 
 void main() {
   tearDown(() => onTv = false);
+
+  test('on a TV the facts have room for one line: 56% of the screen', () async {
+    final loader = FontLoader(Face.text)
+      ..addFont(
+        Future.value(
+          ByteData.sublistView(File('assets/fonts/LibreFranklin.ttf').readAsBytesSync()),
+        ),
+      );
+    await loader.load();
+    onTv = true;
+    expect(heroTextWidth(960), closeTo(960 * 0.56, 0.01));
+    final p = TextPainter(
+      text: TextSpan(
+        text: '1995 · 1 h 21 min · ★ 8.0 · Adventure · Animation · Comedy',
+        style: textStyle(color: heroFactsColor, height: 1.35),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: heroTextWidth(960));
+    expect(p.computeLineMetrics(), hasLength(1));
+    p.dispose();
+  });
 
   group('readable over any picture', () {
     test('the hero\'s words on their shade: at least 4.5 to 1', () {
@@ -61,6 +87,39 @@ void main() {
     });
   });
 
+  testWidgets('a title page’s hero: no tap on its picture, its own words’ width and reach', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1366, 768);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: Padding(
+              padding: const EdgeInsets.all(30),
+              child: HeroBand(
+                top: 0,
+                wordsWidth: 300,
+                bleed: const EdgeInsets.all(30),
+                picture: const ColoredBox(key: Key('picture'), color: Colors.white),
+                words: const SizedBox(key: Key('words'), height: 40, width: double.infinity),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.byType(Tap), findsNothing);
+    expect(tester.getSize(find.byKey(const Key('words'))).width, 300);
+    final picture = tester.getRect(find.byKey(const Key('picture')));
+    expect(picture.left, moreOrLessEquals(0));
+    expect(picture.top, moreOrLessEquals(0));
+    // From the screen's left edge to its right, past the page's margin.
+    expect(picture.width, moreOrLessEquals(1366));
+  });
+
   const screens = [
     ('laptop', Size(1366, 768), 1.0, false, 134.0),
     ('desktop', Size(1920, 1080), 1.0, false, 88.0),
@@ -78,42 +137,49 @@ void main() {
         addTearDown(tester.view.reset);
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         final g = gutter(size.width);
+        // A TV's pages keep clear of its edges, as the app's are (main.dart); its picture still
+        // fills the screen.
+        final inset = tv ? tvOverscan : EdgeInsets.zero;
         await tester.pumpWidget(
           MaterialApp(
             home: Scaffold(
               backgroundColor: Tone.screen,
-              body: SingleChildScrollView(
-                child: Padding(
-                  padding: EdgeInsets.only(top: header),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      HeroBand(
-                        top: header,
-                        label: 'Interstellar, details',
-                        onOpen: () {},
-                        picture: const ColoredBox(key: Key('picture'), color: Colors.white),
-                        words: Column(
-                          key: const Key('words'),
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            FilmTitle(
-                              'The Lord of the Rings: The Return of the King',
-                              most: heroTitleMost(46),
-                            ),
-                            const SizedBox(height: 16),
-                            const Text('2003 · 3 h 21 min · ★ 8.9 · Adventure · Fantasy'),
-                            const SizedBox(height: 20),
-                            PlayButton(label: 'Resume at 1:12:30', onTap: () {}),
-                          ],
+              body: Padding(
+                padding: inset,
+                child: SingleChildScrollView(
+                  clipBehavior: Clip.none,
+                  child: Padding(
+                    padding: EdgeInsets.only(top: header),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        HeroBand(
+                          top: header,
+                          label: 'Interstellar, details',
+                          onOpen: () {},
+                          picture: const ColoredBox(key: Key('picture'), color: Colors.white),
+                          words: Column(
+                            key: const Key('words'),
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              FilmTitle(
+                                'The Lord of the Rings: The Return of the King',
+                                most: heroTitleMost(46),
+                              ),
+                              const SizedBox(height: 16),
+                              const Text('2003 · 3 h 21 min · ★ 8.9 · Adventure · Fantasy'),
+                              const SizedBox(height: 20),
+                              PlayButton(label: 'Resume at 1:12:30', onTap: () {}),
+                            ],
+                          ),
                         ),
-                      ),
-                      Padding(
-                        padding: EdgeInsets.only(left: g),
-                        child: const ShelfHeading(title: 'Continue watching'),
-                      ),
-                    ],
+                        Padding(
+                          padding: EdgeInsets.only(left: g),
+                          child: const ShelfHeading(title: 'Continue watching'),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -130,11 +196,11 @@ void main() {
         expect(picture.width, moreOrLessEquals(size.width));
         expect(picture.height, greaterThanOrEqualTo(heroHeight(size) - 0.5));
         // Its words over its lower left, lined up with the shelves.
-        expect(words.left, moreOrLessEquals(g));
+        expect(words.left, moreOrLessEquals(inset.left + g));
         expect(words.left, tester.getTopLeft(find.text('Continue watching')).dx);
-        expect(words.top, greaterThan(header));
+        expect(words.top, greaterThan(inset.top + header));
         expect(words.bottom, lessThan(picture.bottom));
-        expect(words.right, lessThanOrEqualTo(g + heroTextWidth(size.width) + 0.5));
+        expect(words.right, lessThanOrEqualTo(inset.left + g + heroTextWidth(size.width) + 0.5));
         // The shelves start below the picture.
         expect(
           tester.getTopLeft(find.text('Continue watching')).dy,

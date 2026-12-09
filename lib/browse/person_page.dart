@@ -6,6 +6,7 @@
 // "From directors you like". All of it hides when the catalogue has no people table.
 import 'dart:async';
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:material_ui/material_ui.dart';
 
 import '../android/notify_ask.dart';
@@ -18,7 +19,7 @@ import '../data/people.dart';
 import '../data/people_follow.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
-import '../home/widgets.dart' show CardShelf;
+import '../home/widgets.dart' show CardShelf, PosterCard, ShelfHeading, shelfHeadGap;
 import '../player/streams.dart' show watchHref;
 import '../shell/note.dart';
 import '../shell/router.dart';
@@ -181,42 +182,50 @@ class _PersonPageState extends State<PersonPage> {
             ),
           ),
         ),
+        // One line for each: Play, the roles (a row that scrolls), Movies or Series, the sort.
         box(
           PageColumn(
-            child: Wrap(
-              spacing: Space.s3,
-              runSpacing: Space.s3,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 if (next != null)
-                  PersonButton(
-                    icon: Icons.play_arrow,
-                    label: 'Play ${next.title}',
-                    primary: true,
-                    onTap: () => widget.router.go(
-                      next.series ? data.hrefOf(next) : watchHref(next.slug, null),
+                  _Line(
+                    child: PersonButton(
+                      icon: Icons.play_arrow,
+                      label: 'Play ${next.title}',
+                      primary: true,
+                      onTap: () => widget.router.go(
+                        next.series ? data.hrefOf(next) : watchHref(next.slug, null),
+                      ),
                     ),
                   ),
                 if (present.length > 1)
-                  for (final r in ['', ...present])
-                    PersonButton(
-                      label: r.isEmpty ? 'All roles' : roleLabels[r]!,
-                      chosen: role == r,
-                      onTap: () => setState(() => role = r),
+                  _Line(
+                    child: ScrollingChips(
+                      children: [
+                        for (final r in ['', ...present])
+                          PersonButton(
+                            label: r.isEmpty ? 'All roles' : roleLabels[r]!,
+                            chosen: role == r,
+                            onTap: () => setState(() => role = r),
+                          ),
+                      ],
                     ),
+                  ),
                 if (kinds.length > 1)
-                  for (final (t, label) in [('', 'All'), ('movie', 'Movies'), ('series', 'Series')])
-                    PersonButton(
-                      label: label,
-                      chosen: type == t,
-                      onTap: () => setState(() => type = t),
+                  _Line(
+                    child: SegmentedChoice(
+                      chosen: type,
+                      options: const [('', 'Both'), ('movie', 'Movies'), ('series', 'Series')],
+                      onChoose: (t) => setState(() => type = t),
                     ),
+                  ),
                 SizedBox(
                   width: dropdownWidth(context, 200),
                   child: Dropdown(
                     label: 'Sort by',
                     single: true,
-                    // Over the page, so the row of buttons doesn't grow as it opens.
+                    // Over the page, so the lines above don't move as it opens.
                     floating: true,
                     options: [for (final e in _sorts.entries) Option(e.key, e.value, -1)],
                     chosen: [sort],
@@ -241,6 +250,113 @@ class _PersonPageState extends State<PersonPage> {
       ],
     );
   }
+}
+
+class _Line extends StatelessWidget {
+  const _Line({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: Space.s3),
+    child: child,
+  );
+}
+
+// Chips in one line that scrolls sideways when they don't fit, fading out at the end, with room
+// after the last so it can be seen whole. A chip reached with the keyboard or a remote slides
+// into view.
+class ScrollingChips extends StatelessWidget {
+  const ScrollingChips({super.key, required this.children});
+
+  final List<Widget> children;
+
+  static const _fade = Space.s8;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) => ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (r) => LinearGradient(
+        colors: const [Color(0xFF000000), Color(0xFF000000), Color(0x00000000)],
+        stops: [0, 1 - _fade / r.width.clamp(_fade, double.infinity), 1],
+      ).createShader(r),
+      child: ScrollConfiguration(
+        behavior: ScrollConfiguration.of(context)
+            .copyWith(dragDevices: PointerDeviceKind.values.toSet()),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          // The focus ring and the fade's width after the last chip.
+          padding: const EdgeInsets.fromLTRB(2, 2, _fade, 2),
+          child: Row(
+            children: [
+              for (final (i, c) in children.indexed) ...[
+                if (i > 0) const SizedBox(width: Space.s2),
+                c,
+              ],
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+// One of a few, as one pill: List | Posters' look (results_view.dart's ViewSwitch). Each side says
+// its name and whether it's chosen to a screen reader.
+class SegmentedChoice extends StatelessWidget {
+  const SegmentedChoice({
+    super.key,
+    required this.options,
+    required this.chosen,
+    required this.onChoose,
+  });
+
+  final List<(String value, String label)> options;
+  final String chosen;
+  final ValueChanged<String> onChoose;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(2),
+    decoration: BoxDecoration(
+      border: Border.all(color: Tone.controlEdge),
+      borderRadius: BorderRadius.circular(controlHeight / 2),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final (value, label) in options)
+          Tap(
+            onTap: () => onChoose(value),
+            label: label,
+            toggled: value == chosen,
+            builder: (_, hover) {
+              final on = value == chosen;
+              return Container(
+                height: controlHeight - 6,
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(horizontal: Space.s4),
+                decoration: BoxDecoration(
+                  color: on ? Tone.print : (hover ? Tone.controlHover : null),
+                  borderRadius: BorderRadius.circular((controlHeight - 6) / 2),
+                ),
+                child: Text(
+                  label,
+                  style: textStyle(
+                    size: TypeSize.fs15,
+                    weight: 600,
+                    height: 1.2,
+                    color: on ? Tone.screen : Tone.print,
+                  ),
+                ),
+              );
+            },
+          ),
+      ],
+    ),
+  );
 }
 
 // A small round-ended button: a choice (lit when [chosen]), or an action ([primary] filled).
@@ -355,51 +471,6 @@ class PersonLink extends StatelessWidget {
   }
 }
 
-// Names one after another ("Christopher Nolan, Emma Thomas"), each a link to its person's page
-// where that page has something to offer (PersonLink), then [after] ("2010"). The title page's
-// names and Home's hero line use it: the names come as the catalogue's rows give them, and are
-// found in its people by their folded name. [joiner] goes between them.
-class NameLinks extends StatelessWidget {
-  const NameLinks({
-    super.key,
-    required this.names,
-    required this.style,
-    this.except,
-    this.joiner = ', ',
-    this.after = '',
-  });
-
-  final List<String> names;
-  final TextStyle style;
-  final String? except;
-  final String joiner, after;
-
-  @override
-  Widget build(BuildContext context) {
-    final shown = [
-      for (final n in names)
-        if (n.trim().isNotEmpty) n.trim(),
-    ];
-    return Wrap(
-      crossAxisAlignment: WrapCrossAlignment.end,
-      children: [
-        for (final (i, n) in shown.indexed)
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              PersonLink(name: n, fold: foldName(n), except: except, style: style),
-              if (i < shown.length - 1)
-                Text(joiner, style: style)
-              else if (after.isNotEmpty)
-                Text(after, style: style),
-            ],
-          ),
-        if (shown.isEmpty && after.isNotEmpty) Text(after, style: style),
-      ],
-    );
-  }
-}
-
 // Whether a person's page has something to offer: at least one title of theirs in Watcher with a
 // source, other than [except] (the title the name is on). Nobody has without the catalogue's
 // people. Kept until the catalogue or the titles with no source change.
@@ -434,50 +505,26 @@ bool hasCredits(String slug) {
   }
 }
 
-// A title page's people: Directed by, Created by, Written by, and the cast (top 10, with the
-// parts they play where known), each name opening its person's page.
-class TitleCredits extends StatelessWidget {
-  const TitleCredits({super.key, required this.movie});
-
-  final data.Title movie;
-
-  static const _headings = {
+// A title page's people, as lines of its facts: Directed by, Created by, Written by and Starring
+// (the top 10), each name opening its person's page. Empty without the catalogue's people.
+List<(String, Widget)> creditFacts(data.Title movie) {
+  const headings = {
     'director': 'Directed by',
     'creator': 'Created by',
     'writer': 'Written by',
-    'cast': 'Cast',
+    'cast': 'Starring',
   };
-
-  @override
-  Widget build(BuildContext context) {
-    final List<Credit> credits;
-    try {
-      credits = people?.creditsOf(movie.slug) ?? const [];
-    } on Object {
-      return const SizedBox.shrink();
-    }
-    if (credits.isEmpty) return const SizedBox.shrink();
-    final phone = phoneLayout(MediaQuery.sizeOf(context));
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        for (final r in roles)
-          if (credits.where((c) => c.role == r).toList() case final mine when mine.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(bottom: Space.s3),
-              child: labelled(
-                phone: phone,
-                labelWidth: 140,
-                label: Text(
-                  _headings[r]!,
-                  style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
-                ),
-                value: creditLinks(mine.take(r == 'cast' ? 10 : 6).toList(), except: movie.slug),
-              ),
-            ),
-      ],
-    );
+  final List<Credit> credits;
+  try {
+    credits = people?.creditsOf(movie.slug) ?? const [];
+  } on Object {
+    return const [];
   }
+  return [
+    for (final r in headings.keys)
+      if (credits.where((c) => c.role == r).toList() case final mine when mine.isNotEmpty)
+        (headings[r]!, creditLinks(mine.take(r == 'cast' ? 10 : 6).toList(), except: movie.slug)),
+  ];
 }
 
 // A label and what it labels: side by side, the label in a column of [labelWidth]; on a phone,
@@ -548,13 +595,131 @@ class MoreFrom extends StatelessWidget {
         if (slug != movie.slug) ?app.library.shownBySlug(slug),
     ]..sort((a, b) => a.rank.compareTo(b.rank));
     if (theirs.length < 3) return const SizedBox.shrink();
+    final title = 'More from ${who.name}';
+    final movies = theirs.take(20).toList();
+    void open(data.Title t) => router.go(data.hrefOf(t));
     return Padding(
       padding: EdgeInsets.only(bottom: gap),
-      child: CardShelf(
-        title: 'More from ${who.name}',
-        movies: theirs.take(20).toList(),
-        onOpen: (t) => router.go(data.hrefOf(t)),
+      // A wide window's row stands still with seven across; more than seven scroll.
+      child: MediaQuery.sizeOf(context).width > 1100 && movies.length > 7
+          ? SevenAcross(title: title, movies: movies, onOpen: open)
+          : CardShelf(title: title, movies: movies, onOpen: open),
+    );
+  }
+}
+
+// A wide window's shelf of more than seven: seven across, as CardShelf, and the rest scrolled to.
+// A card reached with the keyboard, a remote or a controller slides into view; a mouse drags the
+// row or uses the arrows beside its heading, which keys needn't stop at.
+class SevenAcross extends StatefulWidget {
+  const SevenAcross({super.key, required this.title, required this.movies, required this.onOpen});
+
+  final String title;
+  final List<data.Title> movies;
+  final ValueChanged<data.Title> onOpen;
+
+  @override
+  State<SevenAcross> createState() => _SevenAcrossState();
+}
+
+class _SevenAcrossState extends State<SevenAcross> {
+  final scroll = ScrollController();
+
+  @override
+  void dispose() {
+    scroll.dispose();
+    super.dispose();
+  }
+
+  // Seven cards on, or back.
+  void page(int way, double step) {
+    if (!scroll.hasClients) return;
+    final p = scroll.position;
+    unawaited(
+      scroll.animateTo(
+        (p.pixels + way * step * 7).clamp(p.minScrollExtent, p.maxScrollExtent),
+        duration: const Duration(milliseconds: 450),
+        curve: ease,
       ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    final g = gutter(width);
+    final w = (width - 2 * g - 6 * Space.s5) / 7;
+    Widget arrow(int way) => ListenableBuilder(
+      listenable: scroll,
+      builder: (_, _) {
+        final p = scroll.hasClients && scroll.position.hasContentDimensions
+            ? scroll.position
+            : null;
+        final can =
+            p != null && (way < 0 ? p.pixels > p.minScrollExtent : p.pixels < p.maxScrollExtent);
+        return Tap(
+          label: way < 0 ? 'Back along the row' : 'On along the row',
+          onTap: can ? () => page(way, w + Space.s5) : null,
+          builder: (_, hover) => Container(
+            width: controlHeight,
+            height: controlHeight,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: hover ? Tone.controlHover : null,
+              border: Border.all(color: can && hover ? Tone.print : Tone.controlEdge),
+            ),
+            child: Icon(
+              way < 0 ? Icons.chevron_left : Icons.chevron_right,
+              color: can ? Tone.print : Tone.ruleStrong,
+            ),
+          ),
+        );
+      },
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: EdgeInsets.only(left: g, right: g, bottom: shelfHeadGap(width)),
+          child: Row(
+            children: [
+              Expanded(child: ShelfHeading(title: widget.title)),
+              // For a mouse: the keyboard and a remote move along the cards themselves.
+              ExcludeFocus(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    arrow(-1),
+                    const SizedBox(width: Space.s2),
+                    arrow(1),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        ScrollConfiguration(
+          behavior: ScrollConfiguration.of(context)
+              .copyWith(dragDevices: PointerDeviceKind.values.toSet()),
+          child: SingleChildScrollView(
+            controller: scroll,
+            scrollDirection: Axis.horizontal,
+            padding: EdgeInsets.symmetric(horizontal: g),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final (i, m) in widget.movies.indexed) ...[
+                  if (i > 0) const SizedBox(width: Space.s5),
+                  SizedBox(
+                    width: w,
+                    child: PosterCard(movie: m, width: w, onTap: () => widget.onOpen(m)),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -709,25 +874,29 @@ class _PeopleBoxState extends State<PeopleBox> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Up and Down leave the box for what's around it, as a remote needs.
-        ArrowsLeave(
-          child: TextField(
-            controller: words,
-            style: textStyle(size: TypeSize.fs15),
-            cursorColor: Tone.print,
-            decoration: InputDecoration(
-              isDense: true,
-              hintText: 'A director or an actor',
-              hintStyle: textStyle(size: TypeSize.fs15, color: Tone.silver),
-              border: const OutlineInputBorder(borderSide: BorderSide(color: Tone.controlEdge)),
-              enabledBorder: const OutlineInputBorder(
-                borderSide: BorderSide(color: Tone.controlEdge),
+        // Up and Down leave the box for what's around it, as a remote needs. The filter panel
+        // has no Material of its own, which a text box needs to draw.
+        Material(
+          type: MaterialType.transparency,
+          child: ArrowsLeave(
+            child: TextField(
+              controller: words,
+              style: textStyle(size: TypeSize.fs15),
+              cursorColor: Tone.print,
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: 'A director or an actor',
+                hintStyle: textStyle(size: TypeSize.fs15, color: Tone.silver),
+                border: const OutlineInputBorder(borderSide: BorderSide(color: Tone.controlEdge)),
+                enabledBorder: const OutlineInputBorder(
+                  borderSide: BorderSide(color: Tone.controlEdge),
+                ),
+                focusedBorder: const OutlineInputBorder(borderSide: BorderSide(color: Tone.print)),
               ),
-              focusedBorder: const OutlineInputBorder(borderSide: BorderSide(color: Tone.print)),
+              onSubmitted: (_) {
+                if (hits.isNotEmpty) pick(hits.first.fold);
+              },
             ),
-            onSubmitted: (_) {
-              if (hits.isNotEmpty) pick(hits.first.fold);
-            },
           ),
         ),
         for (final h in hits)

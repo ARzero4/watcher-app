@@ -544,6 +544,23 @@ List<Title> _filterList(List<Title> pool, FilterState active, Store store) {
       .toList();
 }
 
+// How many of a search's titles are of each type ("movie", "series", "anime"), with every
+// filter but the type applied: the counts on search's kind chips, which narrow by type.
+Map<String, int> typeCounts(Browsed view, Store store) {
+  if (_typeCountsFor case (final v, final shape) when identical(v, view) && shape == store.shape) {
+    return _typeCounts;
+  }
+  final counts = <String, int>{};
+  for (final m in _filterList(view.found, {...view.active, 'type': const []}, store)) {
+    counts[m.type] = (counts[m.type] ?? 0) + 1;
+  }
+  _typeCountsFor = (view, store.shape);
+  return _typeCounts = counts;
+}
+
+(Browsed, int)? _typeCountsFor;
+Map<String, int> _typeCounts = const {};
+
 // The titles with the people chosen, or null when none are (or the catalogue has none).
 Set<String>? _peopleIn(FilterState active) {
   final chosen = active['people'] ?? const [];

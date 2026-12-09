@@ -148,51 +148,55 @@ class _EpisodesState extends State<Episodes> {
             onOpen: widget.onOpenDownloads,
           )
         : null;
+    final width = MediaQuery.sizeOf(context).width;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // The season, and saving all of it, first; the episodes' heading under them.
-        // Side by side, or one above the other when large text needs the room.
-        if (!only || saveSeason != null) ...[
-          Wrap(
-            spacing: Space.s3,
-            runSpacing: Space.s3,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              if (!only)
-                SizedBox(
-                  width: dropdownWidth(context, narrow ? 150 : 176),
-                  child: Dropdown(
-                    label: 'Season',
-                    single: true,
-                    floating: true,
-                    panelWidth: dropdownWidth(context, 176),
-                    options: [
-                      for (final s in seasons)
-                        Option('${s.number}', seasonLabel(s.number, only), s.episodes.length),
-                    ],
-                    chosen: ['${season.number}'],
-                    onToggle: (value) => choose(int.parse(value)),
-                  ),
-                ),
-              ?saveSeason,
-            ],
-          ),
-          const SizedBox(height: Space.s6),
-        ],
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
+        // The heading, then the season and saving all of it beside it, all one control's height;
+        // under it when large text or a phone needs the room.
+        Wrap(
+          key: const Key('episodes-head'),
+          spacing: Space.s4,
+          runSpacing: Space.s3,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Semantics(
-              header: true,
-              // As a shelf's heading, which More like this below it has.
-              child: Text('Episodes', style: headingStyle(MediaQuery.sizeOf(context).width)),
+            ConstrainedBox(
+              constraints: BoxConstraints(minHeight: controlHeight),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Semantics(
+                    header: true,
+                    // As a shelf's heading, which More like this below it has.
+                    child: Text('Episodes', style: headingStyle(width)),
+                  ),
+                  const SizedBox(width: Space.s3),
+                  Text(count(episodes.length), style: textStyle(color: Tone.silver)),
+                ],
+              ),
             ),
-            const SizedBox(width: Space.s4),
-            Text(count(episodes.length), style: textStyle(color: Tone.silver)),
+            if (!only)
+              SizedBox(
+                key: const Key('season-choice'),
+                width: dropdownWidth(context, narrow ? 150 : 176),
+                child: Dropdown(
+                  label: 'Season',
+                  single: true,
+                  floating: true,
+                  panelWidth: dropdownWidth(context, 176),
+                  options: [
+                    for (final s in seasons)
+                      Option('${s.number}', seasonLabel(s.number, only), s.episodes.length),
+                  ],
+                  chosen: ['${season.number}'],
+                  onToggle: (value) => choose(int.parse(value)),
+                ),
+              ),
+            if (saveSeason != null) SizedBox(height: controlHeight, child: saveSeason),
           ],
         ),
-        const SizedBox(height: Space.s6),
+        const SizedBox(height: Space.s5),
         if (season.number == 0) ...[
           Text(
             'These have no season number, so add-ons can’t look them up.',
@@ -314,7 +318,7 @@ class _Row extends StatelessWidget {
     );
     final still = pictured
         ? SizedBox(
-            width: narrow ? 112 : 148,
+            width: narrow ? 112 : 128,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(4),
               child: Stack(
@@ -379,7 +383,7 @@ class _Row extends StatelessWidget {
           style: textStyle(size: TypeSize.fs15, color: Tone.silver),
         );
         return Container(
-          padding: const EdgeInsets.symmetric(vertical: Space.s3),
+          padding: const EdgeInsets.symmetric(vertical: Space.s2),
           decoration: const BoxDecoration(
             border: Border(bottom: BorderSide(color: Tone.rule)),
           ),
@@ -412,14 +416,19 @@ class _Row extends StatelessWidget {
                       ),
                   ],
                 )
+              // The name with its year and length under it, together, rather than at the far end.
               : Row(
                   children: [
                     if (still != null) ...[still, const SizedBox(width: Space.s4)],
                     number,
                     const SizedBox(width: Space.s4),
-                    Expanded(child: title),
-                    const SizedBox(width: Space.s4),
-                    when,
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [title, if (meta.isNotEmpty) when],
+                      ),
+                    ),
                     if (onSave != null) ...[
                       const SizedBox(width: Space.s3),
                       SaveButton(

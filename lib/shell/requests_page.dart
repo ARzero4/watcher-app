@@ -10,12 +10,15 @@ import 'package:material_ui/material_ui.dart';
 import '../access/access_client.dart' show Answer;
 import '../access/access_screen.dart' show AccessField;
 import '../app.dart';
-import '../browse/browse_page.dart' show CentredPage, Intro, PageColumn, PageHeading;
+import '../browse/browse_page.dart' show Intro, PageColumn, PageHeading;
 import '../data/catalogue.dart' as data;
 import '../data/library.dart' show fold;
+import '../design/empty_state.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
+import 'dialog_buttons.dart';
 import 'note.dart';
+import 'page_frame.dart';
 import 'router.dart';
 
 // The service's limits on what's sent.
@@ -190,7 +193,8 @@ class _RequestsPageState extends State<RequestsPage> {
   @override
   Widget build(BuildContext context) {
     final list = items;
-    return CentredPage(
+    return SingleColumnPage(
+      seed: 17,
       child: Padding(
         padding: const EdgeInsets.only(bottom: Space.s24),
         child: Column(
@@ -203,13 +207,16 @@ class _RequestsPageState extends State<RequestsPage> {
                   : const Intro('Titles you asked for, and what came of them.'),
             ),
             PageColumn(
+              width: singleColumnWidth,
               child: list == null
                   ? const SizedBox(height: Space.s10)
                   : list.isEmpty
-                  ? Text(
-                      'You haven’t asked for anything yet. Where a search finds nothing, or a series '
-                      'is missing a season, you can ask for it.',
-                      style: textStyle(color: Tone.silver, height: 1.4),
+                  ? const EmptyState(
+                      icon: Icons.playlist_add,
+                      text:
+                          'You haven’t asked for anything yet. Where a search finds nothing, or a '
+                          'series is missing a season, you can ask for it.',
+                      seed: 19,
                     )
                   : Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -349,7 +356,7 @@ class _AskFormState extends State<AskForm> {
   late final title = TextEditingController(text: widget.name ?? '');
   late final year = TextEditingController(text: widget.year?.toString() ?? '');
   final note = TextEditingController();
-  late String? kind = widget.kind;
+  late String? kind = widget.kind ?? 'movie';
   bool sending = false;
   String problem = '';
 
@@ -462,12 +469,10 @@ class _AskFormState extends State<AskForm> {
           ),
         ],
         const SizedBox(height: Space.s6),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.end,
+        DialogButtons(
           children: [
-            AskButton(label: 'Cancel', onTap: () => Navigator.of(context).pop(false)),
-            const SizedBox(width: Space.s3),
-            AskButton(
+            DialogButton(label: 'Cancel', onTap: () => Navigator.of(context).pop(false)),
+            DialogButton(
               label: sending ? 'Asking…' : 'Ask',
               primary: true,
               onTap: ready ? () => unawaited(submit()) : null,

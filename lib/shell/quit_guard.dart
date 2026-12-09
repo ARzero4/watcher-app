@@ -7,9 +7,9 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
-import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../player/mini_player.dart';
+import 'dialog_buttons.dart';
 import 'window_bar.dart';
 
 abstract final class QuitGuard {
@@ -71,20 +71,19 @@ abstract final class QuitGuard {
                 const SizedBox(height: Space.s3),
                 Text(said, style: textStyle(color: Tone.silver)),
                 const SizedBox(height: Space.s6),
-                Wrap(
-                  spacing: Space.s2,
-                  runSpacing: Space.s2,
+                DialogButtons(
                   children: [
-                    FilterButton(
-                      label: updating ? 'Update now' : 'Quit',
-                      onTap: () => Navigator.of(context).pop('now'),
-                    ),
+                    DialogButton(label: 'Cancel', onTap: () => Navigator.of(context).pop()),
                     if (updating)
-                      FilterButton(
+                      DialogButton(
                         label: 'Update when Watcher closes',
                         onTap: () => Navigator.of(context).pop('later'),
                       ),
-                    FilterButton(label: 'Cancel', onTap: () => Navigator.of(context).pop()),
+                    DialogButton(
+                      label: updating ? 'Update now' : 'Quit',
+                      primary: true,
+                      onTap: () => Navigator.of(context).pop('now'),
+                    ),
                   ],
                 ),
               ],

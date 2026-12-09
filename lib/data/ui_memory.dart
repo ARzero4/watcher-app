@@ -39,7 +39,7 @@ class UiMemory extends ChangeNotifier {
 enum HeroChoice { favourites, pick, fresh }
 
 const heroChoiceNames = {
-  HeroChoice.favourites: 'My favourites',
+  HeroChoice.favourites: 'On Home, from My list',
   HeroChoice.pick: 'A pick for me each day',
   HeroChoice.fresh: 'Something new',
 };

@@ -149,12 +149,15 @@ class _Sheet extends StatelessWidget {
     // Large text makes the panel longer, so it takes the whole height rather than leaving a
     // strip of dimmed page above it.
     final large = MediaQuery.textScalerOf(context).scale(10) > 10.5;
+    // A phone held sideways has little height: the panel takes all of it, so more than one line
+    // of filters shows between its header and its footer.
+    final short = room < 500;
     return Align(
       alignment: phone ? Alignment.bottomCenter : Alignment.centerRight,
       child: Container(
         width: phone ? size.width : (size.width < 420 ? size.width : 420),
         height: phone ? null : room,
-        constraints: BoxConstraints(maxHeight: phone && !large ? room * 0.85 : room),
+        constraints: BoxConstraints(maxHeight: phone && !large && !short ? room * 0.85 : room),
         decoration: BoxDecoration(
           color: Tone.surface2,
           border: phone
@@ -195,6 +198,8 @@ class FilterPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final store = this.store ?? app.store;
     final rows = this.rows ?? app.library.rows;
+    // Held sideways, a phone's header and footer take less of its little height.
+    final short = phone && MediaQuery.sizeOf(context).height < 500;
     final place = ListPlace(router);
     final kind = place.kind, params = place.params;
     final view = rows == null
@@ -300,9 +305,10 @@ class FilterPanel extends StatelessWidget {
             // right where Close is: the header starts below them.
             padding: EdgeInsets.fromLTRB(
               Space.s6,
-              Space.s4 + (!phone && buttonsWidth > 0 && !fullscreen.value ? buttonsHeight : 0),
+              (short ? Space.s2 : Space.s4) +
+                  (!phone && buttonsWidth > 0 && !fullscreen.value ? buttonsHeight : 0),
               Space.s6,
-              Space.s4,
+              short ? Space.s2 : Space.s4,
             ),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -356,7 +362,10 @@ class FilterPanel extends StatelessWidget {
           ),
           Container(
             color: Tone.surface3,
-            padding: const EdgeInsets.symmetric(horizontal: Space.s6, vertical: Space.s4),
+            padding: EdgeInsets.symmetric(
+              horizontal: Space.s6,
+              vertical: short ? Space.s2 : Space.s4,
+            ),
             // Side by side, or one above the other when large text on a narrow phone needs it.
             child: Wrap(
               alignment: WrapAlignment.spaceBetween,
@@ -380,21 +389,25 @@ class FilterPanel extends StatelessWidget {
                 ),
                 Tap(
                   onTap: close,
+                  // As wide as its words, so it sits beside Clear all rather than on a row of its
+                  // own.
                   builder: (_, _) => Container(
                     height: 44,
                     padding: const EdgeInsets.symmetric(horizontal: Space.s6),
-                    alignment: Alignment.center,
                     decoration: BoxDecoration(
                       color: Tone.print,
-                      borderRadius: BorderRadius.circular(2),
+                      borderRadius: BorderRadius.circular(22),
                     ),
-                    child: Text(
-                      view == null
-                          ? 'Loading…'
-                          : view.results.isEmpty
-                          ? 'Nothing matches'
-                          : 'Show ${count(view.results.length)} title${view.results.length == 1 ? '' : 's'}',
-                      style: textStyle(weight: 600, color: Tone.screen, height: 1.2),
+                    child: Center(
+                      widthFactor: 1,
+                      child: Text(
+                        view == null
+                            ? 'Loading…'
+                            : view.results.isEmpty
+                            ? 'Nothing matches'
+                            : 'Show ${count(view.results.length)} title${view.results.length == 1 ? '' : 's'}',
+                        style: textStyle(weight: 600, color: Tone.screen, height: 1.2),
+                      ),
                     ),
                   ),
                 ),
@@ -864,7 +877,8 @@ class _Chip extends StatelessWidget {
                   : hover
                   ? Tone.controlHover
                   : Tone.control,
-              borderRadius: BorderRadius.circular(4),
+              // A capsule, as every other chip is.
+              borderRadius: BorderRadius.circular(touchTarget),
               border: Border.all(color: on || left ? Tone.print : Tone.controlEdge),
               boxShadow: on || quiet || left
                   ? const []

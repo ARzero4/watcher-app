@@ -430,6 +430,35 @@ class OnHome extends InheritedWidget {
   bool updateShouldNotify(OnHome old) => false;
 }
 
+// A card's poster: its picture, or its name set in type until the catalogue has one.
+Widget posterOf(data.Title m, int pixels, {bool hover = false, bool eager = false}) =>
+    m.poster != null
+    ? Picture(url: posterUrl(m.poster!, pixels), aspect: 2 / 3, decodeWidth: pixels, eager: eager)
+    : Intertitle(movie: m, hover: hover);
+
+// A poster pointed at: 3% larger, with a 1 point ring of the page's white at 40%.
+class PosterLift extends StatelessWidget {
+  const PosterLift({super.key, required this.on, required this.child});
+
+  final bool on;
+  final Widget child;
+
+  static const scale = 1.03;
+  static final ring = Tone.print.withValues(alpha: 0.4);
+
+  @override
+  Widget build(BuildContext context) => AnimatedScale(
+    scale: on ? scale : 1,
+    duration: const Duration(milliseconds: 150),
+    curve: ease,
+    child: DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(border: Border.all(color: on ? ring : const Color(0x00000000))),
+      child: child,
+    ),
+  );
+}
+
 class PosterCard extends StatefulWidget {
   const PosterCard({
     super.key,
@@ -490,6 +519,7 @@ class _PosterCardState extends State<PosterCard> {
               m,
               inContinue: widget.inContinue,
               onHome: OnHome.of(context),
+              poster: posterOf(m, pixels, eager: true),
             )
           : null,
       ring: 0,
@@ -506,10 +536,11 @@ class _PosterCardState extends State<PosterCard> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (m.poster != null)
-            Picture(url: posterUrl(m.poster!, pixels), aspect: 2 / 3, decodeWidth: pixels)
-          else
-            Intertitle(movie: m, hover: hover),
+          // On a computer the poster the pointer is on grows a little, with a soft ring.
+          PosterLift(
+            on: hover && !onTv && !handheld,
+            child: posterOf(m, pixels, hover: hover),
+          ),
           if (widget.progress != null) ...[
             const SizedBox(height: Space.s2),
             Container(
@@ -632,6 +663,20 @@ class CardShelf extends StatelessWidget {
 // heading is large and bold, so a little less than the shelves' own spacing keeps it with its
 // shelf rather than floating between two.
 double shelfHeadGap(double width) => width <= phoneWidth ? Space.s3 : Space.s6;
+
+// The space from the last line under one shelf's posters to the next heading: 72 on a short
+// window (800 high or less, a laptop or a TV), so more of the page shows at once; 96 on a taller
+// one; 24 on a phone.
+double shelfGap(Size size) => phoneLayout(size)
+    ? Space.s6
+    : size.height <= 800
+    ? 72
+    : Space.s24;
+
+// What a moving shelf keeps under its captions, inside its own box (conveyorHeight, its cards 8
+// down in it): room for a second line of title, and 8 more. Taken off the gap after it on a
+// short window, so the space that shows is [shelfGap] with titles on one line.
+double conveyorSlack(double text) => 19.5 * text + Space.s2;
 
 // The shelf's heading, a link where it has somewhere to go (headingStyle, tokens.dart).
 class ShelfHeading extends StatelessWidget {

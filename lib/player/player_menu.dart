@@ -1221,7 +1221,10 @@ class _PlayerMenuState extends State<PlayerMenu> {
     // Clear of a phone's camera cutout and rounded corners (fullscreen leaves the picture under
     // them) and of a TV's cropped edges.
     final clear = MediaQuery.paddingOf(context) + (onTv ? tvOverscan : EdgeInsets.zero);
-    final phoneWide = min(size.width - clear.horizontal, phoneMenuWidth);
+    // A phone held upright has it across the whole width, with no sliver of the film beside it.
+    final phoneWide = size.height > size.width
+        ? size.width - clear.horizontal
+        : min(size.width - clear.horizontal, phoneMenuWidth);
     final fullWidth = phoneWide >= size.width - clear.horizontal;
     final parent = menuParent[page.tab];
     focusFirstRow();

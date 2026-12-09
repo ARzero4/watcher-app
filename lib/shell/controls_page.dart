@@ -1,13 +1,14 @@
 // Every key and button Watcher answers on this device, by what it's pressed on: a computer's
 // keyboard (the player's keyboard shortcuts among them) and headphones; a TV's remote; a phone's
-// headphones. A game controller once one has been used or connected here (Watcher hears one on
+// touches in the player, and its headphones. A game controller once one has been used or connected here (Watcher hears one on
 // Android, Windows, Linux and macOS), its buttons drawn and named as its maker names them. A
 // Mac's keys are shown as a Mac's: ⌘ for Ctrl, ⌥ for Alt. Opened from Settings.
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
-import '../browse/browse_page.dart' show CentredPage, PageColumn, PageHeading;
+import 'page_frame.dart';
+import '../browse/browse_page.dart' show PageColumn, PageHeading;
 import '../design/tokens.dart';
 import '../input/controller.dart' show Controllers, PadFamily;
 import '../player/player_menu.dart' show playerKeys;
@@ -41,6 +42,19 @@ const _remote = [
   ('Audio', 'The next sound language'),
   ('Info', 'What’s playing'),
   ('Volume', 'The TV’s own volume'),
+];
+
+// A phone's player, by touch (watch_page.dart's onTouchTap, onHoldStart, the swipes and the
+// touch lock).
+const _touch = [
+  ('Tap', 'Show or hide the controls'),
+  ('Double tap left or right', 'Skip back or forward; tap again to go further'),
+  ('Touch and hold', 'Play at 2× while you hold'),
+  ('Swipe sideways', 'Move through the film'),
+  ('Swipe up or down on the right', 'Volume'),
+  ('Swipe up or down on the left', 'Brightness'),
+  ('Pinch', 'Make the picture larger, to fill the screen'),
+  ('Lock', 'Touches do nothing until you tap the screen, then Unlock'),
 ];
 
 const _headphones = [
@@ -110,7 +124,8 @@ ControlsFor get controlsHere => onTv
 // What Settings' Controls row says the page holds; [pad]: a controller has been seen here.
 String controlsSummary(ControlsFor here, {bool pad = false}) => switch (here) {
   ControlsFor.tv => pad ? 'The remote and game controllers' : 'The remote',
-  ControlsFor.phone => pad ? 'Headphones and game controllers' : 'Headphones',
+  ControlsFor.phone =>
+    pad ? 'Touch, headphones and game controllers' : 'Touch in the player, and headphones',
   ControlsFor.computer =>
     pad
         ? 'Keyboard shortcuts, headphones, media keys and game controllers'
@@ -139,7 +154,10 @@ List<(String, List<(String, String)>, Caps)> controlParts(
     ...switch (here) {
       ControlsFor.tv => [('TV remote', _remote, Caps.keys)],
       // Presses of a button, not keys: said in words.
-      ControlsFor.phone => [('Headphones', _headphones, Caps.words)],
+      ControlsFor.phone => [
+        ('Touch, in the player', _touch, Caps.words),
+        ('Headphones', _headphones, Caps.words),
+      ],
       ControlsFor.computer => [
         ('Keyboard, while browsing', keys(_browsing), Caps.keys),
         ('Keyboard, in the player', keys([...playerKeys]), Caps.keys),
@@ -166,7 +184,8 @@ class ControlsPage extends StatelessWidget {
     builder: (context, _) {
       final where = here ?? controlsHere;
       final maker = family ?? Controllers.shared.family;
-      return CentredPage(
+      return SingleColumnPage(
+        seed: 13,
         child: Padding(
           padding: const EdgeInsets.only(bottom: Space.s24),
           child: Column(
@@ -174,6 +193,7 @@ class ControlsPage extends StatelessWidget {
             children: [
               const PageHeading(title: 'Controls'),
               PageColumn(
+                width: singleColumnWidth,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [

@@ -27,7 +27,7 @@ import '../design/tokens.dart';
 import '../home/widgets.dart';
 import '../input/controller.dart';
 import '../main.dart' show tvOverscan;
-import '../shell/note.dart' show noteText;
+import '../shell/note.dart' show showNoteWith;
 import '../shell/controls_page.dart';
 import '../shell/portrait.dart';
 import '../shell/router.dart';
@@ -818,33 +818,18 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         .firstOrNull
         ?.externalUrl;
     leave();
-    messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          backgroundColor: Tone.surface3,
-          content: noteText(
-            Text(
-              opened != null
-                  ? 'This file wouldn’t play.'
-                  : offline
-                  ? 'Couldn’t reach Watcher to find this. Check your connection and try again.'
-                  : link != null
-                  ? 'This plays only on its own site.'
-                  : 'This isn’t available to watch right now. Try again later.',
-              style: textStyle(size: TypeSize.fs15, height: 1.3),
-            ),
-            action: offline || link == null ? null : 'Open in browser',
-          ),
-          action: offline || link == null
-              ? null
-              : SnackBarAction(
-                  label: 'Open in browser',
-                  onPressed: () => unawaited(openLink(link)),
-                ),
-        ),
-      );
+    showNoteWith(
+      messenger,
+      opened != null
+          ? 'This file wouldn’t play.'
+          : offline
+          ? 'Couldn’t reach Watcher to find this. Check your connection and try again.'
+          : link != null
+          ? 'This plays only on its own site.'
+          : 'This isn’t available to watch right now. Try again later.',
+      action: offline || link == null ? null : 'Open in browser',
+      onAction: link == null ? null : () => unawaited(openLink(link)),
+    );
   }
 
   // The subtitle tracks in the film's own file. mpv lists the subtitles added beside it (an
@@ -6628,6 +6613,9 @@ class _VolumeBarState extends State<_VolumeBar> {
       slider: true,
       label: 'Volume',
       value: '${(value * 100).round()}%',
+      // A slider that can be moved says where it would go, or Flutter's semantics object.
+      increasedValue: '${(min(2.0, value + volumeStep) * 100).round()}%',
+      decreasedValue: '${(max(0.0, value - volumeStep) * 100).round()}%',
       onIncrease: () => page.setVolume(value + volumeStep),
       onDecrease: () => page.setVolume(value - volumeStep),
       child: LayoutBuilder(

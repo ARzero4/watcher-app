@@ -1,6 +1,6 @@
 // What a list's filters have chosen, above its results: a chip for each choice, with an x to take
-// it off, and Clear all. A phone's type is lit in its own chips at the top of search, so it isn't
-// shown again here, and Clear all keeps it.
+// it off, and Clear all. Search's type is lit in its own chips (a phone's at the top, a computer's
+// kind chips with their counts), so it isn't shown again here, and Clear all keeps it.
 import 'package:material_ui/material_ui.dart' show Icon, Icons;
 import 'package:flutter/widgets.dart';
 
@@ -21,7 +21,9 @@ class ChosenFilters extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
-    final chip = phoneLayout(MediaQuery.sizeOf(context)) && kind == 'all';
+    // The type is a lit chip already on search: a phone's in its bar, a computer's in the kind
+    // chips above (KindChips).
+    final chip = kind == 'all' && (phoneLayout(MediaQuery.sizeOf(context)) || view.q.isNotEmpty);
     final choices = choicesOf(view, withType: !chip);
     if (choices.isEmpty) return const SizedBox.shrink();
     keepFilters(router);

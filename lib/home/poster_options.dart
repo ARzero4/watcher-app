@@ -1,13 +1,15 @@
 // A poster's own options, floating over it: a long press on a phone, a held OK on a remote or a
-// right click on a computer. Never more than four, by what the card is:
-//   out, with a source: Play or Resume, My list, Details, and Not for me on Home's shelves;
-//   a series not started: Details, My list, and Not for me on Home's shelves;
+// right click on a computer. Never more than five, by what the card is:
+//   out, with a source: Play or Resume, My list, Show on my Home, Details, and Not for me on
+//   Home's shelves;
+//   a series not started: Details, My list, Show on my Home, and Not for me on Home's shelves;
 //   not out yet: the day it comes out (to its page), Notify me (a series), My list;
 //   no source: My list, Details;
 //   in Continue watching: Resume or Play next, Details, Remove, and Mark as watched (a film);
 //   a folder: Open, My list.
-// Download, the trailer, thumbs, Show on my Home and the rest are on the title page. Nothing
-// changes until one is picked, so a press held by mistake does nothing.
+// Download, the trailer, thumbs and the rest are on the title page. Nothing changes until one is
+// picked, so a press held by mistake does nothing. The poster they're for stays lit above the
+// dimming, a little larger and ringed, so it's clear which title they're for.
 import 'dart:math';
 
 import 'package:material_ui/material_ui.dart';
@@ -178,9 +180,37 @@ List<PosterOption> posterOptions(
     toggle: 'Not for me',
     removes: rating >= 0,
   );
+  // At the top of Home: one of the person's favourites, taking turns a day each.
+  final favourite = store.favourite(m.slug);
+  final onMyHome = PosterOption(
+    favourite ? 'Take off my Home' : 'Show on my Home',
+    favourite ? Icons.star : Icons.star_outline,
+    () {
+      if (favourite) {
+        store.setFavourite(m.slug, false);
+        said('Taken off your Home.', () => store.setFavourite(m.slug, true));
+        return;
+      }
+      final pushed = store.favourites.length >= mostFavourites ? store.favourites.first : null;
+      store.setFavourite(m.slug, true);
+      showNoteWith(
+        messenger,
+        pushed == null
+            ? 'It takes its turn at the top of Home.'
+            : 'It takes its turn at the top of Home, in place of the one chosen longest ago.',
+        action: 'Undo',
+        onAction: () {
+          store.setFavourite(m.slug, false);
+          if (pushed != null) store.setFavourite(pushed, true);
+        },
+      );
+    },
+    on: favourite,
+    toggle: 'Show on my Home',
+  );
   // A series not started is chosen on its page.
-  if (play == null) return [details, myList, if (onHome) notForMe];
-  return [playing(play), myList, details, if (onHome) notForMe];
+  if (play == null) return [details, myList, onMyHome, if (onHome) notForMe];
+  return [playing(play), myList, onMyHome, details, if (onHome) notForMe];
 }
 
 // True while a poster's options are open: the moving shelf on Home stands still under them.
@@ -191,6 +221,9 @@ Future<void> showPosterOptions(
   data.Title m, {
   bool inContinue = false,
   bool onHome = false,
+  // The poster as the card draws it, shown again over the dimming where the card's is (the
+  // card's top, 2 by 3, its width). None for a card that isn't a poster (a list row).
+  Widget? poster,
   // In place of the card's own (tests).
   @visibleForTesting List<PosterOption>? given,
 }) async {
@@ -207,7 +240,15 @@ Future<void> showPosterOptions(
   final card =
       box.localToGlobal(Offset.zero, ancestor: space is RenderBox ? space : null) & box.size;
   // The poster itself, without the name under it: 2 by 3, from the card's top.
-  final poster = Rect.fromLTWH(card.left, card.top, card.width, min(card.height, card.width * 1.5));
+  final posterRect = Rect.fromLTWH(
+    card.left,
+    card.top,
+    card.width,
+    min(card.height, card.width * 1.5),
+  );
+  // On a TV the options keep to the card's own shelf, from a little above its poster to a little
+  // under its names, so they never cover a shelf's heading.
+  final band = onTv ? Rect.fromLTRB(0, card.top - Space.s6, 0, card.bottom + Space.s6) : null;
   // Opened by holding OK or Enter: the arrows start on the first option. A right click or a long
   // press doesn't light one.
   final byKey = okHeld;
@@ -226,7 +267,9 @@ Future<void> showPosterOptions(
       barrierColor: const Color(0x73000000),
       transitionDuration: const Duration(milliseconds: 260),
       pageBuilder: (dialog, animation, _) => _Floating(
-        poster: poster,
+        poster: posterRect,
+        lifted: poster,
+        band: band,
         options: options,
         title: m.title,
         animation: animation,
@@ -312,10 +355,25 @@ class ArcLayout {
   Rect rowAt(int i) => buttonAt(i).expandToInclude(labels[i]);
 
   // [names]: each name's measured size, padding included.
-  factory ArcLayout.around(Rect poster, Size screen, EdgeInsets padding, List<Size> names) {
+  // [band]: from its top to its bottom, where the options must stay (a TV's shelf), unless it's
+  // too short for them even as a column of the smallest buttons.
+  factory ArcLayout.around(
+    Rect poster,
+    Size screen,
+    EdgeInsets padding,
+    List<Size> names, {
+    Rect? band,
+  }) {
     final count = names.length;
     final tallest = names.fold(0.0, (a, s) => max(a, s.height));
-    final top = padding.top + margin, bottom = screen.height - padding.bottom - margin;
+    var top = padding.top + margin, bottom = screen.height - padding.bottom - margin;
+    if (band != null) {
+      final t = max(top, band.top), b = min(bottom, band.bottom);
+      if (b - t >= count * 38) {
+        top = t;
+        bottom = b;
+      }
+    }
     final room = max(0.0, bottom - top);
     // A row's height, with a clear gap to the next.
     var button = full;
@@ -448,6 +506,8 @@ List<Size> measureNames(List<PosterOption> options, TextScaler scale) => [
 class _Floating extends StatefulWidget {
   const _Floating({
     required this.poster,
+    required this.lifted,
+    required this.band,
     required this.options,
     required this.title,
     required this.animation,
@@ -456,6 +516,8 @@ class _Floating extends StatefulWidget {
   });
 
   final Rect poster;
+  final Widget? lifted;
+  final Rect? band;
   final List<PosterOption> options;
   final String title;
   final Animation<double> animation;
@@ -508,6 +570,7 @@ class _FloatingState extends State<_Floating> {
       MediaQuery.sizeOf(context),
       optionsInsets(MediaQuery.paddingOf(context), MediaQuery.sizeOf(context)),
       measureNames(options, MediaQuery.textScalerOf(context)),
+      band: widget.band,
     );
     final reduced = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     return Semantics(
@@ -527,6 +590,14 @@ class _FloatingState extends State<_Floating> {
               animation: widget.animation,
               builder: (context, _) => Stack(
                 children: [
+                  if (widget.lifted case final lifted?)
+                    Positioned.fromRect(
+                      rect: widget.poster,
+                      child: LiftedPoster(
+                        grow: reduced ? 1 : widget.animation.value.clamp(0.0, 1.0),
+                        child: lifted,
+                      ),
+                    ),
                   for (final (i, o) in options.indexed)
                     () {
                       // Each button flies out from the poster along its spoke, a moment after the
@@ -561,6 +632,34 @@ class _FloatingState extends State<_Floating> {
       ),
     );
   }
+}
+
+// The poster held, over the dimming: 4% larger and ringed in 2 points of the page's white, as it
+// [grow]s from the card's own size. It takes no taps: one on it closes the options.
+class LiftedPoster extends StatelessWidget {
+  const LiftedPoster({super.key, required this.grow, required this.child});
+
+  final double grow;
+  final Widget child;
+
+  static const scale = 1.04, ring = 2.0;
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    child: ExcludeSemantics(
+      child: Transform.scale(
+        scale: 1 + (scale - 1) * grow,
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            border: Border.all(color: Tone.print, width: ring),
+            boxShadow: const [BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.6), blurRadius: 24)],
+          ),
+          child: child,
+        ),
+      ),
+    ),
+  );
 }
 
 // A round button, glowing softly so it stands off whatever is behind it, with its name beside it
@@ -623,7 +722,7 @@ class _Option extends StatelessWidget {
           child: Container(
             padding: _namePadding,
             decoration: BoxDecoration(
-              color: const Color.fromRGBO(12, 12, 11, 0.86),
+              color: const Color.fromRGBO(12, 12, 11, 0.96),
               borderRadius: BorderRadius.circular(12),
               boxShadow: const [BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.5), blurRadius: 10)],
             ),

@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../design/stars.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../shell/portrait.dart';
@@ -354,8 +355,11 @@ class _AccessScreenState extends State<AccessScreen> {
       (Mode.join, _) => 'Create account',
       (Mode.reset, _) => 'Reset password',
     };
-    // Centred in the window, and scrolls when the window is too short for the form (or a
-    // phone's keyboard takes the bottom of it: the box being typed in is kept in sight above it).
+    // A computer's window: the wordmark among a few stars on the left, the form on the right.
+    final columns = signInColumns(MediaQuery.sizeOf(context));
+    // Centred in the window (or its right-hand column), and scrolls when the window is too
+    // short for the form (or a phone's keyboard takes the bottom of it: the box being typed in
+    // is kept in sight above it).
     final form = LayoutBuilder(
       builder: (_, box) => SingleChildScrollView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
@@ -363,14 +367,19 @@ class _AccessScreenState extends State<AccessScreen> {
           constraints: BoxConstraints(minHeight: box.maxHeight),
           child: Center(
             child: Container(
-              constraints: const BoxConstraints(maxWidth: 480),
-              padding: EdgeInsets.fromLTRB(side, Space.s16, side, Space.s24),
+              constraints: BoxConstraints(maxWidth: columns ? signInFormWidth + 2 * side : 480),
+              // Clear of the window's buttons above, and of the bottom edge below.
+              padding: columns
+                  ? EdgeInsets.symmetric(horizontal: side, vertical: Space.s12)
+                  : EdgeInsets.fromLTRB(side, Space.s16, side, Space.s24),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Wordmark(size: TypeSize.fs42, pointer: widget.pointer, onTap: () {}),
-                  SizedBox(height: flow ? Space.s8 : Space.s10),
+                  if (!columns) ...[
+                    Wordmark(size: TypeSize.fs42, pointer: widget.pointer, onTap: () {}),
+                    SizedBox(height: flow ? Space.s8 : Space.s10),
+                  ],
                   if (flow) ...[
                     _Steps(
                       names: mode == Mode.join ? ('Invite', 'Account') : ('Code', 'Password'),
@@ -454,7 +463,17 @@ class _AccessScreenState extends State<AccessScreen> {
               key == LogicalKeyboardKey.gameButtonB;
           return isBack && back() ? KeyEventResult.handled : KeyEventResult.ignored;
         },
-        child: AutofillGroup(child: form),
+        child: AutofillGroup(
+          child: !columns
+              ? form
+              : Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(child: _Art(pointer: widget.pointer)),
+                    SizedBox(width: signInFormWidth + 2 * side + edge(width), child: form),
+                  ],
+                ),
+        ),
       ),
     );
   }
@@ -636,6 +655,28 @@ class _AccessScreenState extends State<AccessScreen> {
   }
 }
 
+// Sign-in's two columns, on a computer's window wide enough for them; a phone, a tablet, a TV
+// and a narrow window keep the one column.
+const signInFormWidth = 420.0;
+bool signInColumns(Size size) => !onTv && !handheld && size.width >= 1000;
+
+// The left of a computer's sign-in: the wordmark, large, among a few far-off stars, none of them
+// behind it.
+class _Art extends StatelessWidget {
+  const _Art({required this.pointer});
+
+  final ValueListenable<Offset?> pointer;
+
+  @override
+  Widget build(BuildContext context) => SizedBox.expand(
+    child: StarField(
+      seed: 11,
+      clearance: Space.s12,
+      child: Wordmark(size: TypeSize.fs64 + Space.s8, pointer: pointer, onTap: () {}),
+    ),
+  );
+}
+
 // The two steps of Join and Reset, on a thin line: the one being done, and those done, filled.
 class _Steps extends StatelessWidget {
   const _Steps({required this.names, required this.step});
@@ -743,6 +784,9 @@ class _Outline extends StatelessWidget {
   );
 }
 
+// A form's box, the same for a name, a password (with its eye) and a note.
+const accessFieldHeight = 52.0;
+
 class AccessField extends StatefulWidget {
   const AccessField({
     super.key,
@@ -829,8 +873,12 @@ class _AccessFieldState extends State<AccessField> {
         ),
       ),
       const SizedBox(height: Space.s2),
+      // One height for every box, a password's with its eye too: the eye's finger-sized target
+      // sits inside the box's own height rather than adding to it.
       Container(
-        padding: EdgeInsets.all(onTv && focus.hasFocus ? Space.s3 - 1 : Space.s3),
+        constraints: const BoxConstraints(minHeight: accessFieldHeight),
+        alignment: Alignment.centerLeft,
+        padding: EdgeInsets.symmetric(horizontal: onTv && focus.hasFocus ? Space.s3 - 1 : Space.s3),
         decoration: BoxDecoration(
           color: Tone.control,
           borderRadius: BorderRadius.circular(4),
@@ -859,8 +907,8 @@ class _AccessFieldState extends State<AccessField> {
                     keyboardType: widget.secret
                         ? TextInputType.visiblePassword
                         : TextInputType.text,
-                    // Room below the box for the button under it, above a phone's keyboard.
-                    scrollPadding: const EdgeInsets.fromLTRB(20, 20, 20, 120),
+                    // Room below the box for the link and the button under it, above a phone's keyboard.
+                    scrollPadding: const EdgeInsets.fromLTRB(20, 20, 20, 170),
                     onSubmitted: (_) => widget.onSubmit(),
                     style: textStyle(),
                     cursorColor: Tone.print,
@@ -883,9 +931,15 @@ class _AccessFieldState extends State<AccessField> {
               Tap(
                 label: shown ? 'Hide password' : 'Show password',
                 onTap: () => setState(() => shown = !shown),
-                builder: (_, hover) => CustomPaint(
-                  size: const Size.square(20),
-                  painter: _Eye(open: shown, color: hover ? Tone.print : Tone.silver),
+                builder: (_, hover) => SizedBox(
+                  width: 32,
+                  height: 44,
+                  child: Center(
+                    child: CustomPaint(
+                      size: const Size.square(20),
+                      painter: _Eye(open: shown, color: hover ? Tone.print : Tone.silver),
+                    ),
+                  ),
                 ),
               ),
             ],

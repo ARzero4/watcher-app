@@ -8,7 +8,7 @@ void main() {
   test('each kind of device sees its own inputs only', () {
     // A controller only once one has been seen here (controller_test.dart).
     expect(titles(ControlsFor.tv), ['TV remote']);
-    expect(titles(ControlsFor.phone), ['Headphones']);
+    expect(titles(ControlsFor.phone), ['Touch, in the player', 'Headphones']);
     // A computer: the player's keyboard shortcuts are here, and no remote.
     expect(titles(ControlsFor.computer), [
       'Keyboard, while browsing',

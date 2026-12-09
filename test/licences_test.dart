@@ -4,7 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/shell/settings_page.dart';
+import 'package:watcher/design/tokens.dart';
 import 'package:watcher/shell/licences.dart';
+import 'package:watcher/shell/licences_page.dart';
+import 'package:watcher/shell/window_bar.dart' show WindowButtons;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -72,14 +75,47 @@ void main() {
     expect(find.textContaining('GNU Lesser General Public License'), findsNothing);
 
     await tester.tap(find.text('Licences').last);
-    // The licence page keeps a spinner going while it reads, so it never settles in a test.
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
-    expect(find.byType(LicensePage), findsOneWidget);
+    // Watcher's own page, in its own look, not Flutter's stock one.
+    expect(find.byType(LicencesPage), findsOneWidget);
+    expect(find.byType(LicensePage), findsNothing);
+    expect(find.text('Licenses'), findsNothing);
+    // The window's buttons stay in reach over it, with a way back.
+    expect(find.byType(WindowButtons), findsOneWidget);
+    expect(find.bySemanticsLabel('Back'), findsOneWidget);
+    final page = tester.widget<Material>(
+      find.descendant(of: find.byType(LicencesPage), matching: find.byType(Material)).first,
+    );
+    expect(page.color, Tone.screen);
     expect(credits, contains('GNU Lesser General Public License'));
     expect(credits, contains('Information courtesy of IMDb (www.imdb.com). Used with permission.'));
     expect(credits, contains('not endorsed or certified by TMDB'));
     expect(credits, contains('anime offline database'));
     expect(find.textContaining('Information courtesy of IMDb'), findsOneWidget);
+  });
+
+  testWidgets('the Licences page lists what Watcher is built with, each opening to its text', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1366, 768);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    registerLicences();
+    await tester.pumpWidget(const MaterialApp(home: LicencesPage(version: '1.2.3')));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 500)));
+    await tester.pump();
+    expect(find.text('Licences'), findsOneWidget);
+    expect(find.text('Watcher 1.2.3'), findsOneWidget);
+    expect(find.text('FFmpeg'), findsOneWidget);
+    // A single column of 960 in the middle, its text at the left.
+    final heading = tester.getTopLeft(find.text('Licences'));
+    expect(heading.dx, (1366 - 960) / 2);
+    expect(tester.getTopLeft(find.text('Watcher 1.2.3')).dx, heading.dx);
+    expect(find.textContaining('GNU LESSER GENERAL PUBLIC LICENSE'), findsNothing);
+    await tester.ensureVisible(find.text('FFmpeg'));
+    await tester.tap(find.text('FFmpeg'));
+    await tester.pump();
+    expect(find.textContaining('GNU LESSER GENERAL PUBLIC LICENSE'), findsWidgets);
   });
 }

@@ -55,7 +55,7 @@ import 'data/hidden.dart';
 import 'data/dub_names.dart' show catalogueSource;
 import 'data/people.dart' show peopleSource;
 import 'design/tap.dart' show TouchWatch, bigTargets, touchDevice, typingInBox;
-import 'home/widgets.dart' show LinkButton, cardsOpened, refocusCard;
+import 'home/widgets.dart' show cardsOpened, refocusCard;
 import 'shell/settings_page.dart';
 import 'shell/licences.dart';
 import 'shell/update_check.dart';
@@ -1023,7 +1023,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       '/list' => MyListPage(router: router),
       '/continue' => box(ContinuePage(router: router)),
       '/coming' => box(ComingPage(router: router)),
-      '/year' => box(const YearPage()),
+      '/year' => box(YearPage(top: top)),
       '/franchises' => FranchisesPage(router: router),
       '/addons' => box(const AddonsPage()),
       '/downloads' => box(DownloadsPage(router: router)),
@@ -1345,11 +1345,15 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         router: router,
         child: Stack(
           key: frame,
+          // A TV's pages keep inside the part it may crop, but a picture at the top (a hero)
+          // reaches out over it to the screen's edges, so nothing here cuts it off there.
+          clipBehavior: onTv ? Clip.none : Clip.hardEdge,
           children: [
             const Positioned.fill(child: ColoredBox(color: Tone.screen)),
             CustomScrollView(
               key: ValueKey('${router.path}#${app.catalogueChanged.value}'),
               controller: scroll,
+              clipBehavior: onTv ? Clip.none : Clip.hardEdge,
               // Scrolling a phone's results puts the keyboard away.
               keyboardDismissBehavior: phone
                   ? ScrollViewKeyboardDismissBehavior.onDrag
@@ -1360,11 +1364,21 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                 SliverPadding(padding: EdgeInsets.only(bottom: bottom)),
               ],
             ),
-            // Pinned on every screen, phones too.
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
+            // Pinned on every screen but a phone held sideways, whose little height it would
+            // take: there it scrolls away with the page, and comes back at the top.
+            ListenableBuilder(
+              listenable: scroll,
+              builder: (context, child) {
+                final screen = MediaQuery.sizeOf(context);
+                final sideways = phone && handheld && screen.width > screen.height;
+                final scrolled = sideways && scroll.hasClients ? scroll.offset : 0.0;
+                return Positioned(
+                  top: -scrolled.clamp(0.0, top > 0 ? top : phoneBarSpace(context)),
+                  left: 0,
+                  right: 0,
+                  child: child!,
+                );
+              },
               child: HeightReport(
                 onHeight: (height) {
                   final layout = Header.layoutFor(MediaQuery.sizeOf(context));
@@ -1447,22 +1461,15 @@ class UpdateNote extends StatelessWidget {
       UpdateStage.failed => (now.message, 'Try again'),
       UpdateStage.none => ('', null),
     };
-    return Container(
-      margin: const EdgeInsets.fromLTRB(Space.s4, 0, Space.s4, Space.s2),
-      padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s1),
-      decoration: BoxDecoration(
-        color: Tone.surface2,
-        border: Border.all(color: Tone.rule),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Wrap(
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: Space.s4,
-        children: [
-          Text(said, style: textStyle(size: TypeSize.fs15, height: 1.4)),
-          if (act != null) LinkButton(label: act, onTap: () => unawaited(app.updates.install())),
-          if (now.stage != UpdateStage.installing)
-            LinkButton(label: 'Not now', onTap: app.updates.dismiss),
+    // Drawn as the notes are (note.dart): on a phone, the words, then Not now and the action
+    // under them at the right.
+    return Padding(
+      padding: const EdgeInsets.only(bottom: Space.s2),
+      child: NoteCard(
+        text: said,
+        actions: [
+          if (now.stage != UpdateStage.installing) ('Not now', app.updates.dismiss),
+          if (act != null) (act, () => unawaited(app.updates.install())),
         ],
       ),
     );
@@ -1474,25 +1481,10 @@ class OfflineNote extends StatelessWidget {
   const OfflineNote({super.key});
 
   @override
-  Widget build(BuildContext context) => Row(
-    mainAxisAlignment: MainAxisAlignment.center,
-    children: [
-      Flexible(
-        child: Container(
-          margin: const EdgeInsets.symmetric(horizontal: Space.s4),
-          padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s2),
-          decoration: BoxDecoration(
-            color: Tone.surface2,
-            border: Border.all(color: Tone.rule),
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: Text(
-            'Offline. Downloaded films still play, and Watcher reconnects by itself.',
-            textAlign: TextAlign.center,
-            style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
-          ),
-        ),
-      ),
-    ],
+  Widget build(BuildContext context) => const Center(
+    child: NoteCard(
+      text: 'Offline. Downloaded films still play, and Watcher reconnects by itself.',
+      quiet: true,
+    ),
   );
 }

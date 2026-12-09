@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../data/coming.dart';
+import '../design/empty_state.dart';
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
@@ -200,66 +201,78 @@ class _ComingPageState extends State<ComingPage> {
     final nothing =
         lately.isEmpty && coming.isEmpty && grown.isEmpty && running.isEmpty && notOut.isEmpty;
     final waiting = {for (final (slug, _) in notOut) slug};
-    return Padding(
-      padding: const EdgeInsets.only(bottom: Space.s24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          PageHeading(
-            title: 'Coming soon',
-            intro: Intro(
-              nothing
-                  ? 'Nothing new or coming up yet. Series you add to My list or start watching '
-                        'show here.'
-                  : 'New and coming episodes of the series in My list or that you’ve started.',
+    // One column, centred at 960 on a wide window, stars in the margins either side.
+    return CentredPage(
+      seed: 41,
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: Space.s24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            PageHeading(
+              title: 'Coming soon',
+              intro: nothing
+                  ? null
+                  : const Intro(
+                      'New and coming episodes of the series in My list or that you’ve started.',
+                    ),
             ),
-          ),
-          PageColumn(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Titles new from the people followed (person_page.dart).
-                FromPeopleYouFollow(router: widget.router),
-                if (lately.isNotEmpty || grown.isNotEmpty)
-                  section('New episodes', [
-                    for (final e in lately.reversed)
-                      row(e.slug, episodeLine(e), 'Out ${dayLabel(e.out)}', play: e.ep),
-                    for (final slug in grown) row(slug, 'New episodes in Watcher', ''),
-                  ]),
-                if (coming.isNotEmpty)
-                  section('Coming up', [
-                    // The bell and My list once for each series not out yet, on its first row.
-                    for (final (i, e) in coming.indexed)
-                      row(
-                        e.slug,
-                        episodeLine(e),
-                        dayLabel(e.out),
-                        trailing:
-                            waiting.contains(e.slug) &&
-                                !coming.take(i).any((before) => before.slug == e.slug)
-                            ? notOutControls(e.slug)
-                            : null,
-                      ),
-                  ]),
-                if (notOut.any((t) => !coming.any((e) => e.slug == t.$1)))
-                  section('Not out yet', [
-                    for (final (slug, r) in notOut)
-                      if (!coming.any((e) => e.slug == slug))
+            PageColumn(
+              width: centredPageWidth,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Titles new from the people followed (person_page.dart).
+                  FromPeopleYouFollow(router: widget.router),
+                  if (nothing)
+                    const EmptyState(
+                      icon: Icons.event_outlined,
+                      seed: 41,
+                      text:
+                          'Nothing new or coming up yet. Series you add to My list or start '
+                          'watching show here.',
+                    ),
+                  if (lately.isNotEmpty || grown.isNotEmpty)
+                    section('New episodes', [
+                      for (final e in lately.reversed)
+                        row(e.slug, episodeLine(e), 'Out ${dayLabel(e.out)}', play: e.ep),
+                      for (final slug in grown) row(slug, 'New episodes in Watcher', ''),
+                    ]),
+                  if (coming.isNotEmpty)
+                    section('Coming up', [
+                      // The bell and My list once for each series not out yet, on its first row.
+                      for (final (i, e) in coming.indexed)
                         row(
-                          slug,
-                          titleOf(slug)?.series ?? false ? 'Series' : 'Film',
-                          comesOut(r),
-                          trailing: notOutControls(slug),
+                          e.slug,
+                          episodeLine(e),
+                          dayLabel(e.out),
+                          trailing:
+                              waiting.contains(e.slug) &&
+                                  !coming.take(i).any((before) => before.slug == e.slug)
+                              ? notOutControls(e.slug)
+                              : null,
                         ),
-                  ]),
-                if (running.isNotEmpty)
-                  section('Still running', [
-                    for (final slug in running) row(slug, 'More episodes expected', ''),
-                  ]),
-              ],
+                    ]),
+                  if (notOut.any((t) => !coming.any((e) => e.slug == t.$1)))
+                    section('Not out yet', [
+                      for (final (slug, r) in notOut)
+                        if (!coming.any((e) => e.slug == slug))
+                          row(
+                            slug,
+                            titleOf(slug)?.series ?? false ? 'Series' : 'Film',
+                            comesOut(r),
+                            trailing: notOutControls(slug),
+                          ),
+                    ]),
+                  if (running.isNotEmpty)
+                    section('Still running', [
+                      for (final slug in running) row(slug, 'More episodes expected', ''),
+                    ]),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

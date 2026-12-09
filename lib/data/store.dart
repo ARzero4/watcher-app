@@ -524,10 +524,15 @@ class Store extends ChangeNotifier {
 
   bool favourite(String slug) => favourites.contains(slug);
 
-  // On or off. A sixth takes the place of the one chosen longest ago.
+  // On or off: "On Home" is a mark on a title in My list, not a list of its own, so turning it on
+  // puts the title in My list too. A sixth takes the place of the one chosen longest ago.
   void setFavourite(String slug, bool on) {
     final now = _now;
     final before = favourites;
+    if (on && !list.contains(slug)) {
+      list = [slug, ...list];
+      _mark('$_listMark$slug', time: 1);
+    }
     progress = {
       ...progress,
       if (on && !before.contains(slug) && before.length >= mostFavourites)
@@ -593,6 +598,13 @@ class Store extends ChangeNotifier {
     final on = !list.contains(slug);
     list = on ? [slug, ...list] : list.where((s) => s != slug).toList();
     _mark('$_listMark$slug', time: on ? 1 : 0);
+    // Out of My list is off Home too: On Home is one of My list's marks.
+    if (!on && favourite(slug)) {
+      progress = {
+        ...progress,
+        '$_favMark$slug': {'time': 0, 'duration': 1, 'updated': _now},
+      };
+    }
     _save();
   }
 

@@ -19,7 +19,8 @@ import 'header.dart' show phoneNavHeight;
 // Whether the phone's tab bar is showing now: set by the shell as it draws the pages.
 bool phoneNavShown = false;
 
-const noteMostWidth = 480.0;
+// Wide enough that a note of a sentence or two stays on one line on a computer or a TV.
+const noteMostWidth = 720.0;
 // From the screen's sides on a phone, and from the bottom (or the tab bar). A TV may crop the
 // picture's edges, so its notes sit higher, inside the 27 the pages keep clear.
 const noteSide = 16.0, noteBottom = 16.0, _tvCrop = 27.0;
@@ -83,62 +84,70 @@ SnackBar note(
     min(width ?? noteMostWidth, noteMostWidth),
     max(120.0, screen.width - 2 * noteSide),
   );
+  // A phone's note with something to do, too long for the words and the action side by side:
+  // the words on their own line(s) and the action under them at the right, across the width the
+  // screen has.
+  final stacked =
+      action != null &&
+      screen.width <= phoneWidth &&
+      noteWidth(text, action, double.infinity, screen.scale) > most;
   final serial = ++_latest.value;
   final stay = action == null
       ? (duration ?? noteTime)
       : Duration(milliseconds: (duration ?? noteWithActionTime).inMilliseconds.clamp(6000, 8000));
-  return SnackBar(
-    content: _Note(serial: serial, stay: stay, text: text, action: action, onAction: onAction),
-    backgroundColor: Tone.surface3,
-    behavior: SnackBarBehavior.floating,
-    padding: EdgeInsets.zero,
-    elevation: 6,
-    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-    // Its own clock (_Note), which waits while it's pointed at; the Scaffold's wouldn't.
-    duration: const Duration(days: 1),
-    persist: true,
-    // Centred by its margins (a SnackBar takes a width or margins, not both), which also lift
-    // it clear of a phone's tab bar.
-    margin: () {
-      final side = max(0.0, (screen.width - noteWidth(text, action, most, screen.scale)) / 2);
-      return EdgeInsets.fromLTRB(
-        side,
-        5,
-        side,
-        noteBottom + (phoneNavShown ? phoneNavHeight : 0) + (onTv ? _tvCrop : 0),
-      );
-    }(),
-    hitTestBehavior: HitTestBehavior.deferToChild,
+  return _NoteBar(
+    content: _Note(
+      serial: serial,
+      stay: stay,
+      text: text,
+      action: action,
+      onAction: onAction,
+      stacked: stacked,
+    ),
+    across: (most) => stacked ? most : noteWidth(text, action, most, screen.scale),
+    widest: width,
   );
 }
 
-// A note's text, kept clear of the right side when the action drops below it, for a SnackBar
-// made with Flutter's own action (the player's). An action too wide to sit beside the text (over
-// a quarter of the note) goes underneath; material_ui then keeps 16 px beside the text, where the
-// SDK's Material kept 40% of the note's width. The rest is kept here, so the text wraps where it
-// did.
-Widget noteText(Widget text, {required String? action, double? width}) {
-  if (action == null) return text;
-  return Builder(
-    builder: (context) {
-      // Measured as SnackBar measures it, with half its 16 px padding.
-      final label = TextPainter(
-        text: TextSpan(text: action, style: Theme.of(context).textTheme.labelLarge),
-        maxLines: 1,
-        textDirection: TextDirection.ltr,
-        textScaler: MediaQuery.textScalerOf(context),
-      )..layout();
-      final needs = label.width + 8;
-      label.dispose();
-      // A phone's note runs the width less Flutter's 15 px margin either side.
-      final noteWidth = width ?? MediaQuery.widthOf(context) - 30;
-      if (needs / noteWidth <= 0.25) return text;
-      return Padding(
-        padding: EdgeInsets.only(right: max(0, noteWidth * 0.4 - 16)),
-        child: text,
+// A note's bar. Its place is worked out each time it's drawn rather than once when it's made, so
+// it stays clear of a phone's tab bar that comes or goes, and centred in a window that changes.
+class _NoteBar extends SnackBar {
+  const _NoteBar({required super.content, required this.across, this.widest})
+    : super(
+        backgroundColor: Tone.surface3,
+        behavior: SnackBarBehavior.floating,
+        padding: EdgeInsets.zero,
+        elevation: 6,
+        // Its own clock (_Note), which waits while it's pointed at; the Scaffold's wouldn't.
+        duration: const Duration(days: 1),
+        persist: true,
+        hitTestBehavior: HitTestBehavior.deferToChild,
       );
-    },
-  );
+
+  // How wide it is, given the most it may be.
+  final double Function(double most) across;
+  final double? widest;
+
+  @override
+  ShapeBorder? get shape => RoundedRectangleBorder(borderRadius: BorderRadius.circular(8));
+
+  // Centred by its margins (a SnackBar takes a width or margins, not both), which also lift it
+  // clear of a phone's tab bar.
+  @override
+  EdgeInsetsGeometry? get margin {
+    final screen = _screen();
+    final most = min(
+      min(widest ?? noteMostWidth, noteMostWidth),
+      max(120.0, screen.width - 2 * noteSide),
+    );
+    final side = max(0.0, (screen.width - across(most)) / 2);
+    return EdgeInsets.fromLTRB(
+      side,
+      5,
+      side,
+      noteBottom + (phoneNavShown ? phoneNavHeight : 0) + (onTv ? _tvCrop : 0),
+    );
+  }
 }
 
 // Shown in place of any note already up.
@@ -176,6 +185,7 @@ class _Note extends StatefulWidget {
     required this.text,
     required this.action,
     required this.onAction,
+    this.stacked = false,
   });
 
   final int serial;
@@ -183,6 +193,8 @@ class _Note extends StatefulWidget {
   final String text;
   final String? action;
   final VoidCallback? onAction;
+  // On a phone: the action on a line of its own, under the words, at the right.
+  final bool stacked;
 
   @override
   State<_Note> createState() => _NoteState();
@@ -266,32 +278,104 @@ class _NoteState extends State<_Note> {
           padding: action == null ? _padding : _padding.copyWith(right: Space.s2),
           child: action == null
               ? words
-              : Row(
+              : Flex(
+                  direction: widget.stacked ? Axis.vertical : Axis.horizontal,
+                  crossAxisAlignment: widget.stacked
+                      ? CrossAxisAlignment.end
+                      : CrossAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Expanded(child: words),
-                    const SizedBox(width: Space.s2),
-                    Tap(
+                    if (widget.stacked)
+                      Align(alignment: Alignment.centerLeft, child: words)
+                    else
+                      Expanded(child: words),
+                    const SizedBox(width: Space.s2, height: Space.s1),
+                    NoteAction(
                       label: action,
                       onTap: () {
                         hide(SnackBarClosedReason.action);
                         widget.onAction?.call();
                       },
-                      // A finger's or a remote's whole target (48 on a TV), not just its word.
-                      builder: (_, hover) => Container(
-                        constraints: BoxConstraints(minHeight: controlHeight),
-                        alignment: Alignment.center,
-                        padding: _actionPadding,
-                        decoration: BoxDecoration(
-                          color: hover ? Tone.controlHover : const Color(0x00000000),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: Text(action, style: _actionStyle),
-                      ),
                     ),
                   ],
                 ),
         ),
       ),
+    );
+  }
+}
+
+// A note's action (Undo, Update): a finger's or a remote's whole target (48 on a TV), not just its
+// word, and only as wide as the word.
+class NoteAction extends StatelessWidget {
+  const NoteAction({super.key, required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Tap(
+    label: label,
+    onTap: onTap,
+    builder: (_, hover) => Container(
+      constraints: BoxConstraints(minHeight: controlHeight),
+      padding: _actionPadding,
+      decoration: BoxDecoration(
+        color: hover ? Tone.controlHover : const Color(0x00000000),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Center(widthFactor: 1, child: Text(label, style: _actionStyle)),
+    ),
+  );
+}
+
+// A note that stays up by itself (an update, being offline) rather than coming and going, drawn
+// as the others are: its words, then its actions at the right, under the words on a phone.
+class NoteCard extends StatelessWidget {
+  const NoteCard({super.key, required this.text, this.actions = const [], this.quiet = false});
+
+  final String text;
+  // Each action's word and what it does, the thing asked for last.
+  final List<(String, VoidCallback)> actions;
+  // Words in grey, for a note that only says how things are.
+  final bool quiet;
+
+  @override
+  Widget build(BuildContext context) {
+    final phone = MediaQuery.sizeOf(context).width <= phoneWidth;
+    final words = Text(text, style: quiet ? _textStyle.copyWith(color: Tone.silver) : _textStyle);
+    final buttons = [for (final (label, onTap) in actions) NoteAction(label: label, onTap: onTap)];
+    return Container(
+      constraints: const BoxConstraints(maxWidth: noteMostWidth),
+      margin: const EdgeInsets.symmetric(horizontal: noteSide),
+      padding: actions.isEmpty ? _padding : _padding.copyWith(right: Space.s2),
+      decoration: BoxDecoration(
+        color: Tone.surface3,
+        borderRadius: BorderRadius.circular(8),
+        boxShadow: const [
+          BoxShadow(color: Color(0x66000000), blurRadius: 12, offset: Offset(0, 4)),
+        ],
+      ),
+      child: actions.isEmpty
+          ? words
+          : phone
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                words,
+                const SizedBox(height: Space.s1),
+                Row(mainAxisAlignment: MainAxisAlignment.end, children: buttons),
+              ],
+            )
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(child: words),
+                const SizedBox(width: Space.s2),
+                ...buttons,
+              ],
+            ),
     );
   }
 }

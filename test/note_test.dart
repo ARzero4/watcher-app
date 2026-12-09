@@ -107,7 +107,7 @@ void main() {
 
   for (final (size, dpr) in [(const Size(1366, 768), 1.0), (const Size(1920, 1080), 1.0)]) {
     for (final text in [1.0, 1.3]) {
-      testWidgets('on a computer $size at text $text: no wider than 480, bottom centre', (
+      testWidgets('on a computer $size at text $text: no wider than 720, bottom centre', (
         tester,
       ) async {
         await page(tester, size, dpr: dpr, text: text);
@@ -155,8 +155,27 @@ void main() {
       var r = noteRect(tester);
       expect(r.left, greaterThanOrEqualTo(noteSide - 0.5));
       expect(r.right, lessThanOrEqualTo(412 - noteSide + 0.5));
-      expect(r.width, lessThan(412 - 2 * noteSide));
+      // A short one with its action fits on one line: as wide as both, the action beside.
+      expect(r.width, lessThan(300), reason: 'not the whole width');
+      expect(r.center.dx, moreOrLessEquals(206, epsilon: 1));
+      expect(
+        tester.getCenter(find.text('Undo')).dy,
+        moreOrLessEquals(tester.getCenter(find.text('Added.')).dy, epsilon: 1),
+      );
       expect(915 - r.bottom, greaterThanOrEqualTo(phoneNavHeight + noteBottom - 1));
+      // A longer one runs the width, the action on its own line under the words, at the right.
+      showNoteWith(
+        messenger,
+        'Removed The Lord of the Rings: The Return of the King from Continue watching.',
+        action: 'Undo',
+      );
+      await tester.pumpAndSettle();
+      r = noteRect(tester);
+      expect(r.width, moreOrLessEquals(412 - 2 * noteSide, epsilon: 1));
+      final words = tester.getRect(find.textContaining('Removed The Lord'));
+      final undo = tester.getRect(find.text('Undo'));
+      expect(undo.top, greaterThan(words.bottom - 1));
+      expect(r.right - undo.right, lessThan(Space.s6), reason: 'at the right, not centred');
       // A long one wraps inside the margins.
       showNoteWith(
         messenger,
