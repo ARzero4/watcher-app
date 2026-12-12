@@ -7,16 +7,11 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import '../data/safe_write.dart';
-import '../design/tokens.dart' show onTv;
+import '../design/tokens.dart' show onComputer, onTv;
 import 'audio.dart';
 import 'sound_order.dart';
 
-const pictureDefaults = <String, Object>{
-  'fit': 'auto',
-  'aspect': '',
-  'zoom': 1.0,
-  'brightness': 1.0,
-};
+const pictureDefaults = <String, Object>{'fit': 'auto', 'aspect': '', 'brightness': 1.0};
 
 // Settings no longer offered (9 Dec's options sweep), dropped from what's saved: the picture
 // turned or flipped, contrast, colour and gamma, Skip by (10 s now), the switch for syncing
@@ -43,6 +38,12 @@ const retiredPrefs = {
   'autoSkip',
   // 11 Dec's cuts: the second subtitle language.
   'subLang2',
+  // 12 Dec's cuts: the picture's zoom (it stays at its own size; Shape still fills or crops),
+  // Direct to screen (chosen by itself now, engine.dart), and the mini player on top of other
+  // apps (the box in Watcher's corner only).
+  'zoom',
+  'directToScreen',
+  'miniOnTop',
 };
 
 // How far a key, a double tap, the media keys or a remote skip: fixed, as double taps add up and
@@ -85,6 +86,8 @@ const _defaults = <String, Object>{
   'audioLang': 'hin',
   'surround': 'automatic',
   'delays': <String, double>{},
+  // How far each press of the subtitle timing's − and + moves it, in seconds (player_menu.dart).
+  'subStep': 0.1,
   // Per title (by its address): whether subtitles show, and the sound track chosen.
   'subtitlesFor': <String, bool>{},
   'soundsFor': <String, Map<String, String>>{},
@@ -104,10 +107,6 @@ const _defaults = <String, Object>{
   // anime copies sharpened as they're made larger. Uses more of the graphics chip, so off unless
   // chosen.
   'enhance': false,
-  // On a phone: the chip's decoder draws straight onto the screen, for phones too weak for the
-  // usual drawing. Brightness and copies the chip can't decode don't show then. Shown in the
-  // app's Settings, on Android phones.
-  'directToScreen': false,
   // On a phone: the film's sound carries on with the screen off or Watcher left, the picture
   // coming back on return (lib/android/background_sound.dart).
   'keepSound': false,
@@ -200,8 +199,7 @@ class PlayerPrefs extends ChangeNotifier {
   // Whether this is a phone or tablet (not a TV), whose Speakers row isn't offered. Tests may
   // set [phoneSpeakersFor].
   static bool? phoneSpeakersFor;
-  static bool get phoneSpeakers =>
-      phoneSpeakersFor ?? ((Platform.isAndroid || Platform.isIOS) && !onTv);
+  static bool get phoneSpeakers => phoneSpeakersFor ?? (!onComputer && !onTv);
 
   String get soundStyle {
     final style = values['soundStyle'];
@@ -251,7 +249,7 @@ class PlayerPrefs extends ChangeNotifier {
     return out;
   }
 
-  // [soon]: a setting changed many times a second (a volume swipe, a pinch) is written a moment
+  // [soon]: a setting changed many times a second (a volume or brightness swipe) is written a moment
   // after it settles, not at each step, which would stutter on a phone. [save] writes it now.
   void set(Map<String, Object?> patch, {bool soon = false}) {
     // A language chosen while a series plays is that series' own; the rest stay as they were.
@@ -332,13 +330,12 @@ int level(double value) => ((value - 1) * 100).round().clamp(-100, 100);
 
 // A forced aspect ratio squeezes the picture rather than resizing it, so it stays centred.
 (double, double) pictureScale({
-  required double zoom,
   required String aspect,
   required double width,
   required double height,
 }) {
-  var x = zoom;
-  var y = zoom;
+  var x = 1.0;
+  var y = 1.0;
   final forced = ratioOf(aspect);
   if (forced != null && width > 0 && height > 0) {
     final ratio = forced / (width / height);

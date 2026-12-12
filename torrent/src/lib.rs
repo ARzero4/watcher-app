@@ -138,6 +138,10 @@ const PEEKED_MOST: usize = 2;
 // peeked at and no download kept: looked at every IDLE_CHECK.
 const IDLE_TIME: Duration = Duration::from_secs(10 * 60);
 const IDLE_CHECK: Duration = Duration::from_secs(30);
+// A film playing with no player reading it and no /health asked for it this long is stopped, as
+// if the player had sent /stop: an app that ended without one (Android closed it) otherwise
+// leaves it fetching the whole film. The player asks /health at least every 10 s while open.
+const ORPHAN_TIME: Duration = Duration::from_secs(3 * 60);
 
 // The trackers in TRACKERS, as addresses; lines that aren't one are skipped.
 fn default_trackers() -> HashSet<reqwest::Url> {
@@ -631,6 +635,10 @@ struct Film {
     speeds: Speeds,
     // The number of the /open that last had it play: a /stop for an earlier one leaves it be.
     opened: u64,
+    // Players' /film connections to it open now, and when one last opened or closed, or its
+    // /health was last asked (see ORPHAN_TIME).
+    readers: usize,
+    seen: Instant,
 }
 
 impl Film {
@@ -702,6 +710,32 @@ impl Drop for Asking {
     fn drop(&mut self) {
         *self.0.last_asked.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         self.0.asking.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+// A player's /film connection to a film, from when it's served until it ends: counted on the film,
+// which is seen as it opens and closes (see ORPHAN_TIME).
+struct Reader<'a> {
+    open: &'a Open,
+    film: (usize, usize),
+}
+
+impl<'a> Reader<'a> {
+    fn new(open: &'a Open, film: (usize, usize)) -> Self {
+        if let Some(f) = open.films.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&film) {
+            f.readers += 1;
+            f.seen = Instant::now();
+        }
+        Reader { open, film }
+    }
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.open.films.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.film) {
+            f.readers = f.readers.saturating_sub(1);
+            f.seen = Instant::now();
+        }
     }
 }
 
@@ -1063,6 +1097,8 @@ impl Open {
                 from: 0,
                 speeds: Speeds::default(),
                 opened: 0,
+                readers: 0,
+                seen: Instant::now(),
             });
             if rate.is_some() {
                 film.bitrate = rate;
@@ -1074,6 +1110,7 @@ impl Open {
             } else {
                 film.playing = true;
                 film.opened = number;
+                film.seen = Instant::now();
                 film.resume = resume;
                 film.from = point.unwrap_or(0);
                 // The speed it starts by is measured from now.
@@ -1103,6 +1140,19 @@ impl Open {
             self.token,
             if keep { "&background=1".to_string() } else { format!("&open={number}") }
         ))
+    }
+
+    // Films playing that no player has read or asked after for ORPHAN_TIME by [now]: each with
+    // the /open that had it play, for its stop.
+    fn orphaned(&self, now: Instant) -> Vec<(usize, usize, u64)> {
+        self.films
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, f)| f.playing && f.readers == 0)
+            .filter(|(_, f)| now.saturating_duration_since(f.seen) >= ORPHAN_TIME)
+            .map(|((id, file), f)| (*id, *file, f.opened))
+            .collect()
     }
 
     // The player is done with a film (it closed, or moved to another kind of copy): it stops,
@@ -1202,6 +1252,7 @@ impl Open {
                     }
                 }
             }
+            film.seen = Instant::now();
             let (by_file, bytes) = film_bytes(&film.handle, file);
             film.speeds.add(Instant::now(), by_file, bytes);
             (film.handle.clone(), film.len, film.bitrate, film.resume, film.from, film.speeds.speed())
@@ -1249,12 +1300,14 @@ impl Open {
         let found = self
             .films
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(id, file))
             .map(|f| (f.handle.clone(), content_type(&f.name)));
         let Some((handle, kind)) = found else {
             return reply(socket, "404 Not Found", "text/plain", "Not found").await;
         };
+        // A player reading it: it isn't left behind (see ORPHAN_TIME) while this is open.
+        let _reader = (!background).then(|| Reader::new(self, (id, file)));
         let Some(_places) = self.read_places(background).await else {
             return reply(socket, "503 Service Unavailable", "text/plain", "Too many at once").await;
         };
@@ -1688,6 +1741,10 @@ pub async fn run(
     let idle = async {
         loop {
             tokio::time::sleep(IDLE_CHECK).await;
+            // A film whose player went without a /stop stops now.
+            for (id, file, opened) in open.orphaned(Instant::now()) {
+                open.stop(id, file, Some(opened)).await;
+            }
             if open.idle(Instant::now()) {
                 return;
             }
@@ -2839,6 +2896,14 @@ mod tests {
         let late = ask(format!("/stop?id={id}&file={file}&open={first}&token={token}")).await?;
         assert!(late.starts_with("HTTP/1.1 200"), "{late}");
         assert!(open.films.lock().unwrap_or_else(|e| e.into_inner())[&(id, file)].playing, "a late stop");
+        // A player gone without its /stop: once nothing has read it or asked after it for
+        // ORPHAN_TIME, it's the one to stop, by the open that has it play.
+        assert!(open.orphaned(Instant::now()).is_empty(), "asked after just now");
+        assert_eq!(open.orphaned(Instant::now() + ORPHAN_TIME), vec![(id, file, number(&again))]);
+        {
+            let _reading = Reader::new(&open, (id, file));
+            assert!(open.orphaned(Instant::now() + ORPHAN_TIME).is_empty(), "a player reading it");
+        }
         // The player done: the download keeps it.
         open.stop(id, file, Some(number(&again))).await;
         assert!(session.get(id.into()).is_some());

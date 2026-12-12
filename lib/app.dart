@@ -24,7 +24,9 @@ import 'data/tidy.dart';
 import 'data/recent_searches.dart';
 import 'data/ui_memory.dart';
 import 'data/view_choice.dart';
+import 'design/stars.dart' show StarClock;
 import 'downloads/downloads.dart';
+import 'downloads/free_space.dart' as room;
 import 'downloads/save_best.dart' show findCopyLike;
 import 'player/streams.dart' show fetchSubtitle, findStreams;
 import 'player/subtitles_apart.dart' show findSubtitles;
@@ -47,7 +49,10 @@ bool fetchAloneAllowed({
 }) => !android || (!dataSaver && (onWifi || mobileData == MobileData.free));
 
 class App {
-  App._(this.api, this.store, this.imageCache, this.databasePath, this.file);
+  App._(this.api, this.store, this.imageCache, this.databasePath, this.file) {
+    // The stars hold still while a film plays (design/stars.dart).
+    StarClock.shared.holdWhilePlaying(playersOpen);
+  }
 
   // An app over these, for tests of what it does with them.
   @visibleForTesting
@@ -314,6 +319,8 @@ class App {
     if (!_mayLookForCatalogue) return;
     final now = DateTime.now();
     if (now.difference(_lookedForCatalogue) < const Duration(minutes: 5)) return;
+    // Out of room last time: a while longer each time before looking again.
+    if (file.waitingForRoom(now)) return;
     _lookedForCatalogue = now;
     await file.update();
   }
@@ -355,15 +362,24 @@ class App {
     final from = store.owner;
     store.belongTo(username);
     if (username == null || from == null || from == username) return;
+    // Those that couldn't be put aside are still the last account's: this one starts without.
+    var stuck = const <String>{};
     try {
-      parkAccountFiles(store.file.parent.path, from: from, to: username, prefs: playerPrefs);
+      stuck = parkAccountFiles(
+        store.file.parent.path,
+        from: from,
+        to: username,
+        prefs: playerPrefs,
+      );
     } on Object {
-      // A folder that can't be made: the files stay as they are, tried at the next switch.
+      // A folder that can't be made: the files stay as they are, the last account's.
+      stuck = accountFiles.toSet();
     }
-    searches.reload();
-    memory.reload();
-    views.reload();
-    SeriesAlerts.shared.reload();
+    searches.reload(empty: stuck.contains('searches.json'));
+    memory.reload(empty: stuck.contains('ui.json'));
+    views.reload(empty: stuck.contains('views.json'));
+    SeriesAlerts.shared.reload(empty: stuck.contains('series-alerts.json'));
+    AndroidHost.reloadEpisodeAlerts(empty: stuck.contains('episode-alerts.json'));
   }
 
   // Not at every page opened after a swap that couldn't happen: a few minutes on.
@@ -376,7 +392,7 @@ class App {
   // For Android's daily look for new episodes: a newer catalogue, put in place if it can be,
   // fetched only where Watcher may fetch by itself (mayFetchAlone).
   Future<void> _freshen() async {
-    if (_mayLookForCatalogue) await file.update();
+    if (_mayLookForCatalogue && !file.waitingForRoom()) await file.update();
     takeCatalogueIfFree();
   }
 
@@ -690,6 +706,8 @@ class App {
     );
     final path = Platform.environment['WATCHER_DB'] ?? '${support.path}/watcher.db';
     final file = CatalogueFile(api, path);
+    // A patch isn't fetched where it couldn't go in (catalogue_file.dart).
+    CatalogueFile.freeSpace = room.freeSpace;
     // The service's list of titles with no source, as last fetched (data/hidden.dart).
     HiddenTitles.shared.open(File('${File(path).parent.path}/hidden.json'));
     // When the service last checked titles this device showed (data/source_checks.dart).

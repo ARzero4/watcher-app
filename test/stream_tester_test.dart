@@ -54,6 +54,9 @@ const _mpd = '''<?xml version="1.0"?>
 </MPD>''';
 
 void main() {
+  // No lane here: a debrid account's room is always there.
+  laneBorrow = (account, want) async => want;
+  laneGiveBack = (account, n) {};
   group('the lists', () {
     test('an HLS main list: the sharpest picture, what it needs, and the sound languages', () {
       final r = readHls(_master, 'https://cdn.example/film/main.m3u8');
@@ -641,6 +644,25 @@ void main() {
         now = now.add(const Duration(seconds: 1));
         expect(m.may(), isTrue, reason: 'after $wait minutes');
       }
+    });
+
+    test('two stops in a copy\'s first minute and a half: down at once', () {
+      var now = DateTime(2026, 12, 12, 20);
+      final m = Moves(clock: () => now)..started();
+      now = now.add(const Duration(seconds: 20));
+      expect(m.may(stalls: 1), isFalse, reason: 'one stop is no bad start');
+      expect(m.may(stalls: 2), isTrue);
+      expect(m.may(stalls: 2, forSpeed: false), isFalse, reason: 'only down, for speed');
+      // Even right after a move, which otherwise waits minutes.
+      m
+        ..moved()
+        ..started();
+      now = now.add(const Duration(seconds: 10));
+      expect(m.may(), isFalse);
+      expect(m.may(stalls: 2), isTrue);
+      // Past the first minute and a half, the usual waits again.
+      now = now.add(const Duration(seconds: 85));
+      expect(m.may(stalls: 2), isFalse, reason: 'within 2 minutes of the last move');
     });
 
     test('a stretch that holds, a long one, or a copy that arrives fast enough is left alone', () {

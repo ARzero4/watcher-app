@@ -340,7 +340,8 @@ class _AskFormState extends State<AskForm> {
             label: 'Title',
             controller: title,
             limit: _nameMost,
-            autofocus: title.text.isEmpty,
+            // Not on a TV, where the focus in a box brings up its keyboard at once.
+            autofocus: title.text.isEmpty && !onTv,
             onSubmit: submit,
           ),
           const SizedBox(height: Space.s4),
@@ -351,7 +352,7 @@ class _AskFormState extends State<AskForm> {
           label: 'Note for the admin (optional)',
           controller: note,
           limit: _noteMost,
-          autofocus: !byName,
+          autofocus: !byName && !onTv,
           onSubmit: submit,
         ),
         if (problem.isNotEmpty) ...[

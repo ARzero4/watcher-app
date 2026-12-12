@@ -142,11 +142,17 @@ Shared? sharedStretch(Int32List a, Int32List b, {double least = 15, double most 
     for (var i = from; i < to; i++) {
       alike[i - from] = same(a[i], b[i + d]) / 32;
     }
-    var run = 0, runStart = 0, total = 0.0, window = 0.0;
+    // Each moment judged by the moments around it, centred on it (a window that trailed it
+    // ended every stretch about a second late), then the stretch's ends trimmed to moments that
+    // are alike themselves.
+    final sums = Float64List(alike.length + 1);
+    for (var k = 0; k < alike.length; k++) {
+      sums[k + 1] = sums[k] + alike[k];
+    }
+    var run = 0, runStart = 0, total = 0.0;
     for (var k = 0; k <= alike.length; k++) {
-      if (k < alike.length) window += alike[k];
-      if (k >= smooth && k < alike.length) window -= alike[k - smooth];
-      final on = k < alike.length && window / min(k + 1, smooth) >= _alikeEnough;
+      final lo = max(0, k - smooth ~/ 2), hi = min(alike.length, k + smooth ~/ 2);
+      final on = k < alike.length && (sums[hi] - sums[lo]) / (hi - lo) >= _alikeEnough;
       if (on) {
         if (run == 0) {
           runStart = k;
@@ -155,6 +161,15 @@ Shared? sharedStretch(Int32List a, Int32List b, {double least = 15, double most 
         run++;
         total += alike[k];
         continue;
+      }
+      while (run > 0 && alike[runStart + run - 1] < _alikeEnough) {
+        total -= alike[runStart + run - 1];
+        run--;
+      }
+      while (run > 0 && alike[runStart] < _alikeEnough) {
+        total -= alike[runStart];
+        runStart++;
+        run--;
       }
       final seconds = run * printStep;
       if (run > 0 && seconds >= least && seconds <= most) {

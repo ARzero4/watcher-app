@@ -72,6 +72,7 @@ class ToolButton extends StatelessWidget {
     this.withIcon = false,
     this.on = false,
     this.count = 0,
+    this.focusNode,
   });
 
   final String label;
@@ -79,6 +80,7 @@ class ToolButton extends StatelessWidget {
   final IconData? icon;
   final bool iconOnly, withIcon, on;
   final int count;
+  final FocusNode? focusNode;
 
   @override
   Widget build(BuildContext context) {
@@ -87,6 +89,7 @@ class ToolButton extends StatelessWidget {
       selected: on,
       child: Tap(
         onTap: onTap,
+        focusNode: focusNode,
         label: count > 0 ? '$label, $count' : label,
         builder: (_, hover) => AnimatedContainer(
           duration: const Duration(milliseconds: 150),

@@ -88,6 +88,10 @@ const phoneWidth = 720.0;
 
 // Set once at start: a TV gets the computer's pages at a TV's size, and the remote's keys.
 bool onTv = false;
+
+// Where a computer runs Watcher (not a phone, tablet or TV). There's no iOS build: Android is the
+// only one that isn't.
+bool get onComputer => !Platform.isAndroid;
 // A phone or a tablet, not a TV.
 bool handheld = false;
 

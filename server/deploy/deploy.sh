@@ -7,6 +7,10 @@
 # committed), the image's tag beside latest, and WATCHER_BUILD (the release and the commit), baked
 # into the image and reported on the admin's /health.
 set -euo pipefail
+# The files it unpacks take their permissions from the umask (below), and the container reads them
+# as an ordinary user: so 022 here, whatever started this (deploy.ps1 runs it under 077 to keep its
+# log private, which once made every file root's alone and the new version unable to start).
+umask 022
 
 UPLOAD=/root/watcher-upload
 HOME_DIR=/opt/watcher
@@ -32,20 +36,34 @@ healthy() {
   done
   return 1
 }
-# Puts the previous image back, owning the data as it did, and stops the deploy.
+# Puts the previous image back, owning the data as it did, and stops the deploy. .env names the
+# previous build again (so restore.sh and a plain `docker compose up` start that one), and the new
+# build's tag goes, rather than being left naming a version that isn't running.
 roll_back() {
   if ! docker image inspect watcher-api:previous >/dev/null 2>&1; then
     echo 'there is no previous version to go back to'
     exit 1
   fi
-  local owner
+  local owner prev_image
   owner=$(docker run --rm --network none --entrypoint sh watcher-api:previous -c 'echo "$(id -u):$(id -g)"')
   chown -R "$owner" "$HOME_DIR/data"
+  if [ -f "$HOME_DIR/.env.previous" ]; then
+    cp -p "$HOME_DIR/.env.previous" "$HOME_DIR/.env.next"
+  else
+    # A deploy from before .env: the kept image under a tag of its own.
+    printf 'WATCHER_IMAGE_TAG=previous\nWATCHER_BUILD=unknown\n' > "$HOME_DIR/.env.next"
+  fi
+  mv -f "$HOME_DIR/.env.next" "$HOME_DIR/.env"
+  prev_image=$(docker compose config --images | head -1)
   # pipefail makes compose's own failure count, not tail's success.
-  if ! { docker tag watcher-api:previous "$IMAGE" && docker tag watcher-api:previous watcher-api:latest &&
+  if ! { docker tag watcher-api:previous "$prev_image" && docker tag watcher-api:previous watcher-api:latest &&
       docker compose up -d --no-build --force-recreate 2>&1 | tail -4; }; then
     echo 'the previous version could not be started either'
     exit 1
+  fi
+  # The failed build's own tag, unless the previous one has the same name.
+  if [ "$IMAGE" != "$prev_image" ] && [ "$IMAGE" != watcher-api:latest ] && [ "$IMAGE" != watcher-api:previous ]; then
+    docker image rm "$IMAGE" >/dev/null 2>&1 || true
   fi
   if healthy; then
     echo 'rolled back: the previous version is running and answering'
@@ -167,6 +185,30 @@ chmod 600 "$PROXY_CONF.new"
 mv "$PROXY_CONF.new" "$PROXY_CONF"
 umask 022
 
+echo '=== nginx site, tested first'
+# Tested before the container changes, so a site nginx rejects stops the deploy while the previous
+# version still runs: the new one is put in place of the one there, tested, and the old one put
+# straight back (nginx isn't reloaded, so it serves the old one throughout). It's installed for
+# good further down. Without a certificate yet the site can't be tested until certbot has run.
+if [ -d "/etc/letsencrypt/live/$DOMAIN" ]; then
+  HAD_SITE=
+  HAD_LINK=
+  if [ -f "$SITE" ]; then cp -p "$SITE" "$SITE.pretest"; HAD_SITE=1; fi
+  if [ -L "$LINK" ] || [ -e "$LINK" ]; then HAD_LINK=1; fi
+  cp "$HOME_DIR/deploy/$DOMAIN.conf" "$SITE"
+  ln -sf "$SITE" "$LINK"
+  SITE_OK=1
+  nginx -t -q 2>"$HOME_DIR/deploy-nginx.log" || SITE_OK=
+  if [ -n "$HAD_SITE" ]; then mv -f "$SITE.pretest" "$SITE"; else rm -f "$SITE"; fi
+  [ -n "$HAD_LINK" ] || rm -f "$LINK"
+  if [ -z "$SITE_OK" ]; then
+    cat "$HOME_DIR/deploy-nginx.log"
+    echo 'nginx rejects the new site, so the container was not changed and the previous version still runs'
+    exit 1
+  fi
+  echo 'nginx accepts the new site'
+fi
+
 echo '=== container'
 cd "$HOME_DIR"
 # What deploy.ps1 built, for compose (its .env): the image's tag and the build it reports. An
@@ -175,18 +217,23 @@ tag=${WATCHER_IMAGE_TAG:-latest}
 build=${WATCHER_BUILD:-unknown}
 [[ $tag =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || { echo "not an image tag: $tag"; exit 1; }
 [[ $build =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$ ]] || { echo "not a build name: $build"; exit 1; }
+# The new .env is used for the build and moved into place only once the build succeeded, so a
+# failed build leaves .env naming the image that runs (restore.sh starts what .env names). The
+# one it replaces is kept as .env.previous, which a roll back puts back.
 printf 'WATCHER_IMAGE_TAG=%s\nWATCHER_BUILD=%s\n' "$tag" "$build" > "$HOME_DIR/.env.next"
-mv -f "$HOME_DIR/.env.next" "$HOME_DIR/.env"
 echo "building $build as watcher-api:$tag"
-IMAGE=$(docker compose config --images | head -1)
+IMAGE=$(docker compose --env-file "$HOME_DIR/.env.next" config --images | head -1)
 # The whole build log is kept; a failed build changes nothing, as the old container still runs.
-if ! docker compose build --pull > "$HOME_DIR/deploy-build.log" 2>&1; then
+if ! docker compose --env-file "$HOME_DIR/.env.next" build --pull > "$HOME_DIR/deploy-build.log" 2>&1; then
   chmod 600 "$HOME_DIR/deploy-build.log"
+  rm -f "$HOME_DIR/.env.next"
   tail -20 "$HOME_DIR/deploy-build.log"
   echo 'the build failed, so the previous version still runs'
   exit 1
 fi
 chmod 600 "$HOME_DIR/deploy-build.log"
+if [ -f "$HOME_DIR/.env" ]; then cp -p "$HOME_DIR/.env" "$HOME_DIR/.env.previous"; else rm -f "$HOME_DIR/.env.previous"; fi
+mv -f "$HOME_DIR/.env.next" "$HOME_DIR/.env"
 # latest is always the newest build, whatever its own tag.
 [ "$IMAGE" = watcher-api:latest ] || docker tag "$IMAGE" watcher-api:latest
 chown -R "$NODE_UID:$NODE_UID" "$HOME_DIR/data"

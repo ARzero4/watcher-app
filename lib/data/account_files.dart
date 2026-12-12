@@ -35,14 +35,17 @@ String accountFolder(String folder, String username) {
 
 // [from]'s files (in [folder]) are put aside, and [to]'s brought back; [to] with none parked
 // starts with none. [prefs]: the player's settings, whose per-title ones are swapped likewise.
-// A file that can't be moved (held by another program) is left: tried at the next switch.
-void parkAccountFiles(
+// A file that can't be moved (held by another program) is copied aside instead, so [from] keeps
+// it, and left in place; its name is returned, and [to] starts with none of it rather than read
+// [from]'s (the readers' reload(empty: true)), until [to] writes its own over it.
+Set<String> parkAccountFiles(
   String folder, {
   required String from,
   required String to,
   PlayerPrefs? prefs,
 }) {
-  if (from == to) return;
+  if (from == to) return const {};
+  final stuck = <String>{};
   final away = Directory(accountFolder(folder, from));
   final back = Directory(accountFolder(folder, to));
   away.createSync(recursive: true);
@@ -58,7 +61,14 @@ void parkAccountFiles(
         parked.deleteSync();
       }
     } on FileSystemException {
-      // Still [from]'s: not written over with [to]'s, nor shown to [to] as theirs.
+      // Still [from]'s: a copy goes aside for them, and [to] isn't shown it as theirs, nor
+      // given their own parked one over it.
+      try {
+        here.copySync(parked.path);
+      } on FileSystemException {
+        // Not even readable: [from]'s stays where it is.
+      }
+      stuck.add(name);
       continue;
     }
     final returning = File(p.join(back.path, name));
@@ -76,6 +86,7 @@ void parkAccountFiles(
       // Kept.
     }
   }
+  return stuck;
 }
 
 void _parkPrefs(PlayerPrefs prefs, Directory away, Directory back) {

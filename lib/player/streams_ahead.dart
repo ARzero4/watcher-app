@@ -160,7 +160,8 @@ class StreamsAhead {
   // it), the helper joins its swarm now and fetches the film's two ends and the stretch where it
   // resumes, nothing more, keeping its peers: Play then starts with them. Asked again every 90 s
   // (the helper keeps a peek two minutes from the last), and let go after [warmFor] unless a
-  // player has opened it. Not where data costs.
+  // player has opened since it began (an episode playing as the next one's peek is asked counts
+  // as before it). Not where data costs.
   static Future<void> _peekStart(
     data.Title movie,
     String? ep,
@@ -170,6 +171,7 @@ class StreamsAhead {
     if (meteredNow() || ranked.isEmpty || weighing.startOn(ranked) != null) return;
     final top = ranked.first;
     if (top.kind != 'torrent') return;
+    final open = app.playersOpen.value;
     final helper = await Torrents.shared;
     if (helper == null) return;
     final saved = app.store.resumeOf(ep == null ? movie.slug : '${movie.slug}/$ep');
@@ -179,18 +181,19 @@ class StreamsAhead {
           top.url,
           warm: true,
           file: top.fileIdx,
-          minutes: movie.runtime,
+          // The episode's own length, as the player gives it, not the series'.
+          minutes: weighing.viewing.minutes ?? movie.runtime,
           at: Duration(milliseconds: (time * 1000).round()),
         )
         .then((_) {}, onError: (Object _) {});
     await peek();
     for (var waited = 90; waited < warmFor.inSeconds; waited += 90) {
       await Future<void>.delayed(const Duration(seconds: 90));
-      if (app.playersOpen.value > 0) return;
+      if (app.playersOpen.value > open) return;
       await peek();
     }
     await Future<void>.delayed(const Duration(seconds: 30));
-    if (app.playersOpen.value == 0) await helper.unpeek(top.url).catchError((Object _) {});
+    if (app.playersOpen.value <= open) await helper.unpeek(top.url).catchError((Object _) {});
   }
 
   // How long a copy got ready on a title page is kept for Play.
@@ -216,7 +219,11 @@ class StreamsAhead {
         if (s.playsHere && s.addon != 'This device') s,
     ]);
     unawaited(_peekStart(movie, ep, ranked, weighing));
-    final start = weighing.startOn(ranked);
+    // The copy Play would start on; while nothing is tested good yet, the best one not tested
+    // yet (a copy found bad or slow is never warmed).
+    final start =
+        weighing.startOn(ranked) ??
+        ranked.where((s) => s.kind != 'torrent' && weighing.rating(s) == null).firstOrNull;
     if (start != null) await _warmCopy(movie, ep, start, weighing);
   }
 
@@ -233,7 +240,8 @@ class StreamsAhead {
     final saved = app.store.resumeOf(ep == null ? movie.slug : '${movie.slug}/$ep');
     final time = (saved?['time'] as num?)?.toDouble() ?? 0;
     final length = (saved?['duration'] as num?)?.toDouble() ?? 0;
-    final minutes = movie.runtime ?? 0;
+    // The episode's own length (Weighing.here's minutesOf), else the title's.
+    final minutes = weighing.viewing.minutes ?? movie.runtime ?? 0;
     final bytes = StreamInfo.of(start).bytes;
     try {
       if (start.kind == 'file') {
@@ -244,6 +252,8 @@ class StreamsAhead {
           bytesPerSecond: bytes != null && minutes > 0 ? bytes ~/ (minutes * 60) : 1024 * 1024,
           // Its size from its test a moment ago: the host isn't asked again first.
           known: laneKnows(app.tester.of(start.url)?.answer),
+          // Only what the first picture is made of: its header, its index and where it resumes.
+          light: true,
         );
       } else {
         final speed = weighing.viewing.speed;

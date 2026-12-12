@@ -47,6 +47,21 @@ Uint8List filmBytes(int from, int to) {
   return Uint8List.fromList([for (var i = from; i < to; i++) filmByte(i)]);
 }
 
+// The start of an MKV whose table (SeekHead) says its index (Cues) is [cues] bytes into the
+// file, then the first cluster of pictures. [id] names what the table points to.
+Uint8List mkvStart(int cues, {int id = 0x1C53BB6B}) {
+  List<int> four(int n) => [n >> 24 & 0xff, n >> 16 & 0xff, n >> 8 & 0xff, n & 0xff];
+  final header = [0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01];
+  final segment = [0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+  final start = header.length + segment.length;
+  // Seek: the name of what it points to (SeekID) and its place in the Segment (SeekPosition).
+  final entry = [0x53, 0xAB, 0x84, ...four(id), 0x53, 0xAC, 0x84, ...four(cues - start)];
+  final seek = [0x4D, 0xBB, 0x80 | entry.length, ...entry];
+  final table = [0x11, 0x4D, 0x9B, 0x74, 0x80 | seek.length, ...seek];
+  final cluster = [0x1F, 0x43, 0xB6, 0x75, 0x84, 0, 0, 0, 0];
+  return Uint8List.fromList([...header, ...segment, ...table, ...cluster]);
+}
+
 class FakeHost {
   FakeHost._(this.server, this.length, this.bytes);
 
@@ -95,17 +110,20 @@ class FakeHost {
   // The addresses sent on to have expired: they answer 403 until the host's own is asked again.
   bool expired = false;
   int forbidden = 0;
-  // The next this many ranges asked for are answered 403, as a host does whose link expired.
+  // The next this many ranges asked for are answered 403, as a host does whose link expired, with
+  // [forbidBody] when that's set (pixeldrain says why in JSON: a captcha, a limit reached).
   int forbidNext = 0;
+  String? forbidBody;
   // A range asked for with "Accept-Encoding: gzip" comes compressed, as some hosts do.
   bool gzip = false;
   // The first answer that reaches this byte goes quiet there for [stallFor].
   int? stallAt;
   Duration stallFor = const Duration(seconds: 20);
   // More answers at once than this are refused with [limitStatus] (503, or 429 as some hosts
-  // say it), with [retryAfter] when that's set.
+  // say it, or 403 as pixeldrain does), with [retryAfter] when that's set, and [limitBody].
   int? limit;
   int limitStatus = 503;
+  String? limitBody;
   // The next this many ranges asked for are answered 429 (too many), saying to wait
   // [retryAfter] seconds when that's set.
   int tooManyNext = 0;
@@ -151,6 +169,10 @@ class FakeHost {
       forbidNext--;
       forbidden++;
       response.statusCode = 403;
+      if (forbidBody case final body?) {
+        response.headers.contentType = ContentType.json;
+        response.write(body);
+      }
       await response.close();
       return;
     }
@@ -175,6 +197,10 @@ class FakeHost {
       refused++;
       response.statusCode = limitStatus;
       if (retryAfter != null) response.headers.set('retry-after', '$retryAfter');
+      if (limitBody case final body?) {
+        response.headers.contentType = ContentType.json;
+        response.write(body);
+      }
       await response.close();
       return;
     }

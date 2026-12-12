@@ -2,12 +2,14 @@
 // token), a picture stepped to whose segments are refused, a 403 in the middle of a film, a host
 // slow to send its first byte, and DASH tracks kept as one file with no index. Nothing here
 // reaches the internet.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/player/fast_lane.dart';
+import 'package:watcher/player/probe.dart';
 import 'package:watcher/player/tester.dart';
 import 'package:watcher/player/streams.dart';
 
@@ -35,6 +37,13 @@ Future<int> statusOf(String url, {int? from}) async {
     http.close(force: true);
   }
 }
+
+const _tooMany =
+    '{"success":false,"value":"max_concurrent_downloads",'
+    '"message":"You have too many downloads running at once from this address."}';
+const _captcha =
+    '{"success":false,"value":"file_rate_limited_captcha_required",'
+    '"message":"This file is downloaded a lot, complete a captcha to continue."}';
 
 void main() {
   tearDown(() {
@@ -462,6 +471,147 @@ void main() {
       final (_, got) = await readSome(again.address, 60 * _mb, _mb);
       expect(got, filmBytes(60 * _mb, 61 * _mb));
     }, timeout: const Timeout(Duration(seconds: 40)));
+
+    // pixeldrain: a total for the address, shared by every connection, and a 403 that says
+    // max_concurrent_downloads past a few at once (here two, one of them another download's).
+    test('a host that holds the total and refuses more with pixeldrain\'s 403: the copy stays, '
+        'and the first picture\'s bytes come first', () async {
+      const total = 96 * _mb, cues = 90 * _mb + 4321;
+      final mkv = Uint8List(total)..setAll(0, mkvStart(cues));
+      final host =
+          await FakeHost.start(
+              bytes: mkv,
+              perHost: 4 * _mb,
+              firstByte: const Duration(milliseconds: 150),
+              type: 'video/x-matroska',
+              limit: 2,
+            )
+            ..limitStatus = 403
+            ..limitBody = _tooMany;
+      addTearDown(host.close);
+      // Another download from this address holds one of the two.
+      host.open = 1;
+      final clock = Stopwatch()..start();
+      final opened = await FastLane.shared.open(host.url('film.mkv'), const {}, resume: 0.5);
+      expect(opened.heard!.parts, isTrue);
+      expect(opened.address, isNot(host.url('film.mkv')));
+      FastLane.shared.keepOnly(opened.address);
+      // The player: its header, its index, then where it resumes.
+      final (_, head) = await readSome(opened.address, 0, 256 * 1024);
+      expect(head, Uint8List.sublistView(mkv, 0, 256 * 1024));
+      final (_, index) = await readSome(opened.address, cues, 256 * 1024);
+      expect(index, Uint8List.sublistView(mkv, cues, cues + 256 * 1024));
+      final middle = total ~/ 2;
+      final (_, there) = await readSome(opened.address, middle, 2 * _mb);
+      expect(there, Uint8List.sublistView(mkv, middle, middle + 2 * _mb));
+      final took = clock.elapsed;
+      FastLane.shared.pictured(opened.address);
+      // At 4 MB a second in all: the header's 1 MB, the index's and the resumed part's 4 MB,
+      // with a wait for a first byte each, came in well under what the five parts asked for at
+      // once used to take.
+      expect(took, lessThan(const Duration(seconds: 4)), reason: '${host.starts}');
+      // In that order, and nothing else while the player waited.
+      final at = middle ~/ FastLane.part * FastLane.part;
+      expect(host.starts.take(3), [0, cues, at]);
+      expect(host.starts.where((s) => s != 0 && s != cues && s != at), isEmpty);
+      // Refused once or twice as too many, the copy is still good: what wasn't fetched yet comes.
+      expect(host.refused, greaterThanOrEqualTo(1));
+      host.open = 0;
+      expect(await statusOf(opened.address, from: 60 * _mb), 206);
+      final (_, later) = await readSome(opened.address, 60 * _mb, 256 * 1024);
+      expect(later, Uint8List.sublistView(mkv, 60 * _mb, 60 * _mb + 256 * 1024));
+    }, timeout: const Timeout(Duration(seconds: 40)));
+
+    test('a first request refused as too many at once is asked again', () async {
+      final host = await FakeHost.start(length: 64 * _mb, limit: 2)
+        ..limitStatus = 403
+        ..limitBody = _tooMany;
+      addTearDown(host.close);
+      // Two other downloads from this address, for a second and a bit.
+      host.open = 2;
+      Timer(const Duration(milliseconds: 1200), () => host.open = 0);
+      final opened = await FastLane.shared.open(host.url(), const {});
+      expect(host.refused, greaterThanOrEqualTo(1));
+      expect(opened.heard!.parts, isTrue);
+      expect(opened.heard!.busy, isFalse);
+      FastLane.shared.keepOnly(opened.address);
+      final (_, got) = await readSome(opened.address, 0, _mb);
+      expect(got, filmBytes(0, _mb));
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('a captcha or a limit reached fails the copy at once, saying so', () async {
+      final host = await FakeHost.start(length: 64 * _mb, redirect: true)
+        ..forbidNext = 1 << 30
+        ..forbidBody = _captcha;
+      addTearDown(host.close);
+      final opened = await FastLane.shared.open(host.url(), const {});
+      // Played directly, and the player hears it's used up: on to the next copy, not asking
+      // the add-ons for a fresh link.
+      expect(opened.address, host.url());
+      expect(opened.heard!.status, 403);
+      expect(opened.heard!.usedUp, isTrue);
+      expect(opened.heard!.gone, isTrue);
+      expect((await askHost(Uri.parse(host.url()), const {})).usedUp, isTrue);
+      expect((await FastLane.shared.check(host.url(), const {})).heard.usedUp, isTrue);
+      // A plain 403 isn't.
+      host.forbidBody = null;
+      final plain = await askHost(Uri.parse(host.url()), const {});
+      expect(plain.status, 403);
+      expect(plain.usedUp, isFalse);
+      expect(plain.refusal, isNull);
+      // Mid-film, from the address the host sent it on to: final there too, without going back
+      // to the host's own for a fresh one.
+      host.forbidNext = 0;
+      final film = await FastLane.shared.open(host.url('b.mp4'), const {});
+      FastLane.shared.keepOnly(film.address);
+      await readSome(film.address, 0, 4 * _mb);
+      final redirects = host.redirects;
+      host
+        ..forbidNext = 1 << 30
+        ..forbidBody = _captcha;
+      final clock = Stopwatch()..start();
+      try {
+        await readSome(film.address, 40 * _mb, _mb);
+      } on Object {
+        // The connection ends: the part can't be had.
+      }
+      expect(clock.elapsed, lessThan(const Duration(seconds: 5)));
+      var status = await statusOf(film.address, from: 50 * _mb);
+      final settle = Stopwatch()..start();
+      while (status != 403 && settle.elapsed < const Duration(seconds: 1)) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        status = await statusOf(film.address, from: 50 * _mb);
+      }
+      expect(status, 403);
+      expect(host.redirects, redirects);
+    }, timeout: const Timeout(Duration(seconds: 40)));
+
+    test('what a 403\'s body says is read', () {
+      String pixeldrain(String value) => '{"success":false,"value":"$value","message":"x"}';
+      expect(refusalIn(pixeldrain('max_concurrent_downloads')), Refusal.tooMany);
+      for (final value in [
+        'ip_download_limited_captcha_required',
+        'file_rate_limited_captcha_required',
+        'hotlink_detected',
+        'transfer_limit_exceeded',
+        'download_limit_exceeded',
+      ]) {
+        expect(refusalIn(pixeldrain(value)), Refusal.usedUp, reason: value);
+      }
+      expect(
+        refusalIn('{"error":{"errors":[{"reason":"downloadQuotaExceeded"}],"code":403}}'),
+        Refusal.usedUp,
+      );
+      expect(
+        refusalIn('<html>Too many users have viewed or downloaded this file</html>'),
+        Refusal.usedUp,
+      );
+      expect(refusalIn('Forbidden'), isNull);
+      expect(refusalIn(''), isNull);
+      expect(const HostAnswer(status: 403, refusal: Refusal.tooMany).busy, isTrue);
+      expect(const HostAnswer(status: 403, refusal: Refusal.tooMany).gone, isFalse);
+      expect(const HostAnswer(status: 403).gone, isFalse);
+    });
 
     test('a 404 on a copy opened with a size known already fails it at once', () async {
       final host = await FakeHost.start(length: 32 * _mb);

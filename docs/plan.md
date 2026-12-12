@@ -3169,3 +3169,44 @@ text, small targets), which becomes a permanent test.
   only in some cases): the key takes the focus back and works at once. The arrows also seek
   when the volume slider holds the focus (Windows' accessibility tools give it that), rather
   than changing the volume. Fixes the arrows, C and Space "often" doing nothing.
+
+## Planned: stream start, second pass (12 Dec, after 1.0.22)
+
+Findings:
+- The 403 from pixeldrain is "max_concurrent_downloads" (too many connections from this IP),
+  not "link expired"; the lane treats every 403 as the host's final word and drops the copy.
+- pixeldrain measured here: 0.6–3.6 s to first byte, 0.1–6.4 MB/s, very uneven, slow on files
+  it hasn't served lately; free use is 5–6 GB a day per IP, then 1 MiB/s.
+- Nothing compares a copy's bitrate (size / runtime) with what its host delivers: picks use line
+  speed (26 MB/s), a 4K remux gets a bonus, the race takes the first copy alive.
+- Opening a film fetches ~5 parallel 4 MB parts at once; on a host that caps the IP, the bytes
+  mpv waits on get a fifth of the speed.
+- Host records are kept under hubcloud's name, not where the link lands (pixeldrain, R2).
+- The "start" figure leaves out the list and the race, and stops at "length known", not the
+  first frame.
+
+Plan, in order:
+1. Read 403 bodies: max_concurrent_downloads -> fewer connections, as a 429; captcha, limits,
+   hotlink, Drive downloadQuotaExceeded -> next copy at once.
+2. Measure the real wait (Play pressed to first frame), per step, in health.
+3. Pick by host speed: a copy's bitrate must fit 1/1.3 of its landed host's speed; no 4K bonus;
+   the race passes a copy only if its first 1 MB arrives fast enough for its bitrate.
+4. Open in order on capped or slow hosts: 1 MB first request, header, then Cues, then the resume
+   part; the rest waits for the first frame.
+5. Host records by landed host.
+6. Lists ready sooner: Continue watching lists asked for when Home loads; posters at once on
+   hover; the server waits for an add-on the viewer plays from.
+7. Lighter title-page warm-up: header, Cues and 4 MB at the resume point, kept if partial.
+8. After start: Auto goes up only on arriving speed; down at once after 2 stalls in 90 s.
+9. Debrid: one racer per account.
+
+## Decided 12 Dec, for 1.0.23 (held until all are in)
+- Every source tested together at Play (up to each host's connection limit).
+- Debloat cuts: audio row in Subtitles, zoom slider, My list sort by people, "mini player on top"
+  switch, Direct to screen (automatic), tap-to-join links (room and invite), subtitle
+  pre-listening, touch lock. Subtitle timing becomes - / + buttons with an editable step.
+- Stars on phones too, reworked everywhere: pure white, three sizes, all twinkle, rare glint, gentle
+  depth on scroll (about a third of the scroll speed), no shooting stars, new positions each time a
+  page opens; one shared clock, still when hidden, playing, on battery saver or reduced motion.
+- Watch together redesign (code-only, equal members, speed nudges, 10 s wait for loaders, Behind +
+  Catch up, member states chip), built before 1.0.23 ships.

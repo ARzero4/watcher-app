@@ -15,7 +15,7 @@ import 'window_bar.dart';
 abstract final class QuitGuard {
   // Set up once at the start (main.dart). Nothing on a phone, which doesn't quit this way.
   static void watch() {
-    if (Platform.isAndroid || Platform.isIOS) return;
+    if (Platform.isAndroid) return;
     mayClose = () async => await _ask(updating: false) != null;
     whenClosed = app.updates.installAtClose;
     app.updates.askBeforeUpdate = () async {

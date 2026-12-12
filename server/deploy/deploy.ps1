@@ -2,12 +2,18 @@
 #   powershell -ExecutionPolicy Bypass -File server\deploy\deploy.ps1
 #   ... -Catalogue   also send this PC's catalogue (dist\watcher.db.*) when it differs from the
 #                    served one, even though the VPS's daily build publishes the catalogue
+#   ... -AllowSmaller  publish that catalogue even when it fails the guard against the one served
+#                    (publish-catalogue.sh's catalogue_check)
+#
+# deploy.sh runs on the VPS on its own (setsid), not over this connection, so a dropped connection
+# or Ctrl+C here never stops it half-way: this follows its log (/opt/watcher/deploy.log), again
+# after a drop, until it ends, and reads how it ended from /opt/watcher/deploy.status.
 #
 # Once the VPS's daily build is installed (MoviePedia's scripts/daily-vps, daily.sh --status),
 # the VPS publishes a newer catalogue every day than this PC has, so a deploy leaves the
 # catalogue alone unless -Catalogue is given. Without that build, the catalogue goes when it
 # differs, as before. Either way deploy.sh swaps it in under the VPS's publish.lock.
-param([switch]$Catalogue)
+param([switch]$Catalogue, [switch]$AllowSmaller)
 $ErrorActionPreference = 'Stop'
 
 $Host_ = 'root@72.60.205.15'
@@ -62,7 +68,9 @@ try {
   # One look at the service, which also empties anything a stopped deploy left in the upload
   # folder: the posters' fingerprint, the served catalogue's note, and whether the VPS's daily
   # build publishes the catalogue ("none" when it isn't there at all).
-  $There = & ssh @Ssh $Host_ "rm -rf /root/watcher-upload && mkdir -p /root/watcher-upload && cd /opt/watcher/data && { find art -type f -printf '%P|%s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -c1-64; echo ===; cat catalogue/watcher.db.json 2>/dev/null; echo; echo ===; if [ -x $Daily ]; then $Daily --status; else echo none; fi; }"
+  # A deploy still running there (one this lost the connection to) is left to finish.
+  $There = & ssh @Ssh $Host_ "if [ -s /opt/watcher/deploy.pid ] && kill -0 `$(cat /opt/watcher/deploy.pid) 2>/dev/null; then exit 3; fi; rm -rf /root/watcher-upload && mkdir -p /root/watcher-upload && cd /opt/watcher/data && { find art -type f -printf '%P|%s\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -c1-64; echo ===; cat catalogue/watcher.db.json 2>/dev/null; echo; echo ===; if [ -x $Daily ]; then $Daily --status; else echo none; fi; }"
+  if ($LASTEXITCODE -eq 3) { throw 'A deploy is still running on the VPS (see /opt/watcher/deploy.log); nothing was sent.' }
   if ($LASTEXITCODE) { throw 'Could not reach the service' }
   $Split = ($There -join "`n") -split "`n?===`n?", 3
   if ($Split.Count -lt 3) { throw 'The service gave an answer this script does not understand; nothing was sent.' }
@@ -121,11 +129,46 @@ try {
   & scp @Ssh @Send "${Host_}:/root/watcher-upload/"
   if ($LASTEXITCODE) { throw 'Upload failed' }
 
-  & ssh @Ssh $Host_ "tar -xzOf /root/watcher-upload/service.tgz ./deploy/deploy.sh | tr -d '\r' | WATCHER_IMAGE_TAG='$Tag' WATCHER_BUILD='$Build' bash -s"
-  if ($LASTEXITCODE) { throw 'Deployment stopped. Everything printed above did happen; nothing after the last line ran.' }
-  # The catalogue devices have from now on, for tool/update-catalogue.ps1's next patch.
+  # deploy.sh, started on its own on the VPS: its output goes to deploy.log, its exit code to
+  # deploy.status once it ends, and its process id to deploy.pid.
+  $Allow = if ($AllowSmaller) { '1' } else { '' }
+  $Start = @"
+set -e
+mkdir -p /opt/watcher
+cd /opt/watcher
+umask 077
+tar -xzOf /root/watcher-upload/service.tgz ./deploy/deploy.sh | tr -d '\r' > deploy-run.sh
+rm -f deploy.status deploy.status.next
+export WATCHER_IMAGE_TAG='$Tag' WATCHER_BUILD='$Build' ALLOW_SMALLER='$Allow'
+setsid nohup bash -c 'bash /opt/watcher/deploy-run.sh; echo `$? > /opt/watcher/deploy.status.next; mv -f /opt/watcher/deploy.status.next /opt/watcher/deploy.status; rm -f /opt/watcher/deploy.pid' > deploy.log 2>&1 < /dev/null &
+echo `$! > deploy.pid
+echo `$!
+"@
+  $RemotePid = (($Start -replace "`r", '') | & ssh @Ssh $Host_ "tr -d '\r' | sed '1s/^\xEF\xBB\xBF//' | bash -s" | Out-String).Trim()
+  if ($LASTEXITCODE -or $RemotePid -notmatch '^\d+$') { throw 'Could not start the deploy on the VPS; the previous version still runs.' }
+
+  # Its log, line by line as it comes, until it ends; after a dropped connection, from the next line.
+  $Seen = 0
+  $Status = ''
+  $Drops = 0
+  while (-not $Status) {
+    $Follow = "tail -n +$($Seen + 1) --pid=$RemotePid -f /opt/watcher/deploy.log 2>/dev/null; echo @@deploy-status `$(cat /opt/watcher/deploy.status 2>/dev/null || echo none)"
+    & ssh @Ssh $Host_ $Follow | ForEach-Object {
+      if ($_ -match '^@@deploy-status (.*)$') { $Status = $Matches[1].Trim() } else { $Seen++; Write-Host $_ }
+    }
+    if ($Status) { break }
+    $Drops++
+    if ($Drops -gt 30) { throw 'Lost the connection to the VPS for good. The deploy carries on there: see /opt/watcher/deploy.log and deploy.status.' }
+    Write-Host '(The connection dropped. The deploy carries on on the VPS; following its log again.)'
+    Start-Sleep -Seconds 10
+  }
+  if ($Status -eq 'none') { throw 'The deploy stopped on the VPS without finishing (it was killed). Everything printed above did happen; nothing after the last line ran.' }
+  if ($Status -ne '0') { throw 'Deployment stopped. Everything printed above did happen; nothing after the last line ran.' }
+  # The catalogue devices have from now on, for tool/update-catalogue.ps1's next patch, and the
+  # version last sent, so update-catalogue.ps1 doesn't count it as new.
   if ($SentCatalogue) {
     Copy-Item "$App\dist\watcher.db" "$App\dist\watcher.db.published" -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText("$App\dist\watcher.db.sent", "$($Info.version)")
   }
 
   # The dashboard reads the service token from its own .env. Only when that doesn't hold the

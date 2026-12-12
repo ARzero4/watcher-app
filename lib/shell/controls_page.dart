@@ -17,7 +17,7 @@ const _browsing = [
   ('Arrows or Tab', 'Move between posters, rows and links'),
   ('Enter', 'Open'),
   ('/', 'Search'),
-  ('Esc', 'Leave the search box'),
+  ('Esc', 'In search: close the suggestions, then clear the words, then go back'),
   ('Menu', 'Filters, on a page that lists titles'),
   ('Ctrl + F', 'Filters, from any page'),
   ('F11', 'Fill the screen, or leave it'),
@@ -105,7 +105,7 @@ enum ControlsFor { tv, phone, computer }
 
 ControlsFor get controlsHere => onTv
     ? ControlsFor.tv
-    : Platform.isAndroid || Platform.isIOS
+    : Platform.isAndroid
     ? ControlsFor.phone
     : ControlsFor.computer;
 
@@ -174,7 +174,6 @@ class ControlsPage extends StatelessWidget {
     builder: (context, _) {
       final where = here ?? controlsHere;
       return SingleColumnPage(
-        seed: 13,
         child: Padding(
           padding: const EdgeInsets.only(bottom: Space.s24),
           child: Column(

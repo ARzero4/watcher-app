@@ -610,3 +610,60 @@ test('the writer never starts a damaged file from nothing: its newest backup, el
   assert.deepEqual(Object.keys(readState(path).titles).sort(), ['b', 'c', 'd'])
   book.close()
 })
+
+test('a writer let go of while idle that stops after a new one started takes neither the new one\'s write nor its place', async () => {
+  const { EventEmitter } = await import('node:events')
+  const { resultsState } = await import('../src/results.js')
+  // Fake writers: each answers a job when told to, and stops (its 'exit') only when told to.
+  const made = []
+  class FakeWriter extends EventEmitter {
+    jobs = []
+    terminated = false
+    postMessage(job) {
+      this.jobs.push(job)
+    }
+    answer() {
+      for (const { id } of this.jobs.splice(0)) this.emit('message', { id, ok: true, mark: 'm', foreign: false })
+    }
+    terminate() {
+      this.terminated = true
+      return Promise.resolve(0)
+    }
+    unref() {}
+  }
+  const lines = []
+  const book = resultsState({
+    file: file(),
+    clock,
+    log: (l) => lines.push(l),
+    flushMs: 60 * 1000,
+    idleMs: 0,
+    makeWorker: () => made[made.push(new FakeWriter()) - 1],
+  })
+  book.apply([['a', { ok: true, at: 'x' }]])
+  const first = book.flush()
+  made[0].answer()
+  await first
+  // Idle at once: the first is let go of, but hasn't stopped yet.
+  await new Promise((r) => setTimeout(r, 5))
+  assert.equal(made[0].terminated, true)
+  book.apply([['b', { ok: true, at: 'y' }]])
+  const written = []
+  book.listen((kind, entries) => kind === 'written' && written.push(...entries.map(([slug]) => slug)))
+  const second = book.flush()
+  assert.equal(made.length, 2)
+  // Now the first one stops: the second's write and place stay.
+  made[0].emit('exit', 0)
+  made[1].answer()
+  await second
+  assert.deepEqual(written, ['b'])
+  assert.doesNotMatch(lines.join('\n'), /not written/)
+  // The next write goes to the same, second, writer: none was left running unseen.
+  book.apply([['c', { ok: true, at: 'z' }]])
+  const third = book.flush()
+  assert.equal(made.length, 2)
+  assert.equal(made[1].jobs.length, 1)
+  made[1].answer()
+  await third
+  book.close()
+})

@@ -27,7 +27,7 @@ class _NoUpdates implements UpdateSource {
   Future<void> fetch(String name, File to, void Function(int have) progress) async {}
 }
 
-// The settings each page holds on a computer (phones add Direct to screen and Mobile data).
+// The settings each page holds on a computer (phones add Mobile data).
 const _holds = {
   SettingsSection.watching: [
     'Country',

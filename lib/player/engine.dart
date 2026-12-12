@@ -9,7 +9,7 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
 
-import '../design/tokens.dart' show onTv;
+import '../design/tokens.dart' show onComputer, onTv;
 import '../shell/portrait.dart';
 import 'audio.dart';
 import 'decoders.dart';
@@ -46,8 +46,10 @@ class Engine {
         ? const VideoControllerConfiguration(vo: 'mediacodec_embed', hwdec: 'mediacodec')
         : const VideoControllerConfiguration(),
   );
-  // Chosen when the film opens, as the picture's drawing can't change mid-film.
-  late final bool direct = Platform.isAndroid && prefs.get<bool>('directToScreen');
+  // The chip's decoder draws straight onto a phone's screen: chosen by itself, once the usual
+  // drawing dropped many frames or failed on this phone (decoders.dart's drawDirect). Chosen as
+  // the player opens, as the picture's drawing can't change mid-film.
+  late final bool direct = Platform.isAndroid && !onTv && Decoders.drawDirect(prefs);
   late final NativePlayer native;
   final DeviceVolume device = DeviceVolume();
 
@@ -128,6 +130,8 @@ class Engine {
   String? _cacheDir;
   // The decoding mpv was set to at the start; a phone's emulator keeps 'no'.
   bool _chipDecodes = false;
+  // Whether a phone's chip was asked to decode (not an emulator's processor).
+  bool get chipAsked => _chipDecodes || direct;
   // Our own Windows and Linux engines read the web through libcurl (engine/), and can speak
   // HTTP/3. Android's own engine (engine/android) has no libcurl, and the Mac's isn't built yet:
   // those read it through FFmpeg's own.
@@ -135,7 +139,8 @@ class Engine {
   static final _http3 = _curl;
 
   Future<void> start() async {
-    await set('volume-max', '${(boostTop * 100).round()}');
+    // mpv's volume is cubic, so past 100 it clips: the boost past 100% is in the filters instead.
+    await set('volume-max', '100');
     await set('cache', 'yes');
     // A skip back or ahead within what's already here is played from the store, without asking
     // the host again.
@@ -268,14 +273,20 @@ class Engine {
     await set('slang', _languages[language] ?? language);
   }
 
-  // The player's own volume, 0 to 200% (mpv's volume, up to its volume-max), whatever the
-  // device's is. Muted, the player plays nothing: its mute is its own, never the device's.
-  // (It once played at the device's volume, with a boost on top that a hand-set "Volume boost"
-  // could put at 200% at once; that boost is gone.)
+  // The player's own volume, 0 to 200% of the film's loudness, whatever the device's is: up to
+  // 100% through mpv's volume (volume_boost.dart's mpvVolumeFor), past it by a boost at the end
+  // of the sound's filters. Muted, the player plays nothing: its mute is its own, never the
+  // device's; the boost is left as it was then, so unmuting changes no filters.
   Future<void> applyVolume() async {
     if (disposed) return;
-    await player.setVolume(prefs.get<bool>('muted') ? 0 : volume * 100 * fade * duck);
+    final muted = prefs.get<bool>('muted');
+    if (!muted && boostDb(volume) != _boostDb) await _setFilters();
+    if (disposed) return;
+    await player.setVolume(muted ? 0 : mpvVolumeFor(min(volume, 1.0) * fade * duck));
   }
+
+  // The boost in the filters now, in dB.
+  double _boostDb = 0;
 
   // A share of the volume, from 1 down to 0, as the sleep timer fades the sound out before it
   // pauses (watch_page.dart); back to 1 once it has.
@@ -359,10 +370,11 @@ class Engine {
 
   // On a connection slower than the copy needs, the film waits for 3 s of it to come in before it
   // starts (6 s cost a slow line a long start for fewer pauses later); on a fast one it starts on
-  // the first frames. After each pause to load, 3 s come in before it goes on.
+  // the first frames. After each pause to load, 3 s come in before it goes on (4 on a TV, as in
+  // [start]).
   Future<void> firstFill({required bool slow}) async {
     await set('cache-pause-initial', slow ? 'yes' : 'no');
-    await set('cache-pause-wait', '3');
+    await set('cache-pause-wait', onTv ? '4' : '3');
   }
 
   String get _timeout => Platform.isAndroid ? '30' : '20';
@@ -548,10 +560,12 @@ class Engine {
 
   // The sound's filters: the loudness meter subtitles are synced by (subtitle_sync.dart), which
   // passes the sound through untouched, then the sound style (prefs.dart's soundFilters), so the
-  // meter hears the film as made. No meter when the sound goes to a receiver untouched, as no
+  // meter hears the film as made, and last the volume's boost past 100% with its limiter. No meter when the sound goes to a receiver untouched, as no
   // filter sees it then, nor in an engine whose FFmpeg lacks it.
   Future<void> _setFilters() async {
-    final rest = soundFilters(prefs.soundStyle);
+    _boostDb = boostDb(volume);
+    final boost = boostFilter(volume);
+    final rest = [...soundFilters(prefs.soundStyle), ?boost];
     if (prefs.surround != Surround.receiver) {
       await set('af', ['@listen:lavfi=[ebur128=metadata=1]', ...rest].join(','));
       listening = (await read('af')).contains('listen');
@@ -674,7 +688,7 @@ const _linux = [
 // The other players on this device that can take a stream's address.
 List<OutsidePlayer> findOutsidePlayers() {
   // A phone's apps can't be started by path.
-  if (Platform.isAndroid || Platform.isIOS) return const [];
+  if (!onComputer) return const [];
   final known = Platform.isWindows
       ? _windows
       : Platform.isMacOS

@@ -28,7 +28,7 @@ import '../shell/router.dart';
 import '../shell/settings_page.dart' show SettingsSection;
 import 'downloads.dart';
 
-final _phone = Platform.isAndroid || Platform.isIOS;
+final _phone = Platform.isAndroid;
 
 // Downloading or waiting its turn: what Pause stops.
 bool _moving(Download d) => d.state == DownloadState.downloading || d.state == DownloadState.queued;
@@ -289,7 +289,6 @@ class _Empty extends StatelessWidget {
     text: 'Nothing downloaded yet. Choose Download on a film or show’s page to watch it here without the internet.',
     action: 'Find something to watch',
     onAction: () => router.go('/'),
-    seed: 21,
   );
 }
 
@@ -643,6 +642,66 @@ class _FocusFirstState extends State<_FocusFirst> {
   Widget build(BuildContext context) => Focus(focusNode: _outer, child: widget.child);
 }
 
+// A row that leaves the list (removed, finished, moved under the other chip) while a remote's
+// focus is on one of its buttons hands the focus to the row now where it was, or the nearest,
+// on the button in the same place, rather than let it drop to the chips at the top.
+class _HoldsFocus extends StatefulWidget {
+  const _HoldsFocus({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_HoldsFocus> createState() => _HoldsFocusState();
+}
+
+class _HoldsFocusState extends State<_HoldsFocus> {
+  static final _shown = <_HoldsFocusState>{};
+  final node = FocusNode(skipTraversal: true, canRequestFocus: false, debugLabel: 'download row');
+  // Where the focus was in it last, on screen.
+  Rect? at;
+
+  @override
+  void initState() {
+    super.initState();
+    _shown.add(this);
+    node.addListener(noteFocus);
+  }
+
+  void noteFocus() {
+    final focused = FocusManager.instance.primaryFocus;
+    if (node.hasFocus && focused != null && focused.context != null) at = focused.rect;
+  }
+
+  @override
+  void dispose() {
+    _shown.remove(this);
+    final was = node.hasFocus ? at : null;
+    final scope = node.nearestScope;
+    node.dispose();
+    if (was != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        // Something over the page took it meanwhile (a dialog, a sheet): left there.
+        final now = FocusManager.instance.primaryFocus;
+        if (now != null && now != scope && now.nearestScope != scope) return;
+        double off(Rect r) => (r.center - was.center).distanceSquared;
+        FocusNode? best;
+        for (final row in _shown) {
+          if (!row.mounted) continue;
+          for (final n in row.node.traversalDescendants) {
+            if (n.context == null) continue;
+            if (best == null || off(n.rect) < off(best.rect)) best = n;
+          }
+        }
+        best?.requestFocus();
+      });
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Focus(focusNode: node, child: widget.child);
+}
+
 String _count(int n, String thing) => '$n ${n == 1 ? thing : '${thing}s'}';
 
 // Downloads saved in Watcher's own storage again (Android), with the offer to move what's
@@ -867,8 +926,13 @@ class _Row extends StatelessWidget {
       DownloadState.done => bytes(d.total),
       DownloadState.failed => d.error,
       // With no connection at all, it says so rather than seem stuck or failed.
+      // Held by "Wi-Fi only" on mobile data, it says what it waits for.
       DownloadState.queued => [
-        downloads.online ? 'Waiting' : 'Waiting for a connection',
+        !downloads.online
+            ? 'Waiting for a connection'
+            : !downloads.mayDownload
+            ? 'Waiting for Wi-Fi'
+            : 'Waiting',
         if (d.received > 0) _size(d),
       ].join(', '),
       DownloadState.paused => 'Paused, ${_size(d)}',
@@ -996,18 +1060,20 @@ class _Row extends StatelessWidget {
         },
       ),
     );
-    if (!narrow) return row(false);
-    return _swipeToRemove(
-      key: ValueKey('remove-${d.id}'),
-      remove: () => _confirmRemove(context, d),
-      child: done
-          ? Tap(
-              onTap: play,
-              label: 'Play ${nested ? episode : d.title}',
-              ring: 0,
-              builder: (_, hover) => row(hover),
-            )
-          : row(false),
+    if (!narrow) return _HoldsFocus(child: row(false));
+    return _HoldsFocus(
+      child: _swipeToRemove(
+        key: ValueKey('remove-${d.id}'),
+        remove: () => _confirmRemove(context, d),
+        child: done
+            ? Tap(
+                onTap: play,
+                label: 'Play ${nested ? episode : d.title}',
+                ring: 0,
+                builder: (_, hover) => row(hover),
+              )
+            : row(false),
+      ),
     );
   }
 

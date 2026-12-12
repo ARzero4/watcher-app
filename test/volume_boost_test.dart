@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/player/stream_info.dart';
 import 'package:watcher/player/volume_boost.dart';
@@ -131,5 +133,39 @@ void main() {
     expect(speakersName(null, '7.1'), '7.1');
     expect(speakersName(1, null), 'Mono');
     expect(speakersName(null, null), isNull);
+  });
+
+  group('the volume as mpv is told it (mpv 0.42: its volume is cubic)', () {
+    // What mpv plays at its volume v: (v/100)^3 of the film's loudness.
+    double heard(double mpv) => pow(mpv / 100, 3).toDouble();
+    double db(double share) => 20 * log(share) / ln10;
+
+    test('up to 100%, mpv is told the cube root, so 50% is half as loud, not an eighth', () {
+      expect(mpvVolumeFor(1), closeTo(100, 1e-9));
+      expect(mpvVolumeFor(0), 0);
+      expect(heard(mpvVolumeFor(0.5)), closeTo(0.5, 1e-9));
+      // Never past 100, where mpv's own volume would clip.
+      expect(mpvVolumeFor(2), closeTo(100, 1e-9));
+      expect(mpvVolumeFor(-1), 0);
+    });
+
+    test('ducked under another app’s sound to 0.3, the film is 10.5 dB down, not 31', () {
+      expect(db(heard(mpvVolumeFor(0.3))), closeTo(-10.46, 0.01));
+      // The sleep timer's fade the same way: half way down is half as loud.
+      expect(heard(mpvVolumeFor(1 * 0.5)), closeTo(0.5, 1e-9));
+    });
+
+    test('past 100%, a boost in the filters with a limiter: 200% is twice as loud, +6 dB', () {
+      expect(boostDb(1), 0);
+      expect(boostDb(0.4), 0);
+      expect(boostFilter(1), isNull);
+      expect(boostDb(2), closeTo(6.0, 0.05));
+      expect(boostDb(1.5), closeTo(3.5, 0.05));
+      // Never past the top.
+      expect(boostDb(5), boostDb(boostTop));
+      final filter = boostFilter(2)!;
+      expect(filter, startsWith('@boost:lavfi=[volume=6.0dB,'));
+      expect(filter, endsWith('alimiter=limit=0.97]'));
+    });
   });
 }

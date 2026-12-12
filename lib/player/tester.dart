@@ -22,6 +22,7 @@ import 'package:xml/xml.dart';
 import '../downloads/playlists.dart';
 import 'fast_lane.dart' show accountOf, landingKnown, noteLanding, rememberList;
 import 'hosts.dart';
+import 'lane_worker.dart' show Lane;
 import 'probe.dart';
 import 'stream_info.dart';
 import 'streams.dart';
@@ -82,19 +83,21 @@ class Verdict {
 
   bool get dead => alive == false;
 
-  // Against what the copy needs: from its size and the film's length, or from its list.
+  // Against what the copy needs: from its size and the film's length, or from its list. Good
+  // when it came at [hostMargin] times that (fitsHost), as hosts are uneven.
   Rating? rate([double? needed]) {
     if (dead) return Rating.dead;
     final n = needed ?? need, s = speed;
     if (n == null || s == null || n <= 0 || s <= 0) return null;
-    return switch (fitOf(n, s)) {
-      Fit.roomy || Fit.fine => Rating.good,
-      // A speed that's only a floor can't say a copy is too slow.
-      Fit.tight || Fit.slow when atLeast => null,
-      Fit.tight => Rating.tight,
-      Fit.slow => Rating.slow,
-    };
+    if (fitsHost(n, s)) return Rating.good;
+    // A speed that's only a floor says a copy is too slow only when it's far under what the copy
+    // needs (a third of it): a share of the line is never that far under, a host that keeps each
+    // address to a trickle is.
+    if (atLeast) return s * _clearlyUnder < n ? Rating.slow : null;
+    return fitOf(n, s) == Fit.slow ? Rating.slow : Rating.tight;
   }
+
+  static const _clearlyUnder = 3;
 
   // What a first-byte check said, by the player's rules (checkStream): only a clear no is dead.
   factory Verdict.fromAnswer(HostAnswer a, {String kind = 'file', required DateTime at}) {
@@ -469,9 +472,13 @@ class TestOrder {
     this.limit = const Duration(seconds: 8),
     this.height,
     this.bits,
+    this.connections = 3,
   });
 
   final String url, kind;
+  // How many connections a web file's test reads over at once: one where the host allows few (a
+  // debrid account, a host that refused more), so tests side by side stay within them.
+  final int connections;
   // The screen's height and the connection's speed (bits a second), when known: an HLS or DASH
   // copy is judged by the picture the fast lane would choose with them.
   final int? height, bits;
@@ -505,6 +512,8 @@ class _Timed {
   bool capped = false;
   // Where the first answer came from after redirects; null when it wasn't sent on.
   Uri? landed;
+  // Stopped from outside (another copy was chosen) before it was done.
+  bool cancelled = false;
 
   // Whether the read went on long enough past the warm-up to time what came after it.
   bool get warm {
@@ -531,6 +540,7 @@ Future<_Timed> _timeRead(
   required Duration window,
   required Duration limit,
   BytesBuilder? keep,
+  Future<void>? cancel,
 }) async {
   final http = HttpClient()
     ..connectionTimeout = limit
@@ -543,6 +553,14 @@ Future<_Timed> _timeRead(
   void stop() {
     if (!done.isCompleted) done.complete();
   }
+
+  unawaited(
+    cancel?.then((_) {
+      if (done.isCompleted) return;
+      out.cancelled = true;
+      stop();
+    }),
+  );
 
   Future<void> one(({Uri uri, int? from, int? to}) s) async {
     try {
@@ -663,7 +681,7 @@ Future<Verdict> _testFile(TestOrder o, DateTime Function() now) async {
     }
     total = first.total;
   }
-  const connections = 3;
+  final connections = max(1, o.connections);
   final share = (o.cap / connections).ceil();
   Future<_Timed> read(int? total) {
     final from = total != null && total > o.cap * 4 ? total ~/ 3 : 0;
@@ -934,8 +952,10 @@ class Tester extends ChangeNotifier {
   }
 
   // Tests [copies] (the one playing first, then those after it): up to [count] of them, at once
-  // across hosts and [perHost] at a time on each host (one on a debrid account, which allows few
-  // connections, wherever its links land), each reading at most [cap] bytes (less when [need]
+  // across hosts and [perHost] at a time on each host; on a debrid account (wherever its links
+  // land) or a host the lane learned refuses more than so many connections, as many as that
+  // allows, over one connection each, a debrid account's counted with the lane's own (roomFor).
+  // Each reads at most [cap] bytes (less when [need]
   // says the copy needs less to be judged) and all of them no more than [budget]. Copies with a
   // fresh verdict that's timed or dead aren't tested again. Gives what was spent. An HLS or DASH
   // copy is judged by the picture the fast lane would choose for [viewing]'s screen and speed.
@@ -995,10 +1015,12 @@ class Tester extends ChangeNotifier {
       if (known != null && (known.dead || known.speed != null)) continue;
       picked.add(s);
     }
-    // By host, and a debrid account's links together, whichever hosts they come from.
+    // By host (where its link was seen to land, when it was), and a debrid account's links
+    // together, whichever hosts they come from.
     final byHost = <String, List<Stream>>{};
     for (final s in picked) {
-      (byHost[debridOf(s.url) ?? Hosts.hostOf(s.url) ?? s.url] ??= []).add(s);
+      final landed = of(s.url)?.landed ?? s.url;
+      (byHost[debridOf(s.url) ?? Hosts.hostOf(landed) ?? s.url] ??= []).add(s);
     }
     var left = budget;
     _testing.addAll(picked.map((s) => s.url));
@@ -1013,7 +1035,7 @@ class Tester extends ChangeNotifier {
       if (key != null) begun[key] = (begun[key] ?? 0) + 1;
     }
 
-    Future<void> one(Stream s) async {
+    Future<void> one(Stream s, {int connections = 3}) async {
       try {
         final hold = before?.call(s);
         if (hold != null) await hold.catchError((Object _) {});
@@ -1021,21 +1043,31 @@ class Tester extends ChangeNotifier {
         if (left < 256 * 1024 || !(still?.call() ?? true)) return;
         final key = checkKey(s.url);
         if (key != null && (begun[key] ?? 0) >= perAccount) return;
+        // On a debrid account, its connections are counted with the lane's (a copy being got
+        // ready, a film): none is taken past its most.
         tally(key);
+        final got = await roomFor(s.url, connections);
+        if (got == null) return;
         final share = min(sizeFor(need?.call(s), cap), left);
         left -= share;
         final known = of(s.url);
-        final v = await _run(
-          TestOrder(
-            s.url,
-            s.kind,
-            headers: s.headers,
-            bytes: known?.bytes ?? s.bytes,
-            cap: share,
-            height: viewing?.screen,
-            bits: bits,
-          ),
-        );
+        final Verdict v;
+        try {
+          v = await _run(
+            TestOrder(
+              s.url,
+              s.kind,
+              headers: s.headers,
+              bytes: known?.bytes ?? s.bytes,
+              cap: share,
+              height: viewing?.screen,
+              bits: bits,
+              connections: got,
+            ),
+          );
+        } finally {
+          roomBack(s.url, got);
+        }
         left += max(0, share - v.read);
         _found(s, v, toHost: !together && !alongside, floor: alongside);
         // Its link was seen to land on a debrid account: counted there too.
@@ -1059,14 +1091,23 @@ class Tester extends ChangeNotifier {
         if (perHost > 1 && waiting.length > 1 && (first == null || !landingKnown(first))) {
           await one(waiting.removeAt(0));
         }
-        final lanes = debridOf(list.first.url) != null ? 1 : max(1, perHost);
+        // A debrid account allows a few connections at once, and a host that refused more than
+        // so many keeps to what it allowed: tests there read over one connection each, as many at
+        // once as it allows. Anywhere else, [perHost] at once over a few connections each.
+        final capped = debridOf(list.first.url) != null
+            ? perAccount
+            : limitAt(of(list.first.url)?.landed ?? list.first.url);
+        final lanes = max(1, capped ?? perHost);
+        final connections = capped != null ? 1 : 3;
         Future<void> next() async {
           while (waiting.isNotEmpty) {
-            await one(waiting.removeAt(0));
+            await one(waiting.removeAt(0), connections: connections);
           }
         }
 
-        await Future.wait([for (var k = 0; k < min(lanes, waiting.length); k++) next()]);
+        // Counted first: each lane takes its first copy as it starts.
+        final starting = min(lanes, waiting.length);
+        await Future.wait([for (var k = 0; k < starting; k++) next()]);
       } finally {
         // None is left marked as under test, whatever went wrong: it's tested another time.
         _testing.removeAll(waiting.map((s) => s.url));
@@ -1160,38 +1201,47 @@ class Tester extends ChangeNotifier {
     notifyListeners();
   }
 
-  // What a race's small read found (see [race]), kept as a test's would be.
-  void raced(Stream s, Verdict v) => _found(s, v);
+  // What a race's small read found (see [race]), kept as a test's would be. Read beside every
+  // other copy's, its speed is a share of the line, not the host's own.
+  void raced(Stream s, Verdict v) => _found(s, v, toHost: false, floor: true);
 }
 
 // --- Racing at Play ---
 
-// A small first read of a copy, as Play is pressed and nothing is known of it yet: the first
-// quarter megabyte of a web file (bytes the player wants first anyway), or a list. Says whether
-// it's there, whether its host gives parts, its size and how long the first byte took. Never
-// throws.
+// A small first read of a copy, as Play is pressed: the first megabyte of a web file (bytes the
+// player wants first anyway), or a list. Says whether it's there, whether its host gives parts,
+// its size, how long the first byte took and how fast the bytes after it came. With what the copy
+// needs known ([need], bytes a second), the read stops once it's clear they can't come at
+// [hostMargin] times that, so a slow host costs no more than that. [stop]: another copy was
+// chosen; the read ends there, its speed untold. [via]: the address to read from instead (the
+// fast lane's for the copy, which has opened it: the bytes come as the lane brings them from the
+// host, and stay there for the player). Never throws.
 Future<Verdict> quickRead(
   Stream s, {
-  int bytes = 256 * 1024,
+  int bytes = 1024 * 1024,
   Duration limit = const Duration(seconds: 4),
+  double? need,
+  Future<void>? stop,
+  String? via,
   DateTime Function() now = DateTime.now,
 }) async {
-  final uri = Uri.tryParse(s.url);
+  final uri = Uri.tryParse(via ?? s.url);
   if (uri == null) return Verdict(at: now());
   try {
     final list = s.kind == 'hls' || s.kind == 'dash';
     final kept = list ? BytesBuilder(copy: false) : null;
     final t = await _timeRead(
       [(uri: uri, from: list ? null : 0, to: list ? null : bytes - 1)],
-      s.headers,
+      via != null ? const {} : s.headers,
       cap: bytes,
-      window: const Duration(seconds: 2),
+      window: list ? const Duration(seconds: 2) : _readFor(bytes, need),
       limit: limit,
       keep: kept,
+      cancel: stop,
     );
     // A list read whole is handed to the lane with the stream (fast_lane.dart's takeList), so
     // opening it doesn't ask for it again.
-    if (kept != null && t.status == 200 && !t.capped && kept.isNotEmpty) {
+    if (kept != null && via == null && t.status == 200 && !t.capped && kept.isNotEmpty) {
       rememberList(s.url, utf8.decode(kept.takeBytes(), allowMalformed: true), t.landed ?? uri);
     }
     final answer = _answerOf(t);
@@ -1206,78 +1256,210 @@ Future<Verdict> quickRead(
       alive: alive,
       parts: list || !answer.answered ? null : answer.parts,
       bytes: list ? null : answer.total,
-      // What the small read came at, so a slow start can move to a copy that came faster. A
-      // quarter megabyte on one connection is mostly the connection getting going: a floor.
-      speed: alive == true && !list ? _speedOf(t.measured.bytes, t.measured.took) : null,
-      atLeast: _floor(t.capped, t.warm),
+      // How fast its first bytes came, all of them from the first byte on: that is what the
+      // film's start waits on. Read beside other copies' reads, a share of the line: a floor.
+      speed: alive == true && !list && !t.cancelled ? _rateOf(t) : null,
+      atLeast: true,
       firstByte: t.firstByte,
       read: t.bytes,
       answer: answer,
+      landed: t.landed?.toString(),
     );
   } on Object {
     return Verdict(at: now());
   }
 }
 
-// Play pressed with nothing tested yet: the best copies are asked at once, Happy Eyeballs
-// fashion (RFC 8305): the first straight away, the next [gap] later, the one after [gap] after
-// that, each with a small read ([look]). The first that answers well plays; copies not yet asked
-// by then aren't. The first copy, the best of them, may have a head start over another: [lead],
-// or [leadOver] that copy when given (best_copies.dart's raceLead: a moment, and only over a
-// copy it's clearly better than). Another that answers well sooner plays only if the first
-// hasn't answered well by then. Each answer goes to [found], the winner's or not. Null when none
-// answers well within [limit]: the film then opens as it always has.
+// How long a quick read of [bytes] runs from its first byte: as long as they take at
+// [hostMargin] times [need], a little over for the first bytes' timing, and 2 s with no need known.
+Duration _readFor(int bytes, double? need) {
+  if (need == null || need <= 0) return const Duration(seconds: 2);
+  final ms = (bytes / (need * hostMargin) * 1000).round() + 100;
+  return Duration(milliseconds: ms.clamp(200, 3000));
+}
+
+// Bytes a second over the whole read, from its first byte; null for too little to tell.
+double? _rateOf(_Timed t) {
+  if (t.bytes < 64 * 1024) return null;
+  return t.bytes / max(t.took.inMicroseconds, 1000) * 1e6;
+}
+
+// Whether a copy's small read at Play ([race]) says it can start and keep going: it answered, and
+// its first bytes came at [hostMargin] times what it needs ([need], bytes a second), or what it
+// needs isn't known.
+bool startsWell(Verdict? v, double? need) {
+  if (v == null || v.alive != true) return false;
+  final n = need ?? v.need;
+  if (n == null || n <= 0) return true;
+  final s = v.speed;
+  return s != null && s >= n * hostMargin;
+}
+
+// Play pressed: every copy is asked at once, each with a small read ([look]), within what each
+// host allows at once: [keyOf] says what a copy's connections count under (its debrid account, the
+// host its link lands on), [most] how many reads that allows at once (null: no limit). The rest of
+// a host's copies follow as its reads end. A copy passes when its read says so ([startsWell], with
+// [need]). The best-ranked copy that passes plays as soon as every copy ranked above it has been
+// heard of, or has had its head start over it: [leadOver] (a better copy, the one that passed;
+// best_copies.dart's raceLead: a moment, and only for a copy clearly better), or with none given,
+// until [limit]. By [limit], the best-ranked one that passed; with none, the one that came nearest
+// to what it needs of those that answered; null with none answering. Each answer goes to [found].
+// [slots]: how many of its key's places a copy's read takes (one opened through the fast lane, which
+// may read it over several connections, takes them all); one by default.
 Future<Stream?> race(
   List<Stream> copies,
   Future<Verdict> Function(Stream) look, {
-  Duration gap = const Duration(milliseconds: 250),
   Duration limit = const Duration(seconds: 5),
-  Duration lead = Duration.zero,
-  Duration Function(Stream other)? leadOver,
+  double? Function(Stream)? need,
+  String? Function(Stream)? keyOf,
+  int? Function(String key)? most,
+  int Function(Stream)? slots,
+  Duration Function(Stream better, Stream passed)? leadOver,
   void Function(Stream, Verdict)? found,
 }) {
   if (copies.isEmpty) return Future.value();
   final won = Completer<Stream?>();
   final clock = Stopwatch()..start();
-  var left = copies.length;
-  // The first to answer well after the first copy, while that one still has its head start.
-  Stream? next;
-  var firstDone = false;
+  Timer? again;
+  final heard = <int, Verdict>{};
+  final waiting = [for (var i = 0; i < copies.length; i++) i];
+  final running = <String, int>{};
+  Timer? timer;
   void win(Stream? s) {
-    if (!won.isCompleted) won.complete(s);
+    if (won.isCompleted) return;
+    timer?.cancel();
+    again?.cancel();
+    won.complete(s);
   }
 
-  void lost() {
-    if (--left == 0) win(next);
+  bool ok(int i) => startsWell(heard[i], need?.call(copies[i]));
+  // Of those that answered, the one that came nearest to what it needs; the best ranked first
+  // where that can't be told.
+  Stream? nearest() {
+    int? best;
+    double ratio(int i) {
+      final v = heard[i]!, n = need?.call(copies[i]) ?? v.need, s = v.speed;
+      return n == null || n <= 0 || s == null ? 0 : s / n;
+    }
+
+    for (final i in heard.keys.toList()..sort()) {
+      if (heard[i]!.alive != true) continue;
+      if (best == null || ratio(i) > ratio(best)) best = i;
+    }
+    return best == null ? null : copies[best];
   }
 
-  for (final (i, s) in copies.indexed) {
-    Future<void>.delayed(gap * i, () async {
-      if (won.isCompleted || next != null) return lost();
-      Verdict? v;
-      try {
-        v = await look(s);
-      } on Object {
-        v = null;
-      }
-      if (v != null) found?.call(s, v);
-      final good = v?.alive == true;
-      if (i == 0) {
-        firstDone = true;
-        if (good || next != null) win(good ? s : next);
-      } else if (good) {
-        final head = leadOver?.call(s) ?? lead;
-        if (firstDone || clock.elapsed >= head) {
-          win(s);
-        } else if (next == null) {
-          next = s;
-          Timer(head - clock.elapsed, () => win(next));
+  void decide({bool end = false}) {
+    if (won.isCompleted) return;
+    for (var i = 0; i < copies.length; i++) {
+      if (!heard.containsKey(i) || !ok(i)) continue;
+      // The best-ranked that passed: better ones not heard of yet are waited for while their
+      // head start over it lasts.
+      var hold = Duration.zero;
+      if (!end) {
+        for (var j = 0; j < i; j++) {
+          if (heard.containsKey(j)) continue;
+          final lead = leadOver?.call(copies[j], copies[i]) ?? limit;
+          if (lead > hold) hold = lead;
         }
       }
-      lost();
-    });
+      final left = hold - clock.elapsed;
+      if (left <= Duration.zero) return win(copies[i]);
+      again?.cancel();
+      again = Timer(left, decide);
+      return;
+    }
+    if (end || heard.length == copies.length) win(nearest());
   }
-  return won.future.timeout(limit, onTimeout: () => null);
+
+  void pump() {
+    for (var k = 0; k < waiting.length && !won.isCompleted;) {
+      final s = copies[waiting[k]];
+      final key = keyOf?.call(s);
+      final cap = key == null ? null : most?.call(key);
+      final taking = cap == null ? 1 : min(max(1, slots?.call(s) ?? 1), cap);
+      final now = key == null ? 0 : running[key] ?? 0;
+      if (key != null && cap != null && now > 0 && now + taking > cap) {
+        k++;
+        continue;
+      }
+      final i = waiting.removeAt(k);
+      if (key != null) running[key] = now + taking;
+      unawaited(() async {
+        Verdict v;
+        try {
+          v = await look(s);
+        } on Object {
+          v = Verdict(at: DateTime.now());
+        }
+        if (key != null) running[key] = running[key]! - taking;
+        heard[i] = v;
+        found?.call(s, v);
+        decide();
+        pump();
+      }());
+    }
+  }
+
+  timer = Timer(limit, () => decide(end: true));
+  pump();
+  return won.future;
+}
+
+// What a copy's reads at Play count under, for [race]'s limits ([raceMost]): its debrid account,
+// wherever its link comes from; an address not yet seen to land anywhere, which may be a resolver
+// for one; or else the host its link lands on ([landed], when a read has seen it).
+String? raceKey(String url, {String? landed}) {
+  final account = debridOf(url);
+  if (account != null) return 'debrid:$account';
+  final unknown = checkKey(url);
+  if (unknown != null) return unknown;
+  final host = Hosts.hostOf(landed ?? url);
+  return host == null ? null : 'host:$host';
+}
+
+// How many reads at Play run at once under a [raceKey]: a debrid account's few connections
+// ([Tester.perAccount]); one at a time at an address whose links' landing isn't known yet, until
+// the first says whether they land on a debrid account; on a host that refused more than so many
+// connections, what it allowed (fast_lane.dart's learned limit); anywhere else, no limit.
+int? raceMost(String key) {
+  if (key.startsWith('debrid:')) return Tester.perAccount;
+  if (key.startsWith('?')) return 1;
+  if (key.startsWith('host:')) return limitAt('https://${key.substring(5)}/');
+  return null;
+}
+
+// Room for [want] connections of a read made outside the fast lane (a test's), on the debrid
+// account [url] belongs to: counted with the lane's own ([laneBorrow]) until
+// given back ([roomBack]), so neither takes the account past its most. As many as there's room
+// for, waiting up to [wait] for any; null when none came. Off a debrid account, [want] at once.
+Future<int?> roomFor(String url, int want, {Duration wait = const Duration(seconds: 6)}) async {
+  final account = debridOf(url);
+  if (account == null) return want;
+  final clock = Stopwatch()..start();
+  while (true) {
+    final got = await laneBorrow(account, want);
+    if (got > 0) return got;
+    if (clock.elapsed >= wait) return null;
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+  }
+}
+
+void roomBack(String url, int n) {
+  final account = debridOf(url);
+  if (account != null && n > 0) laneGiveBack(account, n);
+}
+
+// The lane's count of a debrid account's connections (lane_worker.dart); tests stand in their own.
+Future<int> Function(String account, int want) laneBorrow = Lane.shared.borrow;
+void Function(String account, int n) laneGiveBack = Lane.shared.giveBack;
+
+// How many connections at once the host at [url] allows, when it refused more than that lately
+// (the fast lane's learned limit, Hosts.laneLimit); null when nothing says.
+int? limitAt(String url) {
+  final uri = Uri.tryParse(url);
+  final said = uri == null ? null : Hosts.laneLimit?.call(uri);
+  return said != null && said > 0 ? said : null;
 }
 
 // Copies in the order to offer or try them, by what's known: copies known to be dead are left
@@ -1363,7 +1545,8 @@ bool sameSource(String a, String b) {
 // connection, often another container, a seek and the decoder started again), so it stays rare:
 // never for speed with 25 s or more loaded, at least a minute and a half on a copy, a candidate
 // 1.3 times as fast as what arrives now ([margin]), and a longer wait after each move away: 2,
-// 5, then 15 minutes. A film stopped to load is rescued without waiting (watch_page.dart).
+// 5, then 15 minutes. A film stopped to load is rescued without waiting (watch_page.dart), and
+// one that stopped twice in its copy's first minute and a half moves down at once ([badStart]).
 class Moves {
   Moves({DateTime Function()? clock}) : now = clock ?? DateTime.now;
 
@@ -1373,6 +1556,8 @@ class Moves {
   // Loaded this far ahead, a copy is keeping up, whatever its speed says.
   static const enough = 25.0;
   static const margin = 1.3;
+  // Stops to load in a copy's first [least] that say it started badly.
+  static const badStart = 2;
 
   DateTime? _since, _last;
   int _away = 0;
@@ -1391,9 +1576,14 @@ class Moves {
 
   // Whether a move may be made now, with [ahead] seconds loaded. [forSpeed]: a move because the
   // copy is too slow (a sharper copy when the line has room is a move too, but not for speed).
-  bool may({double ahead = 0, bool forSpeed = true}) {
-    if (forSpeed && ahead >= enough) return false;
+  // [stalls]: the stops to load lately. A copy that stopped [badStart] times in its first minute
+  // and a half isn't going to settle: a move down may be made at once, whatever else says wait.
+  bool may({double ahead = 0, bool forSpeed = true, int stalls = 0}) {
     final since = _since, last = _last;
+    if (forSpeed && stalls >= badStart && since != null && now().difference(since) < least) {
+      return true;
+    }
+    if (forSpeed && ahead >= enough) return false;
     if (since != null && now().difference(since) < least) return false;
     return last == null || now().difference(last) >= wait;
   }

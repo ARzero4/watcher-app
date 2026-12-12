@@ -284,68 +284,6 @@ double delayAt(List<({double at, double delay})> steps, double at) {
   return d;
 }
 
-// The loudness of sound decoded to 16-bit samples ([rate] a second, one channel) that begins at
-// [start] seconds into the film, as the player's meter measures it (subtitle_sync's Heard): the
-// K-weighting of EBU R128 (a lift above 1.5 kHz, the lowest bass cut), over 0.4 s every 0.1 s,
-// each reading placed at the middle of its 0.4 s.
-void hearSamples(Heard into, Int16List samples, int rate, double start) {
-  final shelf = _Biquad.highShelf(rate, 1681.97, 3.99984, 0.7071752);
-  final low = _Biquad.highPass(rate, 38.13547, 0.5003270);
-  final hop = rate ~/ 10;
-  final squares = Float64List(samples.length ~/ hop + 1);
-  for (var i = 0; i < samples.length; i++) {
-    final y = low.run(shelf.run(samples[i] / 32768));
-    squares[i ~/ hop] += y * y;
-  }
-  for (var w = 0; w + 4 <= squares.length; w++) {
-    final mean = (squares[w] + squares[w + 1] + squares[w + 2] + squares[w + 3]) / (4 * hop);
-    final lufs = mean <= 0 ? -70.0 : -0.691 + 10 * log(mean) / ln10;
-    into.add(start + w * 0.1 + 0.2, lufs);
-  }
-}
-
-// One second-order filter (the Audio EQ Cookbook's).
-class _Biquad {
-  _Biquad(this.b0, this.b1, this.b2, this.a1, this.a2);
-
-  factory _Biquad.highShelf(int rate, double f, double gainDb, double q) {
-    final a = pow(10, gainDb / 40).toDouble(), w = 2 * pi * f / rate;
-    final alpha = sin(w) / (2 * q), c = cos(w), s = 2 * sqrt(a) * alpha;
-    final a0 = (a + 1) - (a - 1) * c + s;
-    return _Biquad(
-      a * ((a + 1) + (a - 1) * c + s) / a0,
-      -2 * a * ((a - 1) + (a + 1) * c) / a0,
-      a * ((a + 1) + (a - 1) * c - s) / a0,
-      2 * ((a - 1) - (a + 1) * c) / a0,
-      ((a + 1) - (a - 1) * c - s) / a0,
-    );
-  }
-
-  factory _Biquad.highPass(int rate, double f, double q) {
-    final w = 2 * pi * f / rate, alpha = sin(w) / (2 * q), c = cos(w);
-    final a0 = 1 + alpha;
-    return _Biquad(
-      (1 + c) / 2 / a0,
-      -(1 + c) / a0,
-      (1 + c) / 2 / a0,
-      -2 * c / a0,
-      (1 - alpha) / a0,
-    );
-  }
-
-  final double b0, b1, b2, a1, a2;
-  double _x1 = 0, _x2 = 0, _y1 = 0, _y2 = 0;
-
-  double run(double x) {
-    final y = b0 * x + b1 * _x1 + b2 * _x2 - a1 * _y1 - a2 * _y2;
-    _x2 = _x1;
-    _x1 = x;
-    _y2 = _y1;
-    _y1 = y;
-    return y;
-  }
-}
-
 // The samples of a WAV file mpv's pcm output wrote (16-bit, one channel): its "data" chunk.
 Int16List? wavSamples(Uint8List bytes) {
   if (bytes.length < 12) return null;

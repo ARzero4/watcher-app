@@ -523,17 +523,36 @@ Subtitle? subtitlesToTurnOn(List<SubtitleGroup> groups, String language) {
 }
 
 // A subtitle from the service, saved where the player can read it. Needs the session, which a
-// player can't send. Null if it can't be had.
+// player can't send. Null if it can't be had. Each fetch has a file of its own, so two players
+// (the mini player and a full one) never read one another's half-written file; the player deletes
+// its own as it closes (watch_page.dart), and tidy.dart any left after a day.
 Future<String?> fetchSubtitle(Api api, Subtitle s) async {
   if (!s.url.startsWith('/')) return s.url;
   final path = s.url.replaceFirst('/api/subtitle', '/v1/subtitle');
   final text = await api.text(path);
   if (text == null) return null;
-  final folder = await getTemporaryDirectory();
-  final file = File('${folder.path}/watcher-sub-${streamKey(s.url)}.vtt');
-  await file.writeAsString(text);
-  return file.path;
+  return writeSubtitleFile((await getTemporaryDirectory()).path, streamKey(s.url), text);
 }
+
+// Writes [text] to a file of its own in [folder], named for [key]: in full under another name
+// first, then renamed, so a reader never sees it half written. Its path.
+Future<String> writeSubtitleFile(String folder, String key, String text) async {
+  final name = '$folder/watcher-sub-$key-${DateTime.now().microsecondsSinceEpoch}-${_written++}';
+  final part = File('$name.part');
+  try {
+    await part.writeAsString(text, flush: true);
+    return (await part.rename('$name.vtt')).path;
+  } on Object {
+    await part.delete().then((_) {}, onError: (Object _) {});
+    rethrow;
+  }
+}
+
+var _written = 0;
+
+// Whether [path] is one [fetchSubtitle] wrote, which its player deletes as it closes.
+bool fetchedSubtitle(String path) =>
+    !path.contains('://') && RegExp(r'[\\/]watcher-sub-[^\\/]+\.vtt$').hasMatch(path);
 
 // Whether a stream's host answers: true, false, or null when it can't be told, as with a slow
 // host or one that refuses a plain request. Only a clear no rules a stream out. [heard] is told

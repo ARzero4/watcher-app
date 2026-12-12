@@ -2,8 +2,9 @@
 // shelves start on their headings' left edge whichever way they move, a short window keeps 72
 // between shelves, a poster pointed at grows a little with a soft ring, the first arrow press
 // lands on the page rather than the window's buttons, and a still row's trail draws nothing once
-// the row has gone. Stars: far apart, never under text, half as many on a TV, none on phones,
-// still with less motion asked for.
+// the row has gone. Stars: three kinds, never under text, half as many on a TV, fewer on phones,
+// a new sky each visit that stays put within it, a third of the page's speed as it scrolls, and
+// one clock, still with less motion, Data Saver, a film playing or the window hidden.
 import 'dart:async';
 import 'dart:math';
 import 'dart:ui' as ui;
@@ -21,6 +22,7 @@ import 'package:watcher/home/home_page.dart' show heroMargins;
 import 'package:watcher/home/shelves.dart';
 import 'package:watcher/home/widgets.dart';
 import 'package:watcher/input/moves.dart';
+import 'package:watcher/player/net_speed.dart' show NetworkNow, network;
 import 'package:watcher/shell/router.dart';
 
 data.Title film(int i, {String? poster, String? title, int year = 2000, String? released}) =>
@@ -47,32 +49,36 @@ data.Shelf shelf(String id, int from, {bool long = false}) =>
     data.Shelf(title: 'Shelf $id', href: null, id: id, rows: films(from, 30, long));
 
 // Still, as with less motion asked for, so the shelves stay where they start. [bleed]: Home's.
-Widget page(List<data.Shelf> shelves, {int? sky, bool still = true, bool bleed = false}) =>
-    MaterialApp(
-      home: Builder(
-        builder: (context) => MediaQuery(
-          data: MediaQuery.of(context).copyWith(disableAnimations: still),
-          // Every shelf built and on screen: a page taller than the window, as they're built only
-          // near it.
-          child: SingleChildScrollView(
-            child: SizedBox(
-              height: 6000,
-              child: CustomScrollView(
-                slivers: [
-                  MovingShelves(
-                    head: const SizedBox(height: 40),
-                    router: AppRouter(),
-                    shelves: shelves,
-                    sky: sky,
-                    bleed: bleed,
-                  ),
-                ],
+Widget page(
+  List<data.Shelf> shelves, {
+  bool stars = false,
+  bool still = true,
+  bool bleed = false,
+}) => MaterialApp(
+  home: Builder(
+    builder: (context) => MediaQuery(
+      data: MediaQuery.of(context).copyWith(disableAnimations: still),
+      // Every shelf built and on screen: a page taller than the window, as they're built only
+      // near it.
+      child: SingleChildScrollView(
+        child: SizedBox(
+          height: 6000,
+          child: CustomScrollView(
+            slivers: [
+              MovingShelves(
+                head: const SizedBox(height: 40),
+                router: AppRouter(),
+                shelves: shelves,
+                stars: stars,
+                bleed: bleed,
               ),
-            ),
+            ],
           ),
         ),
       ),
-    );
+    ),
+  ),
+);
 
 const screens = [
   ('laptop', Size(1366, 768), 1.0, false),
@@ -510,30 +516,77 @@ void main() {
   });
 
   group('stars', () {
-    test('about one per 90,000 square points, at least 140 apart, small and faint', () {
-      const size = Size(1920, 900);
-      final stars = skyFor(size, 1, 1);
-      expect(stars.length, (size.width * size.height / starArea).round());
-      for (final (i, s) in stars.indexed) {
-        expect(s.radius, inInclusiveRange(0.6, 1.3));
-        expect(s.alpha, inInclusiveRange(0.18, 0.45));
-        expect(s.period, inInclusiveRange(6, 11));
+    tearDown(() {
+      network.value = const NetworkNow();
+      StarClock.shared.holdWhilePlaying(ValueNotifier<int>(0));
+    });
+
+    test('many faint, some brighter, a rare bright one; white, slow and apart', () {
+      const size = Size(3000, 3000);
+      final stars = skyFor(size, 7, 1);
+      int count(StarKind k) => stars.where((s) => s.kind == k).length;
+      expect(count(StarKind.faint), greaterThan(count(StarKind.mid) * 2));
+      expect(count(StarKind.mid), greaterThan(count(StarKind.bright)));
+      expect(count(StarKind.bright), greaterThan(0));
+      for (final s in stars) {
+        expect(s.period, inInclusiveRange(5, 11));
         for (final t in [0.0, 1.7, 4.2]) {
-          expect(s.alphaAt(t), inInclusiveRange(s.alpha * 0.7 - 1e-9, s.alpha * 1.3 + 1e-9));
+          expect(s.alphaAt(t), inInclusiveRange(0, s.alpha * 1.35 + 1e-9));
         }
-        for (final o in stars.take(i)) {
-          expect((s.at - o.at).distance, greaterThanOrEqualTo(starsApart));
+        switch (s.kind) {
+          case StarKind.faint:
+            expect(s.alpha, lessThan(0.25));
+            expect(s.radius, lessThan(0.65));
+          case StarKind.mid:
+            expect(s.alpha, inInclusiveRange(0.28, 0.45));
+          case StarKind.bright:
+            // A glint every 20 to 40 s, brief.
+            expect(s.glintEvery, inInclusiveRange(20, 40));
+            final lit = [for (var t = 0.0; t < 40; t += 0.1) s.glintAt(t)].where((g) => g > 0);
+            expect(lit.length * 0.1, inInclusiveRange(1, 2 * Star.glintLength + 0.2));
         }
       }
-      // Seeded: the same sky each time, another for another seed.
-      expect([for (final s in skyFor(size, 1, 1)) s.at], [for (final s in stars) s.at]);
-      expect([for (final s in skyFor(size, 2, 1)) s.at], isNot([for (final s in stars) s.at]));
+      // Within a square of the plane, never nearer than their kinds allow.
+      final tile = starTileOf(7, 0, 0);
+      for (final (i, s) in tile.indexed) {
+        for (final o in tile.take(i)) {
+          expect((s.at - o.at).distance, greaterThanOrEqualTo(starsApart(s.kind, o.kind)));
+        }
+      }
+    });
+
+    test('no star inside a clear rect', () {
+      const size = Size(1600, 1000);
+      const clear = Rect.fromLTWH(400, 300, 700, 300);
+      for (var seed = 0; seed < 20; seed++) {
+        final stars = skyFor(size, seed, 1, clear: clear, anchor: Offset(seed * 37.0, seed * 91));
+        expect(stars, isNotEmpty);
+        for (final s in stars) {
+          expect(clear.inflate(starGlow).contains(s.at), isFalse, reason: '${s.at}');
+        }
+      }
+    });
+
+    test('phones get fewer stars, and smaller', () {
+      // A phone's width; a computer's window.
+      const phone = Size(412, 915), computer = Size(1920, 1080);
+      expect(starDensity(phone), lessThan(starDensity(computer)));
+      expect(starScale(phone), lessThan(starScale(computer)));
+      const size = Size(2000, 2000);
+      final near = skyFor(size, 3, starDensity(phone), scale: starScale(phone));
+      final far = skyFor(size, 3, 1);
+      expect(near.length, lessThan(far.length * 0.7));
+      // A part of the same sky, not another.
+      final places = {for (final s in far) s.at};
+      for (final s in near) {
+        expect(places, contains(s.at));
+      }
     });
 
     for (final (name, size, dpr, tv) in screens) {
       testWidgets('on a $name, under Home\'s last shelf and never under text', (tester) async {
         sized(tester, size, dpr, tv);
-        await tester.pumpWidget(page([shelf('a', 0), shelf('b', 30)], sky: 1));
+        await tester.pumpWidget(page([shelf('a', 0), shelf('b', 30)], stars: true));
         await tester.pump();
         final sky = tester.getRect(find.byType(Sky));
         expect(sky.top, greaterThanOrEqualTo(tester.getRect(conveyorOf('b')).bottom - 0.5));
@@ -545,12 +598,8 @@ void main() {
           }
         }
         // Half as many on a TV.
-        final sky2 = tester.renderObject<RenderSky>(find.byType(Sky));
-        final full = skyFor(sky2.size, 1, 1).length;
-        expect(
-          sky2.stars.length,
-          tv ? (sky2.size.width * sky2.size.height / starArea * 0.5).round() : full,
-        );
+        final render = tester.renderObject<RenderSky>(find.byType(Sky));
+        expect(render.density, tv ? 0.5 : 1);
         await tester.pumpWidget(const SizedBox());
       });
     }
@@ -594,7 +643,9 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('none on a phone, a tablet or a phone-narrow window', (tester) async {
+    testWidgets('phones have them too, fewer: an empty state and under the last shelf', (
+      tester,
+    ) async {
       for (final (size, hand) in [
         (const Size(412, 915), true),
         (const Size(1280, 800), true),
@@ -604,51 +655,145 @@ void main() {
         sized(tester, size, 1, false);
         await tester.pumpWidget(
           MaterialApp(
-            home: Column(
-              children: [
-                const Expanded(child: StarField(seed: 3, twinkle: true)),
-                Expanded(
-                  child: EmptyState(icon: Icons.search, text: 'Nothing found.'),
-                ),
-              ],
-            ),
+            home: EmptyState(icon: Icons.search, text: 'Nothing found.'),
           ),
         );
         await tester.pump(const Duration(milliseconds: 300));
-        expect(starsIn(tester), isEmpty, reason: '$size');
-        // The empty state's words still show.
+        expect(find.byType(Sky), findsOneWidget, reason: '$size');
+        expect(tester.renderObject<RenderSky>(find.byType(Sky)).density, lessThan(1));
         expect(find.text('Nothing found.'), findsOneWidget);
-        await tester.pumpWidget(page([shelf('a', 0)], sky: 1));
-        expect(find.byType(Sky), findsNothing);
+        await tester.pumpWidget(page([shelf('a', 0)], stars: true));
+        expect(find.byType(Sky), findsOneWidget);
         await tester.pumpWidget(const SizedBox());
       }
     });
 
-    testWidgets('a slow twinkle, still with less motion asked for', (tester) async {
-      sized(tester, const Size(1366, 768), 1, false);
-      for (final still in [false, true]) {
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Builder(
-              builder: (context) => MediaQuery(
-                data: MediaQuery.of(context).copyWith(disableAnimations: still),
-                child: const StarField(seed: 4, twinkle: true),
-              ),
-            ),
+    // A field filling a 1600 by 1000 window.
+    Widget field({double width = 1600, bool still = false}) => MaterialApp(
+      home: Builder(
+        builder: (context) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(disableAnimations: still),
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(width: width, height: 1000, child: const StarField()),
           ),
-        );
-        await tester.pump(const Duration(milliseconds: 350));
-        final sky = tester.renderObject<RenderSky>(find.byType(Sky));
-        if (still) {
-          expect(sky.time, isNull);
-        } else {
-          expect(sky.time, isNotNull);
-          final t = sky.time!;
-          await tester.pump(const Duration(milliseconds: 100));
-          expect(sky.time, greaterThan(t));
-        }
-        await tester.pumpWidget(const SizedBox());
+        ),
+      ),
+    );
+
+    List<Offset> places(WidgetTester tester) => [for (final s in starsIn(tester)) s];
+
+    testWidgets('a new sky each time a page opens', (tester) async {
+      sized(tester, const Size(1600, 1000), 1, false);
+      await tester.pumpWidget(field());
+      final first = places(tester);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(field());
+      final second = places(tester);
+      expect(first, isNotEmpty);
+      expect(second, isNot(first));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('the same sky while it\'s open: rebuilt, twinkling or resized', (tester) async {
+      sized(tester, const Size(1600, 1000), 1, false);
+      await tester.pumpWidget(field());
+      final first = places(tester);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpWidget(field());
+      expect(places(tester), first);
+      // Narrower: the stars still there are where they were.
+      await tester.pumpWidget(field(width: 1000));
+      final narrow = places(tester);
+      expect(narrow, isNotEmpty);
+      for (final s in narrow) {
+        expect(first, contains(s));
       }
+      await tester.pumpWidget(field());
+      expect(places(tester), first);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('the stars drift at a third of the page\'s speed as it scrolls', (tester) async {
+      sized(tester, const Size(1366, 768), 1, false);
+      final scroll = ScrollController();
+      addTearDown(scroll.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ListView(
+            controller: scroll,
+            children: const [
+              SizedBox(height: 2000, child: StarField()),
+              SizedBox(height: 2000),
+            ],
+          ),
+        ),
+      );
+      final before = places(tester);
+      final top = tester.getRect(find.byType(Sky)).top;
+      scroll.jumpTo(300);
+      await tester.pump();
+      expect(tester.getRect(find.byType(Sky)).top, top - 300);
+      final after = places(tester);
+      var matched = 0;
+      for (final s in before) {
+        // Moved up 100 where the page moved 300.
+        final want = s - const Offset(0, 100);
+        if (want.dy < top - 300 + 40 || want.dy > top - 300 + 2000 - 40) continue;
+        expect(after.any((a) => (a - want).distance < 0.01), isTrue, reason: '$s');
+        matched++;
+      }
+      expect(matched, greaterThan(10));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('one slow clock, still with less motion, Data Saver or a film playing', (
+      tester,
+    ) async {
+      sized(tester, const Size(1366, 768), 1, false);
+      await tester.pumpWidget(field());
+      await tester.pump(const Duration(milliseconds: 350));
+      final sky = tester.renderObject<RenderSky>(find.byType(Sky));
+      expect(StarClock.shared.running, isTrue);
+      final t = sky.time!;
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(sky.time, greaterThan(t));
+      // The field is one of the clock's users; every field shares it.
+      expect(StarClock.shared.users, 1);
+
+      // Data Saver.
+      network.value = const NetworkNow(dataSaver: true);
+      await tester.pump();
+      expect(StarClock.shared.running, isFalse);
+      network.value = const NetworkNow();
+      await tester.pump();
+      expect(StarClock.shared.running, isTrue);
+
+      // A film playing.
+      final players = ValueNotifier<int>(0);
+      StarClock.shared.holdWhilePlaying(players);
+      expect(StarClock.shared.running, isTrue);
+      players.value = 1;
+      expect(StarClock.shared.running, isFalse);
+      players.value = 0;
+      expect(StarClock.shared.running, isTrue);
+
+      // The window hidden.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      expect(StarClock.shared.running, isTrue);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      expect(StarClock.shared.running, isFalse);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      expect(StarClock.shared.running, isTrue);
+
+      // Less motion asked for: no twinkle, no clock.
+      await tester.pumpWidget(field(still: true));
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(tester.renderObject<RenderSky>(find.byType(Sky)).time, isNull);
+      expect(StarClock.shared.running, isFalse);
+      await tester.pumpWidget(const SizedBox());
+      expect(StarClock.shared.users, 0);
     });
 
     test('beside a hero only where the window is wider than the page', () {

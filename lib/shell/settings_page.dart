@@ -31,6 +31,7 @@ import '../downloads/downloads.dart' show Downloads, MobileData, mobileDataLines
 import '../downloads/downloads_page.dart' show changeDownloadFolder, useOwnStorage;
 import '../input/controller.dart' show Controllers;
 import '../main.dart' show tvOverscan;
+import '../player/join_room.dart' show showJoinRoom;
 import '../player/net_speed.dart' show dataSaverOn, network;
 import '../player/player_menu.dart' show LastInput;
 import '../player/prefs.dart' show PlayerPrefs, introChoices;
@@ -91,8 +92,26 @@ SettingsData Function() settingsData = () => SettingsData(
     await app.library.load(app.store.region);
     return app.library.rows ?? const [];
   },
-  nameOf: (slug) => (app.library.bySlug[slug] ?? app.catalogue.title(slug))?.title,
+  nameOf: _nameOf,
 );
+
+// A title's name, read from the catalogue once for each catalogue and list of titles rather than
+// at each redraw: Settings redraws with any change to the store.
+String? _nameOf(String slug) {
+  final from = (app.library.bySlug, app.catalogue);
+  if (!identical(_namesFrom?.$1, from.$1) || !identical(_namesFrom?.$2, from.$2)) {
+    _names.clear();
+    _namesFrom = from;
+  }
+  // Not found isn't kept: the catalogue may still be opening.
+  if (_names[slug] case final kept?) return kept;
+  final name = (app.library.bySlug[slug] ?? app.catalogue.title(slug))?.title;
+  if (name != null) _names[slug] = name;
+  return name;
+}
+
+final _names = <String, String>{};
+(Map<String, data.Title>, Object)? _namesFrom;
 
 // Settings' own pages, each opened from a row on the main page. Add-ons' row there opens its own
 // page (/addons); beside the others on a wide window, it's one of them.
@@ -301,7 +320,6 @@ class SettingsPanes extends StatelessWidget {
     final d = settingsData();
     final shown = paneOf(section);
     return SingleColumnPage(
-      seed: 3,
       child: Padding(
         padding: const EdgeInsets.only(bottom: Space.s24),
         child: Column(
@@ -441,8 +459,8 @@ class SettingsColumn extends StatelessWidget {
     );
     // A phone's bar names the page at the left, so its column starts there too (a phone held
     // sideways), rather than in the middle under it.
-    if (phoneLayout(MediaQuery.sizeOf(context))) return column;
-    return SingleColumnPage(seed: 3, width: settingsColumnWidth, child: column);
+    if (phoneLayout(MediaQuery.sizeOf(context))) return StarsUnder(child: column);
+    return SingleColumnPage(width: settingsColumnWidth, child: column);
   }
 }
 
@@ -574,17 +592,12 @@ class NotificationsOffRow extends StatelessWidget {
 double dialogWidth(BuildContext context, [double most = 420]) =>
     min(most, MediaQuery.sizeOf(context).width - 32);
 
-// Where a computer runs Watcher (not a phone, tablet or TV).
-bool get onComputer => !Platform.isAndroid && !Platform.isIOS;
-
 // Watching: the country lists are ranked for, the top of Home, how big Watcher draws, and how
-// films play: intros, opening in fullscreen (computers), and drawing straight to the screen
-// (Android phones).
+// films play: intros and opening in fullscreen (computers). Drawing straight to a phone's screen
+// is chosen by itself (decoders.dart's drawDirect).
 List<Widget> watchingRows(BuildContext context, SettingsData d) {
   final prefs = d.prefs;
-  final phone = Platform.isAndroid && !onTv;
   final full = prefs.get<bool>('openFullscreen');
-  final direct = prefs.get<bool>('directToScreen');
   final hero = heroChoiceIn(d.memory);
   return [
     SettingsRow(
@@ -632,14 +645,13 @@ List<Widget> watchingRows(BuildContext context, SettingsData d) {
         on: full,
         onTap: () => prefs.set({'openFullscreen': !full}),
       ),
-    if (phone)
-      SettingsRow(
-        icon: Icons.memory_outlined,
-        title: 'Direct to screen',
-        value: 'For phones where films stutter or show no picture. Brightness doesn’t apply',
-        on: direct,
-        onTap: () => prefs.set({'directToScreen': !direct}),
-      ),
+    // Watch together: a friend's room, by the code they read out (player/join_room.dart).
+    SettingsRow(
+      icon: Icons.group_outlined,
+      title: 'Join a room',
+      value: 'Watch together with a friend’s code',
+      onTap: () => showJoinRoom(context, open: (href) => RouterScope.of(context)?.go(href)),
+    ),
   ];
 }
 
@@ -1143,6 +1155,8 @@ Future<void> showDisplaySizes(BuildContext context) {
               },
               label: displaySteps[step],
               ring: 0,
+              // The size in use takes the remote's focus, as in the other lists of choices.
+              autofocus: step == displaySize.step && !phone,
               builder: (_, hover) => Container(
                 height: 48,
                 color: hover ? Tone.surface3 : null,
@@ -1244,20 +1258,30 @@ class _CountryList extends StatefulWidget {
 
 class _CountryListState extends State<_CountryList> {
   final query = TextEditingController();
+  // Opened at the country chosen, a few rows down, so on a TV its row is built and takes the
+  // remote's focus (each row is 48 high).
+  late final scroll = ScrollController(
+    initialScrollOffset:
+        max(0, _sorted(app.catalogue.regions).indexOf(app.store.region) - 3) * 48.0,
+  );
+
+  static List<String> _sorted(Iterable<String> codes) =>
+      [...codes]..sort((a, b) => regionName(a).compareTo(regionName(b)));
 
   @override
   void dispose() {
     query.dispose();
+    scroll.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final words = query.text.trim().toLowerCase();
-    final codes = [
+    final codes = _sorted([
       for (final c in app.catalogue.regions)
         if (words.isEmpty || regionName(c).toLowerCase().contains(words)) c,
-    ]..sort((a, b) => regionName(a).compareTo(regionName(b)));
+    ]);
     final style = textStyle(size: TypeSize.fs15, height: 1.2);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1301,6 +1325,7 @@ class _CountryListState extends State<_CountryList> {
         ),
         Expanded(
           child: ListView(
+            controller: scroll,
             padding: const EdgeInsets.only(bottom: Space.s4),
             children: [
               for (final c in codes)
@@ -1314,6 +1339,9 @@ class _CountryListState extends State<_CountryList> {
                     },
                     label: regionName(c),
                     ring: 0,
+                    // On a TV the search box takes no focus (it'd bring up the keyboard): the
+                    // country chosen has it.
+                    autofocus: onTv && c == app.store.region,
                     builder: (_, hover) => Container(
                       height: 48,
                       color: hover ? Tone.surface3 : null,
@@ -1444,6 +1472,7 @@ class _FilmSearchState extends State<FilmSearch> {
         ? popular
         : bestMatches(words, all, 30);
     final chosen = d.store.homeFilm ?? defaultHomeFilm;
+    final listed = found.any((m) => m.slug == chosen);
     final style = textStyle(size: TypeSize.fs15, height: 1.2);
     final quiet = textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4);
     final say = failed
@@ -1503,13 +1532,16 @@ class _FilmSearchState extends State<FilmSearch> {
             child: ListView(
               padding: const EdgeInsets.only(bottom: Space.s4),
               children: [
-                for (final m in found)
+                for (final (i, m) in found.indexed)
                   Semantics(
                     selected: m.slug == chosen,
                     child: Tap(
                       onTap: () => choose(m),
                       label: [m.title, if (m.year != null) '${m.year}'].join(', '),
                       ring: 0,
+                      // On a TV the search box takes no focus (it'd bring up the keyboard): the
+                      // film chosen has it, listed first, or the first film found.
+                      autofocus: onTv && (listed ? m.slug == chosen : i == 0),
                       builder: (_, hover) => Container(
                         constraints: const BoxConstraints(minHeight: 52),
                         color: hover ? Tone.surface3 : null,

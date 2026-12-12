@@ -97,32 +97,6 @@ void main() {
     expect(retimed(srt, 2), contains('00:00:20,000 --> 00:00:25,000'));
   });
 
-  test('loudness from decoded sound matches the player meter on the same tone', () {
-    // The tone the meter was checked with: a quiet hum, with a loud 1 kHz burst every other
-    // second (the meter read -38.5 and -9.0 LUFS).
-    const rate = 48000;
-    final samples = Int16List(rate * 6);
-    for (var i = 0; i < samples.length; i++) {
-      final t = i / rate;
-      final loud = t.floor() % 2 == 1;
-      final v = 0.02 * sin(2 * pi * 120 * t) + (loud ? 0.5 * sin(2 * pi * 1000 * t) : 0);
-      samples[i] = (v * 32767).round();
-    }
-    final heard = Heard();
-    hearSamples(heard, samples, rate, 100);
-    final speech = heard.speech();
-    expect(heard.readings, greaterThan(50));
-    // Quiet at 100.4 s (the middle of a quiet second), loud at 101.5 s.
-    final quiet = heard.copy();
-    expect(quiet.readings, heard.readings);
-    final keys = speech.keys.toList()..sort();
-    expect(keys.first, (100.2 / Heard.step).floor());
-    expect(speech[(101.5 / Heard.step).floor()], greaterThan(0.9));
-    expect(speech[(100.5 / Heard.step).floor()], 0);
-    expect(loudAt(heard, 100.5), closeTo(-38.5, 1));
-    expect(loudAt(heard, 101.5), closeTo(-9.0, 0.5));
-  });
-
   test('a subtitle whose delay changes part way is found in steps', () {
     final r = Random(5);
     final cues = lines(r, 40);

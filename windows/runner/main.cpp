@@ -9,8 +9,6 @@
 #include <thread>
 #include <vector>
 
-#pragma comment(lib, "version.lib")
-
 #include "flutter_window.h"
 #include "utils.h"
 
@@ -35,8 +33,7 @@ static bool UseSkia() {
   return ::GetFileAttributesW(flag.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Watcher's own arguments, each whole, as CommandLineToArgvW splits them. A link it was opened
-// with is one argument, so a link holding "--uninstall" is never taken for the flag.
+// Watcher's own arguments, each whole, as CommandLineToArgvW splits them.
 static std::vector<std::wstring> Args() {
   std::vector<std::wstring> all;
   int count = 0;
@@ -60,126 +57,17 @@ static bool HasArg(const std::vector<std::wstring>& args, const wchar_t* flag) {
   return false;
 }
 
-// A room's link Watcher was opened with (watcher://join/<CODE>, from the website's join page,
-// as the registration below starts it), or empty. Only its shape is looked at here; Dart checks
-// the code (room_link.dart).
-static std::wstring LinkIn() {
-  int count = 0;
-  LPWSTR* args = ::CommandLineToArgvW(::GetCommandLineW(), &count);
-  if (args == nullptr) {
-    return std::wstring();
-  }
-  std::wstring link;
-  for (int i = 1; i < count; i++) {
-    if (_wcsnicmp(args[i], L"watcher:", 8) == 0 && wcslen(args[i]) <= 200) {
-      link = args[i];
-      break;
-    }
-  }
-  ::LocalFree(args);
-  return link;
-}
-
-// Rooms' links open this Watcher: watcher:// is registered for this user (no admin rights
-// needed) under HKCU\Software\Classes\watcher. The installer writes the same and takes it away
-// on uninstall. A development build leaves it to the installed Watcher. Any other copy (a build
-// folder's, an old portable one) takes the link only when nothing usable has it: none is
-// registered, the registered copy is gone, or it's an older Watcher that isn't the installed one.
-// The installed Watcher always takes it back.
-#ifdef NDEBUG
-constexpr bool kRegisterLinks = true;
-#else
-constexpr bool kRegisterLinks = false;
-#endif
-
-// Where the installer put Watcher (its uninstall entry's InstallLocation), or empty.
-static std::wstring InstalledFolder() {
-  const wchar_t* entry =
-      L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
-      L"{6E0F3B4A-7C51-4E1B-9A57-2D8C4F1E9B30}_is1";
-  for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
-    wchar_t folder[MAX_PATH];
-    DWORD size = sizeof(folder);
-    if (::RegGetValueW(root, entry, L"InstallLocation", RRF_RT_REG_SZ, nullptr, folder, &size) ==
-            ERROR_SUCCESS &&
-        folder[0] != 0) {
-      return folder;
-    }
-  }
-  return std::wstring();
-}
-
-static bool SameFolder(const std::wstring& exe, std::wstring folder) {
-  if (folder.empty()) {
-    return false;
-  }
-  while (!folder.empty() && (folder.back() == L'\\' || folder.back() == L'/')) {
-    folder.pop_back();
-  }
-  const size_t slash = exe.find_last_of(L"\\/");
-  return slash != std::wstring::npos && _wcsicmp(exe.substr(0, slash).c_str(), folder.c_str()) == 0;
-}
-
-// The file version of an exe as one number (major, minor, patch, build), 0 if unreadable.
-static unsigned long long FileVersion(const std::wstring& exe) {
-  DWORD ignored = 0;
-  const DWORD size = ::GetFileVersionInfoSizeW(exe.c_str(), &ignored);
-  if (size == 0) {
-    return 0;
-  }
-  std::vector<unsigned char> info(size);
-  if (!::GetFileVersionInfoW(exe.c_str(), 0, size, info.data())) {
-    return 0;
-  }
-  VS_FIXEDFILEINFO* fixed = nullptr;
-  UINT length = 0;
-  if (!::VerQueryValueW(info.data(), L"\\", reinterpret_cast<void**>(&fixed), &length) ||
-      fixed == nullptr) {
-    return 0;
-  }
-  return (static_cast<unsigned long long>(fixed->dwFileVersionMS) << 32) | fixed->dwFileVersionLS;
-}
-
-static void RegisterLinks() {
-  wchar_t exe[MAX_PATH];
-  const DWORD length = ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  if (length == 0 || length >= MAX_PATH) {
+// Watcher used to register watcher:// for rooms' and invites' links under
+// HKCU\Software\Classes\watcher. Those links are gone: the key, which only Watcher ever wrote,
+// is taken away if it's still there.
+static void ForgetLinks() {
+  HKEY key = nullptr;
+  if (::RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\watcher", 0, KEY_READ, &key) !=
+      ERROR_SUCCESS) {
     return;
   }
-  const std::wstring quoted = L"\"" + std::wstring(exe) + L"\"";
-  const std::wstring command = quoted + L" \"%1\"";
-  const wchar_t* key = L"Software\\Classes\\watcher";
-  const wchar_t* open = L"Software\\Classes\\watcher\\shell\\open\\command";
-  wchar_t now[MAX_PATH + 16];
-  DWORD size = sizeof(now);
-  if (::RegGetValueW(HKEY_CURRENT_USER, open, nullptr, RRF_RT_REG_SZ, nullptr, now, &size) ==
-      ERROR_SUCCESS) {
-    if (_wcsicmp(now, command.c_str()) == 0) {
-      return;
-    }
-    // The copy registered now: "<exe>" "%1".
-    std::wstring registered(now);
-    if (!registered.empty() && registered[0] == L'"') {
-      const size_t end = registered.find(L'"', 1);
-      registered = end == std::wstring::npos ? std::wstring() : registered.substr(1, end - 1);
-    }
-    const std::wstring installed = InstalledFolder();
-    const bool gone =
-        registered.empty() || ::GetFileAttributesW(registered.c_str()) == INVALID_FILE_ATTRIBUTES;
-    if (!gone && !SameFolder(exe, installed)) {
-      if (SameFolder(registered, installed) || FileVersion(exe) <= FileVersion(registered)) {
-        return;
-      }
-    }
-  }
-  const auto set = [](const wchar_t* at, const wchar_t* name, const std::wstring& value) {
-    ::RegSetKeyValueW(HKEY_CURRENT_USER, at, name, REG_SZ, value.c_str(),
-                      static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
-  };
-  set(key, nullptr, L"URL:Watcher room link");
-  set(key, L"URL Protocol", L"");
-  set(L"Software\\Classes\\watcher\\DefaultIcon", nullptr, quoted + L",0");
-  set(open, nullptr, command);
+  ::RegCloseKey(key);
+  ::RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\watcher");
 }
 
 // Every Watcher that runs on this PC keeps its data in the same support folder, under
@@ -239,8 +127,7 @@ static void NoteCopy() {
 }
 
 // One Watcher at a time: two would write the same lists and downloads over each other.
-// Opening it again brings the open one forward instead, handing it a room's link it was opened
-// with. The uninstaller's cleanup run and the
+// Opening it again brings the open one forward instead. The uninstaller's cleanup run and the
 // self-picturing development runs (WATCHER_TOUR) don't count. A Watcher run as administrator
 // holds a mutex this one may not open (access denied): that's open too.
 static bool AlreadyOpen(const std::vector<std::wstring>& args) {
@@ -258,8 +145,7 @@ static bool AlreadyOpen(const std::vector<std::wstring>& args) {
   // several seconds) or still starting: this one waits, and opens in its place once the other
   // has gone, or brings it forward once its window shows. Twenty seconds at most, so reopening
   // Watcher just after closing it always opens it.
-  const std::wstring link = LinkIn();
-  const auto forward = [&link]() {
+  const auto forward = []() {
     HWND open = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"Watcher");
     if (open == nullptr || !::IsWindowVisible(open)) {
       return false;
@@ -268,12 +154,6 @@ static bool AlreadyOpen(const std::vector<std::wstring>& args) {
       ::ShowWindow(open, SW_RESTORE);
     }
     ::SetForegroundWindow(open);
-    if (!link.empty()) {
-      COPYDATASTRUCT data{kOpenLink, static_cast<DWORD>(link.size() * sizeof(wchar_t)),
-                          const_cast<wchar_t*>(link.c_str())};
-      ::SendMessageTimeoutW(open, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
-                            SMTO_ABORTIFHUNG, 5000, nullptr);
-    }
     return true;
   };
   for (int i = 0; i < 80; i++) {
@@ -329,9 +209,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
   if (!uninstalling && ::GetEnvironmentVariableW(L"WATCHER_TOUR", nullptr, 0) == 0) {
     NoteCopy();
-    if constexpr (kRegisterLinks) {
-      RegisterLinks();
-    }
+    ForgetLinks();
   }
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.

@@ -404,6 +404,13 @@ void main() {
   });
 
   group('one page frame', () {
+    // Every star drawn, where it shows in the window.
+    List<Offset> starsIn(WidgetTester tester) => [
+      for (final e in find.byType(Sky).evaluate())
+        for (final s in (e.renderObject! as RenderSky).stars)
+          (e.renderObject! as RenderSky).localToGlobal(s.at),
+    ];
+
     testWidgets('a single column centres at 960, text at its left, stars in the margins', (
       tester,
     ) async {
@@ -413,7 +420,7 @@ void main() {
           const SizedBox(
             width: 1920,
             child: CentredPage(
-              seed: 3,
+              stars: true,
               child: PageHeading(title: 'Coming soon', intro: Intro('New episodes.')),
             ),
           ),
@@ -423,23 +430,31 @@ void main() {
       final heading = tester.getRect(find.text('Coming soon'));
       expect(heading.left, moreOrLessEquals((1920 - 960) / 2, epsilon: 1));
       expect(tester.getRect(find.textContaining('New episodes.')).left, heading.left);
-      final fields = find.byType(StarField);
-      expect(fields, findsNWidgets(2));
-      for (final f in fields.evaluate()) {
-        final r = tester.getRect(find.byWidget(f.widget));
-        expect(r.overlaps(heading.inflate(g - 1)), isFalse);
+      expect(find.byType(StarField), findsOneWidget);
+      // None over the column, its gutters either side included; under it, some may be.
+      final sky = tester.renderObject<RenderSky>(find.byType(Sky));
+      final bottom = sky.localToGlobal(sky.childRect!.bottomLeft).dy;
+      final column = Rect.fromLTRB(heading.left - g, 0, heading.left + 960 + g, bottom);
+      final stars = starsIn(tester);
+      expect(stars, isNotEmpty);
+      for (final s in stars) {
+        expect(column.contains(s), isFalse, reason: '$s');
       }
     });
 
-    testWidgets('no stars without a seed (the shell\'s frame draws its own) or on a phone', (
-      tester,
-    ) async {
+    testWidgets('no stars unless asked for; a phone\'s only under the column', (tester) async {
       await sized(tester, const Size(1920, 1080));
       await tester.pumpWidget(page(const CentredPage(child: SizedBox(height: 100))));
       expect(find.byType(StarField), findsNothing);
       await sized(tester, const Size(412, 800));
-      await tester.pumpWidget(page(const CentredPage(seed: 1, child: SizedBox(height: 100))));
-      expect(find.byType(StarField), findsNothing);
+      await tester.pumpWidget(
+        page(const CentredPage(stars: true, child: SizedBox(key: Key('c'), height: 100))),
+      );
+      expect(find.byType(StarField), findsOneWidget);
+      final bottom = tester.getRect(find.byKey(const Key('c'))).bottom;
+      for (final s in starsIn(tester)) {
+        expect(s.dy, greaterThan(bottom));
+      }
     });
 
     testWidgets('a heading\'s summary sits on its line, after the title', (tester) async {

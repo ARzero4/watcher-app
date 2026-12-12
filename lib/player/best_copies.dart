@@ -39,8 +39,8 @@ int _bitrateScore(StreamInfo i, int? minutes) {
   final mbps = bytes * 8 / (minutes * 60) / 1e6;
   final ratio = mbps / _cleanAt(height);
   if (ratio < 0.4) return 60;
+  // Well over it gets nothing extra: a heavier file only asks more of its host.
   if (ratio < 0.7) return 25;
-  if (ratio > 1.5) return -10;
   return 0;
 }
 
@@ -59,16 +59,8 @@ int _measuredScore(Stream s, Verdict? v, {double? need, HostRecord? host, bool t
     case Rating.dead:
       return 5000;
     case null:
+      // How fast its host is, when known, weighs in bestScore (Weighing.hostSpeed).
       if (v?.alive == true) score -= 10;
-      // Not timed itself: how fast its host was lately says something.
-      final lately = host?.speed;
-      if (need != null && need > 0 && lately != null && lately > 0) {
-        score += switch (fitOf(need, lately)) {
-          Fit.slow => 120,
-          Fit.tight => 20,
-          Fit.roomy || Fit.fine => -20,
-        };
-      }
   }
   // How films played from its host lately: often stopping to load, or slow to show a picture.
   final stalls = host?.stalls;
@@ -105,7 +97,8 @@ int _measuredScore(Stream s, Verdict? v, {double? need, HostRecord? host, bool t
 }
 
 // One copy's score. [verdict] is what its test found, [need] the speed it needs to play,
-// [host] and [troubled] its host's record. [goodBefore]: it played this title (or the episode
+// [host] and [troubled] its host's record, [hostSpeed] how fast its host is known to bring it
+// (Weighing.hostSpeed): a copy whose bitrate doesn't fit under that goes down (bestScore). [goodBefore]: it played this title (or the episode
 // before, from the same pack) through on this device lately. [hdrScreen]: this screen shows
 // HDR (screen_hdr.dart), which no screen is assumed to until it's known. [hardware] says whether
 // this device's chip decodes the copy: on a phone, from what it reports; on a computer, from what
@@ -117,12 +110,13 @@ int copyScore(
   Verdict? verdict,
   double? need,
   HostRecord? host,
+  double? hostSpeed,
   bool troubled = false,
   bool goodBefore = false,
   bool hdrScreen = false,
   bool Function(StreamInfo)? hardware,
 }) {
-  var score = bestScore(i, viewing);
+  var score = bestScore(i, viewing, hostSpeed, need);
   // On a screen that doesn't show HDR, the player turns an HDR copy down to ordinary colour,
   // which costs work and can look washed out: an ordinary copy goes first. On one that does, an
   // HDR copy is as good as any; it isn't put first, as the player can't hand HDR to the screen
@@ -180,6 +174,26 @@ class Weighing {
   double? need(Stream s) => needOf(s, viewing.minutes, verdict(s));
   Rating? rating(Stream s) => verdict(s)?.rate(need(s));
   bool remembered(Stream s) => good?.matches(s, ep) ?? false;
+  // Whether what's known of the copy says it starts and keeps going (tester.dart's startsWell).
+  bool passes(Stream s) => startsWell(verdict(s), need(s));
+
+  // How fast the copy's host brings it, bytes a second, when anything says: its own test, when
+  // that timed the host alone; otherwise the best of a test that shared the line (a floor), the
+  // record of the host its link lands on (or of its own address), and what the fast lane learned
+  // of that host. Null when nothing does: the copy is then weighed by the line's speed, as before.
+  double? hostSpeed(Stream s) {
+    final v = verdict(s);
+    final own = v?.speed;
+    if (own != null && own > 0 && !v!.atLeast) return own;
+    final landed = v?.landed ?? s.url;
+    final uri = Uri.tryParse(landed);
+    final known = [
+      own,
+      hosts?.of(landed)?.speed ?? hosts?.of(s.url)?.speed,
+      if (uri != null) Hosts.laneSpeed?.call(uri),
+    ].nonNulls.where((x) => x.isFinite && x > 0);
+    return known.isEmpty ? null : known.reduce(max);
+  }
 
   int score(Stream s, [StreamInfo? info]) {
     final v = verdict(s);
@@ -189,6 +203,7 @@ class Weighing {
       viewing: viewing,
       verdict: v,
       need: needOf(s, viewing.minutes, v),
+      hostSpeed: hostSpeed(s),
       host: hosts?.of(s.url),
       troubled: hosts?.troubled(s.url) ?? false,
       goodBefore: remembered(s),
@@ -291,7 +306,8 @@ int? minutesOf(String slug, String? ep) {
 // --- Tested before Play ---
 
 // The copies a title page (or the episode coming next) found, tested straight away: every one,
-// all at once (two at a time on one host), each reading its share of 24 MB, from 512 KB to 2 MB.
+// all at once (within what each host and debrid account allows), each reading its share of
+// 24 MB, from 512 KB to 1 MB.
 // On a phone away from Wi-Fi, a share of 6 MB, from 256 KB to 1 MB. Nothing on screen waits on
 // it. [alongside]: a film plays meanwhile ([playing] is its copy), so each speed found is only
 // "at least this fast" (Tester.ahead). [still]: whether to go on, asked before each test
@@ -336,9 +352,10 @@ Future<int> testBeforePlay(
   final spent = await tester.ahead(
     ranked,
     count: ranked.length,
-    cap: metered ? each.clamp(mb ~/ 4, mb) : each.clamp(mb ~/ 2, 2 * mb),
+    cap: metered ? each.clamp(mb ~/ 4, mb) : each.clamp(mb ~/ 2, mb),
     budget: budget,
-    perHost: 2,
+    // All at once, within what each host allows (Tester.ahead).
+    perHost: 16,
     need: w.need,
     viewing: w.viewing,
     alongside: alongside,
@@ -357,13 +374,14 @@ Future<int> testBeforePlay(
   return spent;
 }
 
-// How long the first of the copies raced at Play ([first], the best ranked) is waited for
-// before [other], which answered well sooner, plays instead: a moment, and only when the first is
-// clearly the better copy (its score a fair way ahead, as a better picture or the language
-// wanted is). Otherwise whichever answers well first plays.
-Duration raceLead(Weighing w, Stream first, Stream other) =>
-    w.score(other) - w.score(first) >= _clearlyBetter
-    ? const Duration(milliseconds: 300)
+// How long a better-ranked copy raced at Play ([better]) is waited for, once [other] has passed
+// (tester.dart's race): a moment, and only when [better] is clearly the better copy by what it
+// offers (its name's score a fair way ahead, as a better picture or the language wanted is), not
+// by what the race itself has just read of each. Otherwise the one that passed plays at once.
+Duration raceLead(Weighing w, Stream better, Stream other) =>
+    bestScore(StreamInfo.of(other), w.viewing) - bestScore(StreamInfo.of(better), w.viewing) >=
+        _clearlyBetter
+    ? const Duration(milliseconds: 1500)
     : Duration.zero;
 
 const _clearlyBetter = 40;

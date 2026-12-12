@@ -1,12 +1,10 @@
-// Stretches of a film's sound heard ahead of where it's played, for syncing subtitles early
-// (subtitle_sync.dart): a second player with no picture and no speakers decodes each stretch as
-// fast as it arrives into a sound file of its own (mpv's pcm output, one channel at 16 kHz), and
-// its loudness is measured as the player's meter would. It reads the film's bytes for those
-// stretches (a minute of film each), so it's only asked for, never done by itself, and never
-// where data costs.
+// Stretches of a film's sound decoded apart from the player, for fingerprinting an episode's
+// opening and end (intro_finder.dart): a second player with no picture and no speakers decodes a
+// stretch as fast as it arrives into a sound file of its own (mpv's pcm output, one channel at
+// 16 kHz). Subtitles are synced only by what has played (subtitle_sync.dart), never by sound
+// heard ahead.
 import 'dart:async';
 import 'dart:io';
-import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -17,65 +15,11 @@ import 'subtitle_sync.dart';
 
 const _rate = 16000;
 
-// Hears [each] seconds of [url] from each of [starts] (seconds into the film) into [into]. Gives
-// how many stretches were heard; a stretch that fails or takes over [limit] is passed over.
-// [audio]: the copy's sound when it's a file of its own (a saved HLS or DASH stream). [still]:
-// whether it's still wanted (the same copy playing, the player open); once it isn't, the hidden
-// player stops within half a second and nothing more is added to [into].
-Future<int> sampleAhead(
-  Heard into,
-  String url,
-  Map<String, String> headers,
-  List<double> starts, {
-  String? audio,
-  bool Function()? still,
-  double each = 60,
-  Duration limit = const Duration(seconds: 60),
-}) async {
-  final folder = await getTemporaryDirectory();
-  var heard = 0;
-  for (final start in starts) {
-    if (still != null && !still()) break;
-    final file = File('${folder.path}/${soundFileName('listen')}');
-    if (await _decode(url, headers, start, each, file, limit, audio: audio, still: still)) {
-      final readings = await hearFile(file, start);
-      // Heard of a copy no longer playing: another may be another cut.
-      if (readings != null && readings.readings > 0 && (still == null || still())) {
-        into.addAll(readings);
-        heard++;
-      }
-    }
-    try {
-      await file.delete();
-    } on FileSystemException {
-      // Left for the system to clear.
-    }
-  }
-  return heard;
-}
-
 // A name for a sound file of its own: two players at once (the mini player and a full one) never
 // write or delete each other's.
 var _files = 0;
 @visibleForTesting
 String soundFileName(String kind) => 'watcher-$kind-$pid-${_files++}.wav';
-
-// The loudness readings of the sound file [file] (from [start] seconds into the film); null when
-// it couldn't be read, as when the decode ended without writing it.
-@visibleForTesting
-Future<Heard?> hearFile(File file, double start) async {
-  try {
-    final bytes = await file.readAsBytes();
-    return await Isolate.run(() {
-      final samples = wavSamples(bytes);
-      final h = Heard();
-      if (samples != null) hearSamples(h, samples, _rate, start);
-      return h;
-    });
-  } on Object {
-    return null;
-  }
-}
 
 Future<bool> _decode(
   String url,

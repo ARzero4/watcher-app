@@ -300,11 +300,27 @@ class _Player extends DBusObject {
 
   Duration get _position => now?.positionAfter(DateTime.now().difference(_told)) ?? Duration.zero;
 
+  // MPRIS keeps the position out of PropertiesChanged: the system moves it on by itself, at the
+  // rate. Only a jump (a skip, a seek, another film) is told, by Seeked, so it isn't shown
+  // jumping back and forth at each update.
   Future<void> update(NowPlaying? next) async {
+    final before = now == null ? null : _position;
+    final sameFilm = now != null && next != null && now!.title == next.title;
     now = next;
     _told = DateTime.now();
-    await emitPropertiesChanged(_player, changedProperties: _playerProperties());
+    await emitPropertiesChanged(
+      _player,
+      changedProperties: _playerProperties()..remove('Position'),
+    );
+    if (next != null && before != null && jumped(before, next.position, sameFilm: sameFilm)) {
+      await emitSignal(_player, 'Seeked', [DBusInt64(next.position.inMicroseconds)]);
+    }
   }
+
+  // Whether the film moved from where it was expected to be ([expected]) to [at] by a jump,
+  // rather than by playing on: more than a second and a half apart, or another film.
+  static bool jumped(Duration expected, Duration at, {bool sameFilm = true}) =>
+      !sameFilm || (at - expected).abs() > const Duration(milliseconds: 1500);
 
   Map<String, DBusValue> _rootProperties() => {
     'CanQuit': const DBusBoolean(false),
@@ -372,6 +388,14 @@ class _Player extends DBusObject {
           args: [
             DBusIntrospectArgument(DBusSignature('o'), DBusArgumentDirection.in_, name: 'TrackId'),
             DBusIntrospectArgument(DBusSignature('x'), DBusArgumentDirection.in_, name: 'Position'),
+          ],
+        ),
+      ],
+      signals: [
+        DBusIntrospectSignal(
+          'Seeked',
+          args: [
+            DBusIntrospectArgument(DBusSignature('x'), DBusArgumentDirection.out, name: 'Position'),
           ],
         ),
       ],

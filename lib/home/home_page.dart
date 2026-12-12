@@ -482,9 +482,13 @@ class HeroBand extends StatelessWidget {
     this.onOpen,
     this.wordsWidth,
     this.bleed,
+    this.buttons = true,
   });
 
   final Widget picture, words;
+  // Whether [words] hold buttons (Play): then the arrows never land on the picture, which shows
+  // no ring, from them (Up from Play); a click or tap on it still opens.
+  final bool buttons;
   final double top;
   // What a tap on the picture opens, and what it's read out as; with none, the picture is just a
   // picture (a title's own page).
@@ -533,7 +537,10 @@ class HeroBand extends StatelessWidget {
         ? layers(context, false)
         // The first arrow press goes to the hero's buttons, not to the picture behind the header.
         : SkipFirstMove(
-            child: Tap(label: label, onTap: open, ring: 0, builder: layers),
+            child: ExcludeFocusTraversal(
+              excluding: buttons,
+              child: Tap(label: label, onTap: open, ring: 0, builder: layers),
+            ),
           );
     return ConstrainedBox(
       constraints: BoxConstraints(
@@ -783,14 +790,8 @@ class _FeaturedTitleState extends State<FeaturedTitle> {
           : Stack(
               children: [
                 // On a very wide window, a few stars in the margins beside it.
-                for (final (i, (left, width)) in heroMargins(size).indexed)
-                  Positioned(
-                    left: left,
-                    width: width,
-                    top: 0,
-                    bottom: 0,
-                    child: StarField(seed: 20 + i, twinkle: true),
-                  ),
+                for (final (left, width) in heroMargins(size))
+                  Positioned(left: left, width: width, top: 0, bottom: 0, child: const StarField()),
                 Padding(
                   padding: EdgeInsets.fromLTRB(g, Space.s6, g, Space.s24),
                   child: Row(
@@ -885,7 +886,13 @@ class _HomePageState extends State<HomePage> {
     // The titles with no source changed (data/hidden.dart), before the whole catalogue is read
     // too: what Home offers is worked out again.
     HiddenTitles.shared.addListener(onLibrary);
+    // Once Home has drawn and settled, Continue watching's first lists are asked for ahead.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) askContinue = Timer(continueAsksAfter, askContinueAhead);
+    });
   }
+
+  Timer? askContinue;
 
   // Made here from what was watched here; nothing until the whole catalogue has been read.
   // Worked out again only when the viewing or the catalogue changes. Enough of each for a
@@ -1002,6 +1009,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    askContinue?.cancel();
     app.store.removeListener(onStore);
     app.library.removeListener(onLibrary);
     app.memory.removeListener(onLibrary);
@@ -1042,7 +1050,7 @@ class _HomePageState extends State<HomePage> {
         // Not for me keeps a title off Home's shelves.
         hide: (slug) => app.store.rating(slug) < 0,
         // A few stars in the black under the last shelf.
-        sky: 1,
+        stars: true,
         head: !glow
             ? featured
             : Stack(

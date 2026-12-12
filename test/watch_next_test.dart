@@ -108,8 +108,15 @@ void main() {
     expect(AndroidHost.heldReason('1731400000000'), contains('six hours'));
   });
 
-  test('an invite link waits for Join', () {
-    expect(placeFrom('watcher://invite/K7QM-2HXP-9RTA-W4NC'), '/invite/K7QM2HXP9RTAW4NC');
-    expect(placeFrom('watcher://invite/k7qm2hxp9rtaw4nc/'), '/invite/K7QM2HXP9RTAW4NC');
+  test('rooms’ and invites’ links are gone: refused like any other address', () {
+    for (final link in [
+      'watcher://invite/K7QM-2HXP-9RTA-W4NC',
+      '/invite/K7QM2HXP9RTAW4NC',
+      'watcher://join/ABC234',
+      '/join/ABC234',
+      'https://watcher.abhiman.dev/join/ABC234',
+    ]) {
+      expect(placeFrom(link), isNull, reason: link);
+    }
   });
 }

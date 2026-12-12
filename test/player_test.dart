@@ -5,7 +5,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/data/catalogue.dart' as data;
 import 'package:watcher/player/audio.dart' show Surround;
 import 'package:watcher/player/engine.dart' show OutsidePlayer;
+import 'package:file_selector/file_selector.dart' show XFile;
 import 'package:watcher/player/net_speed.dart';
+import 'package:watcher/player/player_menu.dart' show addPicked;
 import 'package:watcher/player/prefs.dart';
 import 'package:watcher/player/stream_info.dart';
 import 'package:watcher/player/streams.dart';
@@ -183,8 +185,8 @@ void main() {
     file.writeAsStringSync('{"aspect": "21:9"}');
     expect(PlayerPrefs(file).get<String>('aspect'), '21:9');
     // A ratio that doesn't read is the film's own, never an error or a division by zero.
-    expect(pictureScale(zoom: 1, aspect: '4:0', width: 1920, height: 1080), (1.0, 1.0));
-    expect(pictureScale(zoom: 1, aspect: 'wide', width: 1920, height: 1080), (1.0, 1.0));
+    expect(pictureScale(aspect: '4:0', width: 1920, height: 1080), (1.0, 1.0));
+    expect(pictureScale(aspect: 'wide', width: 1920, height: 1080), (1.0, 1.0));
     expect(
       bestFit(aspect: '1:', width: 1920, height: 1080, screenWidth: 1920, screenHeight: 1080),
       'cover',
@@ -403,7 +405,7 @@ void main() {
     expect(level(1), 0);
     expect(level(2), 100);
     expect(level(0.5), -50);
-    final (x, y) = pictureScale(zoom: 1, aspect: '4:3', width: 1920, height: 1080);
+    final (x, y) = pictureScale(aspect: '4:3', width: 1920, height: 1080);
     expect(x, closeTo(0.75, 0.001));
     expect(y, 1);
     expect(soundFilters('normal'), isEmpty);
@@ -476,5 +478,44 @@ void main() {
     expect(subtitlesToTurnOn(inFile, 'eng')?.id, 'f');
     expect(subtitlesToTurnOn(subtitleGroups([sub('a', 'ara')], null), 'eng')?.id, 'a');
     expect(subtitlesToTurnOn(const [], 'eng'), isNull);
+  });
+
+  test(
+    'each subtitle fetched has a file of its own, written whole before it has its name',
+    () async {
+      final dir = Directory.systemTemp.createTempSync('watcher-sub-files');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final a = await writeSubtitleFile(dir.path, 'abc', 'WEBVTT\n\nfirst');
+      final b = await writeSubtitleFile(dir.path, 'abc', 'WEBVTT\n\nsecond');
+      // The same subtitle fetched twice (the mini player and a full one): two files, neither
+      // written over the other.
+      expect(a, isNot(b));
+      expect(File(a).readAsStringSync(), contains('first'));
+      expect(File(b).readAsStringSync(), contains('second'));
+      // Nothing half written is left beside them.
+      expect(dir.listSync().map((e) => e.path).where((p) => p.endsWith('.part')), isEmpty);
+      // Each is one its player deletes as it closes; a subtitle of the viewer's own isn't.
+      expect(fetchedSubtitle(a), isTrue);
+      expect(fetchedSubtitle('/home/me/Films/film.vtt'), isFalse);
+      expect(fetchedSubtitle('https://subs.example/watcher-sub-x.vtt'), isFalse);
+    },
+  );
+
+  test('a subtitle file picked after the player closed is not added to it', () async {
+    final added = <String>[];
+    void add(String path, String name) => added.add(path);
+    await addPicked(
+      Future.value(XFile('/f/a.srt', name: 'a.srt')),
+      still: () => true,
+      add: add,
+    );
+    expect(added, ['/f/a.srt']);
+    await addPicked(
+      Future.value(XFile('/f/b.srt', name: 'b.srt')),
+      still: () => false,
+      add: add,
+    );
+    await addPicked(Future.value(null), still: () => true, add: add);
+    expect(added, ['/f/a.srt']);
   });
 }

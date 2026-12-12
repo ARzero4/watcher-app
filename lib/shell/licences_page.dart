@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import '../browse/browse_page.dart' show PageColumn, PageHeading;
 import '../design/tap.dart';
 import '../design/tokens.dart';
+import '../input/moves.dart' show scrollInstead;
 import '../main.dart' show tvOverscan;
 import 'page_frame.dart';
 import 'settings_page.dart' show credits;
@@ -53,6 +54,35 @@ class _LicencesPageState extends State<LicencesPage> {
   late final Future<List<(String, List<LicenseEntry>)>> all = gatherLicences();
   // The packages opened to their licence.
   final open = <String>{};
+  final scroll = ScrollController();
+  // The pages' own stepping, given back as this closes.
+  bool Function(TraversalDirection way)? _before;
+
+  @override
+  void initState() {
+    super.initState();
+    // A licence opened is text with nothing to focus in it: Up or Down with nowhere to move the
+    // focus scrolls this page on, so a remote reads past its first screen.
+    _before = scrollInstead;
+    scrollInstead = step;
+  }
+
+  @override
+  void dispose() {
+    if (scrollInstead == step) scrollInstead = _before;
+    scroll.dispose();
+    super.dispose();
+  }
+
+  bool step(TraversalDirection way) {
+    if (!mounted || !scroll.hasClients) return false;
+    final p = scroll.position;
+    final by = p.viewportDimension * 0.4 * (way == TraversalDirection.down ? 1 : -1);
+    final to = (p.pixels + by).clamp(p.minScrollExtent, p.maxScrollExtent);
+    if (to == p.pixels) return false;
+    unawaited(scroll.animateTo(to, duration: const Duration(milliseconds: 160), curve: ease));
+    return true;
+  }
 
   void leave() => unawaited(Navigator.of(context).maybePop());
 
@@ -155,8 +185,8 @@ class _LicencesPageState extends State<LicencesPage> {
               ),
               Expanded(
                 child: SingleChildScrollView(
+                  controller: scroll,
                   child: SingleColumnPage(
-                    seed: 5,
                     child: Padding(
                       padding: const EdgeInsets.only(bottom: Space.s24),
                       child: Column(

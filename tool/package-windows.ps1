@@ -61,8 +61,30 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $app | Out-Null
 Copy-Item -Recurse -Force (Join-Path $Release '*') $app
 
+# Our own engine and the torrent helper must be there (windows\CMakeLists.txt copies them in only
+# when they exist), and be the current ones: the engine exactly engine\out\windows's (compared
+# before signing changes it), the helper built after its sources last changed.
 foreach ($needed in 'libmpv-2.dll', 'watcher-torrent.exe') {
-  if (-not (Test-Path (Join-Path $app $needed))) { Write-Warning "$needed is missing from $Release" }
+  if (-not (Test-Path (Join-Path $app $needed))) {
+    throw "$needed is missing from $Release; build it (engine\windows.Dockerfile, or cargo build --release in torrent\) and build again with flutter build windows --release"
+  }
+}
+$engine = Join-Path $root 'engine\out\windows\libmpv-2.dll'
+if (-not (Test-Path $engine)) { throw "No $engine to compare the packaged libmpv-2.dll with" }
+if ((Get-FileHash (Join-Path $app 'libmpv-2.dll') -Algorithm SHA256).Hash -ne (Get-FileHash $engine -Algorithm SHA256).Hash) {
+  throw "libmpv-2.dll in $Release is not engine\out\windows\libmpv-2.dll; build again with flutter build windows --release"
+}
+if ($fromHere) {
+  # The copy in the Release folder, and cargo's own, which CMake copies it from.
+  $helper = @(Get-Item (Join-Path $Release 'watcher-torrent.exe')) +
+    @(Get-Item (Join-Path $root 'torrent\target\release\watcher-torrent.exe') -ErrorAction SilentlyContinue) |
+    Sort-Object LastWriteTime | Select-Object -First 1
+  $newest = @(Get-ChildItem -Recurse -File (Join-Path $root 'torrent\src')) + @(Get-Item (Join-Path $root 'torrent\Cargo.lock')) |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  if ($newest.LastWriteTime -gt $helper.LastWriteTime) {
+    throw ("watcher-torrent.exe in $Release is older than $($newest.FullName.Substring($root.Length + 1)); " +
+      'run cargo build --release in torrent\, then flutter build windows --release')
+  }
 }
 
 # media_kit's ANGLE package brings these, and nothing loads them (windows\CMakeLists.txt leaves

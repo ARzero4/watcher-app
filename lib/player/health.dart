@@ -30,12 +30,33 @@ class PlayHealth {
   double? need;
   // Whether what's loaded ahead fell since the reading before.
   bool falling = false;
+  // The steps of the wait, each from Play (or from a later copy's own opening): "list" (the
+  // copies in), "race" (one chosen at Play), "lane" (the fast lane's first answer), "mpv" (the
+  // player opened the copy), "frame" (the first picture). Each counted once, the first time.
+  final steps = <String, Duration>{};
 
-  // A copy starts opening. The first copy's wait counts from Play (when this was made); one
-  // opened later, from now, whether the one before played or failed: the time lost on a copy
-  // that failed isn't the next one's host's.
+  // Play pressed: the wait counts from now.
+  void begin() {
+    _asked = now();
+    _opened = false;
+    firstPicture = null;
+    steps.clear();
+  }
+
+  // A step of the wait was reached (see [steps]).
+  void step(String name) {
+    final asked = _asked;
+    if (asked != null) steps.putIfAbsent(name, () => now().difference(asked));
+  }
+
+  // A copy starts opening. The first copy's wait counts from Play (when this was made, or
+  // [begin]); one opened later, from now, whether the one before played or failed: the time lost
+  // on a copy that failed isn't the next one's host's.
   void opening() {
-    if (_opened) _asked = now();
+    if (_opened) {
+      _asked = now();
+      steps.clear();
+    }
     _opened = true;
     firstPicture = null;
     stalls = 0;
@@ -46,10 +67,13 @@ class PlayHealth {
     falling = false;
   }
 
-  // The first picture showed.
+  // The first picture showed: the first frame drawn, or the film's time moving on from where it
+  // opened, not only its length known.
   void pictured() {
     final asked = _asked;
-    if (firstPicture == null && asked != null) firstPicture = now().difference(asked);
+    if (firstPicture != null) return;
+    if (asked != null) firstPicture = now().difference(asked);
+    step('frame');
     _tick = now();
   }
 

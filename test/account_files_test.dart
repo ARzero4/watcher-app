@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:watcher/android/new_episodes.dart';
 import 'package:watcher/data/account_files.dart';
 import 'package:watcher/data/recent_searches.dart';
 import 'package:watcher/data/series_alerts.dart';
@@ -76,6 +77,29 @@ void main() {
       jsonDecode(File(p.join(accountFolder(dir.path, 'ben'), 'searches.json')).readAsStringSync()),
       ['alien'],
     );
+  });
+
+  test('the episodes told are each account’s own, in memory too, after a switch', () {
+    at('episode-alerts.json').writeAsStringSync(
+      jsonEncode({
+        'since': 1000,
+        'told': {'dark/2:5': 1000},
+      }),
+    );
+    final told = NewEpisodeAlerts(at('episode-alerts.json'));
+    expect(told.since, DateTime.fromMillisecondsSinceEpoch(1000));
+    parkAccountFiles(dir.path, from: 'ana', to: 'ben');
+    told.reload();
+    expect(told.since, isNull);
+    expect(told.told, isEmpty);
+    parkAccountFiles(dir.path, from: 'ben', to: 'ana');
+    told.reload();
+    expect(told.since, DateTime.fromMillisecondsSinceEpoch(1000));
+    expect(told.told, {'dark/2:5': 1000});
+    // A file that couldn't be put aside is still the last account's: none of it is read.
+    told.reload(empty: true);
+    expect(told.since, isNull);
+    expect(told.told, isEmpty);
   });
 
   test('an account with nothing parked starts with nothing; an old parked copy is replaced', () {

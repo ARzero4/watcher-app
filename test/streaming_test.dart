@@ -25,6 +25,9 @@ PlayerPrefs _prefs() {
 }
 
 void main() {
+  // No lane here: a debrid account's room is always there.
+  laneBorrow = (account, want) async => want;
+  laneGiveBack = (account, n) {};
   group('every kind of input', () {
     test('each source field goes its own way', () {
       Input of(Map<String, dynamic> raw) => Stream(raw).input;
@@ -202,9 +205,10 @@ void main() {
   group('choosing copies', () {
     final at = DateTime(2026, 11, 10, 20);
 
-    test('a speed that\'s only a floor never calls a copy slow', () {
+    test('a speed that\'s only a floor calls a copy slow only when far under its need', () {
       final floor = Verdict(at: at, alive: true, speed: 1e6, atLeast: true);
-      expect(floor.rate(5e6), isNull);
+      expect(floor.rate(2e6), isNull);
+      expect(floor.rate(5e6), Rating.slow, reason: 'under a third of what it needs');
       expect(floor.rate(5e5), Rating.good);
       expect(Verdict(at: at, alive: true, speed: 1e6).rate(5e6), Rating.slow);
       // A later, plainer reading keeps the floor with its speed.
@@ -311,113 +315,228 @@ void main() {
   });
 
   group('the race at Play', () {
-    test('the first good answer plays, and copies not asked yet are left', () async {
+    Stream copy(String n) => Stream({'url': 'https://$n.example/f'});
+    // A read that answers after [after], its first bytes at [speed] bytes a second.
+    Future<Verdict> answers(Duration after, {double? speed, bool? alive = true}) async {
+      await Future<void>.delayed(after);
+      return Verdict(at: DateTime.now(), alive: alive, speed: speed, atLeast: true);
+    }
+
+    test('every copy is asked at once; the best-ranked that passes plays', () async {
       final asked = <String>[];
       final copies = [
-        for (final n in ['a', 'b', 'c']) Stream({'url': 'https://$n.example/f'}),
+        for (final n in ['a', 'b', 'c', 'd', 'e']) copy(n),
       ];
-      final won = await race(
-        copies,
-        (s) async {
-          asked.add(s.url);
-          // The first is slow, past its head start; the second answers at once.
-          if (s.url.contains('a.')) await Future<void>.delayed(const Duration(seconds: 1));
-          return Verdict(at: DateTime.now(), alive: true);
-        },
-        gap: const Duration(milliseconds: 50),
-        lead: const Duration(milliseconds: 300),
-      );
-      expect(won?.url, 'https://b.example/f');
-      await Future<void>.delayed(const Duration(milliseconds: 150));
-      expect(asked, ['https://a.example/f', 'https://b.example/f']);
+      final clock = Stopwatch()..start();
+      final won = await race(copies, (s) {
+        asked.add(s.url);
+        // The first answers a little later than the rest, and passes: it plays, without
+        // waiting for anything after it.
+        return answers(Duration(milliseconds: s.url.contains('a.') ? 150 : 20), speed: 5e6);
+      }, need: (_) => 1e6);
+      expect(won?.url, 'https://a.example/f');
+      expect(asked, hasLength(5), reason: 'all asked together, not the top few in turn');
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 600)));
     });
 
-    test('the first copy has a head start only over one it\'s clearly better than', () async {
+    test('a copy passes only when its first bytes come at 1.3 times its bitrate', () async {
       final copies = [
-        for (final n in ['a', 'b']) Stream({'url': 'https://$n.example/f'}),
+        for (final n in ['a', 'b', 'c']) copy(n),
       ];
-      Future<Verdict> look(Stream s, Duration first) async {
-        if (s.url.contains('a.')) await Future<void>.delayed(first);
-        return Verdict(at: DateTime.now(), alive: true);
-      }
+      // a: alive but at 1.2 times what it needs; b: 1.4 times; c: what it needs isn't known.
+      final speeds = {'a': 1.2e6, 'b': 1.4e6, 'c': null};
+      final won = await race(
+        copies,
+        (s) => answers(
+          const Duration(milliseconds: 20),
+          speed: speeds[Uri.parse(s.url).host.split('.').first],
+        ),
+        need: (s) => s.url.contains('c.') ? null : 1e6,
+      );
+      expect(won?.url, 'https://b.example/f');
+      // What it needs unknown: answering is enough.
+      final unknown = await race(
+        [copies[0], copies[2]],
+        (s) => answers(const Duration(milliseconds: 20), speed: s.url.contains('a.') ? 1e6 : null),
+        need: (s) => s.url.contains('c.') ? null : 1e6,
+      );
+      expect(unknown?.url, 'https://c.example/f');
+      expect(startsWell(Verdict(at: DateTime.now(), alive: true, speed: 1.3e6), 1e6), isTrue);
+      expect(startsWell(Verdict(at: DateTime.now(), alive: true, speed: 1.29e6), 1e6), isFalse);
+      expect(startsWell(Verdict(at: DateTime.now(), alive: true), null), isTrue);
+      expect(startsWell(Verdict(at: DateTime.now(), alive: true), 1e6), isFalse);
+    });
 
-      // Clearly better (a head start of 0.3 s): it plays when it answers within that, though
-      // the second came sooner.
-      const lead = Duration(milliseconds: 300);
+    test('a lower copy that passes waits for better-ranked ones still reading', () async {
+      final copies = [
+        for (final n in ['a', 'b']) copy(n),
+      ];
       final clock = Stopwatch()..start();
+      // b passes at once; a, ranked first, passes at 300 ms: a plays.
       final first = await race(
         copies,
-        (s) => look(s, const Duration(milliseconds: 200)),
-        gap: const Duration(milliseconds: 50),
-        leadOver: (_) => lead,
+        (s) => s.url.contains('a.')
+            ? answers(const Duration(milliseconds: 300), speed: 5e6)
+            : answers(const Duration(milliseconds: 10), speed: 5e6),
+        need: (_) => 1e6,
       );
       expect(first?.url, 'https://a.example/f');
-      expect(clock.elapsed, lessThan(const Duration(milliseconds: 600)));
-      // Past it: the second plays once the head start is over.
+      // a too slow: b plays as soon as a is heard of, not at the give-up.
       clock.reset();
       final second = await race(
         copies,
-        (s) => look(s, const Duration(seconds: 3)),
-        gap: const Duration(milliseconds: 50),
-        leadOver: (_) => lead,
+        (s) => s.url.contains('a.')
+            ? answers(const Duration(milliseconds: 300), speed: 0.5e6)
+            : answers(const Duration(milliseconds: 10), speed: 5e6),
+        need: (_) => 1e6,
       );
       expect(second?.url, 'https://b.example/f');
-      expect(clock.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 280)));
       expect(clock.elapsed, lessThan(const Duration(milliseconds: 1500)));
-      // Not clearly better: whichever answers well first plays, at once.
+      // a never answers: b plays at the give-up.
       clock.reset();
-      final even = await race(
+      final late = await race(
         copies,
-        (s) => look(s, const Duration(milliseconds: 400)),
-        gap: const Duration(milliseconds: 50),
+        (s) => s.url.contains('a.')
+            ? Completer<Verdict>().future
+            : answers(const Duration(milliseconds: 10), speed: 5e6),
+        need: (_) => 1e6,
+        limit: const Duration(milliseconds: 300),
       );
-      expect(even?.url, 'https://b.example/f');
-      expect(clock.elapsed, lessThan(const Duration(milliseconds: 300)));
-      // The first not there: the second plays at once, without waiting out a head start.
-      clock.reset();
-      final gone = await race(
-        copies,
-        (s) async {
-          if (s.url.contains('a.')) return Verdict(at: DateTime.now(), alive: false);
-          await Future<void>.delayed(const Duration(milliseconds: 100));
-          return Verdict(at: DateTime.now(), alive: true);
-        },
-        gap: const Duration(milliseconds: 50),
-        leadOver: (_) => lead,
-      );
-      expect(gone?.url, 'https://b.example/f');
-      expect(clock.elapsed, lessThan(const Duration(milliseconds: 600)));
+      expect(late?.url, 'https://b.example/f');
+      expect(clock.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 280)));
     });
 
-    test('the head start goes only to a copy clearly better than the other', () {
+    test('a better copy still reading has a head start only when clearly better', () async {
+      final copies = [
+        for (final n in ['a', 'b']) copy(n),
+      ];
+      Future<Verdict> look(Stream s) => s.url.contains('a.')
+          ? answers(const Duration(seconds: 3), speed: 5e6)
+          : answers(const Duration(milliseconds: 10), speed: 5e6);
+      // Not clearly better: b plays at once.
+      final clock = Stopwatch()..start();
+      final even = await race(copies, look, need: (_) => 1e6, leadOver: (_, _) => Duration.zero);
+      expect(even?.url, 'https://b.example/f');
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 300)));
+      // Clearly better: a is waited for its head start, then b plays.
+      clock.reset();
+      final held = await race(
+        copies,
+        look,
+        need: (_) => 1e6,
+        leadOver: (_, _) => const Duration(milliseconds: 400),
+      );
+      expect(held?.url, 'https://b.example/f');
+      expect(clock.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 380)));
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 1500)));
       final w = Weighing();
-      Stream copy(String name) => Stream({'url': 'https://x.example/$name', 'name': name});
-      final sharp = copy('Film 2160p WEB-DL'), same = copy('Film 2160p WEB-DL x');
-      final soft = copy('Film 480p WEBRip');
-      expect(raceLead(w, sharp, soft), const Duration(milliseconds: 300));
-      expect(raceLead(w, sharp, same), Duration.zero);
+      Stream named(String name) => Stream({'url': 'https://x.example/$name', 'name': name});
+      final sharp = named('Film 2160p WEB-DL'), soft = named('Film 480p WEBRip');
+      expect(raceLead(w, sharp, soft), const Duration(milliseconds: 1500));
       expect(raceLead(w, soft, sharp), Duration.zero);
     });
 
-    test('none answering well: null, and every answer is still heard', () async {
+    test('none passes: the one nearest what it needs; none answering, null', () async {
       final heard = <String>[];
       final copies = [
-        for (final n in ['a', 'b']) Stream({'url': 'https://$n.example/f'}),
+        for (final n in ['a', 'b', 'c']) copy(n),
       ];
-      final won = await race(
+      final speeds = {'a': 0.3e6, 'b': 0.9e6, 'c': 0.6e6};
+      final nearest = await race(
         copies,
-        (s) async => Verdict(at: DateTime.now(), alive: false),
-        gap: const Duration(milliseconds: 10),
+        (s) => answers(
+          const Duration(milliseconds: 10),
+          speed: speeds[Uri.parse(s.url).host.split('.').first],
+        ),
+        need: (_) => 1e6,
         found: (s, _) => heard.add(s.url),
       );
-      expect(won, isNull);
-      expect(heard, hasLength(2));
+      expect(nearest?.url, 'https://b.example/f');
+      expect(heard, hasLength(3));
+      final none = await race(
+        copies,
+        (s) => answers(const Duration(milliseconds: 10), alive: false),
+      );
+      expect(none, isNull);
       final slow = await race(
         copies,
         (s) => Completer<Verdict>().future,
         limit: const Duration(milliseconds: 100),
       );
       expect(slow, isNull);
+    });
+
+    test('within what each host allows at once; the rest follow as reads end', () async {
+      final running = <String, int>{}, most = <String, int>{};
+      final copies = [
+        for (var i = 0; i < 5; i++) Stream({'url': 'https://rd.example/$i'}),
+        for (var i = 0; i < 3; i++) Stream({'url': 'https://pd.example/$i'}),
+        for (var i = 0; i < 4; i++) Stream({'url': 'https://free.example/$i'}),
+      ];
+      String key(Stream s) => Uri.parse(s.url).host;
+      final won = await race(
+        copies,
+        (s) async {
+          final k = key(s);
+          running[k] = (running[k] ?? 0) + 1;
+          most[k] = max(most[k] ?? 0, running[k]!);
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+          running[k] = running[k]! - 1;
+          return Verdict(at: DateTime.now(), alive: false);
+        },
+        keyOf: key,
+        most: (k) => switch (k) {
+          'rd.example' => 3,
+          'pd.example' => 1,
+          _ => null,
+        },
+      );
+      expect(won, isNull);
+      expect(most, {'rd.example': 3, 'pd.example': 1, 'free.example': 4});
+      // A debrid account's three connections, an address whose landing isn't known one at a
+      // time, a host the lane learned a limit for, that limit.
+      expect(raceMost('debrid:rd'), Tester.perAccount);
+      expect(raceMost('?https://hub.example:443'), 1);
+      Hosts.laneLimit = (u) => u.host == 'pixeldrain.com' ? 2 : null;
+      addTearDown(() => Hosts.laneLimit = null);
+      expect(raceMost('host:pixeldrain.com'), 2);
+      expect(raceMost('host:r2.example'), isNull);
+    });
+
+    test('a quick read stops at once when another copy is chosen', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((r) async {
+        r.response
+          ..statusCode = 206
+          ..headers.set('content-range', 'bytes 0-1048575/9000000');
+        // A trickle: 16 KB every 50 ms.
+        for (var i = 0; i < 64; i++) {
+          r.response.add(Uint8List(16 * 1024));
+          await r.response.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        await r.response.close();
+      });
+      final stop = Completer<void>();
+      final clock = Stopwatch()..start();
+      final reading = quickRead(
+        Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'}),
+        stop: stop.future,
+      );
+      Timer(const Duration(milliseconds: 200), stop.complete);
+      final v = await reading;
+      expect(clock.elapsed, lessThan(const Duration(seconds: 1)));
+      expect(v.speed, isNull, reason: 'stopped: its speed is untold');
+      // With what it needs known, the read ends once its bytes clearly can't come fast enough.
+      clock.reset();
+      final slow = await quickRead(
+        Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'}),
+        need: 2e6,
+      );
+      expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
+      expect(slow.alive, isTrue);
+      expect(startsWell(slow, 2e6), isFalse);
     });
 
     test('a quick read: the start of a file, whether it gives parts, its size', () async {
@@ -526,6 +645,48 @@ void main() {
       now = now.add(const Duration(seconds: 2));
       again.pictured();
       expect(again.firstPicture, const Duration(milliseconds: 2300));
+    });
+
+    test('the real wait: from Play, each step, to the first frame', () {
+      var now = DateTime(2026, 12, 12, 20);
+      final h = PlayHealth(clock: () => now);
+      // The page opened a while before Play's own clock starts.
+      now = now.add(const Duration(seconds: 3));
+      h.begin();
+      now = now.add(const Duration(milliseconds: 400));
+      h.step('list');
+      now = now.add(const Duration(milliseconds: 900));
+      h.step('race');
+      h.opening();
+      now = now.add(const Duration(milliseconds: 300));
+      h.step('lane');
+      now = now.add(const Duration(milliseconds: 200));
+      h.step('mpv');
+      // Counted once: a later reading of a step doesn't move it.
+      now = now.add(const Duration(milliseconds: 100));
+      h.step('lane');
+      now = now.add(const Duration(milliseconds: 500));
+      h.pictured();
+      h.pictured();
+      expect(h.firstPicture, const Duration(milliseconds: 2400));
+      expect(h.steps, {
+        'list': const Duration(milliseconds: 400),
+        'race': const Duration(milliseconds: 1300),
+        'lane': const Duration(milliseconds: 1600),
+        'mpv': const Duration(milliseconds: 1800),
+        'frame': const Duration(milliseconds: 2400),
+      });
+      // Into the host's record, as running averages.
+      final hosts = Hosts(null, () => now);
+      hosts.played('https://a.example/f', firstPicture: h.firstPicture, steps: h.steps);
+      final r = hosts.of('https://a.example/f')!;
+      expect(r.steps['frame'], 2400);
+      expect(HostRecord.fromJson(r.toJson())?.steps['race'], 1300);
+      // A copy opened after that one: its steps from its own opening.
+      h.opening();
+      now = now.add(const Duration(milliseconds: 700));
+      h.step('lane');
+      expect(h.steps, {'lane': const Duration(milliseconds: 700)});
     });
 
     test('first picture, stops and their share, and the light', () {

@@ -512,8 +512,20 @@ void focusSearch(AppRouter router) {
 
 // The Menu key, on a page with a list: its filters.
 void openFiltersFor(BuildContext context, AppRouter router) => _openFilters(context, router);
-// The last search, which the Search tab comes back to.
+// The last search, which the Search tab (or a TV's Search button) comes back to.
 Uri? _lastSearch;
+
+// Each search is remembered as it changes (the shell tells it of every page shown).
+void noteSearch(AppRouter router) {
+  if (router.path == '/all') _lastSearch = router.here;
+}
+
+// Signed out: the next account starts with no search of the last one's, in the box or kept.
+void forgetSearch() {
+  _lastSearch = null;
+  _searchWait?.cancel();
+  _searchText.clear();
+}
 
 // What a phone's bar calls a page, so the page needs no heading of its own.
 const _barNames = {
@@ -547,24 +559,6 @@ class _PhoneBar extends StatefulWidget {
 }
 
 class _PhoneBarState extends State<_PhoneBar> {
-  @override
-  void initState() {
-    super.initState();
-    widget.router.addListener(onRoute);
-    onRoute();
-  }
-
-  @override
-  void dispose() {
-    widget.router.removeListener(onRoute);
-    super.dispose();
-  }
-
-  // Each search is remembered as it changes, for the Search tab to come back to.
-  void onRoute() {
-    if (widget.router.path == '/all') _lastSearch = widget.router.here;
-  }
-
   // Out of search to where it was opened from.
   void closeSearch() {
     final router = widget.router;
@@ -1361,7 +1355,7 @@ class _SearchBoxState extends State<SearchBox> {
   @override
   void initState() {
     super.initState();
-    focus.addListener(refresh);
+    focus.addListener(focused);
     _searches.addListener(refresh);
     widget.router.addListener(follow);
     follow();
@@ -1379,6 +1373,15 @@ class _SearchBoxState extends State<SearchBox> {
     }
     if (!widget.phone) return;
     text.addListener(refresh);
+  }
+
+  // Back in the box, the suggestions put away with Escape come back.
+  void focused() {
+    if (focus.hasFocus) {
+      dismissed = false;
+      active = -1;
+    }
+    refresh();
   }
 
   void ask() {
@@ -1445,7 +1448,7 @@ class _SearchBoxState extends State<SearchBox> {
   void dispose() {
     widget.router.removeListener(follow);
     _searchAsked.removeListener(ask);
-    focus.removeListener(refresh);
+    focus.removeListener(focused);
     _searches.removeListener(refresh);
     remember?.cancel();
     text.removeListener(refresh);

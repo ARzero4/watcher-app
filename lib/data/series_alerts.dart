@@ -30,13 +30,14 @@ class SeriesAlerts extends ChangeNotifier {
   }
 
   // The file again, after another account's follows were put aside (account_files.dart).
-  void reload() {
+  // [empty]: the file couldn't be put aside and is still theirs, so nothing is read from it.
+  void reload({bool empty = false}) {
     final file = _file;
     if (file == null) return;
     on = true;
     followed = {};
     muted = {};
-    _read(file);
+    if (!empty) _read(file);
     notifyListeners();
   }
 

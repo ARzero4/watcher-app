@@ -2,6 +2,7 @@
 // during a copy switch.
 import 'dart:io';
 
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/player/engine.dart';
 import 'package:watcher/player/watch_page.dart' show clockText, loadingCircle;
@@ -52,13 +53,18 @@ void main() {
     expect(enhanceFor(on: true, height: 720, anime: true, direct: true).deband, isFalse);
   });
 
-  test('the shaders used are shipped, each with its licence beside it', () {
+  test('the shaders used are shipped, each by name, with their licence', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final pubspec = File('pubspec.yaml').readAsStringSync();
     for (final name in anime4k) {
       final file = File('assets/shaders/$name');
       expect(file.existsSync(), isTrue, reason: name);
       expect(file.readAsStringSync(), contains('MIT License'));
-      expect(File('${file.parent.path}/LICENSE').existsSync(), isTrue);
+      expect(pubspec, contains('- assets/shaders/$name'));
+      // In the app's own files, as the engine reads it.
+      final data = await rootBundle.load('assets/shaders/$name');
+      expect(data.lengthInBytes, file.lengthSync(), reason: name);
     }
-    expect(File('pubspec.yaml').readAsStringSync(), contains('- assets/shaders/anime4k/'));
+    expect(File('assets/licences/anime4k.txt').existsSync(), isTrue);
   });
 }

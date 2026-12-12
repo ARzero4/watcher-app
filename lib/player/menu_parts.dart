@@ -1,7 +1,9 @@
 // The parts of the player's settings menu, as src/components/PlayerMenu.jsx: rows that open
 // another list, lists that show what's chosen with a check, and sliders.
+import 'dart:async';
 import 'dart:math';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../design/display_size.dart' show displayScale;
@@ -690,4 +692,308 @@ Future<void> showRowMenu(
       ),
     ),
   );
+}
+
+// "+1.2 s" or "−0.35 s": an offset in seconds, its sign always shown, to a tenth or as fine as it
+// needs (a typed step of 0.05 moves it by hundredths). "0.0 s" when there's none.
+String offsetText(double seconds) {
+  final ms = (seconds * 1000).round();
+  if (ms == 0) return '0.0 s';
+  final digits = ms % 100 == 0
+      ? 1
+      : ms % 10 == 0
+      ? 2
+      : 3;
+  return '${ms > 0 ? '+' : '−'}${(ms.abs() / 1000).toStringAsFixed(digits)} s';
+}
+
+// A step as typed ("12.5", "0,5", "2 s"): seconds, from 0.01 to 600, or null when it doesn't read.
+double? stepFrom(String typed) {
+  final t = typed.trim().replaceAll(',', '.').replaceFirst(RegExp(r'\s*s(ec(onds?)?)?$'), '');
+  final v = double.tryParse(t);
+  if (v == null || !v.isFinite || v < 0.01 || v > 600) return null;
+  return (v * 1000).round() / 1000;
+}
+
+// A step as it's shown in its box: "0.1", "5", "12.5".
+String stepText(double step) {
+  final t = step.toStringAsFixed(3);
+  return t.replaceFirst(RegExp(r'\.?0+$'), '');
+}
+
+// Moving something by a time, as subtitles' timing: [ − ]  +1.2 s  [ + ], each press moving it by
+// the step, held down repeating. The step is one of a few quick ones or any typed in, for a big
+// gap. The offset's row takes the keyboard's and a remote's focus as one: Left and Right (or −
+// and +) move it, Up and Down leave it, as a slider's do. Reset shows while it isn't 0.
+class MenuOffset extends StatefulWidget {
+  const MenuOffset({
+    super.key,
+    required this.value,
+    required this.step,
+    required this.onMove,
+    required this.onStep,
+    required this.onReset,
+    this.earlier = 'Earlier',
+    this.later = 'Later',
+  });
+
+  final double value, step;
+  // Told how far to move it: the step, or minus it.
+  final ValueChanged<double> onMove;
+  final ValueChanged<double> onStep;
+  final VoidCallback onReset;
+  // What − and + do, said to a screen reader.
+  final String earlier, later;
+
+  static const quickSteps = [0.1, 0.5, 1.0, 5.0];
+  // Held down, a press repeats after this, then this often.
+  static const repeatAfter = Duration(milliseconds: 400);
+  static const repeatEvery = Duration(milliseconds: 100);
+
+  @override
+  State<MenuOffset> createState() => _MenuOffsetState();
+}
+
+class _MenuOffsetState extends State<MenuOffset> {
+  late final typed = TextEditingController(text: stepText(widget.step));
+  final typing = FocusNode(debugLabel: 'step');
+  bool focused = false;
+
+  @override
+  void didUpdateWidget(MenuOffset old) {
+    super.didUpdateWidget(old);
+    // A quick step chosen: the box says it, unless that's what's being typed already.
+    if (old.step != widget.step && stepFrom(typed.text) != widget.step) {
+      typed.text = stepText(widget.step);
+    }
+  }
+
+  @override
+  void dispose() {
+    typed.dispose();
+    typing.dispose();
+    super.dispose();
+  }
+
+  void move(bool later) => widget.onMove(later ? widget.step : -widget.step);
+
+  static final _lessKeys = {
+    LogicalKeyboardKey.arrowLeft,
+    LogicalKeyboardKey.minus,
+    LogicalKeyboardKey.numpadSubtract,
+  };
+  static final _moreKeys = {
+    LogicalKeyboardKey.arrowRight,
+    LogicalKeyboardKey.equal,
+    LogicalKeyboardKey.numpadAdd,
+  };
+
+  // A key held repeats, as a held button does.
+  KeyEventResult onKey(FocusNode _, KeyEvent e) {
+    if (e is KeyUpEvent) return KeyEventResult.ignored;
+    final key = e.logicalKey;
+    if (_lessKeys.contains(key) || e.character == '-') {
+      move(false);
+      return KeyEventResult.handled;
+    }
+    if (_moreKeys.contains(key) || e.character == '+') {
+      move(true);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final w = widget;
+    final ring = focused && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
+    final big = onTv || touchOf(context);
+    final custom = !MenuOffset.quickSteps.contains(w.step);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Focus(
+          onKeyEvent: onKey,
+          onFocusChange: (on) => setState(() => focused = on),
+          child: Semantics(
+            value: offsetText(w.value),
+            increasedValue: offsetText(w.value + w.step),
+            decreasedValue: offsetText(w.value - w.step),
+            onIncrease: () => move(true),
+            onDecrease: () => move(false),
+            child: CustomPaint(
+              foregroundPainter: ring ? const _SliderRing() : null,
+              child: Row(
+                children: [
+                  _HoldButton(
+                    label: '−',
+                    said: '${w.earlier} by ${stepText(w.step)} s',
+                    big: big,
+                    onPress: () => move(false),
+                  ),
+                  Expanded(
+                    child: Text(
+                      offsetText(w.value),
+                      key: const Key('offset'),
+                      textAlign: TextAlign.center,
+                      style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
+                    ),
+                  ),
+                  _HoldButton(
+                    label: '+',
+                    said: '${w.later} by ${stepText(w.step)} s',
+                    big: big,
+                    onPress: () => move(true),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: Space.s3),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Expanded(
+              child: MenuSegments<double>(
+                label: 'Each press moves',
+                value: w.step,
+                options: MenuOffset.quickSteps,
+                onChange: (v) {
+                  typed.text = stepText(v);
+                  w.onStep(v);
+                },
+                show: (v) => '${stepText(v)} s',
+              ),
+            ),
+            const SizedBox(width: Space.s2),
+            // Any step typed in: a big gap in a few presses.
+            Container(
+              width: 76,
+              height: big ? touchTarget / min(1.0, displayScale) : 32,
+              alignment: Alignment.center,
+              padding: const EdgeInsets.symmetric(horizontal: Space.s2),
+              decoration: BoxDecoration(
+                color: const Color.fromRGBO(255, 255, 255, 0.05),
+                border: Border.all(color: custom ? Tone.print : Tone.ruleStrong),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: ArrowsLeave(
+                child: TextField(
+                  key: const Key('step'),
+                  controller: typed,
+                  focusNode: typing,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  textAlign: TextAlign.center,
+                  cursorColor: Tone.print,
+                  cursorWidth: 1,
+                  onChanged: (t) {
+                    final v = stepFrom(t);
+                    if (v != null) w.onStep(v);
+                  },
+                  // Left as typed only while it reads; otherwise the step it is.
+                  onSubmitted: (_) => typed.text = stepText(widget.step),
+                  onTapOutside: (_) {
+                    if (stepFrom(typed.text) == null) typed.text = stepText(widget.step);
+                    typing.unfocus();
+                  },
+                  style: textStyle(size: TypeSize.fs13, weight: 500, height: 1.2),
+                  decoration: InputDecoration(
+                    isCollapsed: true,
+                    border: InputBorder.none,
+                    suffixText: 's',
+                    suffixStyle: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.2),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (w.value != 0) ...[
+          const SizedBox(height: Space.s3),
+          MenuLink(label: 'Reset to 0', onTap: w.onReset),
+        ],
+      ],
+    );
+  }
+}
+
+// − or +: pressed moves once; held, moves again and again until let go. Only for a pointer or a
+// finger: the keyboard and a remote move the row it's in ([MenuOffset]).
+class _HoldButton extends StatefulWidget {
+  const _HoldButton({
+    required this.label,
+    required this.said,
+    required this.big,
+    required this.onPress,
+  });
+
+  final String label, said;
+  final bool big;
+  final VoidCallback onPress;
+
+  @override
+  State<_HoldButton> createState() => _HoldButtonState();
+}
+
+class _HoldButtonState extends State<_HoldButton> {
+  Timer? holding;
+  bool down = false, hover = false;
+
+  void start() {
+    widget.onPress();
+    setState(() => down = true);
+    holding?.cancel();
+    holding = Timer(MenuOffset.repeatAfter, () {
+      holding = Timer.periodic(MenuOffset.repeatEvery, (_) => widget.onPress());
+    });
+  }
+
+  void stop() {
+    holding?.cancel();
+    holding = null;
+    if (mounted && down) setState(() => down = false);
+  }
+
+  @override
+  void dispose() {
+    holding?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final size = widget.big ? touchTarget / min(1.0, displayScale) : 40.0;
+    return Semantics(
+      button: true,
+      label: widget.said,
+      excludeSemantics: true,
+      onTap: widget.onPress,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => hover = true),
+        onExit: (_) => setState(() => hover = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (_) => start(),
+          onTapUp: (_) => stop(),
+          onTapCancel: stop,
+          child: Container(
+            width: size * 1.2,
+            height: size,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: down || (hover && !touchOf(context)) ? menuHover : null,
+              border: Border.all(color: down ? Tone.print : Tone.ruleStrong),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text(
+              widget.label,
+              style: textStyle(size: TypeSize.fs21, weight: 500, height: 1),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

@@ -9,6 +9,9 @@
 #                        have until they update). The daily run (MoviePedia's daily.ps1) uses
 #                        the default: switching formats makes every device download it whole.
 #   ... -Force           send it even though the VPS's daily build publishes the catalogue
+#   ... -AllowSmaller    publish it even when it fails the guard against the one served (far
+#                        fewer titles, details, episodes, shelf rows or credits, or a much smaller
+#                        file; publish-catalogue.sh's catalogue_check)
 #
 # Once the VPS's daily build is installed (MoviePedia's scripts/daily-vps, docs/vps-daily.md), the
 # VPS builds and publishes the catalogue every day and this sends nothing unless -Force is given:
@@ -25,7 +28,8 @@ param(
   [switch]$SkipData,
   [switch]$NoUpload,
   [ValidateSet(1, 2)][int]$Format = 2,
-  [switch]$Force
+  [switch]$Force,
+  [switch]$AllowSmaller
 )
 $ErrorActionPreference = 'Stop'
 
@@ -90,15 +94,19 @@ if (-not $Force) {
 Write-Host '=== upload'
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 & ssh @Ssh $Host_ "mkdir -p /root/watcher-upload/catalogue-$Stamp"
+if ($LASTEXITCODE) { throw 'Could not make the upload folder on the VPS; the service still has the old catalogue.' }
 & scp @Ssh "$Dist\watcher.db.gz" "$Dist\watcher.db.json" @Patch "$PSScriptRoot\publish-catalogue.sh" "${Host_}:/root/watcher-upload/catalogue-$Stamp/"
 if ($LASTEXITCODE) { throw 'Upload failed; the service still has the old catalogue.' }
 
 # The swap every publish makes (publish-catalogue.sh, sent with it): the version's files in
 # v/<version>/, the files in before the note naming them, each by a rename, so a device never
 # reads of a version or a patch that isn't there yet; the set it replaces kept as .previous for
-# going back; a .zst or patch of another version gone.
+# going back; a .zst or patch of another version gone. It's checked against the one served first
+# (catalogue_check), and refused when it looks broken unless -AllowSmaller.
+$Allow = if ($AllowSmaller) { '1' } else { '' }
 $swap = @"
 set -e
+export ALLOW_SMALLER='$Allow'
 up=/root/watcher-upload/catalogue-$Stamp
 dir=/opt/watcher/data/catalogue
 # Never at the same time as the VPS's own daily publish.

@@ -165,6 +165,7 @@ class Play {
   final clock = Stopwatch();
   final heardFrom = <String, HostAnswer>{};
   final answered = <String, bool?>{};
+  final tester = Tester(run: testCopy);
   final checks = <String, Future<bool?>>{};
   final _queue = <(s.Stream, Completer<bool?>)>[];
   int _checking = 0, _early = 0;
@@ -172,55 +173,100 @@ class Play {
   String? playing;
   bool shown = false;
 
-  // raceStart.
+  // raceStart: every copy read at once (the best-ranked through the lane), within each host's
+  // and debrid account's limits.
   Future<List<s.Stream>> raceStart(List<s.Stream> ranked) async {
-    final top = [
-      for (final x in ranked.take(3))
-        if (Tester.testable(x)) x,
+    final first = ranked.first;
+    // A two-hour film: what each copy needs is known from its size.
+    final w = Weighing(viewing: const Viewing(minutes: 120), verdictOf: tester.of);
+    if (w.passes(first)) return ranked;
+    final all = [
+      for (final x in ranked.take(64))
+        if (Tester.testable(x) && (x == first || !Tester.uncached(x))) x,
     ];
-    if (top.length < 2) return ranked;
-    final opened = <String, String>{};
-    var over = false;
-    String? kept;
+    if (all.length < 2) return ranked;
+    final over = Completer<void>();
+    final throughLane = first.kind == 'file' && !first.live;
+    String? firstLane;
     Future<Verdict> look(s.Stream x) async {
-      if (x.kind != 'file' || !x.url.startsWith('http') || x.live) return quickRead(x);
-      final lane = await Lane.shared.open(x.url, x.headers, resume: resume);
-      final tookIt = lane.address != x.url;
-      if (tookIt) {
-        if (over && kept != x.url) {
-          Lane.shared.discard(lane.address);
-        } else {
-          opened[x.url] = lane.address;
+      if (x != first || !throughLane) {
+        final got = await roomFor(x.url, 1, wait: const Duration(seconds: 4));
+        if (got == null || over.isCompleted) {
+          if (got != null) roomBack(x.url, got);
+          return Verdict(at: DateTime.now());
+        }
+        try {
+          return await quickRead(x, bytes: 512 * 1024, need: w.need(x), stop: over.future);
+        } finally {
+          roomBack(x.url, got);
         }
       }
+      final lane = await Lane.shared.open(x.url, x.headers, resume: resume);
       final heard = lane.heard;
-      if (heard != null) return Verdict.fromAnswer(heard, at: DateTime.now());
-      return Verdict(at: DateTime.now(), alive: tookIt ? true : null);
+      if (lane.address == x.url) {
+        return heard == null
+            ? Verdict(at: DateTime.now())
+            : Verdict.fromAnswer(heard, at: DateTime.now());
+      }
+      if (over.isCompleted) {
+        Lane.shared.discard(lane.address);
+        return Verdict(at: DateTime.now(), alive: true, answer: heard);
+      }
+      firstLane = lane.address;
+      final v = await quickRead(
+        x,
+        bytes: 512 * 1024,
+        need: w.need(x),
+        stop: over.future,
+        via: lane.address,
+      );
+      final done = Verdict(
+        at: DateTime.now(),
+        alive: heard == null ? v.alive : !(heard.gone || heard.html),
+        parts: heard?.parts ?? true,
+        bytes: heard?.total,
+        speed: v.speed,
+        atLeast: true,
+        firstByte: heard?.waited ?? v.firstByte,
+        read: v.read,
+        answer: heard,
+        landed: lane.landed?.toString(),
+      );
+      if (!startsWell(done, w.need(x)) && !over.isCompleted) {
+        firstLane = null;
+        Lane.shared.discard(lane.address);
+      }
+      return done;
     }
 
-    final w = Weighing();
-    final winner = await race(
-      top,
-      look,
-      leadOver: (x) => raceLead(w, top.first, x),
-      found: (x, v) {
-        final a = v.answer;
-        if (a != null) heardFrom[x.url] = a;
-        final alive = v.alive;
-        if (alive == null) return;
-        checks[x.url] ??= Future<bool?>.value(alive);
-        answered[x.url] = alive;
-      },
-    );
-    over = true;
-    kept = (winner ?? ranked.first).url;
-    for (final e in opened.entries) {
-      if (e.key != kept) Lane.shared.discard(e.value);
+    final s.Stream? winner;
+    try {
+      winner = await race(
+        all,
+        look,
+        need: w.need,
+        keyOf: (x) => raceKey(x.url, landed: tester.of(x.url)?.landed),
+        most: raceMost,
+        slots: (x) => x == first && throughLane ? Tester.perAccount : 1,
+        leadOver: (better, x) => raceLead(w, better, x),
+        found: (x, v) {
+          tester.raced(x, v);
+          final a = v.answer;
+          if (a != null) heardFrom[x.url] = a;
+          final alive = v.alive;
+          if (alive == null) return;
+          checks[x.url] ??= Future<bool?>.value(alive);
+          answered[x.url] = alive;
+        },
+      );
+    } finally {
+      if (!over.isCompleted) over.complete();
     }
-    Lane.shared.stopOpening([
-      for (final x in top)
-        if (x.url != kept && !opened.containsKey(x.url)) x.url,
-    ]);
+    if (winner != first) {
+      final opened = firstLane;
+      if (opened != null) Lane.shared.discard(opened);
+      if (throughLane) Lane.shared.stopOpening([first.url]);
+    }
     if (winner == null) return ranked;
     return [winner, ...ranked.where((x) => x != winner)];
   }
@@ -667,6 +713,7 @@ void main() {
                     // What a two-hour film of its size needs, as the title page asks.
                     bytesPerSecond: total ~/ (120 * 60),
                     known: s.laneKnows(tester.of(x.url)?.answer),
+                    light: true,
                   )
                   .then((ok) {
                     expect(ok, isTrue);

@@ -11,13 +11,13 @@ import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../data/filters.dart' show Option, genreLabel;
 import '../data/library.dart' show sortKey;
-import '../data/people.dart' show byDirector, byLead, creditSearches;
 import '../data/view_choice.dart';
 import '../design/empty_state.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../downloads/save_best.dart' show saveFilms;
 import '../home/poster_options.dart';
+import '../home/widgets.dart' show noteCardOpened, takesFocusBack;
 import '../shell/note.dart';
 import '../shell/router.dart';
 import 'browse_page.dart';
@@ -25,7 +25,7 @@ import '../data/coming.dart' show dayLabel;
 import 'list_toolbar.dart';
 import 'results_view.dart';
 
-enum _Sort { added, title, year, notStarted, recent, director, lead }
+enum _Sort { added, title, year, notStarted, recent }
 
 const _sorts = {
   _Sort.added: 'Recently added',
@@ -33,8 +33,6 @@ const _sorts = {
   _Sort.year: 'Newest first',
   _Sort.notStarted: 'Not started first',
   _Sort.recent: 'Recently watched',
-  _Sort.director: 'Director, A to Z',
-  _Sort.lead: 'Lead actor, A to Z',
 };
 
 // Where My list gets the computer's toolbar and columns: a window this wide, or a TV.
@@ -68,10 +66,13 @@ class MyListPage extends StatefulWidget {
 
 class _MyListPageState extends State<MyListPage> {
   // Kept on this device, so My list opens as it was left, after a restart too.
+  // A sort no longer offered (Director, Lead actor) goes back to the first.
   _Sort sort = _Sort.values.asNameMap()[app.memory.get<String>('myListSort')] ?? _Sort.added;
   bool selecting = false;
   final chosen = <String>{};
   final bar = OverlayPortalController();
+  // Select's, for the focus to come back to once an action or Done puts the actions away.
+  final selectNode = FocusNode(debugLabel: 'Select');
 
   @override
   void initState() {
@@ -80,8 +81,10 @@ class _MyListPageState extends State<MyListPage> {
     // The whole catalogue's rows carry the scores, read soon after Watcher starts.
     app.library.addListener(refresh);
     app.views.addListener(refresh);
-    // The people's directors and leads, read a moment after (people.dart): sorted again by them.
-    creditSearches.addListener(refresh);
+    if (app.memory.get<String>('myListSort') case final saved?
+        when !_Sort.values.asNameMap().containsKey(saved)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => app.memory.set('myListSort', null));
+    }
   }
 
   @override
@@ -89,7 +92,7 @@ class _MyListPageState extends State<MyListPage> {
     app.store.removeListener(refresh);
     app.library.removeListener(refresh);
     app.views.removeListener(refresh);
-    creditSearches.removeListener(refresh);
+    selectNode.dispose();
     super.dispose();
   }
 
@@ -165,11 +168,6 @@ class _MyListPageState extends State<MyListPage> {
         });
       case _Sort.recent:
         out.sort((a, b) => (played[b.slug] ?? 0).compareTo(played[a.slug] ?? 0));
-      // By surname (data/people.dart).
-      case _Sort.director:
-        out.sort(byDirector);
-      case _Sort.lead:
-        out.sort(byLead);
     }
     return out;
   }
@@ -184,7 +182,16 @@ class _MyListPageState extends State<MyListPage> {
     on && floating ? bar.show() : hideBar();
   });
 
-  void done() => startSelecting(false);
+  // The actions go, and a remote's focus with them: it comes back to Select, rather than to
+  // nothing, where the arrows would have nowhere to start from.
+  void done() {
+    startSelecting(false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final now = FocusManager.instance.primaryFocus;
+      if (!mounted || selectNode.context == null) return;
+      if (now == null || now is FocusScopeNode) selectNode.requestFocus();
+    });
+  }
 
   // The bar of actions put away, if it's up: a narrower window never had it in its overlay, and
   // hiding it there trips the overlay.
@@ -359,6 +366,7 @@ class _MyListPageState extends State<MyListPage> {
       icon: Icons.checklist,
       iconOnly: phone,
       on: selecting,
+      focusNode: selectNode,
       onTap: () => startSelecting(!selecting),
     );
     final actions = SelectActions(
@@ -490,7 +498,6 @@ class _MyListPageState extends State<MyListPage> {
           SliverToBoxAdapter(
             child: EmptyState(
               icon: Icons.bookmark_border,
-              seed: 23,
               text:
                   'Nothing saved yet. Hold a poster and choose My list, or choose “Add to my '
                   'list” on a title, and it appears here.',
@@ -806,7 +813,12 @@ class ListTableRow extends StatelessWidget {
     return Semantics(
       checked: chosen,
       child: Tap(
-        onTap: onTap,
+        // As a poster: a TV's Back lands on the row it opened (home/widgets.dart).
+        onTap: () {
+          if (chosen == null) noteCardOpened(context, m.slug);
+          onTap();
+        },
+        autofocus: chosen == null && takesFocusBack(m.slug),
         onHold: chosen == null ? () => showPosterOptions(context, m) : null,
         label: '${m.title}${chosen == true ? ', chosen' : ''}',
         ring: 0,

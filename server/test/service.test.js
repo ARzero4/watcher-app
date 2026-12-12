@@ -1887,7 +1887,15 @@ test('the image runs as uid 10001 on a pinned Node, built fresh', () => {
   assert.match(deploy, /if getent passwd "\$NODE_UID"/)
   assert.ok(deploy.indexOf('getent passwd') < deploy.indexOf("echo '=== files'"), 'checked before anything changes')
   assert.ok(deploy.indexOf('backup.sh"\n') < deploy.indexOf('chown -R "$NODE_UID'), 'backed up before the owner changes')
-  assert.match(deploy, /docker compose build --pull/)
+  assert.match(deploy, /docker compose --env-file "\$HOME_DIR\/\.env\.next" build --pull/)
+  // .env names the new build only once it's built, the one it replaced kept for a roll back.
+  const build = deploy.indexOf('build --pull >')
+  assert.ok(build > 0 && build < deploy.lastIndexOf('mv -f "$HOME_DIR/.env.next" "$HOME_DIR/.env"'))
+  assert.ok(deploy.indexOf('roll_back() {') < deploy.indexOf('mv -f "$HOME_DIR/.env.next" "$HOME_DIR/.env"'))
+  assert.equal(deploy.split('mv -f "$HOME_DIR/.env.next" "$HOME_DIR/.env"').length, 3, 'in the roll back and after the build only')
+  assert.match(deploy, /cp -p "\$HOME_DIR\/\.env" "\$HOME_DIR\/\.env\.previous"/)
+  // The new nginx site is tested before the container changes.
+  assert.ok(deploy.indexOf("echo '=== nginx site, tested first'") < deploy.indexOf("echo '=== container'"))
 })
 
 test('certificates renew over port 80, and nginx reloads after', () => {
@@ -1908,7 +1916,11 @@ test('the deploy puts back what fails, and backups can be restored and pulled', 
   const deploy = serverFile('deploy/deploy.sh')
   assert.match(deploy, /cp -p "\$SITE" "\$SITE\.bak"/)
   assert.match(deploy, /cp -p "\$SITE\.bak" "\$SITE"/)
-  assert.match(deploy, /docker tag watcher-api:previous "\$IMAGE" && docker tag watcher-api:previous watcher-api:latest &&\s+docker compose up -d --no-build --force-recreate/)
+  assert.match(deploy, /docker tag watcher-api:previous "\$prev_image" && docker tag watcher-api:previous watcher-api:latest &&\s+docker compose up -d --no-build --force-recreate/)
+  // A roll back puts back the .env naming the previous build, and drops the failed build's tag.
+  const back = deploy.slice(deploy.indexOf('roll_back() {'), deploy.indexOf('# A rejected config'))
+  assert.ok(back.indexOf('.env.previous') > 0 && back.indexOf('.env.previous') < back.indexOf('docker compose config --images'))
+  assert.match(back, /docker image rm "\$IMAGE"/)
   assert.match(deploy, /deploy-build\.log/)
   assert.match(deploy, /rm -rf "\$HOME_DIR\/src"/)
   assert.match(deploy, /grep -qF "\$TUNNEL_KEY" "\$KEYS"/)
@@ -2333,7 +2345,8 @@ test('streams come a short grace after the first add-on with streams, and the sl
       return new Response(null, { status: 206 })
     },
   }
-  const deps = { store, net, secret: 's'.repeat(40), grace: 50, apart: true, defer: (w) => w.catch(() => {}) }
+  // Its own record of answer rates, so earlier tests' add-ons don't earn the longer grace here.
+  const deps = { store, net, secret: 's'.repeat(40), grace: 50, apart: true, rates: new Map(), defer: (w) => w.catch(() => {}) }
   // Asked apart, the subtitle add-ons aren't asked, and the slow add-on isn't waited for.
   const first = await within(1000, gather('movie', 'tt1', deps))
   assert.deepEqual(first.streams.map((s) => s.addon), ['Fast'])
@@ -2394,6 +2407,69 @@ test('an add-on answering only links doesn’t start the grace: playable copies 
   const deps = { store, net, secret: 's'.repeat(40), grace: 30, apart: true, defer: (w) => w.catch(() => {}) }
   const found = await within(1000, gather('movie', 'tt9', deps))
   assert.deepEqual(found.streams.map((s) => s.addon).sort(), ['Links', 'Real'])
+})
+
+test('a slow add-on that mostly has something to play, or that the viewer played from, gets a longer grace', async () => {
+  const { gather, answersMostly, playedFrom } = await import('../src/addons.js')
+  const { openDb } = await import('../src/db.js')
+  const { store } = openDb(':memory:')
+  await store.write('watcher:addons', [
+    addonAt('quick', 'quick.example', film('Quick')),
+    addonAt('steady', 'steady.example', film('Steady')),
+  ])
+  let slowFor = 120
+  const net = {
+    lookup: PUBLIC,
+    fetch: async (url) => {
+      const host = new URL(url).hostname
+      if (host === 'quick.example') return answer({ streams: [{ url: 'https://cdn.example/quick.mp4' }] })
+      if (host === 'steady.example') {
+        await new Promise((resolve) => setTimeout(resolve, slowFor))
+        return answer({ streams: [{ url: 'https://cdn.example/steady.mp4' }] })
+      }
+      return new Response(null, { status: 206 })
+    },
+  }
+  const rates = new Map()
+  const deps = {
+    store, net, secret: 's'.repeat(40), grace: 30, longGrace: 400, apart: true, rates,
+    defer: (w) => w.catch(() => {}),
+  }
+  const names = async (id, more = {}) => (await within(2000, gather('movie', id, { ...deps, ...more }))).streams.map((s) => s.addon)
+  // Unknown at first: the short grace, and the slow one is left for next time.
+  assert.deepEqual(await names('tt1'), ['Quick'])
+  assert.deepEqual(await names('tt2'), ['Quick'])
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(answersMostly(rates, 'steady'), false, 'two answers tell nothing yet')
+  assert.deepEqual(await names('tt3'), ['Quick'])
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(answersMostly(rates, 'steady'), true)
+  // Now it has mostly had something to play: it's waited for, past the short grace.
+  const started = Date.now()
+  assert.deepEqual(await names('tt4'), ['Quick', 'Steady'])
+  assert.ok(Date.now() - started < 380, 'the wait ends once it has answered, not at the long grace')
+  // Never past the long grace, though: slower still, it goes on alone.
+  slowFor = 1000
+  const t = Date.now()
+  assert.deepEqual(await names('tt5'), ['Quick'])
+  assert.ok(Date.now() - t < 900)
+
+  // One the viewer says they played from is waited for too, with no record here.
+  slowFor = 120
+  const played = playedFrom(new URLSearchParams('played=Steady&played=%E2%80%AEOther'))
+  assert.deepEqual([...played], ['Steady', 'Other'], 'names are cleaned as add-on names are')
+  assert.deepEqual(await names('tt6', { rates: new Map(), played }), ['Quick', 'Steady'])
+  assert.deepEqual(await names('tt7', { rates: new Map() }), ['Quick'])
+  assert.equal(playedFrom(new URLSearchParams('played=a&played=b&played=c&played=d&played=e&played=f')).size, 5)
+
+  // Answers read from the cache don't count, and one with nothing to play counts against it.
+  const empty = new Map()
+  await store.write('watcher:addons', [addonAt('none', 'none.example', film('None'))])
+  const blank = { ...net, fetch: async () => answer({ streams: [] }) }
+  for (const id of ['tt8', 'tt8', 'tt9', 'tt10']) await gather('movie', id, { ...deps, net: blank, rates: empty })
+  await later()
+  assert.equal(empty.get('none').length, 3)
+  assert.equal(answersMostly(empty, 'none'), false)
 })
 
 test('a failed add-on isn’t asked again for that title for a few minutes, and stream answers are kept at most 10', async () => {
@@ -2655,7 +2731,13 @@ test('the hourly tidy-up prunes old activity, stale torrents waiting, and the ol
 
 test('a deploy leaves the VPS’s catalogue alone, and swaps one in under its lock', () => {
   const ps = serverFile('deploy/deploy.ps1')
-  assert.match(ps, /^param\(\[switch\]\$Catalogue\)$/m)
+  assert.match(ps, /^param\(\[switch\]\$Catalogue, \[switch\]\$AllowSmaller\)$/m)
+  // deploy.sh runs on its own on the VPS, and this follows its log and reads how it ended.
+  assert.match(ps, /setsid nohup bash -c 'bash \/opt\/watcher\/deploy-run\.sh; echo `\$\? > \/opt\/watcher\/deploy\.status\.next/)
+  assert.match(ps, /tail -n \+\$\(\$Seen \+ 1\) --pid=\$RemotePid -f \/opt\/watcher\/deploy\.log/)
+  assert.doesNotMatch(ps, /\| WATCHER_IMAGE_TAG='\$Tag' WATCHER_BUILD='\$Build' bash -s/)
+  // A catalogue sent is recorded as sent, for update-catalogue.ps1.
+  assert.match(ps, /dist\\watcher\.db\.sent/)
   assert.match(ps, /daily-vps\/daily\.sh'/)
   assert.match(ps, /\$Daily --status/)
   assert.match(ps, /if \(\$VpsPublishes -and -not \$Catalogue\)/)
@@ -2687,7 +2769,8 @@ test('every publish keeps each version’s files apart, the note last, and the s
     for (const f of files) writeFileSync(join(dir, name, f), `${f} ${version}`)
   }
   const publish = (from) => {
-    const r = spawnSync(BASH, ['-c', 'set -euo pipefail; . "$1"; publish_catalogue "$2" "$3"', 'publish', tool, `${root}/${from}`, `${root}/serve`], { encoding: 'utf8' })
+    // Not catalogues the guard can read: this is about the swap (the guard has its own test).
+    const r = spawnSync(BASH, ['-c', 'set -euo pipefail; . "$1"; publish_catalogue "$2" "$3"', 'publish', tool, `${root}/${from}`, `${root}/serve`], { encoding: 'utf8', env: { ...process.env, ALLOW_SMALLER: '1' } })
     assert.equal(r.status, 0, r.stderr)
   }
   const serve = join(dir, 'serve')
@@ -2715,6 +2798,55 @@ test('every publish keeps each version’s files apart, the note last, and the s
   const bad = spawnSync(BASH, ['-c', '. "$1"; publish_catalogue "$2" "$3"', 'publish', tool, `${root}/b3`, `${root}/serve`], { encoding: 'utf8' })
   assert.notEqual(bad.status, 0)
   assert.equal(JSON.parse(text('watcher.db.json')).version, 'v2')
+})
+
+test('every publish is checked against the catalogue served first; ALLOW_SMALLER lets a smaller one through', { skip: !existsSync(BASH) && 'no bash here' }, async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const tool = fileURLToPath(new URL('../../tool/publish-catalogue.sh', import.meta.url)).replaceAll('\\', '/')
+  const root = dir.replaceAll('\\', '/')
+  const build = (name, version, titles) => {
+    mkdirSync(join(dir, name))
+    const path = join(dir, `${name}.db`)
+    const db = new DatabaseSync(path)
+    db.exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE titles (slug TEXT);
+      CREATE TABLE details (slug TEXT); CREATE TABLE episodes (slug TEXT); CREATE TABLE pages (key TEXT, page TEXT);`)
+    db.prepare("INSERT INTO meta VALUES ('format', '3')").run()
+    for (let i = 0; i < titles; i++) {
+      db.prepare('INSERT INTO titles VALUES (?)').run(`t${i}`)
+      db.prepare('INSERT INTO details VALUES (?)').run(`t${i}`)
+    }
+    db.close()
+    writeFileSync(join(dir, name, 'watcher.db.gz'), gzipSync(readFileSync(path)))
+    writeFileSync(join(dir, name, 'watcher.db.json'), JSON.stringify({ version, format: 3 }))
+  }
+  const publish = (from, env = {}) =>
+    spawnSync(BASH, ['-c', 'set -euo pipefail; . "$1"; publish_catalogue "$2" "$3"', 'publish', tool, `${root}/${from}`, `${root}/serve`],
+      { encoding: 'utf8', env: { ...process.env, ALLOW_SMALLER: '', ...env } })
+  const served = () => JSON.parse(readFileSync(join(dir, 'serve', 'watcher.db.json'), 'utf8')).version
+  build('serve', 'v1', 100)
+  build('same', 'v2', 100)
+  let r = publish('same')
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+  assert.match(r.stdout, /titles: 100 \(served: 100\)/)
+  assert.equal(served(), 'v2')
+  // Far fewer titles: refused, and nothing changed.
+  build('small', 'v3', 50)
+  r = publish('small')
+  assert.notEqual(r.status, 0)
+  assert.match(r.stdout, /Looks broken: titles 50 against 100/)
+  assert.match(r.stderr, /ALLOW_SMALLER=1 publishes it/)
+  assert.equal(served(), 'v2')
+  assert.ok(!readdirSync(join(dir, 'small')).some((f) => f.startsWith('.guard')), 'the unpacked copies are gone')
+  r = publish('small', { ALLOW_SMALLER: '1' })
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(served(), 'v3')
+  // The VPS's daily build runs the guard itself, against its own base, and says so.
+  const vps = readFileSync(new URL('../../tool/vps-catalogue.sh', import.meta.url), 'utf8')
+  assert.match(vps, /catalogue_guard "\$work\/watcher\.db" "\$against"/)
+  assert.match(vps, /publish_catalogue "\$work" "\$dest" guarded/)
+  assert.doesNotMatch(vps, /^guard\(\) \{/m)
+  const update = readFileSync(new URL('../../tool/update-catalogue.ps1', import.meta.url), 'utf8')
+  assert.match(update, /export ALLOW_SMALLER='\$Allow'/)
 })
 
 const askFor = (h, body) => viewer('POST', '/v1/requests', body, h).then(read)
@@ -2870,6 +3002,46 @@ test('requests the catalogue now has become Added, by id, season or name and yea
   assert.match(lines[0], /request check failed/)
 })
 
+test('the admin\'s "check requests" answers an error when the check fails, not "none added"', async () => {
+  const ravi = await reporter('ravi', 'a')
+  await askFor(ravi, { kind: 'movie', imdb: 'tt0113277' })
+  mkdirSync(join(dir, 'catalogue'), { recursive: true })
+  writeFileSync(join(dir, 'catalogue/watcher.db.gz'), 'not gzip')
+  writeFileSync(join(dir, 'catalogue/watcher.db.json'), '{"version":"broken"}')
+  const failed = await read(await admin('POST', '/requests/check'))
+  assert.equal(failed.status, 500)
+  assert.equal(failed.body.error.code, 'CHECK_FAILED')
+  assert.match(failed.body.error.message, /The request check failed: /)
+  // The timed check, with no one to answer, still counts it as nothing added.
+  assert.equal(await s.requests.checkCatalogue(), 0)
+  assert.equal((await myRequests(ravi))[0].status, 'asked')
+})
+
+test('asking again for a request older than the newest 200 answers with that request', async () => {
+  const ravi = await reporter('ravi', 'a')
+  const first = (await askFor(ravi, { kind: 'movie', imdb: 'tt0113277', note: 'first' })).body.request
+  const { user_id: user, asked_at: at } = s.db.prepare('SELECT user_id, asked_at FROM request_askers WHERE request_id = ?').get(first.id)
+  // 200 asked since, so the first falls out of the person's list.
+  const req = s.db.prepare(
+    `INSERT INTO requests (id, key, kind, imdb, name, year, season, status, asked_at, updated_at)
+     VALUES (?, ?, 'movie', ?, NULL, NULL, NULL, 'asked', ?, ?)`
+  )
+  const asker = s.db.prepare('INSERT INTO request_askers (request_id, user_id, note, asked_at) VALUES (?,?,NULL,?)')
+  s.db.exec('BEGIN')
+  for (let i = 0; i < 200; i++) {
+    const id = randomUUID()
+    const imdb = `tt${String(9000000 + i)}`
+    req.run(id, imdb, imdb, at + 1 + i, at + 1 + i)
+    asker.run(id, user, at + 1 + i)
+  }
+  s.db.exec('COMMIT')
+  assert.ok(!(await myRequests(ravi)).some((r) => r.id === first.id))
+  const again = await askFor(ravi, { kind: 'movie', imdb: 'tt0113277', note: 'again' })
+  assert.equal(again.status, 201)
+  assert.equal(again.body.request.id, first.id)
+  assert.equal(again.body.request.note, 'again')
+})
+
 test('the requests tables come with an upgrade, and a deleted account takes its requests with it', async () => {
   const { MIGRATIONS } = await import('../src/db.js')
   assert.equal(s.db.prepare('SELECT version FROM schema_version').get().version, MIGRATIONS.length)
@@ -3023,16 +3195,33 @@ test('a room keeps friends on different accounts at the same place', async () =>
   // Someone not in it can't steer it.
   const tom = (await signUp('tom', pc('d'))).body.session
   assert.equal((await post(tom, '/v1/rooms/state', { code, playing: true, position: 5 })).status, 404)
-  // The host leaves: the room carries on with Sita.
+  // How each copy is doing reaches the others; a change's id comes back with it.
+  const status = await post(sita, '/v1/rooms/status', { code, state: 'behind', pos: 1 })
+  assert.deepEqual([status.status, status.body.ok], [200, true])
+  assert.equal((await post(sita, '/v1/rooms/status', { code, state: 'nope' })).status, 400)
+  assert.equal((await post(tom, '/v1/rooms/status', { code, state: 'ready' })).status, 404)
+  const marked = await post(sita, '/v1/rooms/state', { code, playing: false, position: 3, change: 'abc-1' })
+  assert.equal(marked.body.room.change, 'abc-1')
+  // The one who started it leaves: the room carries on with Sita, with no one in charge.
   await post(ravi, '/v1/rooms/leave', { code })
   const after = await sitasLive.last('room')
-  assert.deepEqual([after.room.host, after.room.members.map((m) => m.name)], ['sita', ['sita']])
+  assert.deepEqual([after.room.host, after.room.members.map((m) => m.name)], [null, ['sita']])
   assert.equal((await post(ravi, '/v1/rooms/leave', { code })).status, 404, 'Ravi is in no room')
   // The last to leave closes it.
   await post(sita, '/v1/rooms/leave', { code })
   assert.equal((await post(ravi, '/v1/rooms/join', { code })).status, 404)
   await ravisLive.close()
   await sitasLive.close()
+})
+
+test('the service’s clock, for the apps to measure theirs against', async () => {
+  const ravi = (await signUp('ravi', pc())).body.session
+  now = Date.now() + 1234
+  const said = await read(await viewer('GET', '/v1/time', null, bearer(ravi)))
+  assert.deepEqual([said.status, said.body.now], [200, now])
+  // Rooms' links went with 1.0.23: there was never a route for them here, nor is there now.
+  assert.equal((await viewer('GET', '/join/ABC234', null, bearer(ravi))).status, 404)
+  assert.equal((await viewer('POST', '/v1/rooms/link', { code: 'ABC234' }, bearer(ravi))).status, 404)
 })
 
 test('room codes can’t be found by trying, and rooms nobody is in go', async () => {

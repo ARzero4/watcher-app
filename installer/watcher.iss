@@ -79,15 +79,6 @@ Type: files; Name: "{app}\gamepads_windows_plugin.dll"
 ; stays private to Watcher's folder, so it never touches the system's copy.
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-[Registry]
-; Rooms' links (watcher://join/<CODE>) and invites (watcher://invite/<CODE>) open Watcher. The
-; installed Watcher writes the same at each start if another copy took them; other copies take
-; them only when none is registered, it's gone, or it's older (windows\runner\main.cpp).
-Root: HKCU; Subkey: "Software\Classes\watcher"; ValueType: string; ValueName: ""; ValueData: "URL:Watcher room link"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\watcher"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\watcher\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\watcher.exe"",0"
-Root: HKCU; Subkey: "Software\Classes\watcher\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\watcher.exe"" ""%1"""
-
 [Icons]
 Name: "{autoprograms}\Watcher"; Filename: "{app}\watcher.exe"
 Name: "{autodesktop}\Watcher"; Filename: "{app}\watcher.exe"; Tasks: desktopicon
@@ -100,6 +91,10 @@ Filename: "{app}\watcher.exe"; Flags: nowait; Check: WizardSilent
 [Code]
 const
   CopiesKey = 'Software\dev.abhiman\watcher\Copies';
+  // Where Watcher used to register watcher:// for rooms' and invites' links. Those links are
+  // gone: installing takes the key away, as Watcher does at each start (windows\runner\main.cpp)
+  // and uninstalling does too.
+  LinksKey = 'Software\Classes\watcher';
 
 // Every Watcher that has run on this PC notes its path under CopiesKey (windows\runner\main.cpp):
 // the installed one, a portable one, a development build. They all keep their data in the same
@@ -118,6 +113,12 @@ begin
         Result := True;
 end;
 
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    RegDeleteKeyIncludingSubkeys(HKCU, LinksKey);
+end;
+
 // Watcher's own data goes with it (watcher.exe --uninstall --remove-data, run before its files
 // are removed), and the films it downloaded only if the viewer says so, kept by default and in a
 // silent uninstall. Films in a folder the viewer chose always stay. (Uninstall logs of older
@@ -129,6 +130,7 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     Exit;
+  RegDeleteKeyIncludingSubkeys(HKCU, LinksKey);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM watcher-torrent.exe', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
   if OtherCopy() then

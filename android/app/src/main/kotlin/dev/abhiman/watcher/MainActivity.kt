@@ -605,7 +605,7 @@ class MainActivity : FlutterActivity() {
     }
 
     // A video file another app opened Watcher with ("Open with Watcher" in a file manager, the
-    // VIEW filters in the manifest). Watcher may read it only through Android, so it's opened
+    // VIEW filter in the manifest). Watcher may read it only through Android, so it's opened
     // here, and the player reads it as fd://N, a file descriptor libmpv reads directly. It stays
     // open, held here, until the player says it's done ("closeFile"): the player may open the
     // film again mid-way (after a hiccup), so libmpv mustn't close it after the first time, as
@@ -791,7 +791,6 @@ class MainActivity : FlutterActivity() {
     // one of its own before going there, as any app could send this.
     // A player asked for by another app (no seal: WatchNext.sealed) opens the title's page
     // instead, so a film never starts streaming, perhaps on mobile data, without the viewer.
-    // A room's or an invite's link (watcher://join, watcher://invite) goes to Dart as it came.
     private fun openPlace(intent: Intent?) {
         val place = when (intent?.action) {
             WatchNext.OPEN_PLACE ->
@@ -799,8 +798,6 @@ class MainActivity : FlutterActivity() {
                     ?: intent.dataString)
                     ?.let { if (WatchNext.sealed(this, intent)) it else WatchNext.asTitlePage(it) }
                     ?.takeIf { it.isNotEmpty() }
-            // A room's or an invite's link (the manifest's watcher:// filter), as it came.
-            Intent.ACTION_VIEW -> intent.dataString?.takeIf { intent.data?.scheme == "watcher" }
             else -> null
         } ?: return
         val dart = channel

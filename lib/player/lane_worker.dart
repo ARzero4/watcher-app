@@ -10,6 +10,7 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart' show Listenable;
 
 import 'fast_lane.dart';
+import 'hosts.dart';
 import 'probe.dart';
 
 export 'fast_lane.dart' show LaneOpen, StreamHint;
@@ -17,7 +18,11 @@ export 'fast_lane.dart' show LaneOpen, StreamHint;
 typedef LaneSummary = ({int hosts, int connections, int fetching, int ahead});
 
 class Lane {
-  Lane._();
+  Lane._() {
+    // The player's records of hosts (hosts.dart) hear what the lane learned of them.
+    Hosts.laneSpeed = (uri) => learnedOf(uri)?.speed;
+    Hosts.laneLimit = (uri) => learnedOf(uri)?.limit;
+  }
 
   static final shared = Lane._();
 
@@ -65,6 +70,8 @@ class Lane {
         switch (m[0]) {
           case 'stats':
             _stats(m, 1);
+          case 'hosts':
+            _hosts = (m[1] as Map).cast<String, List<Object?>>();
           case 'done':
             _received = m[3] as int;
             _waiting.remove(m[1] as int)?.complete(m[2]);
@@ -183,21 +190,41 @@ class Lane {
     return result;
   }
 
+  // What the lane learned of hosts, by address, as its thread last said (every few seconds while
+  // it has films): see [learnedOf].
+  Map<String, List<Object?>> _hosts = const {};
+
+  // As FastLane.learnedOf: what the lane learned of the host [link] lands on (where it was seen
+  // to land, or its own address): how fast films came from it in all lately (bytes a second), the
+  // most connections it took at once, and whether more connections added up. Null when nothing
+  // was learned of it. Answered at once, from what the lane's thread last said.
+  ({double? speed, int? limit, bool? capsEach})? learnedOf(Uri link) {
+    if (_isolate == null) return FastLane.learnedOf(link);
+    String origin(Uri u) => '${u.scheme}://${u.host}:${u.port}';
+    final landed = linkLanding(link.toString()) ?? link;
+    final v = _hosts[origin(landed)] ?? _hosts[origin(link)];
+    if (v == null || v.length < 3) return null;
+    return (speed: (v[0] as num?)?.toDouble(), limit: v[1] as int?, capsEach: v[2] as bool?);
+  }
+
   // As FastLane.open: the address to play, and what the host said to the lane's first request,
   // which is the copy's check (see LaneOpen). One that takes longer than [deadline] (a host that
   // trickles its answer) plays directly instead, and what the lane opened meanwhile is let go.
+  // [need]: bytes a second the copy plays at (its size over its length), when known: a host known
+  // to bring less opens it in order (the header, the index, where it resumes, one after another).
   Future<LaneOpen> open(
     String url,
     Map<String, String> headers, {
     List<({String url, Map<String, String> headers})> mirrors = const [],
     ({int total, String? type})? known,
     double? resume,
+    int? need,
   }) async {
     final LaneOpen opened;
     try {
       opened = await _call(
         'open',
-        [url, headers, mirrors, known, resume],
+        [url, headers, mirrors, known, resume, need],
         limit: deadline,
         late: (a) {
           final address = (a as LaneOpen?)?.address;
@@ -260,7 +287,8 @@ class Lane {
   // The longest opening a copy may take through the lane before it plays directly instead.
   static Duration deadline = const Duration(seconds: 12);
 
-  // As FastLane.warm.
+  // As FastLane.warm. [light]: the copy Play would start on (a title page), only its header, index
+  // and where it resumes, kept when the rest doesn't come in time.
   Future<bool> warm(
     String url,
     Map<String, String> headers, {
@@ -269,11 +297,12 @@ class Lane {
     int seconds = 20,
     Duration limit = const Duration(seconds: 25),
     ({int total, String? type})? known,
+    bool light = false,
   }) async {
     try {
       return await _call(
         'warm',
-        [url, headers, fraction, bytesPerSecond, seconds, limit, known],
+        [url, headers, fraction, bytesPerSecond, seconds, limit, known, light],
         // Its own limit, and the host's first answer before it.
         limit: limit + const Duration(seconds: 15),
       ) as bool;
@@ -424,6 +453,7 @@ Future<Object?> _do(FastLane lane, String method, List<Object?> a) async {
           mirrors: (a[2] as List).cast<({String url, Map<String, String> headers})>(),
           known: a[3] as ({int total, String? type})?,
           resume: a[4] as double?,
+          need: a.length > 5 ? a[5] as int? : null,
         );
       } on Object {
         // Read directly instead.
@@ -475,6 +505,7 @@ Future<Object?> _do(FastLane lane, String method, List<Object?> a) async {
           seconds: a[4] as int,
           limit: a[5] as Duration,
           known: a.length > 6 ? a[6] as ({int total, String? type})? : null,
+          light: a.length > 7 && a[7] == true,
         );
       } on Object {
         return false;
@@ -513,8 +544,19 @@ void _run(List<Object?> start) {
   final calls = ReceivePort();
   reply.send(calls.sendPort);
   var said = '';
+  // What was learned of hosts, said every few seconds when it changed (Lane.learnedOf).
+  var hostsSaid = '';
+  var tick = 0;
   Timer? ticks;
   void tell() => ticks ??= Timer.periodic(const Duration(milliseconds: 500), (_) {
+    if (tick++ % 6 == 0) {
+      final hosts = FastLane.learnedHosts();
+      final key = hosts.toString();
+      if (key != hostsSaid) {
+        hostsSaid = key;
+        reply.send(['hosts', hosts]);
+      }
+    }
     final now = _now(lane);
     final key = now.join(',');
     if (key != said) {

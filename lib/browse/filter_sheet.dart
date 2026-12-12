@@ -342,17 +342,16 @@ class FilterPanel extends StatelessWidget {
               children: [
                 _Plain(
                   label: 'Clear all',
-                  onTap:
-                      (view?.chosen ?? 0) - (chip ? state['type']!.length : 0) == 0 &&
-                          sort == defaultSort
-                      ? null
-                      : () => router.go(
-                          filterHref(kind, params, {
-                            ...noFilters(),
-                            if (chip) 'type': state['type'] ?? const [],
-                          }, defaultSort),
-                          replace: place.listing,
-                        ),
+                  enabled:
+                      (view?.chosen ?? 0) - (chip ? state['type']!.length : 0) != 0 ||
+                      sort != defaultSort,
+                  onTap: () => router.go(
+                    filterHref(kind, params, {
+                      ...noFilters(),
+                      if (chip) 'type': state['type'] ?? const [],
+                    }, defaultSort),
+                    replace: place.listing,
+                  ),
                 ),
                 Tap(
                   onTap: close,
@@ -454,21 +453,26 @@ class _OpensFocusedState extends State<_OpensFocused> {
 }
 
 class _Plain extends StatelessWidget {
-  const _Plain({required this.label, required this.onTap});
+  const _Plain({required this.label, required this.onTap, this.enabled = true});
 
   final String label;
-  final VoidCallback? onTap;
+  final VoidCallback onTap;
+  // Grey with nothing to clear, and a press does nothing; still focusable, so a remote's focus
+  // stays on it once it has cleared.
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) => Tap(
-    onTap: onTap,
+    onTap: () {
+      if (enabled) onTap();
+    },
     builder: (_, hover) => Padding(
       padding: const EdgeInsets.symmetric(vertical: Space.s2),
       child: Text(
         label,
-        style: textStyle(weight: 500, height: 1.2, color: onTap == null ? Tone.silver : Tone.print)
+        style: textStyle(weight: 500, height: 1.2, color: enabled ? Tone.print : Tone.silver)
             .copyWith(
-              decoration: onTap == null ? TextDecoration.none : TextDecoration.underline,
+              decoration: enabled ? TextDecoration.underline : TextDecoration.none,
               decorationColor: hover ? Tone.print : Tone.ruleStrong,
             ),
       ),

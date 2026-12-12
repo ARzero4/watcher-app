@@ -72,6 +72,10 @@ void main() {
     expect(found.startB, closeTo(40, 2));
     expect(found.endB, closeTo(100, 2));
     expect(sureOf(found), greaterThan(0.5));
+    // The ends where the intro ends, not a second after it (a smoothing that trailed behind).
+    expect(found.endA, closeTo(160, 0.6));
+    expect(found.endB, closeTo(100, 0.6));
+    expect(found.startA, closeTo(100, 0.6));
   });
 
   test('episodes with nothing in common share nothing', () {

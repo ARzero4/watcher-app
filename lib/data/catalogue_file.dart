@@ -50,6 +50,35 @@ class CatalogueFile {
   File get _version => File('$path.version');
   File get _nextVersion => File('$path.next.version');
   File get _patch => File('$path.patch.gz');
+  // Which version the patch (or the part of it here) is for, so a download cut short, or a patch
+  // that couldn't go in for want of room, carries on rather than comes again.
+  File get _patchVersion => File('$path.patch.gz.version');
+
+  // The room left on the catalogue's drive (null: can't be told), for a test to stand in for.
+  static Future<int?> Function(String folder) freeSpace = (_) async => null;
+
+  // Out of room at the last try: the looks Watcher makes by itself wait a while before trying
+  // again (App.lookForCatalogue), longer each time, up to [_mostRoomWait].
+  DateTime? _noRoomAt;
+  var _noRoomWait = const Duration(minutes: 30);
+  static const _mostRoomWait = Duration(hours: 12);
+
+  // Whether a look made by itself should wait, after the device was out of room.
+  bool waitingForRoom([DateTime? now]) {
+    final at = _noRoomAt;
+    return at != null && (now ?? DateTime.now()).difference(at) < _noRoomWait;
+  }
+
+  void _outOfRoom() {
+    final first = _noRoomAt == null;
+    _noRoomAt = DateTime.now();
+    if (!first) {
+      final twice = _noRoomWait * 2;
+      _noRoomWait = twice > _mostRoomWait ? _mostRoomWait : twice;
+    }
+  }
+
+  static const _noRoom = 'This device is out of space. Free up some room and try again.';
   // What SQLite writes beside the waiting copy while a patch goes in. One left by an app closed
   // mid-patch is a hot journal: SQLite would roll it into the next copy (or refuse to open it
   // read-only), so it goes before anything is written there.
@@ -193,8 +222,15 @@ class CatalogueFile {
         patch['bytes'] is int &&
         patch['from'] is String &&
         patch['from'] == await _local()) {
-      Future<void> clear() async {
-        for (final f in [_patch, _next, _nextVersion, ..._nextJournals]) {
+      // [keepPatch]: the patch (or the part of it here) stays, to carry on from or go in once
+      // there's room; the half-made copy always goes.
+      Future<void> clear({bool keepPatch = false}) async {
+        for (final f in [
+          if (!keepPatch) ...[_patch, _patchVersion],
+          _next,
+          _nextVersion,
+          ..._nextJournals,
+        ]) {
           try {
             if (await f.exists()) await f.delete();
           } on FileSystemException {
@@ -205,20 +241,36 @@ class CatalogueFile {
 
       try {
         await _patched(patch['bytes'] as int, patch['from'] as String, version);
+        _noRoomAt = null;
+        _noRoomWait = const Duration(minutes: 30);
         return null;
       } on _Moved {
         await clear();
         rethrow;
+      } on _NoRoom {
+        // Not even started: the whole file, five times the size, would fit no better.
+        _outOfRoom();
+        return _noRoom;
       } on FileSystemException catch (e) {
-        await clear();
-        return diskFull(e)
-            ? 'This device is out of space. Free up some room and try again.'
-            : 'Watcher couldn’t save the catalogue on this device. Try again.';
+        final full = diskFull(e);
+        await clear(keepPatch: full);
+        if (full) _outOfRoom();
+        return full ? _noRoom : 'Watcher couldn’t save the catalogue on this device. Try again.';
+      } on SqliteException catch (e) {
+        // SQLite ran out of room putting the patch in: the patch stays for when there's room,
+        // and the whole file isn't fetched instead. Any other error brings the whole file.
+        final full = e.resultCode & 0xff == _sqliteFull;
+        await clear(keepPatch: full);
+        if (full) {
+          _outOfRoom();
+          return _noRoom;
+        }
       } on IOException {
-        await clear();
+        // Carried on from where it stopped, next time.
+        await clear(keepPatch: true);
         return 'The download stopped. Check your connection and try again.';
       } on TimeoutException {
-        await clear();
+        await clear(keepPatch: true);
         return 'The download stopped. Check your connection and try again.';
       } on Object {
         await clear();
@@ -309,30 +361,19 @@ class CatalogueFile {
   // The patch, applied to a copy of the catalogue in use, away from the screen's thread. The
   // copy waits to take over like a whole download.
   Future<void> _patched(int total, String from, String version) async {
-    final response = await api
-        .open('/v1/catalogue/patch$_asking&v=${Uri.encodeQueryComponent(version)}')
-        .timeout(_idle);
-    if (response.statusCode == 409) {
-      await response.drain<void>();
-      throw const _Moved();
+    // A patch of another version, or longer than this one, is no start for it.
+    var have = await _patch.exists() ? await _patch.length() : 0;
+    final of = await _patchVersion.exists() ? await _patchVersion.readAsString() : null;
+    if (have > 0 && (of != version || have > total)) {
+      await _patch.delete();
+      have = 0;
     }
-    if (response.statusCode != 200) {
-      await response.drain<void>();
-      // Not there (or refused): the whole file comes instead.
-      throw FormatException('The catalogue patch answered ${response.statusCode}');
-    }
-    var done = 0;
-    final sink = _patch.openWrite();
-    try {
-      await for (final chunk in response.timeout(_idle)) {
-        sink.add(chunk);
-        done += chunk.length;
-        _onProgress?.call(done / total);
-      }
-    } finally {
-      await sink.close();
-    }
-    if (done != total) throw const HttpException('The patch download ended early');
+    // Room for the patch, the copy it goes into and SQLite's journal beside that copy, which
+    // can come to the copy's size again: checked before anything is fetched, so a full device
+    // doesn't download the patch only to throw it away, every half hour.
+    final free = await freeSpace(_db.parent.path).catchError((Object _) => null);
+    if (free != null && free < await _db.length() * 2 + (total - have)) throw const _NoRoom();
+    if (have < total) await _fetchPatch(total, have, version);
     await _unready();
     await _dropJournals();
     await _db.copy(_next.path);
@@ -344,6 +385,40 @@ class CatalogueFile {
     await Isolate.run(() => checkCatalogue(db, version: version));
     await _nextVersion.writeAsString(version);
     await _patch.delete();
+    if (await _patchVersion.exists()) await _patchVersion.delete();
+  }
+
+  // The patch, from [have] bytes on when part of it is here already (as the whole file's
+  // download carries on).
+  Future<void> _fetchPatch(int total, int have, String version) async {
+    if (have == 0) await _patchVersion.writeAsString(version);
+    final response = await api
+        .open(
+          '/v1/catalogue/patch$_asking&v=${Uri.encodeQueryComponent(version)}',
+          headers: {if (have > 0) HttpHeaders.rangeHeader: 'bytes=$have-'},
+        )
+        .timeout(_idle);
+    if (response.statusCode == 409) {
+      await response.drain<void>();
+      throw const _Moved();
+    }
+    if (response.statusCode != 200 && response.statusCode != 206) {
+      await response.drain<void>();
+      // Not there (or refused): the whole file comes instead.
+      throw FormatException('The catalogue patch answered ${response.statusCode}');
+    }
+    var done = response.statusCode == 206 ? have : 0;
+    final sink = _patch.openWrite(mode: done > 0 ? FileMode.append : FileMode.write);
+    try {
+      await for (final chunk in response.timeout(_idle)) {
+        sink.add(chunk);
+        done += chunk.length;
+        _onProgress?.call(done / total);
+      }
+    } finally {
+      await sink.close();
+    }
+    if (done != total) throw const HttpException('The patch download ended early');
   }
 
   // Throws when one is held, so nothing is written where SQLite could roll it back in.
@@ -371,6 +446,14 @@ class CatalogueFile {
 class _Moved implements Exception {
   const _Moved();
 }
+
+// Too little room on the device for the patch to go in.
+class _NoRoom implements Exception {
+  const _NoRoom();
+}
+
+// SQLite's "database or disk is full".
+const _sqliteFull = 13;
 
 // What a download is, by its first bytes: gzip (format 1 and 2, and what an older service
 // sends) or zstd (format 3).

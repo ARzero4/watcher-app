@@ -511,9 +511,6 @@ Future<void> _queue(List<Future<void> Function()> steps) {
 }
 
 @visibleForTesting
-Future<void> get windowSettled => _changing;
-
-@visibleForTesting
 void resetWindowModes() {
   fullscreen.value = false;
   pictureInPicture.value = false;

@@ -150,13 +150,10 @@ void main() {
     expect(people, isNull);
   });
 
-  test('names fold as the table folds them, and file under the surname', () {
+  test('names fold as the table folds them', () {
     expect(foldName('  Penélope   Cruz '), 'penelope cruz');
     expect(foldName('Robert Downey Jr.'), 'robert downey jr');
     expect(foldName("Lupita Nyong'o"), 'lupita nyongo');
-    expect(surnameKey('Christopher Nolan'), 'nolan christopher nolan');
-    expect(surnameKey('Robert Downey Jr.'), 'downey robert downey');
-    expect(surnameKey('Zendaya'), 'zendaya zendaya');
   });
 
   test('a person\'s titles and a title\'s people, in role and billing order', () {
@@ -177,10 +174,6 @@ void main() {
       'memento-2000',
       'dunkirk-2017',
     });
-    // Read away from the screen in the app; here at once.
-    p.readFirstsNow();
-    expect(p.directors!['tenet-2020'], 'Christopher Nolan');
-    expect(p.leads!['inception-2010'], 'Leonardo DiCaprio');
   });
 
   // A catalogue whose people can't be read (tables of the right names, but not the shape asked
@@ -205,27 +198,7 @@ void main() {
     await ticks();
     expect(creditsPending('christopher nolan'), isFalse);
     expect(creditHits('christopher nolan'), isEmpty);
-
-    final p = People.of(db);
-    expect(p.directors, isNull);
-    await ticks();
-    expect(p.directors, isEmpty);
   });
-
-  test(
-    'the firsts for the sorts are read away from the screen, then the lists sorted again',
-    () async {
-      final p = People.of(use(build()));
-      expect(p.directors, isNull);
-      final ticked = creditSearches.value;
-      await Future.doWhile(() async {
-        await Future<void>.delayed(const Duration(milliseconds: 20));
-        return creditSearches.value == ticked;
-      });
-      expect(p.directors!['tenet-2020'], 'Christopher Nolan');
-      expect(p.leads!['inception-2010'], 'Leonardo DiCaprio');
-    },
-  );
 
   test('search finds people by any word of the name, most titles first', () async {
     final path = build();
@@ -276,34 +249,6 @@ void main() {
     // The address keeps it, and Clear all clears it.
     expect(writeFilters(const {}, view.state, defaultSort), {'people': 'penelope cruz'});
     expect(writeFilters(const {'people': 'x'}, noFilters(), defaultSort), isEmpty);
-  });
-
-  test('My list\'s sorts by director and by lead actor go by surname, nobody known last', () {
-    final path = build();
-    // The firsts are read away from the screen in the app; here at once.
-    People.of(use(path)).readFirstsNow();
-    final rows = Catalogue.readAll(path);
-    final films = rows.where((m) => !m.series).toList()..sort(byDirector);
-    // Allen, Almodóvar, then Nolan's in the order they came out.
-    expect(films.map((m) => m.slug), [
-      'vicky-cristina-barcelona-2008',
-      'volver-2006',
-      'memento-2000',
-      'inception-2010',
-      'dunkirk-2017',
-      'tenet-2020',
-    ]);
-    final byLeads = ([...rows]..sort(byLead)).map((m) => m.slug);
-    // Cruz (twice), DiCaprio, McConaughey (a series' lead), Pearce, Washington, Whitehead.
-    expect(byLeads, [
-      'volver-2006',
-      'vicky-cristina-barcelona-2008',
-      'inception-2010',
-      'true-detective-2014',
-      'memento-2000',
-      'tenet-2020',
-      'dunkirk-2017',
-    ]);
   });
 
   test('a search finds titles through anyone credited, after those found by name', () async {

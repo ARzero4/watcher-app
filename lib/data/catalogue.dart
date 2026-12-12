@@ -130,7 +130,7 @@ class Title {
 }
 
 // The word a name is known by in a caption: its last, past a suffix ("Jr.", "III") and initials
-// ("Sundar C", "Ashok D.", "J.J."), as people.dart's surnameKey files names past a suffix. A name
+// ("Sundar C", "Ashok D.", "J.J."), as a filing order goes past a suffix. A name
 // of initials alone keeps its last word.
 const nameSuffixes = {'jr', 'sr', 'ii', 'iii', 'iv'};
 final _initials = RegExp(r'^(\p{L}\.)+$', unicode: true);

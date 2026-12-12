@@ -16,6 +16,10 @@ import 'fake_hosts.dart';
 const mb = 1024 * 1024;
 
 void main() {
+  // How the lane fetches once a film plays: every film here opens with its parts all at once, as
+  // on a host known to add up (opening in order is fast_lane_test's and lane_faults_test's).
+  setUpAll(() => FastLane.openInOrder = false);
+  tearDownAll(() => FastLane.openInOrder = true);
   tearDown(() {
     FastLane.shared.release();
     // Each test's host starts as new, whatever an earlier one on the same port taught the lane.

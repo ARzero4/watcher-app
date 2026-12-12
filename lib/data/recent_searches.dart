@@ -22,9 +22,10 @@ class RecentSearches extends ChangeNotifier {
   }
 
   // The file again, after another account's searches were put aside (account_files.dart).
-  void reload() {
+  // [empty]: the file couldn't be put aside and is still theirs, so none are read from it.
+  void reload({bool empty = false}) {
     _words.clear();
-    _read();
+    if (!empty) _read();
     notifyListeners();
   }
 

@@ -1,9 +1,23 @@
 // Watch together, through the service alone (no device ever reaches another directly). Each
 // signed-in app keeps one stream open here (GET /v1/live, Server-Sent Events). Someone starts a
-// room for what they're watching and passes its code to friends, on other accounts. Each plays
-// the same title on their own copy; the room holds only where it is (playing or paused, the
-// place, and when that was so), and every change one of them makes goes to the rest through
-// their streams. The streams also carry news for every app (hidden.js's new version).
+// room for what they're watching and reads its six-letter code out to friends, on other accounts
+// (there are no links). Each plays the same title on their own copy; the room holds only where it
+// is (playing or paused, the place, and when that was so), and every change one of them makes
+// goes to the rest through their streams. Everyone in a room is equal: anyone plays, pauses,
+// skips or changes the episode, and the room carries on when the one who started it leaves.
+//
+// Waiting for everyone: after a change, a member whose copy is loading says so (POST
+// /v1/rooms/status, state "loading"); the room then stands still (`held` names who it waits for)
+// until they all say they're ready, or 10 s have passed, and goes on from where it stood. Once
+// per member for each change. Members' states (ready, loading, behind, and how far) show to the
+// others; those reports reach the streams at most twice a second. Apps from before 1.0.23 never
+// report, so never hold a room; they see a held room as paused for a moment.
+//
+// A change can carry an id the app chose (`change`), given back with the room it made, so an app
+// knows its own change come back down its stream. GET /v1/time is the service's clock alone, for
+// the apps to measure it against theirs.
+//
+// The streams also carry news for every app (hidden.js's new version).
 //
 // Play on another device (POST /v1/live/command and /v1/live/status) and a room's reactions
 // (POST /v1/rooms/react) were taken out on 11 Dec 2026: older apps asking for them get the usual
@@ -31,7 +45,14 @@ export const LIVE = {
   // longest.
   roomIdleMs: 30 * 60 * 1000,
   roomMs: 8 * 60 * 60 * 1000,
+  // How long a room waits for members still loading after a change, and how often members'
+  // states reach the streams at most.
+  holdMs: 10 * 1000,
+  statusGapMs: 500,
 }
+
+const STATES = new Set(['loading', 'ready', 'behind'])
+const CHANGE = /^[A-Za-z0-9_-]{1,40}$/
 
 // No 0, O, 1, I or L, so a code survives being read out.
 const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
@@ -54,7 +75,13 @@ function titleOf(body) {
 
 const event = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
 
-export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
+export function liveHub({ clock = Date.now, limits = LIVE, timers = { set: setTimeout, clear: clearTimeout } } = {}) {
+  limits = { ...LIVE, ...limits }
+  const later = (fn, ms) => {
+    const t = timers.set(fn, ms)
+    t?.unref?.()
+    return t
+  }
   // Each device's open stream, by the device's id.
   const streams = new Map()
   // Rooms by code, and the room each person is in.
@@ -132,15 +159,24 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
     slug: room.slug,
     ep: room.ep,
     title: room.title,
-    playing: room.playing,
+    // Standing still while it waits for someone.
+    playing: room.playing && room.held.size === 0,
     position: room.position,
     at: room.at,
     version: room.version,
     by: room.by,
+    // Who started it, while they're in it: only a name now (anyone steers), kept for older apps'
+    // "You joined Ravi's room".
     host: room.members.get(room.host)?.name ?? null,
+    // The id the app that made this change gave it; none for anything else (a hold, a join).
+    change: room.change ?? null,
+    // Whom the room is waiting for, standing still meanwhile.
+    held: [...room.held].map((id) => room.members.get(id)?.name).filter(Boolean),
     members: [...room.members.values()].map((m) => ({
       name: m.name,
       on: streams.get(m.deviceId)?.userId === m.userId,
+      state: m.state ?? 'loading',
+      behindBy: m.state === 'behind' ? m.behindBy ?? 0 : 0,
     })),
   })
 
@@ -150,7 +186,40 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
       if (s?.userId === m.userId) s.push(name, { ...data, now: clock() })
     }
   }
-  const tellRoom = (room) => broadcast(room, 'room', { room: view(room) })
+  const tellRoom = (room) => {
+    timers.clear(room.soon)
+    room.soon = null
+    room.told = clock()
+    broadcast(room, 'room', { room: view(room) })
+  }
+  // Members' states only: at most twice a second, the newest of them.
+  const tellSoon = (room) => {
+    if (room.soon) return
+    const wait = (room.told ?? -Infinity) + limits.statusGapMs - clock()
+    if (wait <= 0) return tellRoom(room)
+    room.soon = later(() => {
+      room.soon = null
+      if (rooms.get(room.code) === room) tellRoom(room)
+    }, wait)
+  }
+
+  // Where the film is now, by the room.
+  const placeOf = (room, now = clock()) =>
+    room.playing && room.held.size === 0
+      ? Math.round((room.position + Math.max(0, now - room.at) / 1000) * 1000) / 1000
+      : room.position
+
+  // The room stops waiting (everyone it waited for ready, or the time up): on from where it
+  // stood.
+  function goOn(room) {
+    timers.clear(room.holdEnds)
+    room.holdEnds = null
+    room.held.clear()
+    room.at = clock()
+    room.version += 1
+    room.change = null
+    tellRoom(room)
+  }
 
   function tidyRooms() {
     const now = clock()
@@ -162,6 +231,8 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
   }
 
   function close(room) {
+    timers.clear(room.holdEnds)
+    timers.clear(room.soon)
     rooms.delete(room.code)
     for (const id of room.members.keys()) if (roomOf.get(id) === room.code) roomOf.delete(id)
     broadcast(room, 'room', { room: null, closed: room.code })
@@ -173,12 +244,21 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
     room.members.delete(me.user.id)
     roomOf.delete(me.user.id)
     if (room.members.size === 0) return close(room)
-    // The room carries on with the one who joined first after its host.
-    if (room.host === me.user.id) room.host = room.members.keys().next().value
+    // The room carries on as it was; it no longer waits for one who left.
+    if (room.held.delete(me.user.id) && room.held.size === 0) return goOn(room)
     tellRoom(room)
   }
 
-  const member = (me) => ({ userId: me.user.id, name: me.user.username, deviceId: me.deviceId })
+  const member = (me) => ({
+    userId: me.user.id,
+    name: me.user.username,
+    deviceId: me.deviceId,
+    state: 'loading',
+    behindBy: 0,
+    // The change (its version) this member last held the room for.
+    heldFor: 0,
+  })
+  const changeOf = (body) => (typeof body.change === 'string' && CHANGE.test(body.change) ? body.change : null)
 
   function create(me, body) {
     tidyRooms()
@@ -204,10 +284,17 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
       members: new Map([[me.user.id, member(me)]]),
       created: now,
       touched: now,
+      // The version of the last change members can wait for, and when it was.
+      changed: 1,
+      changedAt: now,
+      change: changeOf(body),
+      held: new Set(),
     }
     rooms.set(code, room)
     roomOf.set(me.user.id, code)
-    return { room: view(room), now }
+    const made = view(room)
+    room.change = null
+    return { room: made, now }
   }
 
   // Null for a code that isn't a room, so the caller can count wrong guesses.
@@ -220,7 +307,7 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
       if (room.members.size >= limits.members) throw new AccountError(409, 'ROOM_FULL', 'That room is full.')
       if (roomOf.get(me.user.id) !== code) leaveAny(me)
     }
-    room.members.set(me.user.id, member(me))
+    room.members.set(me.user.id, { ...member(me), heldFor: room.members.get(me.user.id)?.heldFor ?? 0 })
     roomOf.set(me.user.id, code)
     room.touched = clock()
     tellRoom(room)
@@ -248,14 +335,63 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
     const position = seconds(body.position)
     if (position === null || typeof body.playing !== 'boolean') throw bad()
     if (body.slug != null) Object.assign(room, titleOf(body))
+    // A change ends any wait: it's the new place everyone goes to.
+    timers.clear(room.holdEnds)
+    room.holdEnds = null
+    room.held.clear()
     room.playing = body.playing
     room.position = position
     room.at = clock()
     room.version += 1
+    room.changed = room.version
+    room.changedAt = room.at
+    room.change = changeOf(body)
     room.by = me.user.username
     room.touched = room.at
     tellRoom(room)
-    return { room: view(room), now: room.at }
+    // The id goes with this change's own word only, not later news of the room.
+    const made = view(room)
+    room.change = null
+    return { room: made, now: room.at }
+  }
+
+  // A member says how their copy is doing: loading, ready (playing or paused with the room), or
+  // behind, at [pos]. Loading just after a change holds the room for them, once for that change.
+  function status(me, body) {
+    const room = inRoom(me, body)
+    if (!STATES.has(body.state)) throw bad()
+    const pos = body.pos == null ? null : seconds(body.pos)
+    const m = room.members.get(me.user.id)
+    const now = clock()
+    m.state = body.state
+    m.behindBy = body.state === 'behind' && pos !== null ? Math.max(0, Math.round((placeOf(room, now) - pos) * 10) / 10) : 0
+    room.touched = now
+    if (
+      body.state === 'loading' &&
+      room.playing &&
+      m.heldFor !== room.changed &&
+      now - room.changedAt <= limits.holdMs
+    ) {
+      m.heldFor = room.changed
+      if (room.held.size === 0) {
+        // Standing still where it is now, until they're ready or the wait is up.
+        room.position = placeOf(room, now)
+        room.at = now
+        room.version += 1
+        room.change = null
+        room.holdEnds = later(() => {
+          if (rooms.get(room.code) === room) goOn(room)
+        }, limits.holdMs)
+      }
+      room.held.add(me.user.id)
+      tellRoom(room)
+    } else if (body.state !== 'loading' && room.held.delete(me.user.id) && room.held.size === 0) {
+      goOn(room)
+    } else {
+      tellSoon(room)
+    }
+    // A change id said with it is given back, so the app knows its own word.
+    return { ok: true, change: changeOf(body), now }
   }
 
   // An account disabled or deleted: its streams closed and its room left, at once.
@@ -271,6 +407,7 @@ export function liveHub({ clock = Date.now, limits = LIVE } = {}) {
     join,
     leave,
     state,
+    status,
     drop,
     tidyRooms,
     // To every stream open, whoever's: news for all the apps (hidden.js's new version, say).

@@ -22,7 +22,7 @@ class MovingShelves extends StatefulWidget {
     required this.router,
     this.between = const [],
     this.hide,
-    this.sky,
+    this.stars = false,
     this.bleed = false,
     this.end,
     this.keepHead = false,
@@ -40,8 +40,8 @@ class MovingShelves extends StatefulWidget {
   // The shelves run the window's whole width, their headings on its edge margin (Home's).
   final bool bleed;
 
-  // Stars in the black under the last shelf, with this seed (Home); none when null.
-  final int? sky;
+  // Stars in the black under the last shelf (Home, a title page, Browse).
+  final bool stars;
 
   // Titles kept off the shelves (marked Not for me).
   final bool Function(String slug)? hide;
@@ -157,7 +157,6 @@ class _MovingShelvesState extends State<MovingShelves> {
     final size = MediaQuery.sizeOf(context);
     final gap = shelfGap(size);
     final between = phoneLayout(size) ? gap : shelfAfter - conveyorFoot;
-    final sky = widget.sky;
     // Each part on its own layer, so the trails moving under them draw none of them again; built
     // only as it comes near the window.
     Widget part(Widget b) => RepaintBoundary(
@@ -199,14 +198,18 @@ class _MovingShelvesState extends State<MovingShelves> {
       );
     }
 
-    // Under the last shelf: the end of the page, with a few stars in its black.
-    Widget foot() => sky != null && starsWanted(size)
-        ? RepaintBoundary(
-            child: SizedBox(
-              height: max(gap, (size.height * 0.3).clamp(160.0, 320.0)),
-              width: double.infinity,
-              child: StarField(seed: sky, twinkle: true),
+    // Under the last shelf: the end of the page, with a few stars in its black (less of it on a
+    // phone).
+    Widget foot() => widget.stars
+        ? SizedBox(
+            height: max(
+              gap,
+              nearStars(size)
+                  ? (size.height * 0.22).clamp(120.0, 200.0)
+                  : (size.height * 0.3).clamp(160.0, 320.0),
             ),
+            width: double.infinity,
+            child: const StarField(),
           )
         : SizedBox(height: widget.end ?? gap);
     return _ShelfList(

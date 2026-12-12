@@ -1,8 +1,6 @@
 // Android TV's Continue watching row on the TV's home screen: what Watcher's own Continue
 // watching holds, as the TV's list takes it (WatchNext.kt), and the places a tap on one may open.
-import '../access/invite_link.dart' show inviteCodeFrom;
 import '../data/catalogue.dart' as data;
-import '../player/room_link.dart' show roomCodeFrom;
 import '../player/streams.dart' show watchHref;
 
 // The most titles Watcher puts in the TV's row, the latest watched first.
@@ -53,14 +51,10 @@ List<Map<String, Object?>> watchNextEntries(
 
 // A place in Watcher a tap on the TV's row asked to open: a film's or an episode's player, or a
 // title's page; or My list, from a notification about new episodes of several series (older ones
-// said "/coming"); or a room to join, from a room's link (watcher://join/<CODE>, room_link.dart), as
-// "/join/<CODE>"; or an invite (watcher://invite/<CODE>, invite_link.dart), as "/invite/<CODE>".
-// Anything else is refused, as any app on the TV could ask. (MainActivity turns a player asked
+// said "/coming"). Anything else is refused, as any app on the TV could ask. (MainActivity turns a player asked
 // for by another app into the title's page: a film never starts streaming by itself.)
 String? placeFrom(Object? said) {
   if (said is! String || said.length > 300) return null;
-  if (roomCodeFrom(said) case final code?) return '/join/$code';
-  if (inviteCodeFrom(said) case final code?) return '/invite/$code';
   final uri = Uri.tryParse(said);
   if (uri == null || uri.hasScheme || uri.hasAuthority || uri.hasFragment) return null;
   if (uri.path == '/list' || uri.path == '/coming') return uri.hasQuery ? null : '/list';

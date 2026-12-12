@@ -155,10 +155,16 @@ endif()
 set(WATCHER_ENGINE "${CMAKE_CURRENT_SOURCE_DIR}/../engine/out/windows/libmpv-2.dll")
 if(EXISTS "${WATCHER_ENGINE}")
   install(FILES "${WATCHER_ENGINE}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+else()
+  # Not fatal, so a debug build works without it; tool/package-windows.ps1 refuses to package.
+  message(WARNING "No ${WATCHER_ENGINE}: this build has no libmpv-2.dll and can't be packaged")
 endif()
 
 # The legal-torrent helper (see torrent/), built with `cargo build --release` there.
 set(WATCHER_TORRENT "${CMAKE_CURRENT_SOURCE_DIR}/../torrent/target/release/watcher-torrent.exe")
 if(EXISTS "${WATCHER_TORRENT}")
   install(PROGRAMS "${WATCHER_TORRENT}" DESTINATION "${CMAKE_INSTALL_PREFIX}" COMPONENT Runtime)
+else()
+  # Not fatal, so a debug build works without it; tool/package-windows.ps1 refuses to package.
+  message(WARNING "No ${WATCHER_TORRENT}: run cargo build --release in torrent/ (this build can't be packaged)")
 endif()

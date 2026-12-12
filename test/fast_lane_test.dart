@@ -37,21 +37,6 @@ Future<HttpServer> slowHost(Uint8List file, {bool ranges = true}) async {
   return server;
 }
 
-// The start of an MKV whose table (SeekHead) says its index (Cues) is [cues] bytes into the
-// file, then the first cluster of pictures. [id] names what the table points to.
-Uint8List mkvStart(int cues, {int id = 0x1C53BB6B}) {
-  List<int> four(int n) => [n >> 24 & 0xff, n >> 16 & 0xff, n >> 8 & 0xff, n & 0xff];
-  final header = [0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01];
-  final segment = [0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
-  final start = header.length + segment.length;
-  // Seek: the name of what it points to (SeekID) and its place in the Segment (SeekPosition).
-  final entry = [0x53, 0xAB, 0x84, ...four(id), 0x53, 0xAC, 0x84, ...four(cues - start)];
-  final seek = [0x4D, 0xBB, 0x80 | entry.length, ...entry];
-  final table = [0x11, 0x4D, 0x9B, 0x74, 0x80 | seek.length, ...seek];
-  final cluster = [0x1F, 0x43, 0xB6, 0x75, 0x84, 0, 0, 0, 0];
-  return Uint8List.fromList([...header, ...segment, ...table, ...cluster]);
-}
-
 Future<Uint8List> fetch(String url, [String? range]) async {
   final http = HttpClient();
   try {
@@ -367,9 +352,25 @@ void main() {
       expect(heard.waited, isNotNull);
       final (_, got) = await readSome(opened.address, 0, 64 * 1024);
       expect(got, filmBytes(0, 64 * 1024));
-      // No separate check: the start was asked for once, and while the player waits for its
-      // first bytes only the part after it is fetched too (and the rest of the first part, in
-      // stretches over connections of their own).
+      // No separate check: the start was asked for once. A host nothing is known of opens in
+      // order: nothing past the first part until the player shows its picture.
+      expect(host.starts.where((s) => s == 0), hasLength(1));
+      expect(host.starts.where((s) => s >= FastLane.part), isEmpty);
+      FastLane.shared.pictured(opened.address);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(host.starts.where((s) => s >= FastLane.part), isNotEmpty);
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('a host whose connections add up opens with the part after the start too', () async {
+      final host = await FakeHost.start(length: 40 * 1024 * 1024, perConnection: 2 * 1024 * 1024);
+      addTearDown(host.close);
+      addTearDown(FastLane.forgetHosts);
+      FastLane.knowHost(Uri.parse(host.url()));
+      final opened = await FastLane.shared.open(host.url(), const {});
+      final (_, got) = await readSome(opened.address, 0, 64 * 1024);
+      expect(got, filmBytes(0, 64 * 1024));
+      // While the player waits for its first bytes only the part after it is fetched too (and
+      // the rest of the first part, in stretches over connections of their own).
       expect(host.starts.where((s) => s == 0), hasLength(1));
       expect(host.starts.where((s) => s >= FastLane.part).toSet(), {FastLane.part});
     }, timeout: const Timeout(Duration(seconds: 30)));
@@ -410,12 +411,41 @@ void main() {
       final mkv = Uint8List(total)..setAll(0, mkvStart(cues));
       final host = await FakeHost.start(bytes: mkv, perConnection: 8 * 1024 * 1024);
       addTearDown(host.close);
+      addTearDown(FastLane.forgetHosts);
+      // A host whose connections add up: all at once, with the parts after them.
+      FastLane.knowHost(Uri.parse(host.url('film.mkv')));
       await FastLane.shared.open(host.url('film.mkv'), const {}, resume: 0.5);
       await Future<void>.delayed(const Duration(milliseconds: 700));
       final part = FastLane.part;
       final middle = total ~/ 2 ~/ part * part;
       expect(host.starts, containsAll([0, part, middle, cues ~/ part * part]));
     }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test(
+      'on a host nothing is known of: the header, then the index, then where it resumes',
+      () async {
+        const total = 96 * 1024 * 1024, cues = 90 * 1024 * 1024 + 4321;
+        final mkv = Uint8List(total)..setAll(0, mkvStart(cues));
+        final host = await FakeHost.start(
+          bytes: mkv,
+          perConnection: 8 * 1024 * 1024,
+          firstByte: const Duration(milliseconds: 100),
+        );
+        addTearDown(host.close);
+        final opened = await FastLane.shared.open(host.url('film.mkv'), const {}, resume: 0.5);
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+        final middle = total ~/ 2 ~/ FastLane.part * FastLane.part;
+        // One after another, each asked for as the one before ends; the header only its first
+        // 1 MB, the index only its first 1 MB, and nothing else until the picture.
+        expect(host.starts, [0, cues, middle]);
+        expect(host.sent, FastLane.firstAsk * 2 + FastLane.part);
+        // The player reads on past the header: the rest of it comes then.
+        final (_, rest) = await readSome(opened.address, FastLane.firstAsk, 64 * 1024);
+        expect(rest, Uint8List.sublistView(mkv, FastLane.firstAsk, FastLane.firstAsk + 64 * 1024));
+        expect(host.starts[3], FastLane.firstAsk);
+      },
+      timeout: const Timeout(Duration(seconds: 30)),
+    );
 
     test('an MKV says where its index is from its first bytes', () {
       expect(mkvIndex(mkvStart(5000000), 90000000), (

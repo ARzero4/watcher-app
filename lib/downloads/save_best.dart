@@ -97,18 +97,29 @@ void Function(HostAnswer) _heard(Stream s) => (a) {
 };
 
 // One press downloads the copy "Best for you"; its note offers "Choose quality", which puts the
-// list up instead (the copy just added goes if it's still to come). [choose] puts the list up
-// at once. What happened, for a note; empty when the viewer closed the list without choosing,
-// or when the note was shown here, with its action.
+// list up instead (the copy just added makes way, if it's still to come, only once another is
+// picked). [choose] puts the list up at once. What happened, for a note; empty when the viewer
+// closed the list without choosing, or when the note was shown here, with its action.
 Future<String> saveChosen(
   BuildContext context,
   data.Title movie,
   String? ep, {
   bool choose = false,
+}) => _saveChosen(context, movie, ep, choose: choose);
+
+// [replacing]: the download "Choose quality" was pressed for, which stays unless another copy
+// is chosen.
+Future<String> _saveChosen(
+  BuildContext context,
+  data.Title movie,
+  String? ep, {
+  bool choose = false,
+  Download? replacing,
 }) async {
   final key = ep == null ? movie.slug : '${movie.slug}/$ep';
   if (app.downloads.copyOf(key) != null) return 'Already downloaded.';
-  if (app.downloads.entryFor(key) != null) return 'Already in Downloads.';
+  final there = app.downloads.entryFor(key);
+  if (there != null && !identical(there, replacing)) return 'Already in Downloads.';
   final watcher = Object();
   final Stream? s;
   try {
@@ -122,14 +133,20 @@ Future<String> saveChosen(
     app.netSpeed.stopTesting(watcher);
   }
   if (s == null) return '';
-  final added = await app.downloads.add(
-    slug: movie.slug,
-    title: movie.title,
-    stream: s,
-    ep: ep,
-    year: movie.year,
-    seasons: movie.seasons,
-  );
+  if (await makeWay(app.downloads, replacing, s) case final said?) return said;
+  final bool added;
+  try {
+    added = await app.downloads.add(
+      slug: movie.slug,
+      title: movie.title,
+      stream: s,
+      ep: ep,
+      year: movie.year,
+      seasons: movie.seasons,
+    );
+  } on DownloadProblem catch (e) {
+    return e.message;
+  }
   if (!added) return 'Already in Downloads.';
   if (context.mounted) await NotifyAsk.shared.after(context, NotifyWhy.download);
   final quality = StreamInfo.of(s).quality;
@@ -147,15 +164,29 @@ Future<String> saveChosen(
     duration: const Duration(seconds: 8),
     action: 'Choose quality',
     onAction: () => unawaited(() async {
-      if (app.downloads.entryFor(key) case final d? when d.state != DownloadState.done) {
-        await app.downloads.remove(d);
-      }
       if (!over.mounted) return;
-      final again = await saveChosen(over, movie, ep, choose: true);
+      final again = await _saveChosen(
+        over,
+        movie,
+        ep,
+        choose: true,
+        replacing: app.downloads.entryFor(key),
+      );
       if (again.isNotEmpty) _note(messenger, again);
     }()),
   );
   return '';
+}
+
+// The download "Choose quality" was pressed for, when [chosen] is picked from the list: kept, and
+// nothing more to do, when it's the same copy ('') or finished meanwhile; otherwise removed, to
+// make way for the one chosen (null: go on and add it).
+Future<String?> makeWay(Downloads downloads, Download? replacing, Stream chosen) async {
+  if (replacing == null || !downloads.items.contains(replacing)) return null;
+  if (replacing.url == chosen.url && replacing.fileIdx == chosen.fileIdx) return '';
+  if (replacing.state == DownloadState.done) return 'Already downloaded.';
+  await downloads.remove(replacing);
+  return null;
 }
 
 // A season, or the whole series, in one go and in one quality. The quality is chosen once, from
@@ -192,16 +223,22 @@ Future<String> saveEpisodes(
   }
   if (chosen == null || !context.mounted) return '';
   final quality = StreamInfo.of(chosen).quality;
-  final added = await app.downloads.addEpisodes(
-    slug: movie.slug,
-    title: movie.title,
-    like: chosen,
-    first: chosen,
-    eps: todo,
-    year: movie.year,
-    seasons: movie.seasons,
-  );
-  if (added > 0 && context.mounted) await NotifyAsk.shared.after(context, NotifyWhy.download);
+  final int added;
+  try {
+    added = await app.downloads.addEpisodes(
+      slug: movie.slug,
+      title: movie.title,
+      like: chosen,
+      first: chosen,
+      eps: todo,
+      year: movie.year,
+      seasons: movie.seasons,
+    );
+  } on DownloadProblem catch (e) {
+    return e.message;
+  }
+  if (added == 0) return 'Nothing was added: every episode of $what is already in Downloads.';
+  if (context.mounted) await NotifyAsk.shared.after(context, NotifyWhy.download);
   final named = quality.startsWith('Unknown') ? '' : ' in $quality';
   return 'Added ${count(added, 'episode')} of $what$named to Downloads.';
 }
@@ -288,15 +325,23 @@ Future<String> saveFilms(BuildContext context, List<data.Title> films) async {
   if (chosen == null || !context.mounted) return '';
   final messenger = ScaffoldMessenger.maybeOf(context);
   final first = todo.first;
-  await app.downloads.add(
-    slug: first.slug,
-    title: first.title,
-    stream: chosen,
-    year: first.year,
-    seasons: first.seasons,
-  );
+  final bool addedFirst;
+  try {
+    addedFirst = await app.downloads.add(
+      slug: first.slug,
+      title: first.title,
+      stream: chosen,
+      year: first.year,
+      seasons: first.seasons,
+    );
+  } on DownloadProblem catch (e) {
+    return e.message;
+  }
   unawaited(() async {
-    final missed = <String>[];
+    // Not added and not there either (its copy taken by another entry): counted as missed.
+    final missed = <String>[
+      if (!addedFirst && app.downloads.entryFor(first.slug) == null) first.title,
+    ];
     for (final m in todo.skip(1)) {
       try {
         if (!await _addLike(m, null, chosen!)) missed.add(m.title);
@@ -592,8 +637,9 @@ class _SaveButtonState extends State<SaveButton> {
           )
         : Icon(there ? Icons.download_done : Icons.download_outlined, size: 22, color: Tone.print);
     return Tap(
+      // Kept pressable while it works, so a remote's focus stays on it; a press then does nothing.
       onTap: working
-          ? null
+          ? () {}
           : there
           ? widget.onOpen
           : save,

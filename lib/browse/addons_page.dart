@@ -49,6 +49,12 @@ class _AddonsPageState extends State<AddonsPage> {
   void initState() {
     super.initState();
     url.addListener(() => setState(() {}));
+    load();
+  }
+
+  // The lists, again from "Try again" after they couldn't be read.
+  void load() {
+    if (problem.isNotEmpty) setState(() => problem = '');
     api.send('GET', '/v1/addons').then(take);
   }
 
@@ -139,7 +145,8 @@ class _AddonsPageState extends State<AddonsPage> {
               const SizedBox(width: Space.s3),
               _Add(
                 label: busy ? 'Adding…' : 'Add',
-                onTap: busy || url.text.trim().isEmpty ? null : submit,
+                enabled: !busy && url.text.trim().isNotEmpty,
+                onTap: submit,
               ),
             ],
           ),
@@ -154,6 +161,17 @@ class _AddonsPageState extends State<AddonsPage> {
         if (problem.isNotEmpty) ...[
           const SizedBox(height: Space.s4),
           Semantics(liveRegion: true, child: Text(problem, style: textStyle())),
+          // The lists never came: they can be asked for again.
+          if (data == null) ...[
+            const SizedBox(height: Space.s4),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: SizedBox(
+                height: controlHeight,
+                child: _Add(label: 'Try again', enabled: true, onTap: load),
+              ),
+            ),
+          ],
         ],
         if (mine.isNotEmpty)
           _Part(
@@ -302,14 +320,19 @@ class _PasteState extends State<_Paste> {
 
 // A FilterButton that takes the height it's given (the control height), beside the address box.
 class _Add extends StatelessWidget {
-  const _Add({required this.label, required this.onTap});
+  const _Add({required this.label, required this.onTap, required this.enabled});
 
   final String label;
-  final VoidCallback? onTap;
+  final VoidCallback onTap;
+  // Drawn faded while there's nothing to add or it's adding; still pressable (doing nothing),
+  // so a remote's focus stays on it rather than dropping when it starts.
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) => Tap(
-    onTap: onTap,
+    onTap: () {
+      if (enabled) onTap();
+    },
     builder: (_, hover) => AnimatedContainer(
       duration: const Duration(milliseconds: 150),
       curve: ease,
@@ -318,10 +341,10 @@ class _Add extends StatelessWidget {
       decoration: BoxDecoration(
         color: Tone.control,
         borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: hover && onTap != null ? Tone.print : Tone.controlEdge),
+        border: Border.all(color: hover && enabled ? Tone.print : Tone.controlEdge),
       ),
       child: Opacity(
-        opacity: onTap == null ? 0.5 : 1,
+        opacity: enabled ? 1 : 0.5,
         child: Text(label, style: textStyle(size: TypeSize.fs15, weight: 500, height: 1.2)),
       ),
     ),

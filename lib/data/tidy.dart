@@ -141,13 +141,22 @@ void _catalogueLeftovers(TidyPlaces at, DateTime now, Tidied t) {
   checkCatalogue(db, whole: false);
   const what = 'catalogue leftovers';
   final inUse = _read('$db.version');
-  final patch = File('$db.patch.gz');
-  if (_old(patch, _hour, now)) _remove(patch, what, t);
+  // A patch that says which version it's for is kept to carry on from, or to go in once there's
+  // room, as a download's part is: until that version is in use, or for a week.
+  final patch = File('$db.patch.gz'), patchVersion = File('$db.patch.gz.version');
+  final patchOf = _read(patchVersion.path);
+  if (patchOf == null
+      ? _old(patch, _hour, now)
+      : patch.existsSync() && (patchOf == inUse || _old(patch, _week, now))) {
+    _remove(patch, what, t);
+  }
+  if (!patch.existsSync() && _old(patchVersion, _day, now)) _remove(patchVersion, what, t);
   final next = File('$db.next'), nextVersion = File('$db.next.version');
   final waiting = _read(nextVersion.path);
   // Not while a patch an hour new is beside it: that patch is going into it, and a copy keeps
   // the old file's time on macOS for the moment before it's dated now.
-  if (_old(next, _hour, now) && !patch.existsSync() && (waiting == null || waiting == inUse)) {
+  final patchNew = patch.existsSync() && !_old(patch, _hour, now);
+  if (_old(next, _hour, now) && !patchNew && (waiting == null || waiting == inUse)) {
     _remove(next, what, t);
     if (nextVersion.existsSync()) _remove(nextVersion, what, t);
   } else if (!next.existsSync() && _old(nextVersion, _hour, now)) {
@@ -226,7 +235,7 @@ void _unfinishedDownloads(TidyPlaces at, DateTime now, Tidied t) {
   walk(root, 0);
 }
 
-final _scratch = RegExp(r'^watcher-(sub-.+\.(vtt|srt)|listen-\d+\.wav|print-\d+\.wav)$');
+final _scratch = RegExp(r'^watcher-(sub-.+\.(vtt|srt|part)|listen-\d+\.wav|print-\d+\.wav)$');
 
 // The player's subtitles and sound samples in the system's temporary folder, the engine's store
 // left by a player that crashed, and the torrent helper's folder where older versions kept it.

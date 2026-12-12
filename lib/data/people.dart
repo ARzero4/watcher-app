@@ -241,71 +241,6 @@ class People {
     return out ?? const {};
   }
 
-  // The first-billed director and lead actor of every title, for the sorts. Reading them goes
-  // through the whole credits table, so it's done once, away from the screen: until they're in,
-  // null, and the sorts go by each title's own credit; then [creditSearches] ticks and the lists
-  // are sorted again.
-  Map<String, String>? get directors => _firstsNow?.directors;
-  Map<String, String>? get leads => _firstsNow?.leads;
-
-  ({Map<String, String> directors, Map<String, String> leads})? get _firstsNow {
-    final now = _firsts;
-    if (now != null || _readingFirsts) return now;
-    _readingFirsts = true;
-    _firstsAway(path).then(
-      (found) {
-        _firsts = found;
-        _keys = Expando<Map<String, String>>();
-        creditSearches.value++;
-      },
-      onError: (Object _) {
-        _firsts = (directors: const {}, leads: const {});
-        // A page waiting on them is let go, as when they come.
-        creditSearches.value++;
-      },
-    );
-    return null;
-  }
-
-  ({Map<String, String> directors, Map<String, String> leads})? _firsts;
-  bool _readingFirsts = false;
-
-  // The same read here and now, for a test.
-  @visibleForTesting
-  void readFirstsNow() {
-    _firsts = firstsFrom(_db);
-    _keys = Expando<Map<String, String>>();
-  }
-
-  // On another thread, sent only the path (a closure here would take the database along).
-  static Future<({Map<String, String> directors, Map<String, String> leads})> _firstsAway(
-    String path,
-  ) => Isolate.run(() => firstsIn(path));
-
-  // Each title's first in the role: its ord 0, as the build counts from 0 (a title without one
-  // falls back to its own credit, directorOf and leadOf). Both roles in one pass over credits.
-  static ({Map<String, String> directors, Map<String, String> leads}) firstsIn(String path) {
-    final db = sqlite3.open(path, mode: OpenMode.readOnly);
-    try {
-      return _hasPeople(db) ? firstsFrom(db) : (directors: const {}, leads: const {});
-    } finally {
-      db.close();
-    }
-  }
-
-  static ({Map<String, String> directors, Map<String, String> leads}) firstsFrom(Database db) {
-    final directors = <String, String>{}, leads = <String, String>{};
-    final director = roles.indexOf('director'), cast = roles.indexOf('cast');
-    for (final r in db.select(
-      'SELECT t.slug, p.name, c.role FROM credits c JOIN titles t ON t.id = c.title '
-      'JOIN persons p ON p.id = c.person WHERE c.ord = 0 AND c.role IN (?, ?)',
-      [director, cast],
-    )) {
-      (r['role'] == director ? directors : leads)[r['slug'] as String] = r['name'] as String;
-    }
-    return (directors: directors, leads: leads);
-  }
-
   List<PersonHit> find(String words, {int limit = 8}) => findIn(_db, words, limit: limit);
 
   // People whose names have every word typed at a word's start ("nolan", "chris nol"), most
@@ -340,44 +275,6 @@ class People {
           db.close();
         }
       });
-}
-
-// Filing order by surname: "Christopher Nolan" files under N, then by the whole name, so one
-// person's titles stay together. A suffix ("Jr.") isn't the surname.
-const _suffixes = {'jr', 'sr', 'ii', 'iii', 'iv'};
-String surnameKey(String name) {
-  final words = foldName(name).split(' ').where((w) => w.isNotEmpty).toList();
-  while (words.length > 1 && _suffixes.contains(words.last)) {
-    words.removeLast();
-  }
-  return words.isEmpty ? '' : '${words.last} ${words.join(' ')}';
-}
-
-// A title's first director and lead actor: from the people table where there is one, else from
-// what the title's row says (a film's director, a series' leads).
-String? directorOf(Title m) => people?.directors?[m.slug] ?? m.director.firstOrNull;
-String? leadOf(Title m) => people?.leads?[m.slug] ?? m.cast.firstOrNull;
-
-// Each title's surname keys, kept until the people's firsts arrive (People.directors), when
-// they're worked out again.
-var _keys = Expando<Map<String, String>>();
-String? _keyOf(Title m, String which, String? Function(Title) name) {
-  final kept = _keys[m] ??= {};
-  if (kept.containsKey(which)) return kept[which]!.isEmpty ? null : kept[which];
-  final n = name(m);
-  final key = n == null ? '' : surnameKey(n);
-  kept[which] = key;
-  return key.isEmpty ? null : key;
-}
-
-// For the sorts: by surname, titles with nobody known last, then by year within each person.
-int byDirector(Title a, Title b) => _bySurname(a, b, 'director', directorOf);
-int byLead(Title a, Title b) => _bySurname(a, b, 'lead', leadOf);
-int _bySurname(Title a, Title b, String which, String? Function(Title) name) {
-  final x = _keyOf(a, which, name), y = _keyOf(b, which, name);
-  if (x == null || y == null) return (x == null ? 1 : 0) - (y == null ? 1 : 0);
-  final c = x.compareTo(y);
-  return c != 0 ? c : (a.year ?? 0).compareTo(b.year ?? 0);
 }
 
 // Titles found through anyone credited in them: a search's words that are names of people

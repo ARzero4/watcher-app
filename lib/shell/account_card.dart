@@ -137,7 +137,8 @@ class _PasswordFormState extends State<PasswordForm> {
           controller: current,
           limit: 200,
           secret: true,
-          autofocus: true,
+          // Not on a TV, where the focus in a box brings up its keyboard at once.
+          autofocus: !onTv,
           onSubmit: submit,
         ),
         const SizedBox(height: Space.s4),

@@ -7,7 +7,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/access/access_client.dart';
 import 'package:watcher/access/access_screen.dart';
 import 'package:watcher/access/code_field.dart';
-import 'package:watcher/access/invite_link.dart';
 import 'package:watcher/access/last_username.dart';
 import 'package:watcher/design/tokens.dart';
 import 'package:watcher/shell/wordmark.dart';
@@ -233,16 +232,9 @@ void main() {
     expect(last.read(), 'Someone', reason: 'kept for the next sign-in');
   });
 
-  testWidgets('an invite link opens Join with its code', (tester) async {
-    addTearDown(() => InviteLinks.waiting.value = null);
-    final api = await open(tester, 'valid');
-    InviteLinks.heard('watcher://invite/K7QM-2HXP-9RTA-W4NC');
-    await tester.pump();
-    await tester.pump();
-    expect(find.text('You’re invited.'), findsOneWidget);
-    expect(api.checks, 1);
-    expect(find.text('Valid for 12 more days'), findsOneWidget);
-    expect(InviteLinks.waiting.value, isNull);
+  testWidgets('Escape and a controller’s B step back from Join', (tester) async {
+    await open(tester, 'valid');
+    await press(tester, 'I have an invite');
     // Escape (a remote's Back, a controller's B) goes back a step.
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump();

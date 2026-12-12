@@ -9,7 +9,6 @@ import 'package:media_kit/media_kit.dart';
 
 import 'access/access_client.dart' show Answer;
 import 'access/access_screen.dart';
-import 'access/invite_link.dart';
 import 'access/last_username.dart';
 import 'android/back.dart';
 import 'android/host.dart';
@@ -33,7 +32,6 @@ import 'player/engine.dart' show Engine;
 import 'player/mini_player.dart';
 import 'player/opened_file.dart';
 import 'player/player_menu.dart' show LastInput;
-import 'player/room_link.dart';
 import 'player/screen_hdr.dart';
 import 'player/together.dart' show Live;
 import 'player/torrents.dart';
@@ -113,10 +111,6 @@ Future<void> main(List<String> args) async {
   // Closing or updating asks first while downloads run or a film is in the small window.
   QuitGuard.watch();
   await saveBeforeClosing(_closingSave);
-  // A room's link Watcher was started with, and those it's handed while open (room_link.dart).
-  await RoomLinks.start(args);
-  // And an invite's link (watcher://invite/<CODE>): Join, with its code filled in.
-  InviteLinks.start(args);
   runApp(const Watcher());
   // What's no longer needed on this device goes, a minute on (data/tidy.dart).
   unawaited(app.tidySoon());
@@ -124,7 +118,7 @@ Future<void> main(List<String> args) async {
 
 Future<void> _startAndroid() async {
   await AndroidHost.start(selfTest: shots.isNotEmpty);
-  handheld = (Platform.isAndroid || Platform.isIOS) && !onTv;
+  handheld = Platform.isAndroid && !onTv;
   // A TV is worked with a remote: nothing is touched, and links are their usual size.
   if (onTv) {
     touchDevice.value = false;
@@ -145,6 +139,7 @@ void Function()? _keepPlace;
 Future<void> _closingSave() async {
   _keepPlace?.call();
   app.playerPrefs.flush();
+  app.downloads.flushList();
   unawaited(app.flushSync());
   final until = DateTime.now().add(const Duration(seconds: 3));
   while (app.store.unsent && !app.offline.value && DateTime.now().isBefore(until)) {
@@ -155,7 +150,7 @@ Future<void> _closingSave() async {
   await app.store.flush().timeout(const Duration(seconds: 1), onTimeout: () {});
 }
 
-final _phone = Platform.isAndroid || Platform.isIOS || portraitPhone;
+final _phone = Platform.isAndroid || portraitPhone;
 const _toTop = Duration(milliseconds: 350);
 const tvOverscan = EdgeInsets.symmetric(horizontal: 48, vertical: 27);
 const pageTextMost = 2.0, barTextMost = 1.3;
@@ -454,12 +449,6 @@ class _GateState extends State<Gate> {
     });
   }
 
-  // A room's link opened Watcher before it was signed in: the room is joined once it is.
-  String? get linkNotice {
-    final code = RoomLinks.waiting.value ?? roomCodeFrom(AndroidHost.openPlace.value);
-    return code == null ? null : 'Sign in, and you’ll join the room $code.';
-  }
-
   Widget get screen => switch (stage) {
     // Only waiting: just the logo. Words come only when there's something to do.
     Stage.starting => WaitScreen(pointer: pointer, title: '', text: ''),
@@ -473,7 +462,7 @@ class _GateState extends State<Gate> {
     Stage.signIn => AccessScreen(
       api: app.api,
       pointer: pointer,
-      notice: notice ?? linkNotice,
+      notice: notice,
       onSignedIn: afterSignIn,
       remembered: LastUsername.at(app.store.file.parent),
     ),
@@ -610,6 +599,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // page still on screen as the one just left.
     if (scroll.hasClients && built == at) leave(at, scroll.offset);
     if (built == at) keepPlace(at);
+    // The last search, which Search (a phone's tab, a TV's or computer's button) comes back to.
+    noteSearch(router);
     if (router.path == '/' || sections.contains(router.path)) {
       app.memory
         ..set('lastPlace', router.here.toString())
@@ -658,6 +649,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     LastInput.watch();
     // Back on Home, scrolled down, first goes to the top; the next Back leaves.
     BackSteps.add(homeToTop);
+    noteSearch(router);
     _keepPlace = keepPlace;
     WidgetsBinding.instance.addPostFrameCallback((_) => openLastPlace());
     inPlayer.value = watching;
@@ -682,20 +674,9 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     if (AndroidHost.openPlace.value != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) => toPlace());
     }
-    // A room's link: the room is joined, also when the link opened Watcher or came while the
-    // sign-in page was up.
-    // An invite's link while signed in: nothing to join with it here.
-    InviteLinks.waiting.addListener(sayInvite);
-    if (InviteLinks.waiting.value != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => sayInvite());
-    }
     // Escape leaves the pages' fullscreen once what has the focus has had it (_LeaveFullscreen).
     escapeLeavesFullscreen = () =>
         mounted && !watching && !handheld && !onTv && fullscreen.value && !typingInBox();
-    RoomLinks.waiting.addListener(toRoomLink);
-    if (RoomLinks.waiting.value != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => toRoomLink());
-    }
     // A video file another app opened Watcher with plays straight away, also when it's what
     // started Watcher, or arrived while the sign-in page was up.
     OpenedFiles.waiting.addListener(toOpenedFile);
@@ -792,34 +773,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     final place = AndroidHost.openPlace.value;
     if (!mounted || place == null) return;
     AndroidHost.openPlace.value = null;
-    // A room's link, from Android (placeFrom): joined, not gone to.
-    if (roomCodeFrom(place) != null) return RoomLinks.heard(place);
     router.go(place);
-  }
-
-  void toRoomLink() {
-    final code = RoomLinks.waiting.value;
-    if (!mounted || code == null) return;
-    RoomLinks.waiting.value = null;
-    unawaited(() async {
-      final said = await RoomLinks.join(
-        code,
-        join: Live.shared.join,
-        current: () => Live.shared.room.value,
-        playerOpen: () => Live.shared.player != null,
-        // Over a film playing here (one that can't be in a room: a file), in its place.
-        open: (href) => router.go(href, replace: router.path.startsWith('/watch/')),
-        // Asked first: any web page or program can hand Watcher a room's link.
-        confirm: (code) async => mounted && await askJoinRoom(context, code),
-      );
-      if (mounted) showNote(context, said);
-    }());
-  }
-
-  void sayInvite() {
-    if (!mounted || InviteLinks.waiting.value == null) return;
-    InviteLinks.waiting.value = null;
-    showNote(context, 'You’re signed in already. An invite is for someone new to Watcher.');
   }
 
   void toOpenedFile() {
@@ -929,12 +883,13 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     AndroidHost.openDownloads.removeListener(toDownloads);
     AndroidHost.openPlace.removeListener(toPlace);
-    RoomLinks.waiting.removeListener(toRoomLink);
-    InviteLinks.waiting.removeListener(sayInvite);
     escapeLeavesFullscreen = () => false;
     OpenedFiles.waiting.removeListener(toOpenedFile);
     OpenedFiles.refused.removeListener(sayRefused);
     router.removeListener(onRoute);
+    BackSteps.remove(homeToTop);
+    // Signed out (or the session ended): the next account doesn't find this one's search.
+    forgetSearch();
     Live.shared.end();
     phoneNavShown = false;
     // Back to the sign-in page: a film in the mini player goes with the pages.

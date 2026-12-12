@@ -256,7 +256,16 @@ class DownloadProblem implements Exception {
 // What to say when the films' folder can't be written to.
 String _cantWrite(Object e) => e is FileSystemException && diskFull(e)
     ? 'This device is out of space. Free up some room and try again.'
+    : e is FileSystemException && fileTooBig(e)
+    ? 'This drive can’t hold files over 4 GB (it’s likely FAT32). Choose another folder in the download settings.'
     : 'The download folder can’t be written to. Check it’s there, or choose another in the download settings.';
+
+// A file grown past what the drive's format allows: FAT32's 4 GB, as Linux, Android and macOS
+// (EFBIG, 27) and Windows (ERROR_FILE_TOO_LARGE, 223) number it. Trying again wouldn't help.
+bool fileTooBig(FileSystemException e) {
+  final code = e.osError?.errorCode;
+  return code == 27 || code == 223;
+}
 
 // A file or folder name every system takes: no marks they refuse, no dots or spaces at the end
 // (Windows drops them, and ".." means the folder above), and none of the names Windows keeps
@@ -526,10 +535,45 @@ class _Saved {
   // Counts the writes made at once, so one on its way can tell it was overtaken.
   int _turn = 0;
   bool _writing = false;
+  // A write at once that failed (a full disk, a file another program holds): tried again by
+  // itself, a little later each time up to a minute, as the store's list is (Store._drain), so a
+  // change isn't left only in memory while nothing else changes.
+  String? _failed;
+  Timer? _retry;
+  var _wait = _firstWait;
+  static const _firstWait = Duration(seconds: 2), _mostWait = Duration(minutes: 1);
 
   void now(String text) {
     _turn++;
-    _text = writeSafely(file, text) ? text : null;
+    if (writeSafely(file, text)) {
+      _text = text;
+      _written();
+      return;
+    }
+    _text = null;
+    _failed = text;
+    _retry ??= Timer(_wait, _again);
+  }
+
+  void _again() {
+    _retry = null;
+    final text = _failed;
+    if (text == null) return;
+    final grow = _wait * 2;
+    _wait = grow > _mostWait ? _mostWait : grow;
+    now(text);
+  }
+
+  void _written() {
+    _failed = null;
+    _retry?.cancel();
+    _retry = null;
+    _wait = _firstWait;
+  }
+
+  // As the app closes: a write that failed is tried once more, now.
+  void flush() {
+    if (_failed case final text?) now(text);
   }
 
   void soon(String text) {
@@ -546,6 +590,8 @@ class _Saved {
         if (turn == _turn) {
           next.renameSync(file.path);
           _text = text;
+          // Newer than any write at once that failed: nothing left to try again.
+          _written();
         } else {
           await next.delete();
         }
@@ -561,6 +607,7 @@ class _Saved {
   void forget() {
     _turn++;
     _text = null;
+    _written();
   }
 }
 
@@ -1125,6 +1172,9 @@ class Downloads extends ChangeNotifier {
   }
 
   late final _saved = _Saved(file);
+
+  // As the app closes: a write of the list that failed is tried once more.
+  void flushList() => _saved.flush();
 
   String _listText() => jsonEncode({
     'items': items.map((d) => d.toJson()).toList(),
@@ -3333,6 +3383,8 @@ class Downloads extends ChangeNotifier {
       job.stop();
     }
     save();
+    // Gone: nothing is tried again.
+    _saved._written();
     super.dispose();
   }
 }
@@ -3356,7 +3408,7 @@ String timeLeft(Duration d) {
 }
 
 // A phone has no file manager to point at; the page doesn't offer it there.
-Future<void> showInFolder(String path) => Platform.isAndroid || Platform.isIOS
+Future<void> showInFolder(String path) => Platform.isAndroid
     ? Future<void>.value()
     : Platform.isWindows
     ? Process.start('explorer.exe', ['/select,', path], mode: ProcessStartMode.detached)

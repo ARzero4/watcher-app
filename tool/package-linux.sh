@@ -8,7 +8,9 @@
 #                                            /shots), as <dir>/Watcher-preview-x86_64.AppImage
 #
 # It builds what's missing first: engine/out/linux (our libmpv), dist/linux/torrent (the torrent
-# helper) and the watcher-linux-build image. Delete those to rebuild them.
+# helper) and the watcher-linux-build image. Delete those to rebuild them. The torrent helper is
+# also rebuilt when it's older than torrent/src or torrent/Cargo.lock; an engine older than its
+# build files in engine/ is only warned about (it takes an hour: delete engine/out/linux to rebuild).
 #
 # Version: WATCHER_VERSION (x.y.z; the release workflow sets it from the tag), otherwise the
 # x.y.z of `version:` in pubspec.yaml. Build number: WATCHER_BUILD_NUMBER, otherwise the +n
@@ -51,10 +53,25 @@ if [ -z "${WATCHER_IN_DOCKER:-}" ]; then
   symbols=dist/symbols/$version/linux
   if [ "$mode" = release ]; then rm -rf "$symbols"; fi
   mkdir -p "$symbols"
-  [ -f engine/out/linux/libmpv.so.2 ] ||
+  # Files of $2... newer than $1 (the first found), or nothing.
+  newer_than() { local built=$1; shift; find "$@" -type f -newer "$built" -print 2>/dev/null | head -n 1; }
+  if [ -f engine/out/linux/libmpv.so.2 ]; then
+    stale=$(newer_than engine/out/linux/libmpv.so.2 engine/linux.Dockerfile engine/ffmpeg-films.sh \
+      engine/linux-pkg-config engine/static-pkg-config)
+    [ -z "$stale" ] || echo "WARNING: engine/out/linux/libmpv.so.2 is older than $stale; delete engine/out/linux to rebuild it"
+  else
     docker build -f engine/linux.Dockerfile --output engine/out/linux engine
-  [ -f dist/linux/torrent/watcher-torrent ] ||
+  fi
+  stale=
+  if [ -f dist/linux/torrent/watcher-torrent ]; then
+    stale=$(newer_than dist/linux/torrent/watcher-torrent torrent/src torrent/Cargo.lock torrent/Cargo.toml torrent/build.rs)
+    [ -z "$stale" ] || echo "The torrent helper is older than $stale: building it again"
+  fi
+  if [ ! -f dist/linux/torrent/watcher-torrent ] || [ -n "$stale" ]; then
     docker build -f tool/linux-torrent.Dockerfile --output dist/linux/torrent torrent
+    # Docker may give it the time of a cached layer; it's as new as its sources now.
+    touch dist/linux/torrent/watcher-torrent
+  fi
   docker build -q -t watcher-linux-build -f tool/linux-build.Dockerfile tool >/dev/null
   exec docker run --rm -e WATCHER_IN_DOCKER=1 -e WATCHER_MODE="$mode" \
     -e WATCHER_VERSION="$version" -e WATCHER_BUILD_NUMBER="$build_number" \
@@ -119,17 +136,14 @@ exec "$here/watcher" "$@"
 EOF
 chmod +x "$app/AppRun" "$app/watcher"
 [ ! -f "$app/watcher-torrent" ] || chmod +x "$app/watcher-torrent"
-# Rooms' links (watcher://join/<CODE>) open Watcher once the AppImage is added to the desktop's
-# menu (AppImageLauncher, Gear Lever and the like install this file): %u hands the link over.
 cat > "$app/watcher.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Watcher
 Comment=Films and series
-Exec=watcher %u
+Exec=watcher
 Icon=watcher
 Categories=AudioVideo;Video;Player;
-MimeType=x-scheme-handler/watcher;
 StartupWMClass=dev.abhiman.watcher
 Terminal=false
 X-AppImage-Version=$version

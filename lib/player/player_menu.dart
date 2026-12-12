@@ -23,7 +23,6 @@ import 'engine.dart' show OutsidePlayer;
 import 'lane_worker.dart';
 import 'menu_parts.dart';
 import 'prefs.dart';
-import 'room_link.dart' show roomShareText;
 import 'stream_info.dart';
 import 'streams.dart';
 import 'together.dart';
@@ -76,9 +75,6 @@ const menuParent = {
 // The speeds offered, in the menu and by the < and > keys.
 const playerSpeeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 const _sleeps = [0, WatchPageState.endOfEpisode, 15, 30, 60, 90];
-// The zoom's range everywhere (the Z key, the menu, a pinch): half size to three times.
-const zoomLeast = 0.5, zoomMost = 3.0;
-const zooms = <Object>[1.0, 1.25, 1.5, 2.0, 3.0];
 const _speakers = {
   Surround.automatic: ('Automatic', 'Fits the sound to this device’s speakers'),
   Surround.stereo: ('Stereo', 'Two speakers or headphones'),
@@ -108,7 +104,6 @@ const playerKeys = [
   ('{ and }', 'Subtitles smaller or larger'),
   ('- and +', 'Sound earlier or later'),
   ('A', 'Aspect ratio'),
-  ('Z', 'Zoom'),
   ('S', 'Skip intro or recap, when offered'),
   ('N, Shift + N', 'Next episode'),
   ('Shift + P', 'Previous episode'),
@@ -293,7 +288,10 @@ class _PlayerMenuState extends State<PlayerMenu> {
         if (page.movie != null)
           MenuRow(
             label: 'Watch together',
-            value: Live.shared.room.value == null ? null : 'In a room',
+            value: switch (Live.shared.room.value) {
+              final r? => 'Room ${roomCodeShown(r.code)}',
+              null => null,
+            },
             onTap: () => open('together'),
           ),
         MenuRow(label: 'More', onTap: () => open('more')),
@@ -472,22 +470,12 @@ class _PlayerMenuState extends State<PlayerMenu> {
     final chosen = page.chosen;
     final group = groups.where((g) => g.lang == chosen?.lang).firstOrNull;
     final delay = prefs.delayOf(page.delayKey);
-    final sound = playingAudio;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // On or off, keeping the language.
         _SwitchRow(label: 'Show subtitles', on: chosen != null, onChange: page.setSubtitles),
         const MenuLine(),
-        // The sound track, here too: the bar's one button is "Audio & subtitles".
-        if (page.audioTracks.length > 1) ...[
-          MenuRow(
-            label: 'Audio',
-            value: sound == null ? 'Default' : _audioLabel(sound),
-            onTap: () => open('audio'),
-          ),
-          const MenuLine(),
-        ],
         if (shortScreen)
           MenuRow(
             label: 'Language',
@@ -508,7 +496,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
           ),
         MenuRow(
           label: 'Timing',
-          value: delay != 0 ? '${delay > 0 ? '+' : ''}${delay.toStringAsFixed(1)} s' : 'In sync',
+          value: delay != 0 ? offsetText(delay) : 'In sync',
           onTap: () => open('timing'),
         ),
         MenuRow(label: 'Style', onTap: () => open('style')),
@@ -596,14 +584,15 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  Future<void> addFile() async {
-    final file = await openFile(
+  Future<void> addFile() => addPicked(
+    openFile(
       acceptedTypeGroups: const [
         XTypeGroup(label: 'Subtitles', extensions: ['srt', 'vtt', 'ass', 'ssa']),
       ],
-    );
-    if (file != null) page.addOwnSubtitle(file.path, file.name);
-  }
+    ),
+    still: () => mounted && page.mounted,
+    add: page.addOwnSubtitle,
+  );
 
   Widget get versionList {
     final chosen = page.chosen;
@@ -624,12 +613,24 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  // Subtitles from an add-on or a file of the viewer's own are synced by ear by themselves
-  // (subtitle_sync.dart); this page asks for it now, undoes it, or moves them by hand.
+  // Subtitles moved by hand: − and + by a step (a tenth of a second, or more for a big gap),
+  // saved for this title or episode ('delays'). Subtitles from an add-on or a file of the
+  // viewer's own are also synced by ear by themselves (subtitle_sync.dart); this page asks for
+  // that now, or undoes it.
   Widget get timingList {
     final delay = prefs.delayOf(page.delayKey);
     return _Pad(
       children: [
+        MenuOffset(
+          value: delay,
+          step: prefs.number('subStep'),
+          earlier: 'Subtitles earlier',
+          later: 'Subtitles later',
+          onMove: page.moveSubtitles,
+          onStep: (v) => change({'subStep': v}),
+          onReset: () => page.moveSubtitles(-delay),
+        ),
+        const MenuLine(),
         // Synced by ear (subtitle_sync.dart): to when the film's lines are spoken.
         Row(
           children: [
@@ -650,38 +651,9 @@ class _PlayerMenuState extends State<PlayerMenu> {
         Text(
           page.syncNote.isNotEmpty
               ? page.syncNote
-              : 'Listens to the film and moves the subtitles to when its lines are spoken.',
+              : 'Listens to the film as it plays and moves the subtitles to when its lines are '
+                    'spoken.',
           style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.45),
-        ),
-        Row(
-          children: [
-            Expanded(
-              child: MenuButton(label: '−0.5', onTap: () => page.moveSubtitles(-0.5)),
-            ),
-            const SizedBox(width: Space.s1),
-            Expanded(
-              child: MenuButton(label: '−0.1', onTap: () => page.moveSubtitles(-0.1)),
-            ),
-            SizedBox(
-              width: 64,
-              child: Text(
-                '${delay > 0 ? '+' : ''}${delay.toStringAsFixed(1)} s',
-                textAlign: TextAlign.center,
-                style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.3),
-              ),
-            ),
-            Expanded(
-              child: MenuButton(label: '+0.1', onTap: () => page.moveSubtitles(0.1)),
-            ),
-            const SizedBox(width: Space.s1),
-            Expanded(
-              child: MenuButton(label: '+0.5', onTap: () => page.moveSubtitles(0.5)),
-            ),
-          ],
-        ),
-        MenuLink(
-          label: 'Reset timing',
-          onTap: delay == 0 ? null : () => page.moveSubtitles(-delay),
         ),
       ],
     );
@@ -718,7 +690,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
   ];
 
   // The picture's shape (fit and ratio, as one list, as the A key goes through it), its
-  // enhancement, zoom and brightness.
+  // enhancement and brightness.
   Widget get pictureList {
     final frame = page.frameAt;
     return Column(
@@ -753,15 +725,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
         const MenuLine(),
         _Pad(
           children: [
-            MenuSlider(
-              label: 'Zoom',
-              value: prefs.number('zoom').clamp(zoomLeast, zoomMost),
-              min: zoomLeast,
-              max: zoomMost,
-              step: 0.05,
-              onChange: (v) => change({'zoom': v}),
-              show: _percent,
-            ),
             // For a dark film. Nothing to brighten where the phone's chip draws straight onto the
             // screen.
             if (!page.engine.direct)
@@ -840,7 +803,8 @@ class _PlayerMenuState extends State<PlayerMenu> {
   );
 
   // Watch together (together.dart): start a room for this film, or join one with a code; in a
-  // room, its code to pass on, who's there, and leaving.
+  // room, its code to read out, who's there and how each is doing, and leaving. The top bar's
+  // room chip opens this page too.
   Widget get togetherList => ValueListenableBuilder<Room?>(
     valueListenable: Live.shared.room,
     builder: (_, room, _) {
@@ -850,18 +814,19 @@ class _PlayerMenuState extends State<PlayerMenu> {
           children: [
             const MenuHelp(
               'Watch with friends, each on their own copy, kept at the same place: when anyone '
-              'plays, pauses or skips, everyone does. Start a room and send them its code.',
+              'plays, pauses, skips or changes the episode, everyone does. Start a room and read '
+              'them its code.',
             ),
             MenuRow(label: 'Start a room', opens: false, onTap: roomBusy ? null : startRoom),
             Padding(
               padding: const EdgeInsets.only(left: Space.s4),
               child: Row(
                 children: [
-                  Text('Join with a code', style: textStyle(size: TypeSize.fs15, height: 1.3)),
+                  Text('Join a room', style: textStyle(size: TypeSize.fs15, height: 1.3)),
                   const Spacer(),
                   SizedBox(
                     width: 150,
-                    child: _Field(controller: roomCode, hint: 'ABC234', onSubmit: joinRoom),
+                    child: _Field(controller: roomCode, hint: 'ABC 234', onSubmit: joinRoom),
                   ),
                 ],
               ),
@@ -875,31 +840,30 @@ class _PlayerMenuState extends State<PlayerMenu> {
         children: [
           _Pad(
             children: [
-              Text(room.code, style: textStyle(size: TypeSize.fs28, weight: 700, height: 1.1)),
               Text(
-                'Send this link to friends: it opens Watcher and joins the room. Or they open '
-                'any film, then Options, Watch together, and type the code.',
+                roomCodeShown(room.code),
+                style: textStyle(size: TypeSize.fs42, weight: 700, height: 1.1),
+              ),
+              Text(
+                'Read this code out to friends. In Watcher they choose Join a room (in the menu, '
+                'or a film’s Options, Watch together) and type it.',
                 style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.45),
               ),
             ],
           ),
-          MenuRow(
-            label: 'Copy the link',
-            opens: false,
-            onTap: () {
-              unawaited(Clipboard.setData(ClipboardData(text: roomShareText(room.code))));
-              page.flash('Link copied');
-            },
-          ),
-          const MenuLine(),
-          for (final m in room.members)
-            MenuOption(
-              label: m.name,
-              tag: m.name == room.host ? 'Started it' : null,
-              detail: m.on ? null : 'Away',
-              chosen: false,
-              onTap: () {},
+          if (room.held.isNotEmpty) MenuHelp('Waiting for ${room.held.join(', ')}…'),
+          if (page.roomPace.behind)
+            MenuRow(
+              label: 'Catch up',
+              opens: false,
+              onTap: () {
+                page.catchUp();
+                page.flash('Catching up');
+                setState(() {});
+              },
             ),
+          const MenuLine(),
+          for (final m in room.members) _MemberRow(member: m, room: room),
           const MenuLine(),
           MenuRow(
             label: 'Leave the room',
@@ -934,9 +898,12 @@ class _PlayerMenuState extends State<PlayerMenu> {
   }
 
   Future<void> joinRoom(String typed) async {
-    // Codes are capitals (room_link.dart): typed in small letters or with spaces, still found.
-    final code = typed.trim().toUpperCase();
+    // Codes are capitals: typed in small letters or with spaces, still found.
+    final code = roomCodeTyped(typed);
     if (code.isEmpty || roomBusy) return;
+    if (!roomCodePattern.hasMatch(code)) {
+      return setState(() => roomNote = 'A room’s code is six letters and digits, like ABC 234.');
+    }
     setState(() {
       roomBusy = true;
       roomNote = 'Joining…';
@@ -949,11 +916,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
     });
     if (joined.room != null) {
       roomCode.clear();
-      page.flash(
-        joined.room!.host == null
-            ? 'You joined the room'
-            : 'You joined ${joined.room!.host}’s room',
-      );
+      page.flash('You joined room ${roomCodeShown(joined.room!.code)}');
     }
   }
 
@@ -989,7 +952,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
   }
 
   // Another player and the mini player on top (on a computer), what's playing in detail, and the
-  // keys. Device settings (fullscreen, intros, Direct to screen) are in the app's Settings.
+  // keys. Device settings (fullscreen, intros) are in the app's Settings.
   Widget get moreList {
     final touch = touchOf(context);
     final stream = page.stream;
@@ -997,17 +960,9 @@ class _PlayerMenuState extends State<PlayerMenu> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // A phone can't hand a stream to another player by path.
-        if (stream != null && !Platform.isAndroid && !Platform.isIOS)
+        if (stream != null && onComputer)
           MenuRow(label: 'Open in another player', onTap: () => open('outside')),
         MenuRow(label: 'Stream details', onTap: () => open('info')),
-        // A computer's mini player (the bar's button, P) can be the whole window made small
-        // instead, with only the film, staying on top of other apps.
-        if (!onTv && !Platform.isAndroid && !Platform.isIOS)
-          _SwitchRow(
-            label: 'Mini player on top of other apps',
-            on: prefs.miniOnTop,
-            onChange: (v) => change({miniOnTopKey: v}),
-          ),
         // Keys mean nothing to a finger. The Controls page, over the film.
         if (!touch)
           MenuRow(
@@ -1197,6 +1152,17 @@ class _PlayerMenuState extends State<PlayerMenu> {
   }
 }
 
+// A subtitle file of the viewer's own, once [picking] gives it: added only while the menu and its
+// player are still open ([still]), as the picker can stay up while the film is closed.
+Future<void> addPicked(
+  Future<XFile?> picking, {
+  required bool Function() still,
+  required void Function(String path, String name) add,
+}) async {
+  final file = await picking;
+  if (file != null && still()) add(file.path, file.name);
+}
+
 // Whether the menu rises from the bottom, as on a phone: also in a window under 300 high, too
 // short for the panel at the right. The player's bottom bar makes way for it then.
 bool menuFromBottom(Size size) => phoneLayout(size) || size.height < 300;
@@ -1207,14 +1173,6 @@ const menuWidth = 340.0;
 const phoneMenuWidth = 360.0;
 const menuRight = Space.s5;
 const menuBottom = 84.0;
-
-// On a computer, whether the mini player is the whole window made small, on top of other apps,
-// rather than a box in a corner of Watcher (Options, More). Off unless chosen.
-const miniOnTopKey = 'miniOnTop';
-
-extension MiniOnTop on PlayerPrefs {
-  bool get miniOnTop => get<bool?>(miniOnTopKey) ?? false;
-}
 
 // "105" or "8.5": a connection's speed in megabits a second, as net_speed.dart's label says it.
 String connectionMbps(double bytesPerSecond) {
@@ -1251,6 +1209,66 @@ class _SwitchRow extends StatelessWidget {
       ),
     ),
   );
+}
+
+// One person in the room, with how their copy is doing: a dot and a word (Playing or Paused,
+// Loading, Behind and by how much, Away).
+class _MemberRow extends StatelessWidget {
+  const _MemberRow({required this.member, required this.room});
+
+  final RoomMember member;
+  final Room room;
+
+  static const _ready = Color(0xFF7BC67B);
+  static const _loading = Color(0xFFFFC266);
+  static const _behind = Color(0xFFE5806B);
+
+  @override
+  Widget build(BuildContext context) {
+    final m = member;
+    final (word, tone) = !m.on
+        ? ('Away', Tone.controlEdge)
+        : room.held.contains(m.name) || m.state == 'loading'
+        ? ('Loading', _loading)
+        : m.state == 'behind'
+        ? (m.behindBy >= 1 ? 'Behind ${m.behindBy.round()} s' : 'Behind', _behind)
+        : (room.held.isNotEmpty ? 'Ready' : (room.playing ? 'Playing' : 'Paused'), _ready);
+    return Semantics(
+      label: '${m.name}, $word',
+      excludeSemantics: true,
+      child: Container(
+        constraints: BoxConstraints(minHeight: menuRowHeight),
+        padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s2),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 20,
+              child: Center(
+                child: Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(color: tone, shape: BoxShape.circle),
+                ),
+              ),
+            ),
+            const SizedBox(width: Space.s2),
+            Expanded(
+              child: Text(
+                m.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: textStyle(size: TypeSize.fs15, height: 1.3),
+              ),
+            ),
+            Text(
+              word,
+              style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.3),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _Pad extends StatelessWidget {

@@ -78,17 +78,6 @@
                 <data android:mimeType="application/mp4"/>
                 <data android:mimeType="application/x-mpegts"/>
             </intent-filter>
-            <!-- A room's link (watcher://join/<CODE>, which the website's join page opens):
-                 Watcher asks, then joins the room (room_link.dart). An invite's link
-                 (watcher://invite/<CODE>) opens Join with the code filled in
-                 (invite_link.dart). Dart checks the codes. -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW"/>
-                <category android:name="android.intent.category.DEFAULT"/>
-                <category android:name="android.intent.category.BROWSABLE"/>
-                <data android:scheme="watcher" android:host="join"/>
-                <data android:scheme="watcher" android:host="invite"/>
-            </intent-filter>
         </activity>
         <!-- A film's sound carrying on with the screen off, when asked for (PlaybackService). -->
         <service

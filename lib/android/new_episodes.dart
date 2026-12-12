@@ -19,6 +19,19 @@ typedef EpisodeNote = ({String title, String text, String place});
 
 class NewEpisodeAlerts {
   NewEpisodeAlerts(this.file, {DateTime Function()? clock}) : now = clock ?? DateTime.now {
+    _read();
+  }
+
+  // The file again, after another account's was put aside (account_files.dart), so this one's
+  // episodes aren't counted as told, nor from when the last one began. [empty]: the file
+  // couldn't be put aside and is still theirs, so nothing is read from it.
+  void reload({bool empty = false}) {
+    since = null;
+    told = {};
+    if (!empty) _read();
+  }
+
+  void _read() {
     try {
       final saved = jsonDecode(file.readAsStringSync());
       if (saved is Map) {

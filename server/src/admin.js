@@ -298,7 +298,7 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
       json(requests.act(id, await readBody(request)))],
     // Names linked by hand to titles (action 'link' above), as the daily build reads them.
     ['GET', /^\/hand-names$/, async () => json({ items: requests.handNames() })],
-    ['POST', /^\/requests\/check$/, async () => json({ added: await requests.checkCatalogue() })],
+    ['POST', /^\/requests\/check$/, async () => json({ added: await requests.checkCatalogue({ strict: true }) })],
     // Titles the apps leave out for having no source (hidden.js): what the admin hid and showed
     // anyway, and what the source check found none for. Each change reaches the apps in seconds.
     ['GET', /^\/hidden$/, async () => json(await hidden.overview())],

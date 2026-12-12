@@ -79,4 +79,25 @@ void main() {
     final soft = bestScore(info('Film 1080p HEVC'), Viewing(screen: 2160, decodes: decodes));
     expect(soft, lessThan(sharp));
   });
+
+  test('a phone draws straight to the screen once the usual drawing failed it, for a week', () {
+    expect(Decoders.drawDirect(prefs), isFalse);
+    Decoders.needDirect(prefs);
+    expect(Decoders.drawDirect(prefs), isTrue);
+    expect(Decoders.drawDirect(prefs, now: DateTime.now().add(const Duration(days: 8))), isFalse);
+    // Forgetting what was learnt forgets this too.
+    Decoders.forget(prefs);
+    expect(Decoders.drawDirect(prefs), isFalse);
+  });
+
+  test('the old Direct to screen switch is dropped from what was saved', () {
+    final dir = Directory.systemTemp.createTempSync('watcher-direct');
+    final file = File('${dir.path}/player.json')
+      ..writeAsStringSync('{"directToScreen": true, "zoom": 2.0, "miniOnTop": true}');
+    final old = PlayerPrefs(file);
+    expect(old.values.containsKey('directToScreen'), isFalse);
+    expect(old.values.containsKey('zoom'), isFalse);
+    expect(old.values.containsKey('miniOnTop'), isFalse);
+    dir.deleteSync(recursive: true);
+  });
 }

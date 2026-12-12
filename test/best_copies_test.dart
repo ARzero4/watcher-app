@@ -68,6 +68,9 @@ Weighing weighing(
 );
 
 void main() {
+  // No lane here: a debrid account's room is always there.
+  laneBorrow = (account, want) async => want;
+  laneGiveBack = (account, n) {};
   group('the score', () {
     test('on a table of copies: language, speed, cinema recordings and the gone', () {
       final hindi = copy('https://a.example/1', '1080p WEB-DL Hindi', bytes: 4 * _gb);
@@ -142,6 +145,62 @@ void main() {
       final squeezed = copy('https://a.example/5', '1080p WEB-DL Hindi', bytes: 700000000);
       final clean = copy('https://a.example/6', '1080p WEB-DL Hindi', bytes: 4 * _gb);
       expect(weighing({}).sorted([squeezed, clean]), [clean, squeezed]);
+    });
+
+    test('by the host\'s speed: a 4K film on a 2 MB/s host loses to a 1080p that fits', () {
+      // A 140-minute film: 20.9 GB of 4K needs about 2.5 MB/s; 4 GB of 1080p about 0.5 MB/s.
+      const viewing = Viewing(languages: ['hin', 'eng'], screen: 2160, minutes: 140, speed: 26e6);
+      final uhd = copy(
+        'https://pixeldrain.example/u',
+        '2160p BluRay REMUX Hindi',
+        bytes: 20900000000,
+      );
+      final hd = copy('https://pixeldrain.example/h', '1080p WEB-DL Hindi', bytes: 4 * _gb);
+      final hosts = Hosts(null, () => _at);
+      // Nothing known of the host: the line's 26 MB/s carries either, and the 4K film goes
+      // first, as before.
+      expect(weighing({}, viewing: viewing, hosts: hosts).sorted([hd, uhd]), [uhd, hd]);
+      // The host brings 2 MB/s: the 4K film needs more than it, the 1080p fits with room.
+      hosts.measured(uhd.url, 2e6);
+      final w = weighing({}, viewing: viewing, hosts: hosts);
+      expect(w.hostSpeed(uhd), 2e6);
+      expect(w.sorted([uhd, hd]), [hd, uhd]);
+      // The same by a test's floor: what the race read of each.
+      final floors = weighing({
+        uhd.url: Verdict(at: _at, alive: true, speed: 2e6, atLeast: true),
+        hd.url: Verdict(at: _at, alive: true, speed: 2e6, atLeast: true),
+      }, viewing: viewing);
+      expect(floors.sorted([uhd, hd]), [hd, uhd]);
+      // A floor that far under what the 4K film needs says it's slow; one near it says nothing.
+      expect(floors.rating(uhd), isNull);
+      expect(Verdict(at: _at, alive: true, speed: 0.5e6, atLeast: true).rate(2.5e6), Rating.slow);
+      // Fits by 1.3 times: 2.5 MB/s needs 3.25.
+      expect(fitsHost(2.5e6, 3.25e6), isTrue);
+      expect(fitsHost(2.5e6, 3.2e6), isFalse);
+      // A fast host: the 4K film fits again, and goes first.
+      final r2 = copy('https://r2.example/u', '2160p BluRay REMUX Hindi', bytes: 20900000000);
+      hosts.measured(r2.url, 11e6);
+      expect(weighing({}, viewing: viewing, hosts: hosts).sorted([hd, r2]), [r2, hd]);
+      // Auto's choice too: the sharpest whose bitrate fits its host.
+      final copies = [
+        for (final c in [uhd, hd]) (c, StreamInfo.of(c)),
+      ];
+      expect(bestFor(copies, 26e6, 140), uhd);
+      expect(bestFor(copies, 26e6, 140, hostOf: w.hostSpeed), hd);
+    });
+
+    test('a heavy remux gets no extra for its bitrate', () {
+      final remux = StreamInfo.of(
+        copy('https://a.example/1', '2160p REMUX Hindi', bytes: 60 * _gb),
+      );
+      final web = StreamInfo.of(copy('https://a.example/2', '2160p WEB-DL Hindi', bytes: 15 * _gb));
+      final s = copy('https://a.example/1', '2160p Hindi');
+      // Only the source's own rank tells them apart: a remux is the cleanest.
+      expect(
+        copyScore(s, remux, viewing: const Viewing(minutes: 120)) -
+            copyScore(s, web, viewing: const Viewing(minutes: 120)),
+        -(remux.sourceRank - web.sourceRank) * 8,
+      );
     });
 
     test('a host in trouble goes after one that answers', () {
@@ -338,61 +397,64 @@ void main() {
   });
 
   group('tested before Play', () {
-    test('every copy at once, a share of 24 MB each; of 6 MB on mobile data', () async {
-      const mb = 1024 * 1024;
-      final asked = <String>[];
-      final caps = <int>[];
-      var running = 0, most = 0;
-      final tester = Tester(
-        clock: () => _at,
-        run: (o) async {
-          asked.add(o.url);
-          caps.add(o.cap);
-          most = max(most, ++running);
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-          running--;
-          // One host slower than its share of the line: its speed is its own.
-          final speed = o.url.contains('h3.') ? 5e5 : 4e6;
-          return Verdict(at: _at, alive: true, speed: speed, read: o.cap);
-        },
-      );
-      final copies = [
-        copy('/films/mine.mkv', 'Downloaded', addon: 'This device'),
-        for (var i = 0; i < 9; i++) copy('https://h$i.example/$i', '1080p Hindi'),
-        copy('https://cam.example/c', 'HDCAM Hindi'),
-      ];
-      // A line of 320 Mbps: a tenth each, of which h3 came far short.
-      final spent = await testBeforePlay(
-        copies,
-        tester: tester,
-        weighing: Weighing(viewing: const Viewing(speed: 4e7), verdictOf: tester.of),
-      );
-      expect(asked, hasLength(10));
-      expect(most, 10);
-      expect(asked, isNot(contains('/films/mine.mkv')));
-      expect(caps, everyElement(2 * mb));
-      expect(spent, 20 * mb);
-      // Each had a share of the line: the fast ones are "at least", the slow one as it was.
-      expect(tester.of('https://h0.example/0')!.atLeast, isTrue);
-      expect(tester.of('https://h3.example/3')!.atLeast, isFalse);
-      // With the line's speed unknown, nothing says h3 wasn't only held back by the others.
-      tester.forget(asked);
-      asked.clear();
-      caps.clear();
-      await testBeforePlay(copies, tester: tester);
-      expect(tester.of('https://h3.example/3')!.atLeast, isTrue);
-      final phone = Tester(
-        clock: () => _at,
-        run: (o) async {
-          caps.add(o.cap);
-          return Verdict(at: _at, alive: true, read: o.cap);
-        },
-      );
-      caps.clear();
-      await testBeforePlay(copies, tester: phone, metered: true);
-      expect(caps, hasLength(10));
-      expect(caps, everyElement(6 * mb ~/ 10));
-    });
+    test(
+      'every copy at once, a share of 24 MB each (1 MB at most); of 6 MB on mobile data',
+      () async {
+        const mb = 1024 * 1024;
+        final asked = <String>[];
+        final caps = <int>[];
+        var running = 0, most = 0;
+        final tester = Tester(
+          clock: () => _at,
+          run: (o) async {
+            asked.add(o.url);
+            caps.add(o.cap);
+            most = max(most, ++running);
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+            running--;
+            // One host slower than its share of the line: its speed is its own.
+            final speed = o.url.contains('h3.') ? 5e5 : 4e6;
+            return Verdict(at: _at, alive: true, speed: speed, read: o.cap);
+          },
+        );
+        final copies = [
+          copy('/films/mine.mkv', 'Downloaded', addon: 'This device'),
+          for (var i = 0; i < 9; i++) copy('https://h$i.example/$i', '1080p Hindi'),
+          copy('https://cam.example/c', 'HDCAM Hindi'),
+        ];
+        // A line of 320 Mbps: a tenth each, of which h3 came far short.
+        final spent = await testBeforePlay(
+          copies,
+          tester: tester,
+          weighing: Weighing(viewing: const Viewing(speed: 4e7), verdictOf: tester.of),
+        );
+        expect(asked, hasLength(10));
+        expect(most, 10);
+        expect(asked, isNot(contains('/films/mine.mkv')));
+        expect(caps, everyElement(mb));
+        expect(spent, 10 * mb);
+        // Each had a share of the line: the fast ones are "at least", the slow one as it was.
+        expect(tester.of('https://h0.example/0')!.atLeast, isTrue);
+        expect(tester.of('https://h3.example/3')!.atLeast, isFalse);
+        // With the line's speed unknown, nothing says h3 wasn't only held back by the others.
+        tester.forget(asked);
+        asked.clear();
+        caps.clear();
+        await testBeforePlay(copies, tester: tester);
+        expect(tester.of('https://h3.example/3')!.atLeast, isTrue);
+        final phone = Tester(
+          clock: () => _at,
+          run: (o) async {
+            caps.add(o.cap);
+            return Verdict(at: _at, alive: true, read: o.cap);
+          },
+        );
+        caps.clear();
+        await testBeforePlay(copies, tester: phone, metered: true);
+        expect(caps, hasLength(10));
+        expect(caps, everyElement(6 * mb ~/ 10));
+      },
+    );
 
     test('the copy Play would start on is told as soon as its own test passes', () async {
       final order = <String>[];
@@ -423,15 +485,47 @@ void main() {
         },
       );
       await Future<void>.delayed(const Duration(milliseconds: 50));
-      // Told while the others are still being tested.
+      // Told while the others are still being tested: every copy was tested at once, within
+      // the debrid account's connections.
       expect(told?.url, 'https://a.real-debrid.com/d/1');
-      // The next test on its debrid account waits for it to be got ready; another host's doesn't.
-      expect(order, isNot(contains('test https://b.real-debrid.com/d/2')));
+      expect(order, contains('test https://b.real-debrid.com/d/2'));
       expect(order, contains('test https://c.example/3'));
       warm.complete();
       gate.complete();
       await testing;
-      expect(order.indexOf('test https://b.real-debrid.com/d/2'), greaterThan(1));
+    });
+
+    test('a test on a debrid account takes only the room the lane has left there', () async {
+      var room = 1;
+      final borrowed = <int>[];
+      laneBorrow = (account, want) async {
+        final n = min(want, room);
+        room -= n;
+        borrowed.add(n);
+        return n;
+      };
+      laneGiveBack = (account, n) => room += n;
+      addTearDown(() {
+        laneBorrow = (a, w) async => w;
+        laneGiveBack = (a, n) {};
+      });
+      final running = <int>[];
+      var now = 0;
+      final tester = Tester(
+        clock: () => _at,
+        run: (o) async {
+          running.add(++now);
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+          now--;
+          return Verdict(at: _at, alive: true, read: o.cap);
+        },
+      );
+      await testBeforePlay([
+        for (var i = 0; i < 3; i++) copy('https://x.real-debrid.com/d/$i', '1080p Hindi'),
+      ], tester: tester);
+      // One connection free (the lane holds the rest): one test at a time, and all given back.
+      expect(running.reduce(max), 1);
+      expect(room, 1);
     });
 
     test(
@@ -463,38 +557,52 @@ void main() {
       },
     );
 
-    test('two at a time on one host, one at a time on a debrid host', () async {
+    test('all at once on one host; a debrid account\'s three connections at once', () async {
       final running = <String, int>{}, most = <String, int>{};
       final tester = Tester(
         clock: () => _at,
         run: (o) async {
           final h = Uri.parse(o.url).host;
-          running[h] = (running[h] ?? 0) + 1;
+          // Counted in connections: a debrid account's tests read over one each.
+          running[h] = (running[h] ?? 0) + o.connections;
           most[h] = max(most[h] ?? 0, running[h]!);
           await Future<void>.delayed(const Duration(milliseconds: 20));
-          running[h] = running[h]! - 1;
+          running[h] = running[h]! - o.connections;
           return Verdict(at: _at, alive: true, read: o.cap);
         },
       );
+      // Its links are known to land on it, not on a debrid account.
+      addTearDown(forgetLandings);
+      noteLanding(Uri.parse('https://one.example/x'), Uri.parse('https://one.example/x'));
+      noteLanding(Uri.parse('https://capped.example/x'), Uri.parse('https://capped.example/x'));
       await testBeforePlay([
         for (var i = 0; i < 4; i++) copy('https://one.example/$i', '1080p Hindi'),
         for (var i = 0; i < 3; i++) copy('https://x.real-debrid.com/d/$i', '1080p Hindi'),
       ], tester: tester);
-      expect(most['one.example'], 2);
-      expect(most['x.real-debrid.com'], 1);
+      // Four tests of three connections each, together.
+      expect(most['one.example'], 12);
+      expect(most['x.real-debrid.com'], Tester.perAccount);
+      // A host the lane learned refuses more than two at once: two tests at a time there, over
+      // one connection each.
+      Hosts.laneLimit = (u) => u.host == 'capped.example' ? 2 : null;
+      addTearDown(() => Hosts.laneLimit = null);
+      await testBeforePlay([
+        for (var i = 0; i < 5; i++) copy('https://capped.example/$i', '1080p Hindi'),
+      ], tester: tester);
+      expect(most['capped.example'], 2);
     });
 
-    test('a resolver whose links land on a debrid host is tested one at a time', () async {
+    test('a resolver whose links land on a debrid host keeps to its connections', () async {
       addTearDown(forgetLandings);
       final running = <String, int>{}, most = <String, int>{};
       final tester = Tester(
         clock: () => _at,
         run: (o) async {
           final h = Uri.parse(o.url).host;
-          running[h] = (running[h] ?? 0) + 1;
+          running[h] = (running[h] ?? 0) + o.connections;
           most[h] = max(most[h] ?? 0, running[h]!);
           await Future<void>.delayed(const Duration(milliseconds: 20));
-          running[h] = running[h]! - 1;
+          running[h] = running[h]! - o.connections;
           // Every link of this add-on is sent on to the debrid service's download host.
           final landed = h == 'resolve.example'
               ? 'https://dl.real-debrid.com/d/${o.url.hashCode}'
@@ -509,9 +617,9 @@ void main() {
         for (var i = 0; i < 3; i++) copy('https://known.example/r/$i', '1080p Hindi'),
       ], tester: tester);
       // The first of an add-on not known yet goes alone; it lands on the debrid host, so the
-      // rest follow one at a time. One known to land there never had two at once.
-      expect(most['resolve.example'], 1);
-      expect(most['known.example'], 1);
+      // rest follow within its three connections. One known to land there never had more.
+      expect(most['resolve.example'], lessThanOrEqualTo(Tester.perAccount));
+      expect(most['known.example'], lessThanOrEqualTo(Tester.perAccount));
       expect(running.values.every((n) => n == 0), isTrue);
     });
 

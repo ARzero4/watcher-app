@@ -342,18 +342,52 @@ Fit fitOf(double need, double speed) {
 // Plays through without pausing, with room for the speed to dip.
 bool playsAt(double need, double speed) => fitOf(need, speed).index <= Fit.fine.index;
 
+// What a host has to bring, over what a copy needs, for the copy to play from it without pausing:
+// hosts are uneven (pixeldrain goes from a tenth of a megabyte a second to six, R2 from half to
+// eleven), so a copy whose bitrate only just fits under its host's speed stops to load.
+const hostMargin = 1.3;
+
+// Whether a copy needing [need] bytes a second plays from a host known to bring [speed]: its
+// bitrate within the host's speed over [hostMargin].
+bool fitsHost(double need, double speed) => speed > 0 && need * hostMargin <= speed;
+
+// The bytes a second a copy needs, from its size and the film's running time; null when either
+// isn't known.
+double? needFor(StreamInfo i, int? minutes) {
+  final bytes = i.bytes;
+  if (bytes == null || minutes == null || minutes <= 0) return null;
+  return bytes / (minutes * 60);
+}
+
 // Auto quality: the copy this connection can play without pausing. The sharpest whose bitrate
 // leaves a fifth of the speed spare; when none does, the lightest. Copies with no size known
 // can't be weighed and are left out. On a phone, [most] is its screen's height: copies sharper
 // than that are left out too, as the screen can't show the difference, while there are others.
-Stream? bestFor(List<(Stream, StreamInfo)> copies, double speed, int minutes, {int? most}) {
+//
+// [hostOf]: how fast a copy's host is known to bring it (bytes a second), when known. Such a copy
+// comes at no more than that and the line's [speed], and fits only with its bitrate within that
+// over [hostMargin] (fitsHost): a 4K film on a host that brings 2 MB/s doesn't, however fast the
+// line. A copy whose host isn't known is weighed by the line's speed alone, as before.
+Stream? bestFor(
+  List<(Stream, StreamInfo)> copies,
+  double speed,
+  int minutes, {
+  int? most,
+  double? Function(Stream)? hostOf,
+}) {
   double? need((Stream, StreamInfo) c) => c.$2.bytes == null ? null : c.$2.bytes! / (minutes * 60);
   bool fits((Stream, StreamInfo) c) => most == null || (c.$2.height ?? 0) <= most;
+  bool plays((Stream, StreamInfo) c) {
+    final host = hostOf?.call(c.$1);
+    if (host == null || host <= 0) return playsAt(need(c)!, speed);
+    return fitsHost(need(c)!, speed > 0 ? min(speed, host) : host);
+  }
+
   final sized = copies.where((c) => need(c) != null).toList();
   final weighed = (sized.any(fits) ? sized.where(fits).toList() : sized)
     ..sort((a, b) => need(b)!.compareTo(need(a)!));
   if (weighed.isEmpty) return null;
-  return weighed.where((c) => playsAt(need(c)!, speed)).firstOrNull?.$1 ?? weighed.last.$1;
+  return weighed.where(plays).firstOrNull?.$1 ?? weighed.last.$1;
 }
 
 // Whether Auto should leave the copy playing, and for which. Going down needs a lighter copy;
@@ -365,9 +399,10 @@ Stream? autoStep(
   required int minutes,
   required bool struggling,
   int? most,
+  double? Function(Stream)? hostOf,
 }) {
   final now = playing.$2.bytes;
-  final target = bestFor(copies, speed, minutes, most: most);
+  final target = bestFor(copies, speed, minutes, most: most, hostOf: hostOf);
   if (target == null || target == playing.$1) return null;
   final next = copies.firstWhere((c) => c.$1 == target).$2.bytes!;
   if (struggling) return now == null || next < now ? target : null;
@@ -483,15 +518,28 @@ class Viewing {
 // connection goes down, then the viewer's sound language, then a picture as sharp as this screen
 // can show and no sharper, from the cleanest source. Recordings made in a cinema and copies this
 // player shows in wrong colours come last. Ties keep the add-ons' own order.
-int bestScore(StreamInfo i, [Viewing v = const Viewing()]) {
+//
+// [host]: how fast the copy's host is known to bring it (bytes a second, best_copies.dart's
+// Weighing.hostSpeed). Then the copy comes at no more than that and the line's speed, and fits
+// only with its bitrate within that over [hostMargin]; [need] is what it needs when its list says
+// (HLS, DASH) rather than its size. With the host not known, the line's speed alone, as before.
+int bestScore(StreamInfo i, [Viewing v = const Viewing(), double? host, double? need]) {
   var score = 0;
   if (i.camera) score += 1000;
   if (i.dolbyVisionOnly) score += 500;
   // A picture that freezes while the sound goes on is worse than a softer one.
   if (v.decodes != null && !v.decodes!(i)) score += 400;
-  final speed = v.speed, minutes = v.minutes, bytes = i.bytes;
-  if (speed != null && speed > 0 && minutes != null && minutes > 0 && bytes != null) {
-    switch (fitOf(bytes / (minutes * 60), speed)) {
+  final speed = v.speed;
+  final needs = needFor(i, v.minutes) ?? need;
+  if (host != null && host > 0 && needs != null) {
+    final reach = speed != null && speed > 0 ? min(speed, host) : host;
+    score += !fitsHost(needs, reach)
+        ? 300
+        : needs <= reach * 0.6
+        ? 0
+        : 40;
+  } else if (needFor(i, v.minutes) case final n? when speed != null && speed > 0) {
+    switch (fitOf(n, speed)) {
       case Fit.slow:
         score += 300;
       case Fit.fine || Fit.tight:

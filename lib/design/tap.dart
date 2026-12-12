@@ -16,9 +16,9 @@ import 'tokens.dart';
 
 // Touch: nothing hovers, so hover styling never shows and nothing waits for a pointer to rest.
 // Phones and tablets always; a desktop while its touch screen is in use, until the mouse moves.
-final touchDevice = ValueNotifier<bool>(Platform.isAndroid || Platform.isIOS);
+final touchDevice = ValueNotifier<bool>(Platform.isAndroid);
 // Phones make every target at least 48 points, as Android and iOS ask.
-bool bigTargets = Platform.isAndroid || Platform.isIOS;
+bool bigTargets = Platform.isAndroid;
 const touchTarget = 48.0;
 
 // One height for the controls that stand side by side in a row (chips, dropdown fields, buttons
@@ -54,7 +54,7 @@ class TouchWatch extends StatelessWidget {
       if (e.kind == PointerDeviceKind.touch) touchDevice.value = true;
     },
     onPointerHover: (e) {
-      if (e.kind == PointerDeviceKind.mouse && !Platform.isAndroid && !Platform.isIOS) {
+      if (e.kind == PointerDeviceKind.mouse && onComputer) {
         touchDevice.value = false;
       }
     },
@@ -149,7 +149,11 @@ class Tap extends StatefulWidget {
     this.onHold,
     this.autofocus = false,
     this.toggled,
+    this.focusNode,
   });
+
+  // Its focus, for a page that puts the focus back on it; its own when null.
+  final FocusNode? focusNode;
 
   final Widget Function(BuildContext context, bool hover) builder;
   // Takes the keyboard's or remote's focus as it first shows (a TV title page's Play).
@@ -175,12 +179,17 @@ class _TapState extends State<Tap> {
   bool hover = false, focus = false;
   Timer? holding;
   bool held = false;
+  // The pressable thing's own focus: keys only count while it holds it, not while something
+  // inside it (an episode's Download button, say) is focused and its key bubbles up here.
+  final _own = FocusNode(debugLabel: 'Tap');
+  FocusNode get node => widget.focusNode ?? _own;
 
   static const _hold = Duration(milliseconds: 600);
 
   // OK goes down: held long enough, it's the second thing; up sooner, it's a press. A
   // controller's Y is the second thing at once (a poster's options).
   KeyEventResult onKey(FocusNode _, KeyEvent e) {
+    if (!node.hasPrimaryFocus) return KeyEventResult.ignored;
     if (e.logicalKey == LogicalKeyboardKey.gameButtonY) {
       if (e is KeyDownEvent) widget.onHold?.call();
       return KeyEventResult.handled;
@@ -205,6 +214,7 @@ class _TapState extends State<Tap> {
   @override
   void dispose() {
     holding?.cancel();
+    _own.dispose();
     super.dispose();
   }
 
@@ -218,6 +228,7 @@ class _TapState extends State<Tap> {
     );
     // A label stands for what's drawn, so a screen reader doesn't read the text inside as well.
     final detector = FocusableActionDetector(
+      focusNode: node,
       enabled: onTap != null,
       autofocus: widget.autofocus,
       mouseCursor: onTap == null ? SystemMouseCursors.basic : SystemMouseCursors.click,

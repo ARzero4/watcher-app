@@ -46,16 +46,6 @@ static gboolean use_skia() {
   return FALSE;
 }
 
-// "watcher/link": a room's link (watcher://join/<CODE>) handed over by a later Watcher, which
-// Dart joins (room_link.dart). One Watcher started with a link has it as an argument instead.
-static FlMethodChannel* link_channel = nullptr;
-
-// Only its shape is looked at here; Dart checks the code.
-static gboolean is_link(const gchar* said) {
-  return said != nullptr && g_ascii_strncasecmp(said, "watcher:", 8) == 0 && strlen(said) <= 200 &&
-         strpbrk(said, " \t\r\n") == nullptr;
-}
-
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
@@ -126,11 +116,6 @@ static void my_application_activate(GApplication* application) {
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
-  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
-  g_clear_object(&link_channel);
-  link_channel = fl_method_channel_new(fl_engine_get_binary_messenger(fl_view_get_engine(view)),
-                                       "watcher/link", FL_METHOD_CODEC(codec));
-
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
@@ -165,9 +150,8 @@ static gchar* instance_path(const gchar* suffix) {
   return g_strdup_printf("%s/%s.%s", g_get_user_runtime_dir(), APPLICATION_ID, suffix);
 }
 
-// In the open Watcher: a later one asked it to come forward ("show <token>", and after a tab
-// the room's link it was opened with, if any). It does if its window is showing, and says so,
-// handing the link to Dart; otherwise it says to wait.
+// In the open Watcher: a later one asked it to come forward ("show <token>"). It does if its
+// window is showing, and says so; otherwise it says to wait.
 static void answer_other(GObject* source, GAsyncResult* result, gpointer data) {
   g_autoptr(GSocketConnection) connection = G_SOCKET_CONNECTION(data);
   g_autoptr(GDataInputStream) in = G_DATA_INPUT_STREAM(source);
@@ -180,10 +164,6 @@ static void answer_other(GObject* source, GAsyncResult* result, gpointer data) {
     if (windows != nullptr && gtk_widget_get_visible(GTK_WIDGET(windows->data))) {
       GtkWindow* window = GTK_WINDOW(windows->data);
       gchar* rest = line + strlen("show");
-      gchar* link = strchr(rest, '\t');
-      if (link != nullptr) {
-        *link++ = '\0';
-      }
       // The desktop's token for the later launch, so the window may take the focus.
       const gchar* token = g_strstrip(rest);
       if (*token != '\0') {
@@ -191,10 +171,6 @@ static void answer_other(GObject* source, GAsyncResult* result, gpointer data) {
       }
       gtk_window_present(window);
       shown = TRUE;
-      if (link != nullptr && is_link(link) && link_channel != nullptr) {
-        g_autoptr(FlValue) said = fl_value_new_string(link);
-        fl_method_channel_invoke_method(link_channel, "open", said, nullptr, nullptr, nullptr);
-      }
     }
   }
   const gchar* reply = shown ? "shown\n" : "wait\n";
@@ -228,9 +204,8 @@ static void listen_for_others(const gchar* socket_path) {
   g_socket_service_start(others);
 }
 
-// In a later Watcher: asks the open one to come forward, handing it [link] (a room's, or
-// null). TRUE if its window is showing.
-static gboolean ask_open_one(const gchar* socket_path, const gchar* link) {
+// In a later Watcher: asks the open one to come forward. TRUE if its window is showing.
+static gboolean ask_open_one(const gchar* socket_path) {
   struct sockaddr_un address = {};
   address.sun_family = AF_UNIX;
   if (strlen(socket_path) >= sizeof(address.sun_path)) {
@@ -251,9 +226,7 @@ static gboolean ask_open_one(const gchar* socket_path, const gchar* link) {
     if (token == nullptr) {
       token = g_getenv("DESKTOP_STARTUP_ID");
     }
-    g_autofree gchar* request = g_strdup_printf("show %s%s%s\n", token != nullptr ? token : "",
-                                                link != nullptr ? "\t" : "",
-                                                link != nullptr ? link : "");
+    g_autofree gchar* request = g_strdup_printf("show %s\n", token != nullptr ? token : "");
     const ssize_t length = static_cast<ssize_t>(strlen(request));
     char reply[16] = {};
     if (send(s, request, length, MSG_NOSIGNAL) == length &&
@@ -267,7 +240,7 @@ static gboolean ask_open_one(const gchar* socket_path, const gchar* link) {
 
 // TRUE if another Watcher is open (and was brought forward, or didn't close in time): this one
 // then leaves. FALSE if this one is the Watcher now, holding the lock and listening.
-static gboolean already_open(const gchar* link) {
+static gboolean already_open() {
   if (g_getenv("WATCHER_TOUR") != nullptr) {
     return FALSE;
   }
@@ -292,7 +265,7 @@ static gboolean already_open(const gchar* link) {
       close(lock);
       return FALSE;
     }
-    if (ask_open_one(socket_path, link)) {
+    if (ask_open_one(socket_path)) {
       break;
     }
     g_usleep(250000);
@@ -309,14 +282,7 @@ static gboolean my_application_local_command_line(GApplication* application,
   // Strip out the first argument as it is the binary name.
   self->dart_entrypoint_arguments = g_strdupv(*arguments + 1);
   wait_for_updater(*arguments);
-  const gchar* link = nullptr;
-  for (gchar** a = *arguments + 1; *a != nullptr; a++) {
-    if (is_link(*a)) {
-      link = *a;
-      break;
-    }
-  }
-  if (already_open(link)) {
+  if (already_open()) {
     *exit_status = 0;
     return TRUE;
   }
@@ -355,7 +321,6 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
-  g_clear_object(&link_channel);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }

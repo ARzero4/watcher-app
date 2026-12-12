@@ -4,8 +4,12 @@
 #   powershell -ExecutionPolicy Bypass -File tool\tidy-pc.ps1           # what would go
 #   powershell -ExecutionPolicy Bypass -File tool\tidy-pc.ps1 -Apply    # remove it
 # What goes:
-#   - dist\old\<version> and dist\symbols\<version> older than the release in dist\final (the
-#     last one published), and the test builds in dist\test and dist\android-test.
+#   - dist\old\<version> older than the release published, and dist\symbols\<version> older than
+#     the one published before it (symbols of the release out now and the one before stay, as
+#     people may still run either), and the test builds in dist\test and dist\android-test. What's
+#     published comes from dist\published-version.txt, which tool\publish-update.ps1 writes once a
+#     release is out (dist\final may hold a newer build not published yet); with no record, dist\old
+#     and dist\symbols are left.
 #   - build\, which Flutter makes again at the next build; not while a build runs.
 #   - with -EnginePrev: engine\out\*-prev*, the engines kept for going back, once a release newer
 #     than -PrevKeptAfter (the one they were replaced after) is published.
@@ -19,7 +23,7 @@ param(
   [switch]$Apply,
   [switch]$EnginePrev,
   [string]$PrevKeptAfter = '1.0.18',
-  # The release last published; read from dist\final's packages when not given.
+  # The release last published; read from dist\published-version.txt when not given.
   [string]$Published = '',
   [int]$CacheDays = 7
 )
@@ -88,21 +92,34 @@ $Building = if ($Builds.Count) {
 
 # --- dist ---
 $Dist = Join-Path $App 'dist'
-if (-not $Published) {
-  $found = Get-ChildItem -LiteralPath (Join-Path $Dist 'final') -Filter 'Watcher-*' -File -ErrorAction SilentlyContinue |
-    ForEach-Object { Get-VersionOf $_.Name } | Where-Object { $_ } | Sort-Object -Descending
-  if ($found) { $Published = "$(@($found)[0])" }
+# The release out now and the one before it, as publish-update.ps1 recorded them.
+$Before = ''
+$Record = Join-Path $Dist 'published-version.txt'
+if (Test-Path -LiteralPath $Record) {
+  $lines = @(Get-Content -LiteralPath $Record | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d+\.\d+\.\d+$' })
+  if (-not $Published -and $lines.Count) { $Published = $lines[0] }
+  if ($lines.Count -gt 1 -and $lines[0] -eq $Published) { $Before = $lines[1] }
 }
 if ($Published) {
   $out = [version]$Published
-  foreach ($folder in 'old', 'symbols') {
-    Get-ChildItem -LiteralPath (Join-Path $Dist $folder) -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-      $v = Get-VersionOf $_.Name
-      if ($v -and $v -lt $out) { Add-Path $_.FullName "older than $Published, the release in dist\final" }
-    }
+  Get-ChildItem -LiteralPath (Join-Path $Dist 'old') -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+    $v = Get-VersionOf $_.Name
+    if ($v -and $v -lt $out) { Add-Path $_.FullName "older than $Published, the release published" }
+  }
+  # Symbols: those of the release out now and the one before stay. With the one before unknown,
+  # the newest symbols older than the release out now count as it.
+  $symbolFolders = @(Get-ChildItem -LiteralPath (Join-Path $Dist 'symbols') -Directory -ErrorAction SilentlyContinue |
+    Where-Object { Get-VersionOf $_.Name })
+  $keepFrom = if ($Before) { [version]$Before } else {
+    $older = @($symbolFolders | ForEach-Object { Get-VersionOf $_.Name } | Where-Object { $_ -lt $out } | Sort-Object -Descending)
+    if ($older.Count) { $older[0] } else { $out }
+  }
+  foreach ($folder in $symbolFolders) {
+    $v = Get-VersionOf $folder.Name
+    if ($v -lt $keepFrom) { Add-Path $folder.FullName "symbols older than $keepFrom (kept: $keepFrom and $Published, the releases people may run)" }
   }
 } else {
-  Write-Host 'No release in dist\final: dist\old and dist\symbols are left.'
+  Write-Host 'No record of the release published (dist\published-version.txt, written by publish-update.ps1): dist\old and dist\symbols are left.'
 }
 Add-Path (Join-Path $Dist 'test') 'a test build'
 Add-Path (Join-Path $Dist 'android-test') 'a test build''s symbols'

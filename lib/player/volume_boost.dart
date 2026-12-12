@@ -6,9 +6,10 @@
 // media volume) is left as it was unless the player's has nowhere further to go, and a step the
 // other way undoes that first (DeviceMark).
 
-import 'dart:math' show max, min;
+import 'dart:math' show log, ln10, max, min, pow;
 
-// The loudest the player goes: mpv's volume-max (engine.dart). Anything louder would only clip.
+// The loudest the player goes: twice the film's own loudness (+6 dB), past 100% by a boost in
+// the sound's filters ([boostDb]) with a limiter after it, so it doesn't clip.
 const boostTop = 2.0;
 // The quietest a step takes the player's own volume before the device's is lowered instead.
 const volumeLeast = 0.05;
@@ -84,3 +85,23 @@ String volumeText(double app) => 'Volume ${(app * 100).round()}%';
 
 // "Device volume 60%", when a step moved the device's instead.
 String deviceVolumeText(double device) => 'Device volume ${(device * 100).round()}%';
+
+// What mpv is told for a share of the film's loudness ([share], 0 to 1: the player's volume up
+// to 100%, times the sleep timer's fade and the duck under another app's sound). mpv's own
+// volume is cubic (its 50 is an eighth as loud), so the share's cube root, never past 100.
+double mpvVolumeFor(double share) => 100 * pow(share.clamp(0.0, 1.0), 1 / 3).toDouble();
+
+// The boost past 100% ([app] 1 to [boostTop]), in dB, put at the end of the sound's filters
+// (engine.dart); 0 at 100% and below. 200% is +6 dB, twice as loud as the film.
+double boostDb(double app) {
+  if (app <= 1 + _slack) return 0;
+  final db = 20 * log(min(app, boostTop)) / ln10;
+  return (db * 10).round() / 10;
+}
+
+// The boost's filter: the gain, then a limiter so peaks lifted past full are pressed down rather
+// than clipped. Null with no boost.
+String? boostFilter(double app) {
+  final db = boostDb(app);
+  return db <= 0 ? null : '@boost:lavfi=[volume=${db}dB,alimiter=limit=0.97]';
+}

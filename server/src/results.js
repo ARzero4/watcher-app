@@ -47,7 +47,15 @@ export function backupsOf(path) {
     .map((n) => join(dir, n))
 }
 
-export function resultsState({ file, clock = Date.now, log = console.log, flushMs = FLUSH_MS }) {
+// makeWorker and idleMs are for tests.
+export function resultsState({
+  file,
+  clock = Date.now,
+  log = console.log,
+  flushMs = FLUSH_MS,
+  idleMs = WORKER_IDLE_MS,
+  makeWorker = () => new Worker(new URL('./results-writer.js', import.meta.url)),
+}) {
   let state = { version: 1, titles: {}, runs: [], firstPass: null }
   // Where it was last read from (the file or a backup); null until anything was read or found.
   let from = null
@@ -112,33 +120,41 @@ export function resultsState({ file, clock = Date.now, log = console.log, flushM
   let worker = null
   let idle = null
   let jobs = 0
+  // id -> { resolve, reject, w }: each answer waits on the worker it was sent to.
   const answers = new Map()
   function writer() {
     clearTimeout(idle)
     if (worker) return worker
-    worker = new Worker(new URL('./results-writer.js', import.meta.url))
+    const w = makeWorker()
+    worker = w
+    // Only this worker's jobs fail with it, and only it is forgotten: one let go of while idle
+    // stops after a new one has started, and must not take that one's jobs or place with it.
     const lost = (error) => {
-      for (const a of answers.values()) a.reject(error)
-      answers.clear()
-      worker = null
+      for (const [id, a] of answers)
+        if (a.w === w) {
+          answers.delete(id)
+          a.reject(error)
+        }
+      if (worker === w) worker = null
     }
-    worker.on('message', ({ id, ok, mark: written, foreign, error, unreadable }) => {
+    w.on('message', ({ id, ok, mark: written, foreign, error, unreadable }) => {
       const a = answers.get(id)
       answers.delete(id)
       if (ok) a?.resolve({ mark: written, foreign })
       else a?.reject(Object.assign(new Error(error), { unreadable }))
     })
-    worker.on('error', lost)
-    worker.on('exit', () => lost(new Error('the writer stopped')))
+    w.on('error', lost)
+    w.on('exit', () => lost(new Error('the writer stopped')))
     // Never what keeps the process going (after the listeners, which would hold it again).
-    worker.unref()
-    return worker
+    w.unref()
+    return w
   }
   const write = (job) =>
     new Promise((resolve, reject) => {
       const id = ++jobs
-      answers.set(id, { resolve, reject })
-      writer().postMessage({ id, ...job })
+      const w = writer()
+      answers.set(id, { resolve, reject, w })
+      w.postMessage({ id, ...job })
     })
   const letGoLater = () => {
     clearTimeout(idle)
@@ -148,7 +164,7 @@ export function resultsState({ file, clock = Date.now, log = console.log, flushM
         worker = null
         w.terminate().catch(() => {})
       }
-    }, WORKER_IDLE_MS)
+    }, idleMs)
     idle.unref?.()
   }
 

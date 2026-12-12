@@ -13,7 +13,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:path_provider/path_provider.dart';
 
-import '../access/invite_link.dart';
 import '../data/catalogue.dart' as data;
 import '../data/series_alerts.dart';
 import '../data/store.dart';
@@ -49,10 +48,9 @@ abstract final class AndroidHost {
   // to null; one that started the app is set as soon as start() runs.
   static final openPlace = ValueNotifier<String?>(null);
 
-  // An invite's link waits for the sign-in page (invite_link.dart); any other place for the shell.
+  // A place for the shell.
   static void _place(String? place) {
     if (place == null) return;
-    if (place.startsWith('/invite/')) return InviteLinks.heard(place);
     openPlace.value = place;
   }
 
@@ -363,6 +361,11 @@ abstract final class AndroidHost {
   }
 
   static bool _watchingEpisodes = false;
+  static NewEpisodeAlerts? _episodeAlerts;
+
+  // Another account signed in here: its own record of the episodes told (App.belongTo), not
+  // the last one's. [empty]: that file couldn't be put aside, and is still the last one's.
+  static void reloadEpisodeAlerts({bool empty = false}) => _episodeAlerts?.reload(empty: empty);
 
   // On a phone or tablet, a notification for new episodes of the series followed
   // (new_episodes.dart), looked for when a newer catalogue takes over and once a day by Android's
@@ -383,7 +386,9 @@ abstract final class AndroidHost {
     _watchingEpisodes = true;
     SeriesAlerts.shared.addListener(() => _episodeJob(SeriesAlerts.shared.on));
     signOuts?.addListener(() => _episodeJob(false));
-    final alerts = NewEpisodeAlerts(File('${store.file.parent.path}/episode-alerts.json'));
+    final alerts = _episodeAlerts = NewEpisodeAlerts(
+      File('${store.file.parent.path}/episode-alerts.json'),
+    );
     void look() {
       if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) return;
       final EpisodeNote? note;

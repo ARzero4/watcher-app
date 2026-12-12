@@ -24,6 +24,7 @@ import {
   gather,
   gatherSubtitles,
   ownList,
+  playedFrom,
   readAddons,
   readSubtitleHref,
   toWebVtt,
@@ -238,7 +239,8 @@ async function lookFor(request, given, find) {
   const type = params.get('type')
   const names = params.getAll('name')
   const fresh = params.get('fresh') === '1' && (await (given.mayAskAfresh?.() ?? true))
-  const deps = { ...given, fresh }
+  // The add-ons the app says the viewer lately played from, waited for a little longer.
+  const deps = { ...given, fresh, played: playedFrom(params) }
   if (names.length) return json(await byName(type, names, params, deps, find))
   const id = params.get('id') ?? ''
   const episode = id.includes(':')
@@ -555,6 +557,11 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     },
     'POST /v1/rooms/leave': async (request, me) => json(live.leave(me, await readBody(request))),
     'POST /v1/rooms/state': async (request, me) => json(live.state(me, await readBody(request))),
+    // How a member's copy is doing (loading, ready, behind): holds the room for a loader just after
+    // a change (together.js).
+    'POST /v1/rooms/status': async (request, me) => json(live.status(me, await readBody(request))),
+    // The service's clock, for the apps to set theirs against: a round trip as short as can be.
+    'GET /v1/time': async () => json({ now: clock() }, 200, { 'Cache-Control': 'no-store' }),
     // The account's copy carries a tag (ETag) that the app sends back (If-Match) when it saves,
     // so a copy changed by the other device meanwhile is answered 412 rather than overwritten.
     'GET /v1/sync': async (_, me) => {

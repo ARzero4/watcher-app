@@ -17,7 +17,6 @@ import '../shell/portrait.dart';
 import '../shell/wordmark.dart';
 import 'access_client.dart';
 import 'code_field.dart';
-import 'invite_link.dart';
 import 'last_username.dart';
 
 enum Mode { signIn, join, reset }
@@ -119,9 +118,6 @@ class _AccessScreenState extends State<AccessScreen> {
     code.addListener(_codeChanged);
     // Signed out, or the sign-in ran out: the name is there, and only the password is asked.
     if (widget.remembered?.read() case final last?) name.text = last;
-    // An invite link: straight to Join, its code in the boxes.
-    InviteLinks.waiting.addListener(_takeInvite);
-    if (InviteLinks.waiting.value != null) _takeInvite();
     unawaited(_lookForPaste());
     // Development only: pictures of the other screens.
     if (shots.isNotEmpty) {
@@ -140,22 +136,12 @@ class _AccessScreenState extends State<AccessScreen> {
 
   @override
   void dispose() {
-    InviteLinks.waiting.removeListener(_takeInvite);
     code.dispose();
     name.dispose();
     password.dispose();
     nameFocus.dispose();
     passwordFocus.dispose();
     super.dispose();
-  }
-
-  void _takeInvite() {
-    final invite = InviteLinks.waiting.value;
-    if (invite == null || sending) return;
-    InviteLinks.waiting.value = null;
-    if (!mounted) return;
-    go(Mode.join);
-    code.text = invite;
   }
 
   bool get _touch => handheld || touchDevice.value;
@@ -365,7 +351,9 @@ class _AccessScreenState extends State<AccessScreen> {
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
         child: ConstrainedBox(
           constraints: BoxConstraints(minHeight: box.maxHeight),
-          child: Center(
+          // A phone's has a few stars in the black above and below it.
+          child: StarField(
+            density: columns ? 0 : 1,
             child: Container(
               constraints: BoxConstraints(maxWidth: columns ? signInFormWidth + 2 * side : 480),
               // Clear of the window's buttons above, and of the bottom edge below.
@@ -670,7 +658,6 @@ class _Art extends StatelessWidget {
   @override
   Widget build(BuildContext context) => SizedBox.expand(
     child: StarField(
-      seed: 11,
       clearance: Space.s12,
       child: Wordmark(size: TypeSize.fs64 + Space.s8, pointer: pointer, onTap: () {}),
     ),
@@ -819,7 +806,7 @@ class AccessField extends StatefulWidget {
 
 // A computer's Caps Lock, said under a password box while it's on: phones and TVs show the
 // keyboard's own state.
-bool get capsLockShown => !Platform.isAndroid && !Platform.isIOS;
+bool get capsLockShown => onComputer;
 
 class _AccessFieldState extends State<AccessField> {
   FocusNode? _own;

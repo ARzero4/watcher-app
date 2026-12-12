@@ -16,8 +16,10 @@ import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../player/streams.dart' show watchHref;
+import '../player/streams_ahead.dart' show StreamsAhead, meteredNow;
 import '../shell/note.dart';
 import '../shell/router.dart';
+import '../title/ask_ahead.dart' show AskQueue, askListAhead;
 import '../title/title_page.dart' show episodeIsOut, episodeName, upNext;
 import 'conveyor.dart' show StillTrail, Trail, cardWidth, shelfMargin;
 import 'poster_options.dart' show posterOptionsOpen, showPosterOptions;
@@ -103,6 +105,35 @@ data.Title? titleOfPlace(Map<String, dynamic> place) {
       return null;
     }
   });
+}
+
+// Once Home has drawn and settled, the lists of the first few places here are asked for ahead
+// (title/ask_ahead.dart), so Play on one of them takes its list at once rather than waiting
+// seconds for the add-ons: each at the episode it plays, the list alone, two at a time, and at
+// most once every StreamsAhead.keep. Not offline, while a film plays, or where data costs.
+const continueAsksAfter = Duration(milliseconds: 1500);
+const continueAsksFor = 4;
+DateTime? _continueAskedAt;
+
+void askContinueAhead({DateTime? now}) {
+  final at = now ?? DateTime.now();
+  final was = _continueAskedAt;
+  if (was != null && at.difference(was) < StreamsAhead.keep) return;
+  try {
+    if (app.offline.value || app.playersOpen.value > 0 || meteredNow()) return;
+    final wanted = [
+      for (final p in app.store.continueWatching)
+        if (titleOfPlace(p) case final m? when !m.folder && !m.noSource && waitingOut(p, m)) (p, m),
+    ].take(continueAsksFor);
+    if (wanted.isEmpty) return;
+    _continueAskedAt = at;
+    final queue = AskQueue(keep: continueAsksFor, newestFirst: false);
+    for (final (p, m) in wanted) {
+      queue.add(placeHref(p), () => askListAhead(m, p['ep'] as String?));
+    }
+  } on Object {
+    // The catalogue or the store couldn't say just now: Play asks.
+  }
 }
 
 class ContinueShelf extends StatelessWidget {
@@ -247,7 +278,11 @@ class ContinuePage extends StatelessWidget {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: app.store,
     builder: (context, _) {
-      final places = app.store.continueWatching;
+      // As on Home: a next episode not out yet isn't one to carry on with.
+      final places = [
+        for (final p in app.store.continueWatching)
+          if (titleOfPlace(p) case final m? when waitingOut(p, m)) (p, m),
+      ];
       return Padding(
         padding: const EdgeInsets.only(bottom: Space.s24),
         child: Column(
@@ -260,10 +295,7 @@ class ContinuePage extends StatelessWidget {
             PageColumn(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final p in places)
-                    if (titleOfPlace(p) case final m?) _Row(place: p, movie: m, router: router),
-                ],
+                children: [for (final (p, m) in places) _Row(place: p, movie: m, router: router)],
               ),
             ),
           ],

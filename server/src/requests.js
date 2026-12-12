@@ -205,16 +205,16 @@ export function titleRequests({ db, store, config, clock = Date.now, log = conso
   }
   if (config.work) writeHandNames()
 
+  const MINE = `SELECT r.*, a.note, a.told_at,
+      (SELECT count(*) FROM request_askers WHERE request_id = r.id) askers
+    FROM request_askers a JOIN requests r ON r.id = a.request_id WHERE a.user_id = ?`
   function mine(user) {
-    return db
-      .prepare(
-        `SELECT r.*, a.note, a.told_at,
-           (SELECT count(*) FROM request_askers WHERE request_id = r.id) askers
-         FROM request_askers a JOIN requests r ON r.id = a.request_id
-         WHERE a.user_id = ? ORDER BY a.asked_at DESC LIMIT 200`
-      )
-      .all(user.id)
-      .map(mineShape)
+    return db.prepare(`${MINE} ORDER BY a.asked_at DESC LIMIT 200`).all(user.id).map(mineShape)
+  }
+  // One of them, by id, wherever it falls in that list.
+  function mineOne(user, id) {
+    const r = db.prepare(`${MINE} AND r.id = ?`).get(user.id, id)
+    return r ? mineShape(r) : null
   }
 
   // A request as the admin sees it: with who asked, and their notes.
@@ -254,7 +254,7 @@ export function titleRequests({ db, store, config, clock = Date.now, log = conso
            ON CONFLICT (request_id, user_id) DO UPDATE SET note = coalesce(excluded.note, note)`
         ).run(r.id, user.id, asked.note, now)
         db.exec('COMMIT')
-        return mine(user).find((m) => m.id === r.id)
+        return mineOne(user, r.id)
       } catch (error) {
         db.exec('ROLLBACK')
         throw error
@@ -328,8 +328,9 @@ export function titleRequests({ db, store, config, clock = Date.now, log = conso
 
     // Marks Added every open request the served catalogue now has. Only requests asked or
     // changed since the last check are looked at while the catalogue stays the same, and the
-    // file is read only when there's something to look for. One check at a time.
-    checkCatalogue() {
+    // file is read only when there's something to look for. One check at a time. A failure is
+    // logged and counts as nothing added; with strict (the admin's "check requests"), it's thrown.
+    checkCatalogue({ strict = false } = {}) {
       checking ??= (async () => {
         const info = await fs.readFile(join(config.catalogue, 'watcher.db.json'), 'utf8').catch(() => null)
         let version = null
@@ -357,13 +358,12 @@ export function titleRequests({ db, store, config, clock = Date.now, log = conso
         }
         await store.write('requests:checked', { version, at: started }, null)
         return added
-      })()
-        .catch((error) => {
-          log(`request check failed: ${error?.message}`)
-          return 0
-        })
-        .finally(() => (checking = null))
-      return checking
+      })().finally(() => (checking = null))
+      return checking.catch((error) => {
+        log(`request check failed: ${error?.message}`)
+        if (strict) throw new AccountError(500, 'CHECK_FAILED', `The request check failed: ${error?.message}`)
+        return 0
+      })
     },
   }
 }

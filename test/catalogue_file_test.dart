@@ -262,7 +262,11 @@ void main() {
           if (from > 0) r.statusCode = 206;
           r.add(bytes.sublist(from));
         } else if (path == '/v1/catalogue/patch') {
-          r.add(patches[serving]!);
+          final bytes = patches[serving]!;
+          final range = request.headers.value('range');
+          final from = range == null ? 0 : int.parse(range.substring(6, range.length - 1));
+          if (from > 0) r.statusCode = 206;
+          r.add(bytes.sublist(from));
         } else {
           r.statusCode = 404;
         }
@@ -310,6 +314,67 @@ void main() {
       expect(file.ready, isTrue);
       expect(file.adoptUpdateSync(), isTrue);
       expect(await file.version, 'v3');
+    });
+
+    // A patch from v1 to v2 that goes in: the meta names v2.
+    List<int> goodPatch() => gzip.encode(
+      utf8.encode(
+        [
+          {'from': 'v1', 'to': 'v2', 'format': 1},
+          {'t': 'meta', 'clear': true},
+          {
+            't': 'meta',
+            'columns': ['key', 'value'],
+            'rows': [
+              ['version', 'v2'],
+            ],
+          },
+          {'end': true, 'lines': 4},
+        ].map(jsonEncode).join('\n'),
+      ),
+    );
+
+    test(
+      'with too little room the patch isn\'t fetched, nor the whole file, and looks wait',
+      () async {
+        final path = '${folder.path}/watcher.db';
+        await File(path).writeAsBytes(smallCatalogue(folder.path, version: 'v1'));
+        noted = serving = 'v2';
+        patches['v2'] = goodPatch();
+        CatalogueFile.freeSpace = (_) async => 1000;
+        addTearDown(() => CatalogueFile.freeSpace = (_) async => null);
+        final file = CatalogueFile(own, path);
+        expect(
+          await file.update(),
+          'This device is out of space. Free up some room and try again.',
+        );
+        expect(asked, ['/v1/catalogue -']);
+        expect(file.waitingForRoom(), isTrue);
+        expect(file.waitingForRoom(DateTime.now().add(const Duration(hours: 1))), isFalse);
+        // Room again: the patch comes and goes in.
+        CatalogueFile.freeSpace = (_) async => 1 << 40;
+        expect(await file.update(), isNull);
+        expect(asked.last, '/v1/catalogue/patch v2');
+        expect(file.ready, isTrue);
+        expect(file.waitingForRoom(), isFalse);
+      },
+    );
+
+    test('a patch cut short carries on from where it stopped', () async {
+      final path = '${folder.path}/watcher.db';
+      await File(path).writeAsBytes(smallCatalogue(folder.path, version: 'v1'));
+      noted = serving = 'v2';
+      final whole = patches['v2'] = goodPatch();
+      await File('$path.patch.gz').writeAsBytes(whole.sublist(0, 20));
+      await File('$path.patch.gz.version').writeAsString('v2');
+      final file = CatalogueFile(own, path);
+      expect(await file.update(), isNull);
+      expect(asked, ['/v1/catalogue -', '/v1/catalogue/patch v2 bytes=20-']);
+      expect(file.ready, isTrue);
+      expect(await File('$path.patch.gz').exists(), isFalse);
+      expect(await File('$path.patch.gz.version').exists(), isFalse);
+      expect(file.adoptUpdateSync(), isTrue);
+      expect(await file.version, 'v2');
     });
 
     test('a service that keeps moving gives up after a few tries with a message', () async {

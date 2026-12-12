@@ -16,7 +16,8 @@ class HostRecord {
     required this.at,
     this.startMs,
     this.stalls,
-  });
+    Map<String, double>? steps,
+  }) : steps = steps ?? {};
 
   // Bytes a second, and milliseconds to answer, each a running average.
   double? speed;
@@ -25,6 +26,10 @@ class HostRecord {
   // the share of the watch spent stopped to load, each a running average.
   double? startMs;
   double? stalls;
+  // The steps of that wait, each a running average of milliseconds from Play (health.dart's
+  // PlayHealth.steps): the list of copies in, the race won, the lane open, the player opened, the
+  // first frame. What makes a start slow on this host.
+  final Map<String, double> steps;
   // Failures in a row; an answer that came puts it back to none.
   int fails;
   DateTime at;
@@ -36,6 +41,7 @@ class HostRecord {
     'at': at.millisecondsSinceEpoch,
     'start': ?startMs,
     'stalls': ?stalls,
+    if (steps.isNotEmpty) 'steps': steps,
   };
 
   static HostRecord? fromJson(Object? j) {
@@ -49,6 +55,11 @@ class HostRecord {
       at: DateTime.fromMillisecondsSinceEpoch(at),
       startMs: (j['start'] as num?)?.toDouble(),
       stalls: (j['stalls'] as num?)?.toDouble(),
+      steps: {
+        if (j['steps'] case final Map m)
+          for (final e in m.entries)
+            if (e.key is String && e.value is num) e.key as String: (e.value as num).toDouble(),
+      },
     );
   }
 }
@@ -67,6 +78,13 @@ class Hosts {
   final PlayerPrefs? prefs;
   final DateTime Function() now;
   final _known = <String, HostRecord>{};
+
+  // What the fast lane learned of a host (fast_lane.dart), for the address a link lands on: how
+  // fast it brought films lately (bytes a second), and how many connections it allows at once
+  // (one that refused more, as pixeldrain's max_concurrent_downloads does). Set by the lane; null
+  // where it says nothing, and then the records here and the tests stand alone.
+  static double? Function(Uri)? laneSpeed;
+  static int? Function(Uri)? laneLimit;
 
   // Forgotten after a day: a host's trouble is usually over by then, and a phone moves between
   // networks.
@@ -108,10 +126,21 @@ class Hosts {
     return uri.host.toLowerCase();
   }
 
+  // Records are kept by where a link lands (probe.dart's linkLanding): an add-on's address
+  // (hubcloud) sends some links to pixeldrain and others to R2, each with a record of its own.
+  // A link not seen to land anywhere yet goes by its own host, and so do records from before.
+  static String? _keyOf(String url) {
+    final landed = onDevice(url) ? null : linkLanding(url);
+    return landed != null && landed.host.isNotEmpty ? landed.host.toLowerCase() : hostOf(url);
+  }
+
   HostRecord? of(String url) {
-    final host = hostOf(url);
-    final r = host == null ? null : _known[host];
-    return r != null && fresh(r) ? r : null;
+    final key = _keyOf(url), host = hostOf(url);
+    for (final k in {?key, ?host}) {
+      final r = _known[k];
+      if (r != null && fresh(r)) return r;
+    }
+    return null;
   }
 
   // A host that failed twice in a row lately.
@@ -121,7 +150,7 @@ class Hosts {
   }
 
   HostRecord? _touch(String url) {
-    final host = hostOf(url);
+    final host = _keyOf(url);
     if (host == null) return null;
     final r = _known[host];
     final record = r != null && fresh(r) ? r : HostRecord(at: now());
@@ -160,11 +189,21 @@ class Hosts {
   // How a film went on this host, as the player measured it (health.dart): how long it took to
   // show its first picture, the share of the watch it spent stopped to load, and how fast it
   // came. Fed in as the player leaves a copy, so the next film ranks hosts by how they played.
-  void played(String url, {Duration? firstPicture, double? stallShare, double? speed}) {
+  // [steps]: how long each step of the start took, from Play (health.dart's PlayHealth.steps).
+  void played(
+    String url, {
+    Duration? firstPicture,
+    double? stallShare,
+    double? speed,
+    Map<String, Duration> steps = const {},
+  }) {
     final r = _touch(url);
     if (r == null) return;
     if (firstPicture != null) {
       r.startMs = _blend(r.startMs, firstPicture.inMilliseconds.toDouble());
+    }
+    for (final e in steps.entries) {
+      r.steps[e.key] = _blend(r.steps[e.key], e.value.inMilliseconds.toDouble());
     }
     if (stallShare != null && stallShare.isFinite) r.stalls = _blend(r.stalls, stallShare);
     if (speed != null && speed.isFinite && speed > 0) r.speed = _blend(r.speed, speed);

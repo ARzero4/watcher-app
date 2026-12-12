@@ -72,9 +72,14 @@ class Decoders {
   bool inHardware(StreamInfo i) {
     final codec = i.codec, height = i.height;
     if (codec == null || height == null) return true;
+    return chipTakes(codec, height, i.tenBit);
+  }
+
+  // Whether the chip's own decoder takes [codec] ("HEVC") at [height], in ten-bit colour or not.
+  bool chipTakes(String codec, int height, bool tenBit) {
     final chip = hardware[codec];
     if (chip == null) return false;
-    return height <= (i.tenBit ? chip.tenBitHeight : chip.height);
+    return height <= (tenBit ? chip.tenBitHeight : chip.height);
   }
 
   static int? _heavyAt(PlayerPrefs prefs, String kind) {
@@ -100,8 +105,35 @@ class Decoders {
     });
   }
 
-  static void forget(PlayerPrefs prefs) =>
-      prefs.set({'tooHeavy': <String, Object?>{}, 'softDecode': <String, Object?>{}});
+  static void forget(PlayerPrefs prefs) => prefs.set({
+    'tooHeavy': <String, Object?>{},
+    'softDecode': <String, Object?>{},
+    'drawDirect': 0,
+  });
+
+  // --- A phone's drawing ---
+  // A phone's picture is drawn through the app's graphics, which brightness and the enhancement
+  // work on. On some phones that drawing can't keep up, or fails, while the chip's decoder can
+  // hand its frames straight to the screen (engine.dart's direct, mpv's mediacodec_embed). That
+  // once was a switch in Settings ("Direct to screen"); now it's learnt from films: a film the
+  // chip was decoding that still dropped many frames, or one the chip should have decoded that
+  // fell to the processor. The next player opened draws straight to the screen, as the drawing
+  // can't change mid-film; kept a week, so a phone an update fixed draws as usual again.
+  static const _directFor = Duration(days: 7);
+
+  // Whether the next film on this phone draws straight to the screen.
+  static bool drawDirect(PlayerPrefs prefs, {DateTime? now}) {
+    final at = prefs.values['drawDirect'];
+    if (at is! num || at <= 0) return false;
+    final since = (now ?? DateTime.now()).difference(
+      DateTime.fromMillisecondsSinceEpoch(at.toInt()),
+    );
+    return since < _directFor;
+  }
+
+  // The usual drawing failed this phone (see [drawDirect]).
+  static void needDirect(PlayerPrefs prefs) =>
+      prefs.set({'drawDirect': DateTime.now().millisecondsSinceEpoch});
 
   // --- A computer ---
   // A computer says nothing ahead of what its graphics decode, so it's learnt from films: the

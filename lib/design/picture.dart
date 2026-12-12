@@ -43,7 +43,7 @@ class NetPicture extends ImageProvider<NetPicture> {
   // first: checked once each run and after every [_trimEvery] new ones. Phones and TVs keep half
   // a computer's 300 MB; one that went is fetched again when it's needed.
   static Future<void>? _trimmed;
-  static final _cacheLimit = (Platform.isAndroid || Platform.isIOS ? 150 : 300) * 1024 * 1024;
+  static final _cacheLimit = (Platform.isAndroid ? 150 : 300) * 1024 * 1024;
   static const _trimEvery = 200;
   static var _saved = 0;
 

@@ -16,6 +16,7 @@ import '../data/filters.dart' show genreLabel;
 import '../data/library.dart' show regionName;
 import '../data/names.dart';
 import '../design/picture.dart';
+import '../design/stars.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/for_you.dart' show alike;
@@ -276,6 +277,8 @@ class _TitlePageState extends State<TitlePage> {
           key: ValueKey('title:${m.slug}'),
           head: top!,
           keepHead: true,
+          // The end of the page: a few stars in its black.
+          stars: true,
           router: widget.router,
           hide: (slug) => app.store.rating(slug) < 0,
           between: [
@@ -756,9 +759,10 @@ class TitleBody extends StatelessWidget {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        // A wide window's gap beside the overview has a few stars in it.
         Expanded(
           flex: 7,
-          child: Align(
+          child: StarField(
             alignment: Alignment.topLeft,
             child: ConstrainedBox(
               key: const Key('title-overview'),

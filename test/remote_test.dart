@@ -105,6 +105,40 @@ void main() {
     expect(done, ['open', 'my list']);
   });
 
+  testWidgets('OK on a button inside a row that holds presses the button, not the row', (
+    tester,
+  ) async {
+    final done = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Material(
+          child: Tap(
+            onTap: () => done.add('play'),
+            onHold: () => done.add('options'),
+            builder: (_, _) => Row(
+              children: [
+                const SizedBox(width: 120, height: 48, child: Text('Pilot')),
+                Tap(
+                  label: 'Download',
+                  onTap: () => done.add('download'),
+                  builder: (_, _) => const SizedBox(width: 48, height: 48),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.gameButtonY);
+    await tester.pump(const Duration(seconds: 1));
+    expect(done, ['download']);
+  });
+
   testWidgets('a TV\'s Back finds the card it left from, built after Play, holding the focus', (
     tester,
   ) async {

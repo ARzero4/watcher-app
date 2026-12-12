@@ -22,7 +22,7 @@ import '../design/tokens.dart';
 import '../home/shelves.dart';
 import '../home/poster_options.dart';
 import '../home/widgets.dart';
-import '../shell/header.dart' show SearchChips, openFiltersFor, searchAgain;
+import '../shell/header.dart' show SearchChips, openFiltersFor, phoneNavHeight, searchAgain;
 import '../shell/requests.dart' show AskForSearch;
 import '../shell/router.dart';
 import 'chosen_filters.dart';
@@ -82,54 +82,42 @@ class PageColumn extends StatelessWidget {
 
 // A page that is one column: its heading and its column together in the middle of a wide window
 // ([width] across, 960 unless the page asks for its own), text left-aligned inside it, rather
-// than down the left of the window with the rest empty. With room either side, a few far-apart
-// stars in the empty margins ([seed] picks which, the same each visit); never behind the column.
+// than down the left of the window with the rest empty. With [stars], a few stars in the black
+// beside it and under it down to the window's foot (a short page); never behind the column.
 class CentredPage extends StatelessWidget {
-  const CentredPage({super.key, this.width = centredPageWidth, this.seed, required this.child});
+  const CentredPage({
+    super.key,
+    this.width = centredPageWidth,
+    this.stars = false,
+    required this.child,
+  });
 
   // The column's width, inside the page's margins.
   final double width;
-  // Which stars, for a page that wants them in its margins; none without (the shell's
-  // SingleColumnPage draws its own around this).
-  final int? seed;
+  // Stars around the column (the shell's SingleColumnPage).
+  final bool stars;
   final Widget child;
-
-  // How wide each empty margin beside the column is in a window [window] wide.
-  static double marginBeside(double window, double width) =>
-      max(0.0, (window - width - 2 * gutter(window)) / 2);
 
   @override
   Widget build(BuildContext context) {
-    final window = MediaQuery.sizeOf(context).width;
-    final side = gutter(window);
-    final page = Align(
+    final screen = MediaQuery.sizeOf(context);
+    final side = gutter(screen.width);
+    if (!stars) {
+      return Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: width + 2 * side),
+          child: child,
+        ),
+      );
+    }
+    return StarField(
+      fill: true,
+      // What the shell keeps under the page: a phone's tabs and the screen's own edge.
+      fillReserve:
+          MediaQuery.paddingOf(context).bottom + (phoneLayout(screen) ? phoneNavHeight : 0),
       alignment: Alignment.topCenter,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: width + 2 * side),
-        child: child,
-      ),
-    );
-    final margin = marginBeside(window, width);
-    final at = seed;
-    if (at == null || margin < 160 || !starsWanted(MediaQuery.sizeOf(context))) return page;
-    return Stack(
-      children: [
-        Positioned(
-          left: 0,
-          top: 0,
-          bottom: 0,
-          width: margin,
-          child: StarField(seed: at),
-        ),
-        Positioned(
-          right: 0,
-          top: 0,
-          bottom: 0,
-          width: margin,
-          child: StarField(seed: at + 1),
-        ),
-        page,
-      ],
+      child: SizedBox(width: min(screen.width, width + 2 * side), child: child),
     );
   }
 }
@@ -528,23 +516,38 @@ class _BrowsePageState extends State<BrowsePage> {
             rows: s.rows,
           ),
       ];
+      // A TV's search page, opened with nothing typed, is these shelves: its recent searches go
+      // above them, where the remote reaches them (the box's own list is out of its way).
+      final recent =
+          onTv && widget.kind == 'all' && params.isEmpty && app.searches.words.isNotEmpty;
+      final heading = PageHeading(
+        title: label,
+        bottom: recent ? Space.s8 : Space.s12 + Space.s8,
+        intro: Intro(
+          kind == 'all'
+              ? '${_census(opening.counts)}.'
+              : '${count(opening.counts[kind] ?? 0)} ${_nouns[kind]}.',
+          action: 'Full list',
+          onAction: () => router.go(href({'list': '1'})),
+        ),
+      );
       return withSearchChips(
         context,
         MovingShelves(
           key: ValueKey('$region-$kind'),
           router: router,
           shelves: shelves,
-          head: PageHeading(
-            title: label,
-            bottom: Space.s12 + Space.s8,
-            intro: Intro(
-              kind == 'all'
-                  ? '${_census(opening.counts)}.'
-                  : '${count(opening.counts[kind] ?? 0)} ${_nouns[kind]}.',
-              action: 'Full list',
-              onAction: () => router.go(href({'list': '1'})),
-            ),
-          ),
+          // On a computer, a few stars in the black under the last shelf, as on Home.
+          stars: !phoneLayout(MediaQuery.sizeOf(context)),
+          head: recent
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    heading,
+                    RecentSearchRow(router: router),
+                  ],
+                )
+              : heading,
         ),
       );
     }
@@ -716,7 +719,6 @@ class _BrowsePageState extends State<BrowsePage> {
             EmptyState(
               icon: filtered ? Icons.filter_alt_off_outlined : Icons.movie_outlined,
               text: empty,
-              seed: q.length + kind.length,
             ),
           )
         // A search that found titles only with nothing to play: said so, rather than offered as
@@ -725,7 +727,6 @@ class _BrowsePageState extends State<BrowsePage> {
           box(
             EmptyState(
               icon: Icons.schedule,
-              seed: q.length,
               text:
                   '${hiddenNear.first.title}${hiddenNear.length > 1 ? ' and others are' : ' is'} '
                   'in Watcher, with nothing to play from right now. Watcher looks again soon.',
@@ -737,7 +738,6 @@ class _BrowsePageState extends State<BrowsePage> {
           box(
             EmptyState(
               icon: Icons.search_off,
-              seed: q.length,
               text: switch (meant(q, rows)) {
                 final name? => 'Nothing matches “$q”. Did you mean $name?',
                 null => empty,
@@ -1036,7 +1036,12 @@ class IndexRow extends StatelessWidget {
     SourceChecks.shared.seen(m.slug);
     final names = why ?? creditOrPlace(m);
     return Tap(
-      onTap: onTap,
+      // As a poster: a TV's Back lands on the row it opened (home/widgets.dart).
+      onTap: () {
+        noteCardOpened(context, m.slug);
+        onTap();
+      },
+      autofocus: takesFocusBack(m.slug),
       onHold: () => showPosterOptions(context, m),
       ring: 0,
       builder: (_, hover) {

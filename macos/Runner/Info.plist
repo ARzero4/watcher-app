@@ -20,19 +20,6 @@
 	<string>$(FLUTTER_BUILD_NAME)</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
-	<!-- Rooms' links (watcher://join/CODE, from the website's join page) open Watcher, which
-	     joins the room (MainFlutterWindow.swift, room_link.dart). -->
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleURLName</key>
-			<string>dev.abhiman.watcher.room</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>watcher</string>
-			</array>
-		</dict>
-	</array>
 	<!-- Impeller, Flutter's default renderer. Unlike on Windows and Linux, a Mac release build
 	     reads this only from here, so it can't be switched at run time: false makes a Skia build,
 	     for black video or crashes. In an installed copy it can be flipped with

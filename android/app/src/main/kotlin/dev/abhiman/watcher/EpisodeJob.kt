@@ -92,7 +92,8 @@ class EpisodeJob : JobService() {
                     .setAutoCancel(true)
                 manager.notify(NOTE_ID, b.build())
             } catch (e: Exception) {
-                // Notifications not allowed: Coming soon's badge in the app says it all the same.
+                // Notifications not allowed: nothing is told. The new episodes still show in the
+                // app, on their series' pages and in Continue watching.
             }
         }
     }

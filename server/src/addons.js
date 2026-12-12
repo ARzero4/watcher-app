@@ -33,6 +33,15 @@ const FAILED_CACHE_SECONDS = 3 * 60
 // second, so Play pressed early waits little for the slower ones. Those later still go on
 // asking, and their answers are kept for the next look.
 const GRACE_MS = 1000
+// Except for an add-on still asking that the viewer has lately played from (the app says, by
+// name), or that has lately answered with something to play most times it was asked: those
+// have up to this long after the first, so a slow one the viewer relies on isn't left out.
+const LONG_GRACE_MS = 3000
+const RATE_ANSWERS = 10 // an add-on's latest answers counted for its rate
+const RATE_LEAST = 3 // fewer than this tells nothing
+const RATE_MOST = 0.6 // the share with something to play that earns the longer grace
+const RATE_ADDONS = 500 // add-ons remembered, the least lately asked let go first
+const MAX_PLAYED = 5 // add-on names an app may give as played from
 const MAX_STREAMS = 50 // from each add-on
 const MAX_SUBTITLES = 8 // for each language
 const MAX_STREAM_SUBTITLES = 20 // carried by one stream
@@ -875,37 +884,78 @@ async function checkSeeking(files, deps) {
 }
 
 // Waits for the stream add-ons until all have answered, or until `grace` after the first one
-// with something to play (`plays`), whichever is sooner (with no grace, for all of them). Each
-// result is settled as Promise.allSettled would; one still asking is left undefined, and goes on
-// alone: its answer, or its failure, is kept for the next look by ask().
-function settleStreams(asking, grace, plays = () => true) {
+// with something to play (`plays`), whichever is sooner (with no grace, for all of them). An
+// add-on still asking then that `waitFor` names is given until `longer` after that first one,
+// and the wait ends as soon as none of those is still asking. Each result is settled as
+// Promise.allSettled would; one still asking is left undefined, and goes on alone: its answer,
+// or its failure, is kept for the next look by ask().
+function settleStreams(asking, grace, plays = () => true, waitFor = () => false, longer = grace) {
   return new Promise((resolve) => {
     const results = []
     let left = asking.length
     let timer = null
     let done = false
+    // Past the short grace, waiting only for those `waitFor` names.
+    let overtime = false
     const finish = () => {
       if (done) return
       done = true
       clearTimeout(timer)
       resolve(Array.from({ length: asking.length }, (_, i) => results[i]))
     }
+    const waiting = () => asking.some((_, i) => results[i] === undefined && waitFor(i))
+    const graceOver = () => {
+      if (done) return
+      if (longer <= grace || !waiting()) return finish()
+      overtime = true
+      timer = setTimeout(finish, longer - grace)
+    }
+    const settled = () => {
+      if (!--left) finish()
+      else if (overtime && !waiting()) finish()
+    }
     if (!left) return finish()
     asking.forEach((p, i) =>
       p.then(
         (value) => {
           results[i] = { status: 'fulfilled', value }
-          if (grace !== null && timer === null && !done && plays(value, i)) timer = setTimeout(finish, grace)
-          if (!--left) finish()
+          if (grace !== null && timer === null && !done && plays(value, i)) timer = setTimeout(graceOver, grace)
+          settled()
         },
         (reason) => {
           results[i] = { status: 'rejected', reason }
-          if (!--left) finish()
+          settled()
         }
       )
     )
   })
 }
+
+// How each add-on answered when lately asked (key -> [true when it had something to play]),
+// counting only answers fetched, not ones read from the cache. In this process only: a restart
+// starts each afresh, at the usual grace.
+const answerRates = new Map()
+function noteAnswer(rates, key, playable) {
+  const was = rates.get(key) ?? []
+  rates.delete(key)
+  rates.set(key, [...was, playable].slice(-RATE_ANSWERS))
+  if (rates.size > RATE_ADDONS) rates.delete(rates.keys().next().value)
+}
+// Whether an add-on has answered with something to play in most of its latest answers.
+export function answersMostly(rates, key) {
+  const was = rates.get(key) ?? []
+  return was.length >= RATE_LEAST && was.filter(Boolean).length / was.length >= RATE_MOST
+}
+
+// The add-on names an app gives as lately played from (`played`, repeated), a few at most.
+export const playedFrom = (params) =>
+  new Set(
+    params
+      .getAll('played')
+      .map((n) => plainText(n, NAME))
+      .filter(Boolean)
+      .slice(0, MAX_PLAYED)
+  )
 
 // Whether an add-on's answer holds something the apps play: a web copy, or a torrent the admin
 // approved or trusts this add-on for. Links to open elsewhere and torrents still waiting for
@@ -1083,8 +1133,27 @@ async function collect(type, id, deps, resources) {
   // on alone, and its answer is kept for the next look.
   const grace = deps.grace ?? GRACE_MS
   const streamJobs = jobs.filter((j) => j.resource === 'stream')
+  // Each answer fetched counts towards its add-on's rate, whenever it comes.
+  const rates = deps.rates ?? answerRates
+  of('stream').forEach((p, i) => {
+    const { addon } = streamJobs[i]
+    const at = jobs.indexOf(streamJobs[i])
+    if (cached[at] && !deps.fresh) return
+    p.then(
+      (value) => noteAnswer(rates, addon.key, playableIn(value, addon, deps)),
+      () => noteAnswer(rates, addon.key, false)
+    )
+  })
+  const played = deps.played ?? new Set()
+  const relied = streamJobs.map(({ addon }) => played.has(addonName(addon)) || answersMostly(rates, addon.key))
   const [streamsIn, subtitlesIn] = await Promise.all([
-    settleStreams(of('stream'), grace, (value, i) => playableIn(value, streamJobs[i].addon, deps)),
+    settleStreams(
+      of('stream'),
+      grace,
+      (value, i) => playableIn(value, streamJobs[i].addon, deps),
+      (i) => relied[i],
+      deps.longGrace ?? LONG_GRACE_MS
+    ),
     Promise.allSettled(of('subtitles')),
   ])
   // Back in the jobs' order. A stream add-on still asking past the grace is undefined: neither

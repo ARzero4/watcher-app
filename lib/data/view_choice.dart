@@ -25,9 +25,10 @@ class ViewChoice extends ChangeNotifier {
   }
 
   // The file again, after another account's choice was put aside (account_files.dart).
-  void reload() {
+  // [empty]: the file couldn't be put aside and is still theirs, so nothing is read from it.
+  void reload({bool empty = false}) {
     _chosen = null;
-    _read();
+    if (!empty) _read();
     notifyListeners();
   }
 

@@ -1,7 +1,7 @@
 // The pages that are one column on a computer (Settings, Downloads, Controls, Requests) share one
 // rule: 960 across in the middle of the window, their text starting at its left, and a few stars
-// in the empty margins beside it, never behind the column. Add-ons keeps its address box and its
-// button at the one control height. Nothing here reaches the internet.
+// in the black beside it and under it, never behind the column. Add-ons keeps its address box and
+// its button at the one control height. Nothing here reaches the internet.
 import 'dart:convert';
 import 'dart:io';
 
@@ -16,7 +16,6 @@ import 'package:watcher/design/tokens.dart';
 import 'package:watcher/downloads/downloads.dart';
 import 'package:watcher/downloads/downloads_page.dart';
 import 'package:watcher/shell/controls_page.dart';
-import 'package:watcher/shell/page_frame.dart';
 import 'package:watcher/shell/router.dart';
 
 class _Api implements Api {
@@ -67,16 +66,15 @@ void main() {
       expect(heading.dx, moreOrLessEquals(left(size.width), epsilon: 0.5));
       final part = tester.getTopLeft(find.text('Keyboard, while browsing'));
       expect(part.dx, heading.dx);
-      // Stars only in margins wide enough, never over the column.
-      final stars = find.byType(StarField);
-      if (size.width >= 1366 && !tv) {
-        expect(stars, findsNWidgets(2));
-        for (final s in stars.evaluate()) {
-          final r = tester.getRect(find.byWidget(s.widget));
-          expect(r.right <= heading.dx || r.left >= heading.dx + 960, isTrue, reason: '$r');
-        }
-      } else {
-        expect(stars, findsNothing);
+      // Stars only beside the column (its gutters too) or under it, never over it.
+      expect(find.byType(StarField), findsOneWidget);
+      final g = gutter(size.width);
+      final sky = tester.renderObject<RenderSky>(find.byType(Sky));
+      final column = sky.childRect!.shift(sky.localToGlobal(Offset.zero));
+      for (final s in sky.stars) {
+        final at = sky.localToGlobal(s.at);
+        final beside = at.dx < heading.dx - g || at.dx > heading.dx + 960 + g;
+        expect(beside || at.dy > column.bottom, isTrue, reason: '$at, the column $column');
       }
     });
 
@@ -104,11 +102,6 @@ void main() {
       );
     });
   }
-
-  testWidgets('a star margin is kept clear of the column, and none when too thin', (tester) async {
-    expect(starMargin(1366, singleColumnWidth), (1366 - 960) / 2 - Space.s8);
-    expect(starMargin(1100, singleColumnWidth), 0);
-  });
 
   for (final (name, width, tv) in [('computer', 1366.0, false), ('TV', 960.0, true)]) {
     testWidgets('Add-ons on a $name: the box and Add at the one control height', (tester) async {

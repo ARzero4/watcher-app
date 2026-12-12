@@ -43,54 +43,10 @@ app=$root/WatcherApp
 site=$root/Watcher
 node_flags=--disable-warning=ExperimentalWarning
 mkdir -p "$app/work"
-# The swap itself (publish_catalogue), shared with the other publishes.
+# The swap itself (publish_catalogue) and the guard (catalogue_guard), shared with the other
+# publishes.
 . "$(dirname "${BASH_SOURCE[0]}")/publish-catalogue.sh"
 json() { node -e 'try { const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))[process.argv[2]]; console.log(v ?? "") } catch { console.log("") }' "$1" "$2"; }
-# The publish guard: the new catalogue against the one devices have. Titles, details and episodes
-# must keep 95% of their rows, the shelves' rows (home pages and genre shelves) and the credits
-# (format 2's people rows or format 3's credits, one a credit either way; once the served one
-# has them) 90%, and the gzipped file 90% of its size, unless the format changed, which changes
-# the size by itself (format 3 is about 20% smaller gzipped, 45% on a device).
-# Prints what it compared; exits 1 when something looks broken.
-guard() {
-  node "$node_flags" -e '
-    const { DatabaseSync } = require("node:sqlite")
-    const { statSync } = require("node:fs")
-    const [newDb, oldDb, newGz, oldGz] = process.argv.slice(1)
-    const read = (file) => {
-      const db = new DatabaseSync(file, { readOnly: true })
-      const n = (t) => db.prepare(`SELECT count(*) n FROM ${t}`).get().n
-      let shelfRows = 0
-      for (const { page } of db.prepare("SELECT page FROM pages WHERE key LIKE ? OR key LIKE ?").iterate("home:%", "shelves:%")) {
-        const p = JSON.parse(page)
-        for (const s of [...(p.shelves ?? []), ...(p.rows ?? [])]) shelfRows += s.rows?.length ?? 0
-      }
-      const format = db.prepare("SELECT value FROM meta WHERE key = ?").get("format")?.value ?? "1"
-      const has = (t) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?").get("table", t)
-      const credits = has("credits") ? n("credits") : has("people") ? n("people") : null
-      const r = { titles: n("titles"), details: n("details"), episodes: n("episodes"), shelfRows, format, credits }
-      db.close()
-      return r
-    }
-    const now = read(newDb), was = read(oldDb)
-    const bad = []
-    const check = (what, a, b, pct) => {
-      console.log(`  ${what}: ${a} (served: ${b})`)
-      if (a * 100 < b * pct) bad.push(`${what} ${a} against ${b} (under ${pct}%)`)
-    }
-    check("titles", now.titles, was.titles, 95)
-    check("details", now.details, was.details, 95)
-    check("episodes", now.episodes, was.episodes, 95)
-    check("shelf rows", now.shelfRows, was.shelfRows, 90)
-    // Credits, once the one served has them (the first with them is bigger, not smaller).
-    if (was.credits) check("credits", now.credits ?? 0, was.credits, 90)
-    let gzWas = 0
-    try { gzWas = statSync(oldGz).size } catch {}
-    if (gzWas && now.format === was.format) check("gzipped bytes", statSync(newGz).size, gzWas, 90)
-    if (bad.length) { console.log(`Looks broken: ${bad.join("; ")}`); process.exit(1) }
-  ' "$1" "$2" "$3" "$4"
-}
-
 echo '--- title data (read from MoviePedia, written to Watcher/public/data)'
 (cd "$site" && node "$node_flags" scripts/build-data.mjs)
 
@@ -156,7 +112,7 @@ for format in $formats; do
 
   if [ -f "$against" ]; then
     echo "--- the new catalogue (format $format) against the one served"
-    if ! guard "$work/watcher.db" "$against" "$work/watcher.db.gz" "$against_gz"; then
+    if ! catalogue_guard "$work/watcher.db" "$against" "$work/watcher.db.gz" "$against_gz"; then
       if [ -n "${ALLOW_SMALLER:-}" ]; then
         echo 'ALLOW_SMALLER is set: sending it anyway.'
       else
@@ -181,7 +137,8 @@ for format in $formats; do
   # The version's files in v/<version>/, the folder's own replaced by renames, the note last; the
   # set replaced kept as .previous; what this build didn't make (no patch this time, or a format 2
   # build after a .zst) gone (publish-catalogue.sh).
-  publish_catalogue "$work" "$dest"
+  # Guarded above, against what devices of this format have (the cut-over's base included).
+  publish_catalogue "$work" "$dest" guarded
   # What devices have from now on, for the next patch (in this format's own work folder, also
   # at the cut-over, when the patch came from format3/'s).
   cp -f "$work/watcher.db" "$work/published.db.next"
