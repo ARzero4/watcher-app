@@ -367,6 +367,42 @@ void main() {
       expect(startsWell(Verdict(at: DateTime.now(), alive: true), 1e6), isFalse);
     });
 
+    test('no more than atOnce reads run together', () async {
+      var now = 0, most = 0;
+      final copies = [
+        for (final n in ['a', 'b', 'c', 'd', 'e', 'f']) copy(n),
+      ];
+      final won = await race(
+        copies,
+        (s) async {
+          most = max(most, ++now);
+          try {
+            return await answers(
+              const Duration(milliseconds: 30),
+              speed: s.url.contains('f.') ? 5e6 : 1,
+            );
+          } finally {
+            now--;
+          }
+        },
+        need: (_) => 1e6,
+        atOnce: 3,
+      );
+      expect(won?.url, 'https://f.example/f');
+      expect(most, 3);
+    });
+
+    test('Auto climbs a size at a time', () {
+      final sizes = [
+        for (final h in ['720p', '1080p', '2160p'])
+          StreamInfo.of(Stream({'url': 'u', 'name': 'Film $h'})),
+      ];
+      expect(nextHeight(sizes, 720), 1080);
+      expect(nextHeight(sizes, 1080), 2160);
+      expect(nextHeight(sizes, 2160), isNull);
+      expect(nextHeight(sizes, null), isNull);
+    });
+
     test('a lower copy that passes waits for better-ranked ones still reading', () async {
       final copies = [
         for (final n in ['a', 'b']) copy(n),

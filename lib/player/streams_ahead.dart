@@ -169,6 +169,8 @@ class StreamsAhead {
     Weighing weighing,
   ) async {
     if (meteredNow() || ranked.isEmpty || weighing.startOn(ranked) != null) return;
+    // Play starts on a light web copy when there's one, not the torrent.
+    if (weighing.lightStart(ranked).isNotEmpty) return;
     final top = ranked.first;
     if (top.kind != 'torrent') return;
     final open = app.playersOpen.value;
@@ -219,11 +221,14 @@ class StreamsAhead {
         if (s.playsHere && s.addon != 'This device') s,
     ]);
     unawaited(_peekStart(movie, ep, ranked, weighing));
-    // The copy Play would start on; while nothing is tested good yet, the best one not tested
-    // yet (a copy found bad or slow is never warmed).
+    // The copy Play would start on; while nothing is tested good yet, the first light one not
+    // tested yet (Weighing.lightStart: Play starts on those), else the best one not tested yet
+    // (a copy found bad or slow is never warmed).
+    bool untested(Stream s) => s.kind != 'torrent' && weighing.rating(s) == null;
     final start =
         weighing.startOn(ranked) ??
-        ranked.where((s) => s.kind != 'torrent' && weighing.rating(s) == null).firstOrNull;
+        weighing.lightStart(ranked).where(untested).firstOrNull ??
+        ranked.where(untested).firstOrNull;
     if (start != null) await _warmCopy(movie, ep, start, weighing);
   }
 

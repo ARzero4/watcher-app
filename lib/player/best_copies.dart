@@ -256,6 +256,47 @@ class Weighing {
         .where((s) => suits(StreamInfo.of(s)) && first(s))
         .firstOrNull;
   }
+
+  // The copies Play starts on when none is known to start well ([startOn]): light ones, so the
+  // film starts quickly on any line, a few read at a time; Auto then climbs to sharper ones while
+  // it plays, a size at a time (watch_page.dart's adapt, stream_info.dart's nextHeight). 720p
+  // where any is offered, else the lightest picture above it, else the sharpest below. Web copies
+  // this viewer can use, in [ranked]'s order, in the most wanted language on offer; empty when
+  // none says its picture size, or [binge]'s release, while it's offered, has none.
+  List<Stream> lightStart(List<Stream> ranked, {String? binge}) {
+    var usable = [
+      for (final s in ranked)
+        if (s.kind != 'torrent' && s.addon != 'This device' && s.playsHere && !dead(s))
+          if (StreamInfo.of(s) case final i when i.height != null && suits(i)) (s, i),
+    ];
+    if (binge != null && usable.any((c) => c.$1.bingeGroup == binge)) {
+      usable = usable.where((c) => c.$1.bingeGroup == binge).toList();
+    }
+    int? place((Stream, StreamInfo) c) => placeIn(viewing.languages, heardIn(c.$2, viewing));
+    final best = usable.map(place).nonNulls.fold<int?>(null, (a, b) => a == null || b < a ? b : a);
+    if (best != null) {
+      usable = [
+        for (final c in usable)
+          if (c.$2.languages.isEmpty || c.$2.multiAudio || place(c) == best) c,
+      ];
+    }
+    final height = startHeight([for (final c in usable) c.$2.height!]);
+    return [
+      for (final c in usable)
+        if (c.$2.height == height) c.$1,
+    ];
+  }
+}
+
+// The picture size Play starts on, of [heights] on offer: [small] where it's offered, else the
+// lightest above it, else the sharpest below. Null with none.
+int? startHeight(Iterable<int> heights, {int small = 720}) {
+  int? above, below;
+  for (final h in heights) {
+    if (h >= small && (above == null || h < above)) above = h;
+    if (h < small && (below == null || h > below)) below = h;
+  }
+  return above ?? below;
 }
 
 // What "Best for you" weighs for a title away from the player: this screen (no more than 720p

@@ -65,6 +65,9 @@ const ease = Cubic(0.2, 0.7, 0.2, 1);
 double edge(double width) => (width * 0.04).clamp(16, 64);
 double gutter(double width) => max(edge(width), (width - 1600) / 2);
 
+// From this wide, a computer's header sits in the middle of the window (header.dart).
+const centredFrom = 1280.0;
+
 // A shelf's or a section's heading: 30 on a wide window, smaller as it narrows, 20 on a phone,
 // 28 on a TV. Bold (a little less on a phone) and a little tight, the same white as the rest.
 double headingSize(double width) => onTv

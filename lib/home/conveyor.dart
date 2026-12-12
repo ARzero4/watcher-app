@@ -49,19 +49,19 @@ const _settle = 0.5; // seconds
 const _pastKept = 200;
 
 // A card about 11.5% of the window across (128 to 184). Off a phone, a little more or less, so a
-// whole number of cards fills the window between its edge margins: at rest a shelf's cards meet
-// both margins, never a card cut at one side only.
+// whole number of cards fills the page's column between its margins: at rest a shelf's cards
+// meet both margins, never a card cut at one side only.
 double cardWidth(double window) {
   final w = (window * 0.115).clamp(128.0, 184.0);
   if (window <= phoneWidth) return w;
-  final room = window - 2 * edge(window) + _gap;
+  final room = window - 2 * gutter(window) + _gap;
   return room / max(1, (room / (w + _gap)).round()) - _gap;
 }
 
-// Where a shelf's heading and its cards at rest start: the page's margin, or with [bleed] (Home's
-// shelves, which run the window's whole width) the window's own edge margin, never more than 64,
-// however wide the window.
-double shelfMargin(double width, {bool bleed = false}) => bleed ? edge(width) : gutter(width);
+// Where a shelf's heading and its cards at rest start: the page's margin, in the middle 1600 of a
+// big screen, Home's shelves too (with [bleed] they still move out past it to the window's edge,
+// shelfFadeFrom).
+double shelfMargin(double width, {bool bleed = false}) => gutter(width);
 
 // Where a moving shelf's fade ends at each end, as a share of its width: on its margin, where its
 // heading starts, so a card there shows whole. It fades in over the margin, from the window's

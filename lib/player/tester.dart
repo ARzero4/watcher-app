@@ -1305,7 +1305,9 @@ bool startsWell(Verdict? v, double? need) {
 // until [limit]. By [limit], the best-ranked one that passed; with none, the one that came nearest
 // to what it needs of those that answered; null with none answering. Each answer goes to [found].
 // [slots]: how many of its key's places a copy's read takes (one opened through the fast lane, which
-// may read it over several connections, takes them all); one by default.
+// may read it over several connections, takes them all); one by default. [atOnce]: how many reads
+// run at once in all, whatever their keys allow (null: no such limit), so a slow line isn't
+// shared between many copies' reads.
 Future<Stream?> race(
   List<Stream> copies,
   Future<Verdict> Function(Stream) look, {
@@ -1316,6 +1318,7 @@ Future<Stream?> race(
   int Function(Stream)? slots,
   Duration Function(Stream better, Stream passed)? leadOver,
   void Function(Stream, Verdict)? found,
+  int? atOnce,
 }) {
   if (copies.isEmpty) return Future.value();
   final won = Completer<Stream?>();
@@ -1324,6 +1327,7 @@ Future<Stream?> race(
   final heard = <int, Verdict>{};
   final waiting = [for (var i = 0; i < copies.length; i++) i];
   final running = <String, int>{};
+  var busy = 0;
   Timer? timer;
   void win(Stream? s) {
     if (won.isCompleted) return;
@@ -1374,6 +1378,7 @@ Future<Stream?> race(
 
   void pump() {
     for (var k = 0; k < waiting.length && !won.isCompleted;) {
+      if (atOnce != null && busy >= atOnce) return;
       final s = copies[waiting[k]];
       final key = keyOf?.call(s);
       final cap = key == null ? null : most?.call(key);
@@ -1385,6 +1390,7 @@ Future<Stream?> race(
       }
       final i = waiting.removeAt(k);
       if (key != null) running[key] = now + taking;
+      busy++;
       unawaited(() async {
         Verdict v;
         try {
@@ -1393,6 +1399,7 @@ Future<Stream?> race(
           v = Verdict(at: DateTime.now());
         }
         if (key != null) running[key] = running[key]! - taking;
+        busy--;
         heard[i] = v;
         found?.call(s, v);
         decide();

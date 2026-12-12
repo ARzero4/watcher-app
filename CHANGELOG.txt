@@ -3,6 +3,16 @@ What's new in Watcher
 Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
 
 
+1.0.24  (13 December)
+
+- Films start again on slower Wi-Fi: Watcher starts on a 720p copy, testing a few at a time,
+  then moves up to 1080p and 4K while the film plays once your connection keeps up.
+- Big screens and TVs: the logo, menu and icons sit together in the middle, and Home's shelves
+  line up with the rest of the pages.
+- On computers and TVs, the film at the top of Home and of a title's page has its title and
+  buttons in the middle of the picture's left half.
+
+
 1.0.23  (12 December)
 
 - Films start sooner and pause less: Watcher tests every copy at once and picks one its host can

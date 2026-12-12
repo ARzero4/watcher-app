@@ -271,7 +271,7 @@ void main() {
   ];
   for (final (name, size, dpr, tv, header) in screens) {
     for (final text in [1.0, 1.3]) {
-      testWidgets('on a $name at text $text: across the window, words on the shelves\' edge', (
+      testWidgets('on a $name at text $text: across the window, words in its left half', (
         tester,
       ) async {
         onTv = tv;
@@ -339,12 +339,21 @@ void main() {
         expect(picture.left, moreOrLessEquals(0));
         expect(picture.width, moreOrLessEquals(size.width));
         expect(picture.height, greaterThanOrEqualTo(heroHeight(size) - 0.5));
-        // Its words over its lower left, lined up with the shelves.
-        expect(words.left, moreOrLessEquals(inset.left + g));
-        expect(words.left, tester.getTopLeft(find.text('Continue watching')).dx);
+        // In the middle of its left half, halfway down (heroWordsAt), never inside the margin.
+        final across = size.width - inset.horizontal;
+        expect(
+          words.left,
+          moreOrLessEquals(inset.left + g + (across - 2 * g - words.width) / 4, epsilon: 0.5),
+        );
+        expect(words.left, greaterThanOrEqualTo(inset.left + g - 0.5));
+        expect(words.center.dx, lessThan(inset.left + across / 2));
+        expect(
+          tester.getTopLeft(find.text('Continue watching')).dx,
+          moreOrLessEquals(inset.left + g),
+        );
         expect(words.top, greaterThan(inset.top + header));
         expect(words.bottom, lessThan(picture.bottom));
-        expect(words.right, lessThanOrEqualTo(inset.left + g + heroTextWidth(size.width) + 0.5));
+        expect(words.width, lessThanOrEqualTo(heroTextWidth(size.width) + 0.5));
         // The shelves start below the picture.
         expect(
           tester.getTopLeft(find.text('Continue watching')).dy,

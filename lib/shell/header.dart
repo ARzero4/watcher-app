@@ -248,17 +248,32 @@ class Header extends StatelessWidget {
         padding: EdgeInsets.fromLTRB(left, top, right, 0),
         child: SizedBox(
           height: band,
-          child: Row(
-            children: [
-              mark,
-              const SizedBox(width: Space.s10),
-              nav,
-              const SizedBox(width: Space.s6),
-              Expanded(
-                child: Align(alignment: Alignment.centerRight, child: tools),
-              ),
-            ],
-          ),
+          // On a big screen the wordmark, the links and the icons sit together in the middle,
+          // easy to find from across a room; on a smaller one they spread to both edges.
+          child: width >= centredFrom
+              ? Center(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      mark,
+                      const SizedBox(width: Space.s10),
+                      nav,
+                      const SizedBox(width: Space.s10),
+                      tools,
+                    ],
+                  ),
+                )
+              : Row(
+                  children: [
+                    mark,
+                    const SizedBox(width: Space.s10),
+                    nav,
+                    const SizedBox(width: Space.s6),
+                    Expanded(
+                      child: Align(alignment: Alignment.centerRight, child: tools),
+                    ),
+                  ],
+                ),
         ),
       );
     } else {
@@ -344,7 +359,10 @@ class _TvBar extends StatelessWidget {
         ),
         child: ListenableBuilder(
           listenable: Listenable.merge([app.library, app.store, _unfinished, filtersOnPage]),
+          // The wordmark, the links and the icons together in the middle of the screen, while
+          // the search box isn't open across it.
           builder: (context, _) => Row(
+            mainAxisAlignment: search ? MainAxisAlignment.start : MainAxisAlignment.center,
             children: [
               SizedBox(
                 width: backArrowWidth,
@@ -370,12 +388,13 @@ class _TvBar extends StatelessWidget {
                   ),
                 ],
               ] else ...[
-                Expanded(
+                Flexible(
                   child: SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     child: _Nav(router: router, gap: Space.s5),
                   ),
                 ),
+                const SizedBox(width: Space.s6),
                 // To the box, with the last search kept, as on a phone.
                 _IconTap(icon: Icons.search, label: 'Search', onTap: () => focusSearch(router)),
               ],

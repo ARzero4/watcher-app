@@ -182,7 +182,7 @@ void main() {
   }
 
   for (final (name, size, dpr, tv, text) in allScreens) {
-    testWidgets('on a $name, Home\'s headings and rows share the window\'s edge margin', (
+    testWidgets('on a $name, Home\'s headings and rows share the page\'s centred margin', (
       tester,
     ) async {
       sized(tester, size, dpr, tv);
@@ -191,14 +191,13 @@ void main() {
       await tester.pumpWidget(page([shelf('a', 0), shelf('b', 30), shelf('c', 60)], bleed: true));
       await tester.pump();
       expect(tester.takeException(), isNull);
-      final e = edge(size.width);
+      final e = gutter(size.width);
       final w = cardWidth(size.width);
       for (final id in ['a', 'b', 'c']) {
         final c = tester.widget<Conveyor>(conveyorOf(id));
         final heading = tester.getTopLeft(find.text('Shelf $id')).dx;
-        // Never further in than 64, however wide the window.
+        // In the page's middle 1600 on a big screen, as every other page.
         expect(heading, moreOrLessEquals(e), reason: id);
-        expect(heading, lessThanOrEqualTo(64));
         final cards = [
           for (final el in cardsOf(id).evaluate()) tester.getRect(find.byWidget(el.widget)),
         ];

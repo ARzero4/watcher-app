@@ -442,13 +442,16 @@ class WatchPageState extends State<WatchPage> {
       }
       final loaded = await readAhead() ?? 0;
       if (loaded < 30 || !mounted) return;
+      // Up a size at a time (720p, then 1080p, then 4K), each step on what that copy brings in.
+      final step = nextHeight([for (final c in copies) c.$2], here.$2.height);
+      final most = sharpest;
       target = autoStep(
         copies,
         here,
         speed: speed,
         minutes: minutes,
         struggling: false,
-        most: sharpest,
+        most: step == null ? most : (most == null ? step : min(most, step)),
         hostOf: hostSpeedOf,
       );
     }
@@ -1707,13 +1710,24 @@ class WatchPageState extends State<WatchPage> {
       weigh: weighing.score,
     );
     // Unless a copy was picked, the film starts on the copy that played this title through
-    // lately, or the best one tested and found good; failing those, the one Auto would choose,
-    // by Auto's own rule. The ranking above only orders the rest, to fall back on.
+    // lately, or the best one tested and found good; failing those, on a light copy (720p where
+    // there's one: Weighing.lightStart), which starts quickly on any line, and Auto climbs to
+    // sharper ones as it plays (adapt). The ranking above only orders the rest, to fall back on.
     health.step('list');
     listIn ??= startClock.elapsed;
+    lightCopies = 0;
     if (params['pick'] == null) {
-      final start = weighing.startOn(ranked, binge: params['binge']) ?? autoStart(ranked, weighing);
-      if (start != null) ranked = [start, ...ranked.where((x) => x != start)];
+      final start = weighing.startOn(ranked, binge: params['binge']);
+      if (start != null) {
+        ranked = [start, ...ranked.where((x) => x != start)];
+      } else {
+        final light = weighing
+            .lightStart(ranked, binge: params['binge'])
+            .where((x) => decodes?.call(StreamInfo.of(x)) ?? true)
+            .toList();
+        ranked = [...light, ...ranked.where((x) => !light.contains(x))];
+        lightCopies = light.length;
+      }
       // Copies on hosts that failed twice in a row lately go after the rest.
       ranked = app.hosts.order(ranked, (x) => x.url);
     }
@@ -1778,8 +1792,10 @@ class WatchPageState extends State<WatchPage> {
     if (first == null || app.offline.value || !Tester.testable(first)) return ranked;
     final w = weighing ?? Weighing(verdictOf: app.tester.of, hosts: app.hosts);
     if (w.passes(first)) return ranked;
+    // The light copies Play starts on, when there are any (lightCopies), else the best few.
+    final among = lightCopies > 0 ? min(lightCopies, _raceAmong) : _raceAmong;
     final all = [
-      for (final x in ranked.take(_checksAtOnce))
+      for (final x in ranked.take(among))
         // One an add-on marks as not on its debrid service yet is only opened when it's chosen:
         // a read would have the service fetch it into the account.
         if (Tester.testable(x) &&
@@ -1868,6 +1884,8 @@ class WatchPageState extends State<WatchPage> {
         // Opened through the lane, the best-ranked copy may read over several connections.
         slots: (x) => x == first && throughLane ? Tester.perAccount : 1,
         leadOver: (better, x) => raceLead(w, better, x),
+        // A few at a time, so a slow line isn't split between many reads as the film starts.
+        atOnce: _raceAtOnce,
         found: (x, v) {
           if (!identical(v, app.tester.of(x.url))) app.tester.raced(x, v);
           final a = v.answer;
@@ -1902,6 +1920,15 @@ class WatchPageState extends State<WatchPage> {
   // dead hosts cost no time of their own. [_checksAtOnce] only guards against a list of
   // hundreds; past it they go in the player's order, the copy opening ahead of the rest.
   static const _checksAtOnce = 64;
+
+  // Of the copies Play would start on, how many are raced ([raceStart]), and how many of those are
+  // read at once.
+  static const _raceAmong = 6;
+  static const _raceAtOnce = 3;
+
+  // How many light copies lead the order ([ask]): those Play started on, none when it started on
+  // one known to be good, or picked.
+  int lightCopies = 0;
   final _checkQueue = <(s.Stream, Completer<bool?>)>[];
   int _checking = 0;
 
@@ -3093,36 +3120,6 @@ class WatchPageState extends State<WatchPage> {
       firstPicture: health.firstPicture,
       stallShare: enough ? health.stallShare : null,
       steps: health.steps,
-    );
-  }
-
-  // The copy Auto would start on: the sharpest the connection's speed carries, from the web
-  // copies in the sound language wanted (and the same release as the episode before, when
-  // there's one), that this device decodes. Null when the speed or the sizes aren't known yet.
-  //
-  // A copy whose host is known to be slower than it needs, with room to spare, doesn't fit, however
-  // fast the line (bestFor's hostOf, [weighing]'s hostSpeed).
-  s.Stream? autoStart(List<s.Stream> ranked, [Weighing? weighing]) {
-    final speed = app.netSpeed.value, minutes = viewing.minutes;
-    if (speed == null || speed <= 0 || minutes == null || minutes <= 0) return null;
-    final wanted = viewing;
-    final binge = params['binge'];
-    var copies = [
-      for (final x in ranked)
-        if (x.kind != 'torrent' && x.addon != 'This device')
-          if (StreamInfo.of(x) case final info
-              when (decodes?.call(info) ?? true) && heardWell(info, wanted))
-            (x, info),
-    ];
-    if (binge != null && copies.any((c) => c.$1.bingeGroup == binge)) {
-      copies = copies.where((c) => c.$1.bingeGroup == binge).toList();
-    }
-    return bestFor(
-      copies,
-      speed,
-      minutes,
-      most: sharpest,
-      hostOf: (weighing ?? Weighing(verdictOf: app.tester.of, hosts: app.hosts)).hostSpeed,
     );
   }
 

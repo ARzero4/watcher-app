@@ -465,6 +465,16 @@ double heroHeight(Size size) =>
 // line.
 double heroTextWidth(double width) => onTv ? width * 0.56 : min(620.0, width * 0.44);
 
+// Where a computer's or a TV's hero has its words: in the middle of the picture's left half,
+// halfway down, their lines on one left edge; never nearer the window's edge than the page's
+// margin. Their block is as wide as its widest line, up to [heroTextWidth].
+const heroWordsAt = Alignment(-0.5, 0);
+
+// How far across the window ([window] wide, [margin] the page's) the words may reach when their
+// block is [words] wide at most (as [heroWordsAt] places them), for the shade beside them.
+double heroWordsEnd(double window, double margin, double words) =>
+    min(window, margin + (window - 2 * margin - words) * (1 + heroWordsAt.x) / 2 + words);
+
 // How far past the page a TV's hero picture reaches: over the margin a TV's pages keep clear of
 // its edges (tvOverscan), so the picture fills the screen while the words stay inside it.
 EdgeInsets get heroBleed => onTv ? tvOverscan : EdgeInsets.zero;
@@ -508,7 +518,8 @@ class HeroBand extends StatelessWidget {
     final width = wordsWidth ?? heroTextWidth(size.width);
     final bleed = this.bleed ?? heroBleed;
     // Measured over the whole picture, which on a TV reaches past the page.
-    final share = (g + width + bleed.left) / (size.width + bleed.horizontal);
+    final share =
+        (heroWordsEnd(size.width, g, width) + bleed.left) / (size.width + bleed.horizontal);
     final open = onOpen;
     Widget layers(BuildContext _, bool _) => Stack(
       fit: StackFit.expand,
@@ -549,7 +560,7 @@ class HeroBand extends StatelessWidget {
       ),
       child: Stack(
         clipBehavior: Clip.none,
-        alignment: AlignmentDirectional.bottomStart,
+        alignment: AlignmentDirectional.centerStart,
         children: [
           Positioned(
             top: -top - bleed.top,
@@ -560,8 +571,14 @@ class HeroBand extends StatelessWidget {
           ),
           // Taller words than the picture's own height make it taller, so they stay on it.
           Padding(
-            padding: EdgeInsets.fromLTRB(g, Space.s8, g, Space.s16),
-            child: SizedBox(width: width, child: words),
+            padding: EdgeInsets.fromLTRB(g, Space.s8, g, Space.s8),
+            child: Align(
+              alignment: heroWordsAt,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: width),
+                child: words,
+              ),
+            ),
           ),
         ],
       ),

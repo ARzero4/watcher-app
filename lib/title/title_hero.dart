@@ -14,7 +14,8 @@ import '../data/catalogue.dart' as data;
 import '../data/catalogue.dart' show imageUrl, posterUrl;
 import '../design/picture.dart';
 import '../design/tokens.dart';
-import '../home/home_page.dart' show heroHeight, heroShade, heroTextWidth;
+import '../home/home_page.dart'
+    show heroHeight, heroShade, heroTextWidth, heroWordsAt, heroWordsEnd;
 import '../main.dart' show tvOverscan;
 
 // How wide the hero's words run: Home's, and on a TV enough for the row of actions on one line.
@@ -113,7 +114,7 @@ class TitleHero extends StatelessWidget {
     // A TV's page sits inside the overscan margin: the picture reaches past it to the screen's
     // edges (as far as the window lets it draw).
     final bleed = onTv ? tvOverscan : EdgeInsets.zero;
-    final share = (bleed.left + g + width) / size.width;
+    final share = (bleed.left + heroWordsEnd(size.width, g, width)) / size.width;
     final shaded = Stack(
       fit: StackFit.expand,
       children: [
@@ -128,7 +129,7 @@ class TitleHero extends StatelessWidget {
         constraints: BoxConstraints(minHeight: max(0.0, heroHeight(size) - top - bleed.top)),
         child: Stack(
           clipBehavior: Clip.none,
-          alignment: AlignmentDirectional.bottomStart,
+          alignment: AlignmentDirectional.centerStart,
           children: [
             Positioned(
               top: -top - bleed.top,
@@ -137,10 +138,17 @@ class TitleHero extends StatelessWidget {
               bottom: 0,
               child: ExcludeSemantics(child: shaded),
             ),
-            // Taller words than the picture make it taller, so they stay on it.
+            // Taller words than the picture make it taller, so they stay on it. In the middle of
+            // its left half, as Home's (heroWordsAt).
             Padding(
-              padding: EdgeInsets.fromLTRB(g, Space.s8, g, Space.s12),
-              child: SizedBox(width: width, child: words),
+              padding: EdgeInsets.fromLTRB(g, Space.s8, g, Space.s8),
+              child: Align(
+                alignment: heroWordsAt,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: width),
+                  child: words,
+                ),
+              ),
             ),
           ],
         ),

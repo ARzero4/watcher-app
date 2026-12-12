@@ -360,7 +360,7 @@ void main() {
       ('TV', Size(960, 540), 2.0, true, 72.0),
     ];
     for (final (name, size, dpr, tv, header) in screens) {
-      testWidgets('on a $name: from the window\'s top and edges, words on the page edge', (
+      testWidgets('on a $name: from the window\'s top and edges, words in its left half', (
         tester,
       ) async {
         onTv = tv;
@@ -407,9 +407,15 @@ void main() {
         expect(picture.left, moreOrLessEquals(0));
         expect(picture.width, moreOrLessEquals(size.width));
         expect(picture.height, greaterThanOrEqualTo(heroHeight(size) - 0.5));
-        // The words over its lower left, on the page's edge, inside a TV's margin.
-        expect(words.left, moreOrLessEquals(inset.left + g));
-        expect(words.left, tester.getTopLeft(find.text('The overview')).dx);
+        // In the middle of its left half, halfway down (heroWordsAt), never inside the margin.
+        final across = size.width - inset.horizontal;
+        expect(
+          words.left,
+          moreOrLessEquals(inset.left + g + (across - 2 * g - words.width) / 4, epsilon: 0.5),
+        );
+        expect(words.left, greaterThanOrEqualTo(inset.left + g - 0.5));
+        expect(words.center.dx, lessThan(inset.left + across / 2));
+        expect(tester.getTopLeft(find.text('The overview')).dx, moreOrLessEquals(inset.left + g));
         expect(words.top, greaterThan(header + inset.top));
         expect(words.bottom, lessThan(picture.bottom));
         expect(words.bottom, lessThanOrEqualTo(size.height - inset.bottom + 400));

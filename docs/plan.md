@@ -3210,3 +3210,20 @@ Plan, in order:
   page opens; one shared clock, still when hidden, playing, on battery saver or reduced motion.
 - Watch together redesign (code-only, equal members, speed nudges, 10 s wait for loaders, Behind +
   Catch up, member states chip), built before 1.0.23 ships.
+
+## Decided 13 Dec, for 1.0.24
+
+- Nothing played on a slower Wi-Fi after 1.0.23: Play read up to 64 copies at once (half a
+  megabyte each) while a torrent peek ran. Now, with no copy known good, Play starts on the light
+  copies (720p, else the next size up, else the sharpest below: Weighing.lightStart), racing at
+  most 6 of them, 3 at a time; the warm-up before Play readies that copy, and no torrent peek
+  runs while one is offered. Auto then climbs one size at a time while the film plays
+  (nextHeight in adapt): 720p, 1080p, 4K. Worked until 1.0.18 (one copy at a time).
+- Big screens (1280 and wider) and TVs: the header's wordmark, links and icons centred together;
+  Home's shelves in the page's centred 1600 column like every other page. Headings stay left
+  within the column.
+- Home's hero and a title page's hero on computers and TVs: title, facts and buttons in the
+  middle of the picture's left half, halfway down, their lines on one left edge (heroWordsAt),
+  never inside the page margin. Centring the text in the middle of the picture was tried and
+  turned down (13 Dec). Phones keep their hero as it was.
+- Continue watching stays as it is (asked 13 Dec).

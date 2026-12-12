@@ -414,6 +414,18 @@ Stream? autoStep(
   return next >= now * 4 / 3 ? target : null;
 }
 
+// Auto climbs a size at a time while a film plays: the next picture size above [now] of those
+// on offer ([copies]), as high as a step up goes. Null at the top, or with [now] not known.
+int? nextHeight(Iterable<StreamInfo> copies, int? now) {
+  if (now == null) return null;
+  int? next;
+  for (final i in copies) {
+    final h = i.height;
+    if (h != null && h > now && (next == null || h < next)) next = h;
+  }
+  return next;
+}
+
 // The film has stopped loading: the copy to move to at once, from [others]. When the line has
 // room for the copy playing ([line], from the speed tests), its host is what's slow, so the
 // sharpest copy no sharper than it comes first, wherever it is. Otherwise the line is slow: the

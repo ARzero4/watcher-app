@@ -276,6 +276,23 @@ void main() {
       // Its release is offered but not tested yet: Auto's own rule picks, as before.
       expect(weighing({a.url: fast()}).startOn([a, b], binge: 'pack-b'), isNull);
     });
+
+    test('with none known, the light copies: 720p, else the next size up, else below', () {
+      final uhd = copy('https://a.example/1', '2160p Hindi', bytes: 20 * _gb);
+      final full = copy('https://b.example/2', '1080p Hindi', bytes: 4 * _gb);
+      final hd = copy('https://c.example/3', '720p Hindi', bytes: 2 * _gb);
+      final hd2 = copy('https://d.example/4', '720p Hindi', bytes: _gb);
+      final sd = copy('https://e.example/5', '480p Hindi', bytes: _gb ~/ 2);
+      final english = copy('https://f.example/6', '720p English', bytes: _gb);
+      final w = weighing({});
+      expect(w.lightStart([uhd, full, hd, english, hd2, sd]), [hd, hd2]);
+      expect(w.lightStart([uhd, full, sd]), [full]);
+      expect(w.lightStart([sd]), [sd]);
+      expect(w.lightStart([copy('https://g.example/7', 'Film Hindi', bytes: _gb)]), isEmpty);
+      expect(startHeight([2160, 1080, 480]), 1080);
+      expect(startHeight([480, 360]), 480);
+      expect(startHeight([]), isNull);
+    });
   });
 
   group('the short list', () {
