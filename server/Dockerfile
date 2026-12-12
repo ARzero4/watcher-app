@@ -9,6 +9,11 @@ COPY package.json ./
 COPY src ./src
 # DNS lookups use libuv's thread pool, and a slow resolver could otherwise fill its four threads.
 ENV NODE_ENV=production NODE_NO_WARNINGS=1 UV_THREADPOOL_SIZE=16
+# What was built (deploy.ps1: the release and the commit), which the service reports. Last, so
+# a new commit doesn't rebuild the layers above.
+ARG WATCHER_BUILD=unknown
+LABEL dev.abhiman.build=$WATCHER_BUILD
+ENV WATCHER_BUILD=$WATCHER_BUILD
 USER 10001:10001
 HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:8100/v1/health || exit 1
 CMD ["node", "src/main.js"]

@@ -10,6 +10,7 @@ import 'package:sqlite3/sqlite3.dart';
 import '../access/access_client.dart';
 import 'hidden.dart';
 import 'source_checks.dart';
+import 'filters.dart' show Spellings, spellingsOf;
 import 'library.dart' show fold, sortKey;
 
 const _img = 'https://image.tmdb.org/t/p';
@@ -45,12 +46,12 @@ class Title {
     this.tconst,
     this.record,
     this.countries = const [],
-    this.programme = '',
     this.rank = 0,
     this.key = '',
     this.fold = '',
     this.credits = '',
     this.aka = '',
+    this.spelt,
     this.tagline,
     this.ended,
     this.seasons,
@@ -70,11 +71,14 @@ class Title {
   final String? poster, overview, backdrop, trailer, tconst, tagline, ended, language;
   final int? seasons;
   final num? fans;
-  // Filled in for a row of the whole catalogue: where it's filed, and what search looks at.
-  final String programme, key, fold, credits;
+  // Filled in for a row of the whole catalogue: what search and sorting look at.
+  final String key, fold, credits;
   // Other ways people write the name (misspellings, short names like "ddlj"), folded, one a
   // line. Search looks at them; nothing shows them.
   final String aka;
+  // The forms of those search also looks through, worked out as the whole catalogue is read
+  // (filters.dart's spellingsOf); null for a title read on its own.
+  final Spellings? spelt;
   // What a card says under a franchise folder's name ("11 films") in place of a credit.
   final String? note;
   // Its score out of 10 (TMDB's, or an anime's own), and how many voted (-1: a score with no
@@ -105,7 +109,6 @@ class Title {
   bool get series => episodes != null;
   // A franchise folder standing on a shelf or in My list, not a title of its own.
   bool get folder => slug.startsWith(folderPrefix);
-  bool get hasArt => backdrop != null || poster != null;
   String get format => series ? 'tv' : 'film';
 
   // Running time for a film, episode count for a series.
@@ -124,8 +127,6 @@ class Title {
     if (series) return _withYear('Series');
     return _withYear(director.isEmpty ? '' : surnameOf(director.first));
   }
-
-  String get directedBy => _withYear(director.join(' and '));
 }
 
 // The word a name is known by in a caption: its last, past a suffix ("Jr.", "III") and initials
@@ -327,20 +328,6 @@ class Catalogue {
     }
   }
 
-  // Each of these titles' year (null when it has none), by slug; titles not in this catalogue are
-  // left out. One look at the index, for a page that needs only that much of them.
-  Map<String, int?> yearsOf(Iterable<String> slugs) {
-    final list = slugs.toList();
-    if (list.isEmpty || closed) return const {};
-    return {
-      for (final r in db.select(
-        'SELECT slug, year FROM titles WHERE slug IN (SELECT value FROM json_each(?))',
-        [jsonEncode(list)],
-      ))
-        r['slug'] as String: r['year'] as int?,
-    };
-  }
-
   String? _meta(String key) {
     final found = db.select('SELECT value FROM meta WHERE key = ?', [key]);
     return found.isEmpty ? null : found.first['value'] as String?;
@@ -476,6 +463,11 @@ class Catalogue {
           final names = (r['credit'] as String).replaceAll('|', '\n');
           final countries = r['countries'] as String;
           final facts = factsOf(r);
+          final folded = fold(m.title), credits = fold(names);
+          final aka = switch (akas[m.slug]) {
+            final String names => fold(names),
+            _ => '',
+          };
           return Title(
             at: m.at,
             slug: m.slug,
@@ -489,15 +481,12 @@ class Catalogue {
             cast: m.cast,
             poster: m.poster,
             countries: countries.isEmpty ? const [] : countries.split(','),
-            programme: r['programme'] as String,
             rank: i,
             key: sortKey(m.title),
-            fold: fold(m.title),
-            credits: fold(names),
-            aka: switch (akas[m.slug]) {
-              final String names => fold(names),
-              _ => '',
-            },
+            fold: folded,
+            credits: credits,
+            aka: aka,
+            spelt: spellingsOf(folded, credits, aka),
             language: facts?.language,
             networks: facts?.networks ?? const [],
             seasons: facts?.seasons,

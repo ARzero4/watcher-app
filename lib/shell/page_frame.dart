@@ -1,5 +1,5 @@
-// The one rule for a page that is a single column on a computer (Settings, Downloads, Controls,
-// Requests): 960 across in the middle of the window, its heading and text starting at the
+// The one rule for a page that is a single column on a computer (Settings, Downloads, Controls):
+// 960 across in the middle of the window, its heading and text starting at the
 // column's left, and a few far-off stars in the empty margins either side of it, never behind
 // the column itself.
 import 'package:flutter/widgets.dart';

@@ -8,7 +8,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dbus/dbus.dart';
-import 'package:flutter/foundation.dart' show ValueNotifier;
+import 'package:flutter/foundation.dart' show ValueNotifier, visibleForTesting;
 import 'package:flutter/services.dart';
 
 enum MediaKey { play, pause, toggle, next, previous, forward, rewind, seek }
@@ -139,10 +139,6 @@ abstract class SystemMedia {
   // Another app's short sound plays over the film, which should be quieter meanwhile.
   final ducked = ValueNotifier<bool>(false);
 
-  // A notification, "Tap to play <title>", that opens Watcher at [place]: for a film another of
-  // the person's devices asked for while Watcher wasn't showing (Android only).
-  Future<void> askToOpen(String title, String place) async {}
-
   void heard(MediaCommand c) => _commands.add(c);
   void out() => _out.add(null);
 }
@@ -193,35 +189,76 @@ class _Channel extends SystemMedia {
   Future<void> send(NowPlaying now) => _call('show', now.toMap());
 
   @override
-  Future<void> askToOpen(String title, String place) async {
-    if (Platform.isAndroid) await _call('askToOpen', {'title': title, 'place': place});
-  }
-
-  @override
   Future<void> remove() => _call('clear');
 }
 
 // Linux: MPRIS, which the desktop's media keys and media controls speak.
 class _Mpris extends SystemMedia {
+  _Mpris([DBusClient Function()? connect]) : _connect = connect ?? DBusClient.session;
+
+  final DBusClient Function() _connect;
   DBusClient? _bus;
   _Player? _player;
+  String? _name;
   Future<void>? _starting;
+  // When the bus last couldn't be reached: tried again a minute on, not at every update.
+  DateTime? _failed;
+  // Updates and removal one after another, so an update never goes out on a bus being closed.
+  Future<void> _queue = Future.value();
+
+  static const _base = 'org.mpris.MediaPlayer2.watcher';
+
+  Future<void> _inTurn(Future<void> Function() f) {
+    final next = _queue.then((_) => f()).catchError((Object _) {
+      // The bus dropped: the next update connects again.
+      _drop();
+    });
+    _queue = next;
+    return next;
+  }
+
+  void _drop() {
+    final bus = _bus;
+    _bus = null;
+    _player = null;
+    _name = null;
+    _starting = null;
+    if (bus != null) unawaited(bus.close().catchError((Object _) {}));
+  }
 
   Future<_Player?> _ready() async {
     if (_player != null) return _player;
+    final failed = _failed;
+    if (failed != null && DateTime.now().difference(failed) < const Duration(minutes: 1)) {
+      return null;
+    }
     _starting ??= () async {
+      DBusClient? bus;
       try {
-        final bus = DBusClient.session();
+        bus = _connect();
         final player = _Player(this);
         await bus.registerObject(player);
-        await bus.requestName(
-          'org.mpris.MediaPlayer2.watcher',
-          flags: {DBusRequestNameFlag.doNotQueue},
-        );
+        // Another Watcher may hold the plain name: this one takes its own, as MPRIS allows.
+        var name = _base;
+        var reply = await bus.requestName(name, flags: {DBusRequestNameFlag.doNotQueue});
+        if (reply != DBusRequestNameReply.primaryOwner &&
+            reply != DBusRequestNameReply.alreadyOwner) {
+          name = '$_base.instance$pid';
+          reply = await bus.requestName(name, flags: {DBusRequestNameFlag.doNotQueue});
+          if (reply != DBusRequestNameReply.primaryOwner &&
+              reply != DBusRequestNameReply.alreadyOwner) {
+            throw StateError('MPRIS name taken');
+          }
+        }
         _bus = bus;
         _player = player;
+        _name = name;
+        _failed = null;
       } on Object {
         // No session bus (a bare window manager): the player's own keys still work.
+        if (bus != null) unawaited(bus.close().catchError((Object _) {}));
+        _failed = DateTime.now();
+        _starting = null;
       }
     }();
     await _starting;
@@ -229,20 +266,24 @@ class _Mpris extends SystemMedia {
   }
 
   @override
-  Future<void> send(NowPlaying now) async => (await _ready())?.update(now);
+  Future<void> send(NowPlaying now) => _inTurn(() async => (await _ready())?.update(now));
 
   @override
-  Future<void> remove() async {
-    final player = _player;
+  Future<void> remove() => _inTurn(() async {
+    final player = _player, bus = _bus, name = _name;
     if (player == null) return;
-    await player.update(null);
-    await _bus?.releaseName('org.mpris.MediaPlayer2.watcher');
-    await _bus?.close();
-    _bus = null;
-    _player = null;
-    _starting = null;
-  }
+    try {
+      await player.update(null);
+      if (bus != null && name != null) await bus.releaseName(name);
+    } finally {
+      _drop();
+    }
+  });
 }
+
+// The Linux controls, over [connect]'s bus rather than the session's.
+@visibleForTesting
+SystemMedia mprisOver(DBusClient Function() connect) => _Mpris(connect);
 
 class _Player extends DBusObject {
   _Player(this.owner) : super(DBusObjectPath('/org/mpris/MediaPlayer2'));

@@ -111,6 +111,35 @@ void main() {
     expect(tidyFiles(places()).items, 1);
   });
 
+  test('SQLite’s journal from a patch cut short goes with its copy, or an hour on alone', () {
+    Directory(at('support')).createSync();
+    catalogue(at('support/watcher.db'));
+    put('support/watcher.db.version', text: 'v2');
+    put('support/watcher.db.next-journal', modified: _twoDays);
+    put('support/watcher.db.next-wal', modified: _twoDays);
+    put('support/watcher.db.next-shm');
+    tidyFiles(places());
+    expect(here('support/watcher.db.next-journal'), isFalse);
+    expect(here('support/watcher.db.next-wal'), isFalse);
+    expect(here('support/watcher.db.next-shm'), isTrue, reason: 'new: may still be in use');
+    // Beside a copy still being patched, it's that patch's.
+    put('support/watcher.db.next');
+    put('support/watcher.db.next-journal', modified: _twoDays);
+    tidyFiles(places());
+    expect(here('support/watcher.db.next-journal'), isTrue);
+  });
+
+  test('a copy with a new patch beside it stays, though the copy has the old file’s time', () {
+    Directory(at('support')).createSync();
+    catalogue(at('support/watcher.db'));
+    put('support/watcher.db.version', text: 'v2');
+    // macOS's copy, the moment before it's dated now; tidying began just before the patch did.
+    put('support/watcher.db.patch.gz');
+    put('support/watcher.db.next', modified: _twoDays);
+    expect(tidyFiles(places()).items, 0);
+    expect(here('support/watcher.db.next'), isTrue);
+  });
+
   test('nothing of the catalogue goes while the one in use is broken', () {
     put('support/watcher.db', text: 'not a database');
     put('support/watcher.db.patch.gz', modified: _twoDays);
@@ -263,6 +292,30 @@ void main() {
         ),
         {'listed', 'watched', 'show', 'seen-one', 'rated', 'theirs', 'their-show'},
       );
+    });
+
+    test('a downloaded title keeps its settings, with nothing else of it here', () async {
+      final kept = titlesKept([], {}, {}, downloaded: ['saved-film']);
+      expect(kept, {'saved-film'});
+      // Both left the catalogue; only the downloaded one's sound and subtitle timing stay.
+      Directory(at('support')).createSync();
+      final db = at('support/watcher.db');
+      catalogue(db, titles: {'other': 'tt1'});
+      final prefs = PlayerPrefs(File(at('support/player.json')))
+        ..set({
+          'delays': {'saved-film': 0.5, 'gone-film': 1.0},
+          'soundsFor': {
+            'saved-film': {'lang': 'hin'},
+          },
+        });
+      await tidyTitles(
+        catalogue: db,
+        kept: kept,
+        prefs: prefs,
+        skips: SkipStore(File(at('support/skips.json'))),
+      );
+      expect(prefs.values['delays'], {'saved-film': 0.5});
+      expect((prefs.values['soundsFor'] as Map).keys, ['saved-film']);
     });
 
     test('only the settings of titles gone change', () {

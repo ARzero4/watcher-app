@@ -1,9 +1,9 @@
 package dev.abhiman.watcher
 
 import android.Manifest
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
-import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ContentResolver
@@ -82,7 +82,7 @@ class MainActivity : FlutterActivity() {
     private var channel: MethodChannel? = null
     private var installs: MethodChannel? = null
     private var media: MediaControls? = null
-    // Game controllers: vibration, and the right stick (Pads.kt).
+    // Game controllers: the right stick (Pads.kt).
     private var pads: Pads? = null
     // Whether Dart has said it's listening for install answers on this engine.
     private var listening = false
@@ -93,6 +93,8 @@ class MainActivity : FlutterActivity() {
     // straight to it, and a tap that came before that.
     private var askedDownloads = false
     private var downloadsWaiting = false
+    // Resume pressed on the "paused" notification, before Dart could take it (it started the app).
+    private var resumeWaiting = false
     // Likewise for a title tapped in the TV's Continue watching row: its place in Watcher.
     private var askedPlace = false
     private var placeWaiting: String? = null
@@ -112,7 +114,7 @@ class MainActivity : FlutterActivity() {
     private var fileWaiting: Map<String, Any>? = null
     // Hears Data Saver turned on or off for Watcher while it's open.
     private var saverWatch: BroadcastReceiver? = null
-    // Hears the downloads notification's Pause all and Resume, for Dart.
+    // Hears the downloads notification's Pause all, for Dart.
     private var downloadButtons: BroadcastReceiver? = null
     // A folder being chosen for downloads, and storage access being asked for: each answered when
     // the picker, the settings page or the permission question comes back.
@@ -153,11 +155,7 @@ class MainActivity : FlutterActivity() {
                 // picture don't shrink, as they do the window's.
                 "deviceSmallestWidth" -> result.success(deviceSmallestWidth())
                 // A TV: its own layout, the remote's keys, and the TV's own volume.
-                "isTv" -> result.success(
-                    (getSystemService(UI_MODE_SERVICE) as android.app.UiModeManager)
-                        .currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
-                        packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-                )
+                "isTv" -> result.success(isTv())
                 // Back on Home leaves Watcher in the background, as Home does, rather than
                 // ending it: downloads running in Dart carry on.
                 "toBack" -> result.success(moveTaskToBack(true))
@@ -235,20 +233,17 @@ class MainActivity : FlutterActivity() {
                     result.success(downloadsWaiting)
                     downloadsWaiting = false
                 }
+                // And Resume pressed on the "paused" notification, once the downloads are up.
+                "resumeAsked" -> {
+                    result.success(resumeWaiting)
+                    resumeWaiting = false
+                }
                 // Likewise for a video file another app started Watcher with.
                 // And for a title opened from the TV's Continue watching row.
                 "placeAsked" -> {
                     askedPlace = true
                     result.success(placeWaiting)
                     placeWaiting = null
-                }
-                // Watcher's own row on a TV's home screen: My list.
-                "tvChannel" -> {
-                    @Suppress("UNCHECKED_CAST")
-                    val entries = (call.argument<List<Any?>>("entries") ?: emptyList())
-                        .filterIsInstance<Map<String, Any?>>()
-                    TvChannel.publish(this, entries)
-                    result.success(null)
                 }
                 // Android TV's Continue watching row, as Watcher's own is now.
                 "watchNext" -> {
@@ -426,7 +421,6 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        pads?.stop()
         holdWifi(false)
         network?.let {
             try {
@@ -560,20 +554,46 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val again = intent?.flags?.and(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
-        if (savedInstanceState == null && !again) {
-            installStatus(intent)
-            openDownloads(intent)
-            openPlace(intent)
-            openFile(intent)
+        if (savedInstanceState == null && !again) heard(intent)
+        if (isTv()) WatchNext.dropOldRow(this)
+        dropOldChannels()
+    }
+
+    // What an intent asks of Watcher. Before Android 13, an intent from another app carrying
+    // something this app can't unpack throws as its extras are first read: such an intent is
+    // ignored rather than closing Watcher.
+    private fun heard(intent: Intent?) {
+        for (take in listOf(::installStatus, ::openDownloads, ::openPlace, ::openFile)) {
+            try {
+                take(intent)
+            } catch (e: RuntimeException) {
+                // Extras that can't be read: nothing is asked.
+            }
         }
     }
 
+    // Notification channels of features since removed, deleted once so they don't stay in
+    // Android's settings: "Played from your other devices" (play_on), the remote control's.
+    private fun dropOldChannels() {
+        if (Build.VERSION.SDK_INT < 26) return
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean("playOnChannelGone", false)) return
+        try {
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).deleteNotificationChannel("play_on")
+            prefs.edit().putBoolean("playOnChannelGone", true).apply()
+        } catch (e: Exception) {
+            // Tried again at the next start.
+        }
+    }
+
+    private fun isTv(): Boolean =
+        (getSystemService(UI_MODE_SERVICE) as android.app.UiModeManager)
+            .currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        installStatus(intent)
-        openDownloads(intent)
-        openPlace(intent)
-        openFile(intent)
+        heard(intent)
     }
 
     // Data Saver may have been turned on or off while Watcher was away, and Wi-Fi come or gone
@@ -748,21 +768,27 @@ class MainActivity : FlutterActivity() {
     }
 
     // A tap on the downloads notification opens Downloads. On a cold start Dart isn't listening
-    // yet, so it waits until Dart asks.
+    // yet, so it waits until Dart asks. Resume on the "paused" notification opens it too, and
+    // resumes them: it works after Android has closed the app, when only a new start can. Only
+    // Watcher's own (with the seal, as WatchNext's taps carry) resumes anything.
     private fun openDownloads(intent: Intent?) {
         if (intent?.getBooleanExtra(DownloadService.OPEN_DOWNLOADS, false) != true) return
         intent.removeExtra(DownloadService.OPEN_DOWNLOADS)
+        val resume = intent.getStringExtra(DownloadService.RESUME_ALL)
+            ?.also { intent.removeExtra(DownloadService.RESUME_ALL) } == WatchNext.seal(this)
         val dart = channel
-        if (askedDownloads && dart != null) dart.invokeMethod("openDownloads", null)
-        else downloadsWaiting = true
+        if (askedDownloads && dart != null) {
+            dart.invokeMethod("openDownloads", null)
+            if (resume) dart.invokeMethod("downloadsButton", "resume")
+        } else {
+            downloadsWaiting = true
+            if (resume) resumeWaiting = true
+        }
     }
 
     // A title tapped in the TV's Continue watching row (WatchNext) opens where it was left. On a
     // cold start Dart isn't listening yet, so it waits until Dart asks. Dart checks the place is
     // one of its own before going there, as any app could send this.
-    // Also a result of the system's search (its address as the intent's data, SearchProvider),
-    // and a search itself, typed or spoken, which opens Watcher's search with those words; and a
-    // room's link, watcher://join/<CODE>, which Dart turns into joining the room.
     // A player asked for by another app (no seal: WatchNext.sealed) opens the title's page
     // instead, so a film never starts streaming, perhaps on mobile data, without the viewer.
     // A room's or an invite's link (watcher://join, watcher://invite) goes to Dart as it came.
@@ -773,9 +799,6 @@ class MainActivity : FlutterActivity() {
                     ?: intent.dataString)
                     ?.let { if (WatchNext.sealed(this, intent)) it else WatchNext.asTitlePage(it) }
                     ?.takeIf { it.isNotEmpty() }
-            Intent.ACTION_SEARCH -> intent.getStringExtra(SearchManager.QUERY)?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { "/all?q=" + Uri.encode(it.take(100)) }
             // A room's or an invite's link (the manifest's watcher:// filter), as it came.
             Intent.ACTION_VIEW -> intent.dataString?.takeIf { intent.data?.scheme == "watcher" }
             else -> null
@@ -792,11 +815,6 @@ class MainActivity : FlutterActivity() {
         return super.dispatchGenericMotionEvent(ev)
     }
 
-    // In the background, a controller doesn't go on vibrating.
-    override fun onPause() {
-        pads?.stop()
-        super.onPause()
-    }
 
     // While the player is open and asks for them ("boosted"), the volume buttons go to it, which
     // steps its own volume first and the phone's only past its ends (volume_boost.dart), in the
@@ -1010,8 +1028,6 @@ class MainActivity : FlutterActivity() {
         return label.trim().ifEmpty { "Android" }
     }
 
-    // A self-test build reads its WATCHER_ settings from the launch intent, as a desktop reads
-    // them from the environment. Dart ignores them unless it was built for self-testing.
     private fun hasStorage(): Boolean = if (Build.VERSION.SDK_INT >= 30) {
         Environment.isExternalStorageManager()
     } else {
@@ -1204,11 +1220,17 @@ class MainActivity : FlutterActivity() {
         return false
     }
 
+    // A self-test build reads its WATCHER_ settings from the launch intent, as a desktop reads
+    // them from the environment. Dart ignores them unless it was built for self-testing.
     private fun launchSettings(): Map<String, String> {
-        val extras = intent?.extras ?: return emptyMap()
         val found = HashMap<String, String>()
-        for (key in extras.keySet()) {
-            if (key.startsWith("WATCHER_")) found[key] = extras.getString(key) ?: ""
+        try {
+            val extras = intent?.extras ?: return found
+            for (key in extras.keySet()) {
+                if (key.startsWith("WATCHER_")) found[key] = extras.getString(key) ?: ""
+            }
+        } catch (e: RuntimeException) {
+            // Extras that can't be read: none.
         }
         return found
     }
@@ -1365,24 +1387,24 @@ class MainActivity : FlutterActivity() {
                 (Build.VERSION.SDK_INT >= 30 &&
                     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED)))
 
-    // The downloads notification's buttons. Registered while Dart runs, as the downloads are
-    // in Dart; a press without the token this run of the app made isn't Watcher's own.
+    // The downloads notification's Pause all. Registered while Dart runs, as the downloads are
+    // in Dart; a press without the token this run of the app made isn't Watcher's own. (Resume,
+    // on the notification that outlives the app, opens it instead: openDownloads.)
     private fun hearDownloadButtons() {
         val heard = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                if (intent.getStringExtra(DownloadService.TOKEN) != DownloadService.token) return
-                val what = when (intent.action) {
-                    DownloadService.PAUSE_ALL -> "pause"
-                    DownloadService.RESUME_ALL -> "resume"
-                    else -> return
+                // Before Android 13 any app can reach this, and extras it can't read would throw.
+                val said = try {
+                    intent.getStringExtra(DownloadService.TOKEN)
+                } catch (e: Exception) {
+                    null
                 }
-                channel?.invokeMethod("downloadsButton", what)
+                if (said != DownloadService.token) return
+                if (intent.action != DownloadService.PAUSE_ALL) return
+                channel?.invokeMethod("downloadsButton", "pause")
             }
         }
-        val filter = IntentFilter().apply {
-            addAction(DownloadService.PAUSE_ALL)
-            addAction(DownloadService.RESUME_ALL)
-        }
+        val filter = IntentFilter(DownloadService.PAUSE_ALL)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(heard, filter, Context.RECEIVER_NOT_EXPORTED)

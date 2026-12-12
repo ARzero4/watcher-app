@@ -89,31 +89,18 @@ void main() {
       '//example.com/watch/dark',
       '/watch/Dark',
       '/watch/dark#x',
-      '/all',
-      '/all?q=',
-      '/all?q=dark&genre=x',
+      // The system's search and "New from <person>" are gone.
+      '/all?q=dark',
+      '/person/tom%20hanks',
+      '/coming?x=1',
     ]) {
       expect(placeFrom(bad), isNull, reason: '$bad');
     }
   });
 
-  test('a search from the system opens Watcher’s own search', () {
-    expect(Uri.parse(placeFrom('/all?q=the%20dark%20knight')!).queryParameters, {
-      'q': 'the dark knight',
-    });
-  });
-
-  test('My list as the TV’s own row takes it, in its order, with posters', () {
-    final known = {
-      'heat-1995': title('heat-1995', 'Heat', poster: 'heat', year: 1995),
-      'dark': title('dark', 'Dark', poster: '/own'),
-    };
-    final entries = myListEntries(['dark', 'franchise:x', 'gone', 'heat-1995'], (s) => known[s]);
-    expect(entries.map((e) => e['key']), ['dark', 'heat-1995']);
-    expect(entries.first['picture'], isNull, reason: 'only pictures the TV can fetch');
-    expect(entries.last['picture'], data.posterUrl('heat', 342));
-    expect(entries.last['place'], '/title/heat-1995');
-    expect(entries.last['year'], 1995);
+  test('a notification for several series opens My list, older ones\' Coming soon too', () {
+    expect(placeFrom('/list'), '/list');
+    expect(placeFrom('/coming'), '/list');
   });
 
   test('why Android stopped the downloads', () {
@@ -121,19 +108,7 @@ void main() {
     expect(AndroidHost.heldReason('1731400000000'), contains('six hours'));
   });
 
-  test('a "New from <person>" tap opens the person; an invite link waits for Join', () {
-    expect(placeFrom('/person/tom%20hanks'), '/person/tom%20hanks');
-    expect(placeFrom('/person/${Uri.encodeComponent('zoë')}'), '/person/zo%C3%AB');
-    for (final bad in [
-      '/person/',
-      '/person/a/b',
-      '/person/a%2Fb',
-      '/person/a?x=1',
-      '/person/%E0%A4',
-      '/person/${'x' * 201}',
-    ]) {
-      expect(placeFrom(bad), isNull, reason: bad);
-    }
+  test('an invite link waits for Join', () {
     expect(placeFrom('watcher://invite/K7QM-2HXP-9RTA-W4NC'), '/invite/K7QM2HXP9RTAW4NC');
     expect(placeFrom('watcher://invite/k7qm2hxp9rtaw4nc/'), '/invite/K7QM2HXP9RTAW4NC');
   });

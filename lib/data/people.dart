@@ -12,7 +12,6 @@ import 'package:sqlite3/sqlite3.dart';
 
 import 'catalogue.dart';
 import 'library.dart' show fold;
-import 'store.dart';
 
 // A name as the table folds it: lower case, no accents or punctuation, single spaces.
 // "Penélope Cruz" and "penelope  cruz" are both "penelope cruz".
@@ -160,18 +159,46 @@ class People {
     return (id: found.first['id'] as int, name: found.first['name'] as String);
   }
 
-  // A title's people: directors, creators, writers, then cast in billing order.
+  // A title's people: directors, creators, writers, then cast in billing order. Read once for
+  // each of the last titles asked about: a title page asks four times over (its facts, More from,
+  // More info, whether it has any), and again as it's built afresh. Not to be changed.
   List<Credit> creditsOf(String slug) {
+    final kept = _credits.remove(slug);
+    if (kept != null) return _credits[slug] = kept;
     final id = _titleId(slug);
-    if (id == null) return const [];
-    return [
-      for (final r in _db.select(
-        'SELECT $_key AS fold, p.name, c.role, c.ord, c.part FROM credits c '
-        'JOIN persons p ON p.id = c.person WHERE c.title = ? ORDER BY c.role, c.ord',
-        [id],
-      ))
-        Credit.from(r, slug: slug),
-    ];
+    final List<Credit> read = id == null
+        ? const []
+        : List.unmodifiable([
+            for (final r in _db.select(
+              'SELECT $_key AS fold, p.name, c.role, c.ord, c.part FROM credits c '
+              'JOIN persons p ON p.id = c.person WHERE c.title = ? ORDER BY c.role, c.ord',
+              [id],
+            ))
+              Credit.from(r, slug: slug),
+          ]);
+    if (_credits.length >= 64) _credits.remove(_credits.keys.first);
+    return _credits[slug] = read;
+  }
+
+  final _credits = <String, List<Credit>>{};
+
+  // For each person in [slug]'s credits, a few of the titles they're in besides it (up to [each]),
+  // read in one go rather than a query a name: what a title page needs to tell which names lead
+  // somewhere (person_page.dart's personHasTitles).
+  Map<String, List<String>> othersOf(String slug, {int each = 8}) {
+    final id = _titleId(slug);
+    if (id == null) return const {};
+    final out = <String, List<String>>{};
+    for (final r in _db.select(
+      'SELECT $_key AS fold, t.slug FROM ('
+      '  SELECT c.person, c.title, row_number() OVER (PARTITION BY c.person) AS n FROM credits c'
+      '  WHERE c.person IN (SELECT person FROM credits WHERE title = ?1) AND c.title != ?1'
+      ') x JOIN titles t ON t.id = x.title JOIN persons p ON p.id = x.person WHERE x.n <= ?2',
+      [id, each],
+    )) {
+      (out[r['fold'] as String] ??= []).add(r['slug'] as String);
+    }
+    return out;
   }
 
   // Everything one person has a part in, each part once.
@@ -233,6 +260,8 @@ class People {
       },
       onError: (Object _) {
         _firsts = (directors: const {}, leads: const {});
+        // A page waiting on them is let go, as when they come.
+        creditSearches.value++;
       },
     );
     return null;
@@ -351,50 +380,6 @@ int _bySurname(Title a, Title b, String which, String? Function(Title) name) {
   return c != 0 ? c : (a.year ?? 0).compareTo(b.year ?? 0);
 }
 
-// "From directors you like": the other titles of the directors of films (and series) given a
-// thumbs up or finished, the directors with most of them first, nothing already seen or turned
-// down nor with no source (Title.noSource), at most [most].
-List<Title> fromDirectorsYouLike(
-  Store store,
-  Map<String, Title> bySlug,
-  People p, {
-  int most = 20,
-}) {
-  final liked = <String>{
-    for (final e in store.ratings.entries)
-      if (e.value > 0) e.key,
-    for (final k in store.progress.keys)
-      if (!k.startsWith('#') && !k.contains('/') && store.finished(k)) k,
-  };
-  if (liked.isEmpty) return const [];
-  final weight = <String, int>{};
-  for (final slug in liked) {
-    for (final c in p.creditsOf(slug)) {
-      if (c.role == 'director') weight[c.fold] = (weight[c.fold] ?? 0) + 1;
-    }
-  }
-  final ranked = weight.keys.toList()..sort((a, b) => weight[b]!.compareTo(weight[a]!));
-  final out = <Title>[];
-  final taken = <String>{};
-  for (final fold in ranked.take(12)) {
-    final theirs = [
-      for (final slug in p.slugsOf(fold, role: 'director'))
-        if (!liked.contains(slug) &&
-            !taken.contains(slug) &&
-            !store.watched(slug) &&
-            !store.finished(slug) &&
-            store.rating(slug) >= 0)
-          if (bySlug[slug] case final m? when !m.noSource) m,
-    ]..sort((a, b) => a.rank.compareTo(b.rank));
-    for (final m in theirs.take(4)) {
-      taken.add(m.slug);
-      out.add(m);
-    }
-    if (out.length >= most) break;
-  }
-  return out.take(most).toList();
-}
-
 // Titles found through anyone credited in them: a search's words that are names of people
 // (at a word's start, "nolan", "chris nol"), by title, with the words each answered and who it
 // was found by. Read away from the screen; until it's back, `creditHits` is null and the search
@@ -421,6 +406,8 @@ Map<String, CreditHit>? creditHits(String query) {
     },
     onError: (Object _) {
       _creditHits[key] = const {};
+      // A page waiting on creditsPending says what it has, rather than wait for good.
+      creditSearches.value++;
     },
   );
   return null;

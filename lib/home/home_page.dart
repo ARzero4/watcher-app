@@ -6,10 +6,10 @@ import 'dart:ui' as ui;
 import 'package:material_ui/material_ui.dart';
 
 import '../android/host.dart' show AndroidHost;
-import '../browse/person_page.dart' show directorsYouLike;
 import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../data/catalogue.dart' show imageUrl, posterUrl;
+import '../data/coming.dart' show releaseOf;
 import '../design/picture.dart';
 import '../design/stars.dart';
 import '../design/tap.dart';
@@ -26,17 +26,65 @@ import '../player/streams.dart' show watchHref;
 import '../title/title_page.dart' show episodeName, formatClock, upNext;
 import '../shell/header.dart' show phoneBarSpace;
 import '../shell/router.dart';
-import '../shell/year_page.dart' show yearReviewDue, yearReviewed;
 import 'continue_shelf.dart';
+import 'conveyor.dart' show shelfMargin;
 import 'for_you.dart';
 import 'shelves.dart';
 import 'widgets.dart';
 
 // The title at the top of Home for anyone who hasn't chosen their own: the owner's favourite.
-const featuredSlug = 'interstellar-2014';
+const featuredSlug = defaultHomeFilm;
 
-// Today's title at the top of Home, kept while Watcher runs, so coming back to Home finds it.
-({HeroChoice? choice, int day, String slug})? _todays;
+// Today's pick at the top of Home (A new pick each day), kept while Watcher runs, so coming back
+// to Home finds it.
+({int day, String slug})? _todays;
+
+// The titles that may go at the top of Home for [choice], best first; the first that can be shown
+// there is. A new pick each day: For you's ([like]) less what's been watched, a different one
+// first each day. Random: titles that are out, with a picture across the window, in a random
+// order. A library row carries neither the picture nor the day it comes out, so each is read
+// whole ([whole], catalogue.title) until 8 pass, a few dozen at most. One film: none here, as the
+// film itself follows them all (the person's, then Interstellar).
+List<String> heroCandidates(
+  HeroChoice choice, {
+  required Store store,
+  required int day,
+  List<data.Title> like = const [],
+  List<data.Title> rows = const [],
+  data.Title? Function(String slug)? whole,
+  Random? random,
+  DateTime? now,
+}) {
+  switch (choice) {
+    case HeroChoice.film:
+      return const [];
+    case HeroChoice.pick:
+      final unseen = [
+        for (final m in like)
+          if (!store.watched(m.slug)) m.slug,
+      ];
+      return [for (var i = 0; i < unseen.length; i++) unseen[(day + i) % unseen.length]];
+    case HeroChoice.random:
+      final thisYear = (now ?? DateTime.now()).year;
+      final pool = [
+        for (final m in rows)
+          if (!m.folder &&
+              !m.noSource &&
+              store.rating(m.slug) >= 0 &&
+              (m.year == null || m.year! <= thisYear))
+            m,
+      ]..shuffle(random);
+      final out = <String>[];
+      for (final row in pool.take(48)) {
+        final m = whole == null ? row : whole(row.slug);
+        if (m != null && m.backdrop != null && releaseOf(m, const [], now: now).out) {
+          out.add(m.slug);
+          if (out.length == 8) break;
+        }
+      }
+      return out;
+  }
+}
 
 // The title's own colours spilling into the page: its poster, blurred past recognition,
 // glowing behind the top of the page and fading into black. The poster covers the band grown
@@ -450,7 +498,9 @@ class HeroBand extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    final g = gutter(size.width);
+    // On the shelves' own edge margin, which on a very wide window is nearer the edge than the
+    // page's (shelfMargin).
+    final g = shelfMargin(size.width, bleed: true);
     final width = wordsWidth ?? heroTextWidth(size.width);
     final bleed = this.bleed ?? heroBleed;
     // Measured over the whole picture, which on a TV reaches past the page.
@@ -551,8 +601,9 @@ class _FeaturedTitleState extends State<FeaturedTitle> {
     final inList = app.store.list.contains(movie.slug);
     final play = heroPlay(movie, app.store);
     return [
-      // A TV opens Home with Play focused: OK plays at once.
-      PlayButton(label: play.label, autofocus: onTv, onTap: () => router.go(play.href)),
+      // A TV opens Home with Play focused: OK plays at once. Not when Back brings the focus back
+      // to the card it left from, which would find Play holding it.
+      PlayButton(label: play.label, autofocus: pageTakesFocus, onTap: () => router.go(play.href)),
       LinkButton(
         label: inList ? 'Remove from my list' : 'Add to my list',
         onTap: () => app.store.toggleList(movie.slug),
@@ -794,7 +845,6 @@ List<data.Shelf> homeShelves({
   required data.Title? seed,
   required List<data.Title> like,
   required List<data.Title> fresh,
-  required List<data.Title> directors,
   required data.HomePageData? home,
 }) => [
   if (seed != null && like.length >= 4)
@@ -806,8 +856,6 @@ List<data.Shelf> homeShelves({
     ),
   if (fresh.length >= 4)
     data.Shelf(title: 'New on Watcher', href: null, rows: fresh, id: 'new-on-watcher'),
-  if (directors.length >= 4)
-    data.Shelf(title: 'From directors you like', href: null, rows: directors, id: 'directors'),
   if (home != null) ...[...home.moving, ...home.rows],
 ];
 
@@ -834,6 +882,9 @@ class _HomePageState extends State<HomePage> {
     app.library.addListener(onLibrary);
     // The choice of what the top of Home shows (Settings).
     app.memory.addListener(onLibrary);
+    // The titles with no source changed (data/hidden.dart), before the whole catalogue is read
+    // too: what Home offers is worked out again.
+    HiddenTitles.shared.addListener(onLibrary);
   }
 
   // Made here from what was watched here; nothing until the whole catalogue has been read.
@@ -860,49 +911,47 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  // The title at the top: one of the person's favourites, a day each (Interstellar for anyone
-  // who hasn't chosen one), or as chosen in Settings, a pick from For you or something new,
-  // a day each too. Once chosen it stays all day, through My list, Play and new favourites, so
-  // it never changes under the pointer; only one that can't be shown now (no source, a thumbs
-  // down, gone from the catalogue, no longer a favourite) gives way.
+  // The title at the top, as chosen in Settings: the one film (Interstellar until the person
+  // chooses their own), a pick from For you kept all day, or a random title kept for this visit.
+  // A pick or a random one stays through My list, Play and the rest, so it never changes under
+  // the pointer; only one that can't be shown now (no source, marked Not for me, gone from the
+  // catalogue) gives way.
   data.Title? get hero {
-    final choice = HeroChoice.values.asNameMap()[app.memory.get<String>('hero')];
+    final store = app.store;
+    final choice = heroChoiceIn(app.memory);
+    final film = store.homeFilm ?? featuredSlug;
     final day = DateTime.now().difference(DateTime(2000)).inDays;
-    final key = (choice, app.store.shape, app.library.version, day, HiddenTitles.shared.generation);
+    final key = (
+      choice,
+      film,
+      store.shape,
+      app.library.version,
+      day,
+      HiddenTitles.shared.generation,
+    );
     if (key == _heroFor) return _hero;
     _heroFor = key;
-    final store = app.store;
-    final favourites = [
-      for (final f in store.favourites)
-        if (store.rating(f) >= 0) f,
-    ];
     bool shows(data.Title? m) => m != null && !m.noSource && store.rating(m.slug) >= 0;
-    final kept = _todays;
-    if (kept != null && kept.choice == choice && kept.day == day) {
-      final m = app.catalogue.title(kept.slug);
-      final still = switch (choice) {
-        HeroChoice.pick || HeroChoice.fresh => true,
-        _ => favourites.isEmpty || favourites.contains(kept.slug),
-      };
-      if (shows(m) && still) {
+    final kept = switch (choice) {
+      HeroChoice.pick when _todays?.day == day => _todays!.slug,
+      HeroChoice.random => _visit,
+      _ => null,
+    };
+    if (kept != null) {
+      final m = app.catalogue.title(kept);
+      if (shows(m)) {
         SourceChecks.shared.seen(m!.slug);
         return _hero = m;
       }
     }
-    final (:seed, :like, :fresh) = yours;
-    final from = switch (choice) {
-      HeroChoice.pick => [
-        for (final m in like)
-          if (!store.watched(m.slug)) m.slug,
-      ],
-      HeroChoice.fresh => [for (final m in fresh) m.slug],
-      _ => const <String>[],
-    };
-    final slugs = from.isNotEmpty
-        ? from
-        : favourites.isNotEmpty
-        ? favourites
-        : const [featuredSlug];
+    final from = heroCandidates(
+      choice,
+      store: store,
+      day: day,
+      like: choice == HeroChoice.pick ? yours.like : const [],
+      rows: choice == HeroChoice.random ? app.library.rows ?? const [] : const [],
+      whole: app.catalogue.title,
+    );
     // A title with no source (Title.noSource) is passed over, as a missing one is, and asked
     // about again if it's due, so it can come back (data/source_checks.dart).
     final passed = <String>[];
@@ -913,24 +962,25 @@ class _HomePageState extends State<HomePage> {
     }
 
     data.Title? title;
-    for (var i = 0; i < slugs.length && title == null; i++) {
-      title = offered(slugs[(day + i) % slugs.length]);
+    for (final slug in [...from, film, featuredSlug]) {
+      title = offered(slug);
+      if (title != null) break;
     }
-    title ??= offered(featuredSlug);
     SourceChecks.shared.hiddenNear(passed);
     if (title != null) {
       SourceChecks.shared.seen(title.slug);
-      // Kept for the day once it's what was asked for: a pick or something new only once the
-      // catalogue's been read and there's one to give.
-      final settled = switch (choice) {
-        HeroChoice.pick || HeroChoice.fresh => from.isNotEmpty,
-        _ => true,
-      };
-      if (settled) _todays = (choice: choice, day: day, slug: title.slug);
+      // A pick or a random one is kept once it's what was asked for: once the catalogue's been
+      // read and there's one to give.
+      if (from.contains(title.slug)) {
+        if (choice == HeroChoice.pick) _todays = (day: day, slug: title.slug);
+        if (choice == HeroChoice.random) _visit = title.slug;
+      }
     }
     return _hero = title;
   }
 
+  // This visit's random title.
+  String? _visit;
   data.Title? _hero;
   Object? _heroFor;
 
@@ -955,6 +1005,7 @@ class _HomePageState extends State<HomePage> {
     app.store.removeListener(onStore);
     app.library.removeListener(onLibrary);
     app.memory.removeListener(onLibrary);
+    HiddenTitles.shared.removeListener(onLibrary);
     super.dispose();
   }
 
@@ -964,116 +1015,66 @@ class _HomePageState extends State<HomePage> {
     final movie = hero;
     final phone = phoneLayout(size);
     final gap = shelfGap(size);
+    // Under Continue watching, as under a shelf (shelfAfter).
+    final after = phone ? gap : shelfAfter;
     final (:seed, :like, :fresh) = yours;
-    final moving = homeShelves(
-      seed: seed,
-      like: like,
-      fresh: fresh,
-      directors: directorsYouLike(),
-      home: home,
-    );
+    final moving = homeShelves(seed: seed, like: like, fresh: fresh, home: home);
     final watching = app.store.continueWatching;
     // The picture across a computer's window brings its own colour; the glow is for a phone's
     // page, and a computer's hero with only a poster.
     final glow = movie != null && (phone || movie.backdrop == null);
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        if (glow)
-          Positioned(
-            top: -widget.top,
-            left: 0,
-            right: 0,
-            // Still once worked out, on a layer of its own, so scrolling never draws it again.
-            child: RepaintBoundary(
-              child: Spill(movie: movie, height: (size.height * 0.8).clamp(0.0, 760.0)),
-            ),
-          ),
-        // Its cards' options have Not for me, which takes a card off these shelves.
-        OnHome(
-          child: MovingShelves(
-            key: ValueKey(region),
+    final featured = movie == null
+        ? SizedBox(height: phone ? phoneBarSpace(context) + Space.s6 : Space.s24)
+        : FeaturedTitle(
+            key: ValueKey(movie.slug),
+            movie: movie,
             router: widget.router,
-            shelves: moving,
-            // A thumbs down keeps a title off Home's shelves.
-            hide: (slug) => app.store.rating(slug) < 0,
-            // A few stars in the black under the last shelf.
-            sky: 1,
-            head: movie == null
-                ? SizedBox(height: phone ? phoneBarSpace(context) + Space.s6 : Space.s24)
-                : FeaturedTitle(
-                    key: ValueKey(movie.slug),
-                    movie: movie,
-                    router: widget.router,
-                    top: widget.top,
+            top: widget.top,
+          );
+    // Its cards' options have Not for me, which takes a card off these shelves.
+    return OnHome(
+      child: MovingShelves(
+        key: ValueKey(region),
+        router: widget.router,
+        shelves: moving,
+        // Across the whole window, headings and cards on its edge margin.
+        bleed: true,
+        // Not for me keeps a title off Home's shelves.
+        hide: (slug) => app.store.rating(slug) < 0,
+        // A few stars in the black under the last shelf.
+        sky: 1,
+        head: !glow
+            ? featured
+            : Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Positioned(
+                    top: -widget.top,
+                    left: 0,
+                    right: 0,
+                    // Still once worked out, under everything on the page, the trails too.
+                    child: UnderShelves(
+                      child: Spill(movie: movie, height: (size.height * 0.8).clamp(0.0, 760.0)),
+                    ),
                   ),
-            between: [
-              // Titles gone from the catalogue aren't shown, so with nothing else there's no
-              // shelf, and no gap for one.
-              if (watching.any((p) {
-                final m = titleOfPlace(p);
-                return m != null && waitingOut(p, m);
-              })) ...[
-                Trailed(
-                  id: 'continue',
-                  builder: (trail) =>
-                      ContinueShelf(places: watching, router: widget.router, trail: trail),
-                ),
-                SizedBox(height: gap),
-              ],
-              // December and January: the year in review, once a year, here rather than in
-              // Settings.
-              if (yearReviewDue(DateTime.now())) ...[
-                YearCard(router: widget.router),
-                SizedBox(height: gap),
-              ],
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-// A card on Home, in December and January, for the year in review.
-class YearCard extends StatelessWidget {
-  const YearCard({super.key, required this.router});
-
-  final AppRouter router;
-
-  @override
-  Widget build(BuildContext context) {
-    final g = gutter(MediaQuery.sizeOf(context).width);
-    final year = yearReviewed(DateTime.now());
-    return Padding(
-      padding: EdgeInsets.symmetric(horizontal: g),
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: Tap(
-          label: 'Your $year in review',
-          onTap: () => router.go('/year'),
-          builder: (_, hover) => Container(
-            constraints: const BoxConstraints(minHeight: 56, maxWidth: 520),
-            padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s3),
-            decoration: BoxDecoration(
-              color: hover ? Tone.surface3 : Tone.surface2,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: Tone.rule),
+                  featured,
+                ],
+              ),
+        between: [
+          // Titles gone from the catalogue aren't shown, so with nothing else there's no
+          // shelf, and no gap for one.
+          if (watching.any((p) {
+            final m = titleOfPlace(p);
+            return m != null && waitingOut(p, m);
+          })) ...[
+            Trailed(
+              id: 'continue',
+              builder: (trail) =>
+                  ContinueShelf(places: watching, router: widget.router, trail: trail),
             ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.auto_awesome_outlined, size: 22, color: Tone.print),
-                const SizedBox(width: Space.s3),
-                Flexible(
-                  child: Text('Your $year in review', style: textStyle(weight: 600, height: 1.3)),
-                ),
-                const SizedBox(width: Space.s3),
-                const Icon(Icons.arrow_forward, size: 20, color: Tone.silver),
-              ],
-            ),
-          ),
-        ),
+            SizedBox(height: after),
+          ],
+        ],
       ),
     );
   }

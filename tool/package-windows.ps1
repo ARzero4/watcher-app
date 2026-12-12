@@ -24,6 +24,29 @@ if (-not $Release) { $Release = Join-Path $root 'build\windows\x64\runner\Releas
 $Release = (Resolve-Path $Release).Path
 if (-not (Test-Path (Join-Path $Release 'watcher.exe'))) { throw "No watcher.exe in $Release" }
 
+# A build folder older than the sources would ship an old Watcher under a new version: the Dart
+# code (data\app.so) must be newer than everything in lib, and watcher.exe newer than the
+# Windows runner's sources. (A Release folder from elsewhere, such as the release workflow's
+# downloaded build, has file times of its own and isn't weighed this way.)
+function Get-Newest([string[]]$folders, [string]$filter) {
+  Get-ChildItem -Recurse -File -Path $folders -Filter $filter -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+}
+$fromHere = $Release.StartsWith((Join-Path $root 'build') + '\', [StringComparison]::OrdinalIgnoreCase)
+foreach ($check in @(
+    @{ Built = 'data\app.so'; Sources = @('lib'); Filter = '*.dart' },
+    @{ Built = 'watcher.exe'; Sources = @('windows\runner'); Filter = '*' }
+  )) {
+  if (-not $fromHere) { break }
+  $built = Join-Path $Release $check.Built
+  if (-not (Test-Path $built)) { throw "No $($check.Built) in $Release" }
+  $newest = Get-Newest ($check.Sources | ForEach-Object { Join-Path $root $_ }) $check.Filter
+  if ($newest -and $newest.LastWriteTime -gt (Get-Item $built).LastWriteTime) {
+    throw ("$($check.Built) in $Release is older than $($newest.FullName.Substring($root.Length + 1)); " +
+      'build again with flutter build windows --release')
+  }
+}
+
 if (-not $Version) {
   $line = Select-String -Path (Join-Path $root 'pubspec.yaml') -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)' | Select-Object -First 1
   if (-not $line) { throw 'No version in pubspec.yaml' }
@@ -46,7 +69,10 @@ foreach ($needed in 'libmpv-2.dll', 'watcher-torrent.exe') {
 # them out; this catches a Release folder from an older build): a 2022 developer build of the
 # Vulkan loader, SwiftShader, and zlib 1.2.12 built against the debug runtime; and its 2022
 # d3dcompiler_47.dll, which Windows 10 and 11 have in System32 (Flutter ships none either).
-foreach ($stray in 'vulkan-1.dll', 'vk_swiftshader.dll', 'zlib.dll', 'd3dcompiler_47.dll') {
+# Also what the gamepads package left before it was dropped: its plugin and the SDL controller
+# list it read.
+foreach ($stray in 'vulkan-1.dll', 'vk_swiftshader.dll', 'zlib.dll', 'd3dcompiler_47.dll',
+    'gamepads_windows_plugin.dll', 'data\flutter_assets\assets\licences\sdl-gamecontrollerdb.txt') {
   $file = Join-Path $app $stray
   if (Test-Path $file) { Remove-Item -Force $file; Write-Host "Left out $stray" }
 }

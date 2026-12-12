@@ -1,6 +1,6 @@
-// Controls that behave as people expect: search finding sequels and "&", "Did you mean", the
-// favourites at the top of Home, Undo putting things back where they were, episodes marked by
-// hand, and what Continue watching and the hero say.
+// Controls that behave as people expect: search finding sequels and "&", "Did you mean", Undo
+// putting things back where they were, episodes marked by hand, and what Continue watching and the
+// hero say.
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -50,7 +50,7 @@ void main() {
       title('hawaii', 'Hawaii'),
       title('people', 'Somebody', credits: 'the andersons'),
     ];
-    List<String> find(String q) => search(q, '', rows).map((m) => m.slug).toList();
+    List<String> find(String q) => search(q, rows).map((m) => m.slug).toList();
     expect(find('rocky 2'), containsAll(['rocky-ii', 'rocky-2']));
     expect(find('rocky ii'), containsAll(['rocky-ii', 'rocky-2']));
     expect(find('fast and furious'), ['fast-furious']);
@@ -67,20 +67,6 @@ void main() {
     expect(didYouMean('intersteller', rows), 'Interstellar');
     expect(didYouMean('incepton', rows), 'Inception');
     expect(didYouMean('zzzzzz', rows), isNull);
-  });
-
-  test('favourites for the top of Home: up to five, the oldest giving way', () {
-    final s = store();
-    for (final slug in ['a', 'b', 'c', 'd', 'e']) {
-      s.setFavourite(slug, true);
-    }
-    expect(s.favourites, ['a', 'b', 'c', 'd', 'e']);
-    s.setFavourite('f', true);
-    expect(s.favourites, hasLength(5));
-    expect(s.favourites, isNot(contains('a')));
-    s.setFavourite('c', false);
-    expect(s.favourite('c'), isFalse);
-    expect(s.unsent, isTrue, reason: 'kept with the account');
   });
 
   test('Undo puts a title back in My list where it was', () {

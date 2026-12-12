@@ -4,6 +4,7 @@
 import 'dart:async';
 import 'dart:io' show HttpException;
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:material_ui/material_ui.dart';
 
 import '../android/notify_ask.dart';
@@ -114,7 +115,7 @@ Future<String> saveChosen(
     final found = await _offersFor(context, movie, ep, watcher);
     if (found.error != null) return found.error!;
     if (!context.mounted) return '';
-    s = choose || found.offers.isEmpty
+    s = choose
         ? await _choose(context, found.offers, found.suggested!, movie.runtime)
         : found.suggested!;
   } finally {
@@ -319,12 +320,6 @@ Future<String> saveFilms(BuildContext context, List<data.Title> films) async {
   return 'Adding ${count(todo.length, 'film')}$named to Downloads.';
 }
 
-// "S2 E5" for "2:5".
-String episodeShort(String ep) {
-  final [season, number] = ep.split(':');
-  return 'S$season E$number';
-}
-
 String count(int n, String thing) => '$n ${n == 1 ? thing : '${thing}s'}';
 
 // Clear of a phone's tab bar (note.dart).
@@ -499,6 +494,23 @@ Future<Stream?> _choose(
   );
 }
 
+// What's in Downloads (each one's saveAs, as entryFor counts it), told only as that changes: not
+// each second a download moves, which redrew every Download button on a page.
+Listenable inDownloads(Downloads d) => _inDownloads[d] ??= () {
+  Set<String> now() => {
+    for (final x in d.items)
+      if (x.state != DownloadState.failed) x.saveAs,
+  };
+  final told = ValueNotifier<Set<String>>(now());
+  d.addListener(() {
+    final next = now();
+    if (!setEquals(next, told.value)) told.value = next;
+  });
+  return told;
+}();
+
+final _inDownloads = Expando<ValueNotifier<Set<String>>>();
+
 // Download as an icon (an episode row) or an icon with its name (a film page). While it looks
 // for a copy it turns, and then it says what happened. Once everything it saves is in Downloads,
 // downloading or done, it says so instead, and opens Downloads.
@@ -507,7 +519,9 @@ class SaveButton extends StatefulWidget {
     super.key,
     required this.onSave,
     this.compact = false,
+    this.square = false,
     this.label = 'Download',
+    this.what,
     this.saves = const [],
     this.onOpen,
     this.downloads,
@@ -517,13 +531,19 @@ class SaveButton extends StatefulWidget {
   final Downloads? downloads;
   final Future<String> Function() onSave;
   final bool compact;
+  // Just the icon in a square a control high (tap.dart's controlHeight), as a Dropdown's icon
+  // field, beside one in a heading (Episodes' season); the label shows on hover and is read out.
+  final bool square;
   final String label;
+  // What it's for, read out and in its tooltip after what it says (an episode's name, beside
+  // which an icon alone says nothing of which it is).
+  final String? what;
   // What it saves, as Downloads names it: "slug" for a film, "slug/2:5" for an episode.
   final List<String> saves;
   // Opens Downloads, for when it's all there already.
   final VoidCallback? onOpen;
 
-  static const already = 'Already in Downloads';
+  static const already = 'In Downloads';
 
   @override
   State<SaveButton> createState() => _SaveButtonState();
@@ -555,7 +575,7 @@ class _SaveButtonState extends State<SaveButton> {
   Widget build(BuildContext context) => widget.saves.isEmpty
       ? _button(false)
       : ListenableBuilder(
-          listenable: _downloads,
+          listenable: inDownloads(_downloads),
           builder: (context, _) =>
               _button(widget.saves.every((k) => _downloads.entryFor(k) != null)),
         );
@@ -563,6 +583,7 @@ class _SaveButtonState extends State<SaveButton> {
   Widget _button(bool inDownloads) {
     final there = !working && inDownloads;
     final label = there ? SaveButton.already : widget.label;
+    final said = widget.what == null ? label : '$label, ${widget.what}';
     final icon = working
         ? const SizedBox(
             width: 20,
@@ -576,17 +597,39 @@ class _SaveButtonState extends State<SaveButton> {
           : there
           ? widget.onOpen
           : save,
-      label: label,
-      builder: (_, hover) => widget.compact
-          ? Container(
-              width: 44,
-              height: 44,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: hover ? Tone.controlHover : null,
-                borderRadius: BorderRadius.circular(22),
+      label: said,
+      builder: (_, hover) => widget.square
+          ? Tooltip(
+              message: said,
+              excludeFromSemantics: true,
+              waitDuration: const Duration(milliseconds: 600),
+              child: Container(
+                width: controlHeight,
+                height: controlHeight,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: hover ? Tone.controlHover : Tone.control,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: hover ? Tone.print : Tone.controlEdge),
+                ),
+                child: icon,
               ),
-              child: icon,
+            )
+          : widget.compact
+          ? Tooltip(
+              message: said,
+              excludeFromSemantics: true,
+              waitDuration: const Duration(milliseconds: 600),
+              child: Container(
+                width: 44,
+                height: 44,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: hover ? Tone.controlHover : null,
+                  borderRadius: BorderRadius.circular(22),
+                ),
+                child: icon,
+              ),
             )
           : AnimatedContainer(
               duration: const Duration(milliseconds: 150),

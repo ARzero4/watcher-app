@@ -1,6 +1,5 @@
-// Settings' Account page: a new password, the titles asked for, the year in review (in December
-// and January; Home has a card for it too), and signing out. Who's signed in heads Settings'
-// main page (settings_page.dart's AccountLine).
+// Settings' Account page: a new password and signing out. Who's signed in heads Settings' main
+// page (settings_page.dart's AccountLine).
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
@@ -11,23 +10,16 @@ import '../app.dart';
 import '../design/tokens.dart';
 import 'dialog_buttons.dart';
 import 'note.dart';
-import 'router.dart';
 import 'settings_page.dart';
-import 'year_page.dart' show yearReviewDue, yearReviewed;
 
 // The service's own rule: at least this many characters.
 const _passwordMin = 10;
 
 class AccountCard extends StatelessWidget {
-  const AccountCard({super.key, this.router, required this.now});
-
-  final AppRouter? router;
-  // Today, which says whether the year in review is offered.
-  final DateTime now;
+  const AccountCard({super.key});
 
   @override
   Widget build(BuildContext context) {
-    void go(String to) => (router ?? RouterScope.of(context))?.go(to);
     return SettingsCard(
       rows: [
         SettingsRow(
@@ -36,19 +28,6 @@ class AccountCard extends StatelessWidget {
           value: 'Your other devices will ask you to sign in again',
           onTap: () => showChangePassword(context),
         ),
-        SettingsRow(
-          icon: Icons.playlist_add,
-          title: 'Requests',
-          value: 'Titles you asked for, and what came of them',
-          onTap: () => go('/requests'),
-        ),
-        if (yearReviewDue(now))
-          SettingsRow(
-            icon: Icons.auto_awesome_outlined,
-            title: 'Your ${yearReviewed(now)} in review',
-            value: 'Hours, films and series you watched',
-            onTap: () => go('/year'),
-          ),
         SettingsRow(
           icon: Icons.logout,
           title: 'Sign out',
@@ -240,7 +219,11 @@ Future<T?> _panel<T>(BuildContext context, Widget Function(BuildContext) body) {
           borderRadius: BorderRadius.circular(10),
           border: Border.all(color: Tone.edgeSide),
         ),
-        child: Material(type: MaterialType.transparency, child: padded(dialog)),
+        // A TV's keyboard can take most of the screen: the panel scrolls rather than overflow.
+        child: Material(
+          type: MaterialType.transparency,
+          child: SingleChildScrollView(child: padded(dialog)),
+        ),
       ),
     ),
   );

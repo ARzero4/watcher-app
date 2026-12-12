@@ -1,7 +1,7 @@
 // The filter panel, as src/components/FilterMenu.jsx: a side sheet on a PC, a bottom sheet on a
 // phone. Choices apply as they're made; the footer button says how many titles they give, and
 // closes the panel.
-import 'dart:io';
+
 import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart'
@@ -11,7 +11,6 @@ import 'package:flutter/widgets.dart';
 
 import '../app.dart';
 import '../data/catalogue.dart' as data show Title;
-import '../data/filter_memory.dart';
 import '../data/filters.dart';
 import '../data/library.dart';
 import '../data/people.dart' show people;
@@ -37,56 +36,40 @@ class ListPlace {
   final Map<String, String> params;
 }
 
-// The last filters on Movies, Series and Anime, kept beside the store's file.
-FilterMemory? _memory;
-FilterMemory get filterMemory =>
-    _memory ??= FilterMemory(File('${app.store.file.parent.path}/filters.json'));
-@visibleForTesting
-set filterMemory(FilterMemory memory) => _memory = memory;
+// How many lists' own toolbars, each with its Filter, are on screen. While one is, the header
+// leaves its own Filter out (Ctrl+F and the Menu key still open the panel), and on All the panel
+// leaves out the types the toolbar's chips choose.
+final filtersOnPage = ValueNotifier<int>(0);
 
-final _watched = Expando<bool>();
+// Counts [child] in [filtersOnPage] while it's there, told once the frame is drawn, as the
+// header is outside the page.
+class FiltersOnPage extends StatefulWidget {
+  const FiltersOnPage({super.key, required this.child});
 
-// Whether the panel shows its less used groups (Length, Seasons, Format, Country, Network,
-// Group.more), opened with "More filters". Kept while Watcher runs.
-final moreFilters = ValueNotifier<bool>(false);
+  final Widget child;
 
-// Each change made to a list's filters in place (in the panel, with the chips above the results,
-// or Clear filters) is kept as that kind's last filters. Opening a list from elsewhere, such as a
-// genre's shelf, isn't a choice made here, so it isn't kept.
-void keepFilters(AppRouter router) {
-  if (_watched[router] ?? false) return;
-  _watched[router] = true;
-  router.addListener(() {
-    if (!router.refined || !browsePaths.contains(router.path)) return;
-    final params = router.here.queryParameters;
-    filterMemory.keep(kindOf(router.path.substring(1), params), params);
-  });
+  @override
+  State<FiltersOnPage> createState() => _FiltersOnPageState();
 }
 
-// The address a page's filters from last time were brought back to, for the note above its
-// results that says so.
-Uri? rememberedAt;
+class _FiltersOnPageState extends State<FiltersOnPage> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => filtersOnPage.value++);
+  }
 
-// A kind's page opened with no filters of its own takes the ones chosen there last.
-void bringBackFilters(AppRouter router) {
-  keepFilters(router);
-  final before = router.here;
-  _bringBack(router);
-  if (router.here != before) rememberedAt = router.here;
-}
+  @override
+  void dispose() {
+    WidgetsBinding.instance.addPostFrameCallback((_) => filtersOnPage.value--);
+    super.dispose();
+  }
 
-// A kind's page with no filters of its own opens the panel with the ones chosen there last.
-void _bringBack(AppRouter router) {
-  final place = ListPlace(router);
-  if (!place.listing) return;
-  final kept = filterMemory.of(kindOf(place.kind, place.params));
-  final href = rememberedHref(place.kind, place.params, kept);
-  if (href != null) router.go(href, replace: true);
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 Future<void> showFilters(BuildContext context, AppRouter router) {
-  keepFilters(router);
-  _bringBack(router);
   return showGeneralDialog(
     context: context,
     barrierDismissible: true,
@@ -168,7 +151,7 @@ class _Sheet extends StatelessWidget {
           ],
         ),
         child: ListenableBuilder(
-          listenable: Listenable.merge([router, app.library, app.store, moreFilters]),
+          listenable: Listenable.merge([router, app.library, app.store, filtersOnPage]),
           builder: (context, _) => FilterPanel(router: router, phone: phone),
         ),
       ),
@@ -208,14 +191,20 @@ class FilterPanel extends StatelessWidget {
     final state = view?.state ?? readFilters(params);
     final sort = view?.sort ?? defaultSort;
     final found = view?.found;
-    final facetList = found == null ? const <Facet>[] : facets(kind, state, found, store);
-    final sorts = found == null ? const <Sort>[] : sortsFor(kind, state);
+    // On All the type is chosen with the chips on the page (a phone's search always has them; a
+    // computer's list, in its toolbar), so the panel doesn't offer it again, and Clear all keeps
+    // it, as the page's Clear does (chosen_filters.dart).
+    final chip = kind == 'all' && (phone ? place.listing : filtersOnPage.value > 0);
+    final facetList = found == null
+        ? const <Facet>[]
+        : [
+            for (final f in facets(kind, state, found, store))
+              if (!chip || f.group.key != 'type') f,
+          ];
+    final sorts = found == null ? const <Sort>[] : sortChoices;
     void close() => Navigator.of(context).pop();
     void change(FilterState next, String nextSort) =>
         router.go(filterHref(kind, params, next, nextSort), replace: place.listing);
-    // The less used groups show once asked for, or while one of them has a choice.
-    final more = facetList.where((f) => f.group.more).toList();
-    final opened = moreFilters.value || more.any((f) => f.chosen.isNotEmpty);
     Widget group(Facet f) => f.group.key == 'decade'
         ? _Group(
             label: f.group.label,
@@ -230,12 +219,9 @@ class FilterPanel extends StatelessWidget {
             child: _Chips(
               key: ValueKey(f.group.key),
               facet: f,
-              onPick: (value, hold) => change(pick(state, f.group, value, hold: hold), sort),
+              onPick: (value) => change(pick(state, f.group, value), sort),
             ),
           );
-    // A phone's type is its chip at the top of search, which Clear all leaves on, as the chips
-    // above the results do (chosen_filters.dart).
-    final chip = phone && kind == 'all';
 
     final sections = <Widget>[
       if (found == null)
@@ -248,7 +234,6 @@ class FilterPanel extends StatelessWidget {
           label: 'Sort by',
           child: Dropdown(
             label: 'Sort by',
-            single: true,
             options: [
               for (final s in sorts)
                 Option(
@@ -275,18 +260,7 @@ class FilterPanel extends StatelessWidget {
             }, sort),
           ),
         ),
-      for (final f in facetList)
-        if (!f.group.more) group(f),
-      if (more.isNotEmpty && opened)
-        for (final f in more) group(f)
-      else if (more.isNotEmpty)
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: Space.s5),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: _Plain(label: 'More filters', onTap: () => moreFilters.value = true),
-          ),
-        ),
+      for (final f in facetList) group(f),
     ];
 
     return CallbackShortcuts(
@@ -311,12 +285,15 @@ class FilterPanel extends StatelessWidget {
               short ? Space.s2 : Space.s4,
             ),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  'Filter and sort',
-                  style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
+                // Wraps under large text rather than pushing Close off the edge.
+                Expanded(
+                  child: Text(
+                    'Filter and sort',
+                    style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
+                  ),
                 ),
+                const SizedBox(width: Space.s3),
                 _Plain(label: 'Close', onTap: close),
               ],
             ),
@@ -342,16 +319,6 @@ class FilterPanel extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (found != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: Space.s4),
-                          child: Text(
-                            handheld || onTv
-                                ? 'Hold an option to leave it out.'
-                                : 'Hold an option, or right-click it, to leave it out.',
-                            style: textStyle(size: TypeSize.fs13, color: Tone.silver),
-                          ),
-                        ),
                       for (final (i, s) in sections.indexed)
                         if (i == 0) s else ...[Container(height: 1, color: Tone.rule), s],
                     ],
@@ -730,12 +697,7 @@ class _YearsState extends State<_Years> {
   }
 }
 
-const _nouns = {
-  'genre': 'genres',
-  'country': 'countries',
-  'language': 'languages',
-  'network': 'networks',
-};
+const _nouns = {'genre': 'genres', 'language': 'languages'};
 
 // Options as raised buttons, in the group's order: the most used first, for the long ones. A
 // long list shows its first few and those chosen, with "more" for the rest, and a box to find
@@ -744,7 +706,7 @@ class _Chips extends StatefulWidget {
   const _Chips({super.key, required this.facet, required this.onPick});
 
   final Facet facet;
-  final void Function(String value, bool hold) onPick;
+  final void Function(String value) onPick;
 
   @override
   State<_Chips> createState() => _ChipsState();
@@ -765,7 +727,7 @@ class _ChipsState extends State<_Chips> {
   Widget build(BuildContext context) {
     final f = widget.facet;
     final long = f.options.length > _long;
-    final chosen = {for (final v in f.chosen) plainValue(v)};
+    final chosen = f.chosen.toSet();
     final q = query.text.trim().toLowerCase();
     final shown = q.isNotEmpty
         ? f.options.where((o) => o.label.toLowerCase().contains(q)).take(_found).toList()
@@ -798,20 +760,14 @@ class _ChipsState extends State<_Chips> {
             runSpacing: Space.s2,
             children: [
               if (f.group.single)
-                _Chip(
-                  label: 'Anything',
-                  on: f.chosen.isEmpty,
-                  onTap: () => widget.onPick('', false),
-                ),
+                _Chip(label: 'Anything', on: f.chosen.isEmpty, onTap: () => widget.onPick('')),
               for (final o in shown)
                 _Chip(
                   label: o.label,
                   number: o.count,
                   on: f.chosen.contains(o.value),
-                  left: f.chosen.contains(leftOut(o.value)),
                   dim: o.count == 0,
-                  onTap: () => widget.onPick(o.value, false),
-                  onHold: () => widget.onPick(o.value, true),
+                  onTap: () => widget.onPick(o.value),
                 ),
               if (hidden > 0)
                 _Chip(
@@ -834,19 +790,15 @@ class _Chip extends StatelessWidget {
     required this.onTap,
     this.number,
     this.quiet = false,
-    this.left = false,
     this.dim = false,
-    this.onHold,
   });
 
   final String label;
   final int? number;
-  // Chosen; or left out ("not" this), shown struck through.
-  final bool on, left;
+  final bool on;
   // `dim`: it would give nothing with the other choices as they are.
   final bool quiet, dim;
   final VoidCallback onTap;
-  final VoidCallback? onHold;
 
   // A phone's are a finger's height.
   static bool _tall(BuildContext context) => phoneLayout(MediaQuery.sizeOf(context));
@@ -854,33 +806,31 @@ class _Chip extends StatelessWidget {
   // Checked for a screen reader, outside the tap, whose label stands for what's inside it.
   @override
   Widget build(BuildContext context) => Semantics(
-    checked: on || left,
+    checked: on,
     child: Tap(
       onTap: onTap,
-      onHold: onHold,
-      label: left ? 'Not $label' : null,
       builder: (context, hover) => Semantics(
-        selected: on || left,
+        selected: on,
         child: Opacity(
-          opacity: dim && !on && !left ? 0.4 : 1,
+          opacity: dim && !on ? 0.4 : 1,
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 120),
             curve: ease,
             constraints: BoxConstraints(minHeight: _tall(context) ? touchTarget : 36),
-            transform: Matrix4.translationValues(0, hover && !on && !left ? -1 : 0, 0),
+            transform: Matrix4.translationValues(0, hover && !on ? -1 : 0, 0),
             padding: EdgeInsets.symmetric(horizontal: Space.s3, vertical: _tall(context) ? 13 : 7),
             decoration: BoxDecoration(
               color: on
                   ? Tone.print
-                  : quiet || left
+                  : quiet
                   ? const Color(0x00000000)
                   : hover
                   ? Tone.controlHover
                   : Tone.control,
               // A capsule, as every other chip is.
               borderRadius: BorderRadius.circular(touchTarget),
-              border: Border.all(color: on || left ? Tone.print : Tone.controlEdge),
-              boxShadow: on || quiet || left
+              border: Border.all(color: on ? Tone.print : Tone.controlEdge),
+              boxShadow: on || quiet
                   ? const []
                   : const [
                       BoxShadow(
@@ -893,20 +843,16 @@ class _Chip extends StatelessWidget {
             child: Text.rich(
               TextSpan(
                 text: label,
-                style:
-                    textStyle(
-                      size: TypeSize.fs15,
-                      weight: 500,
-                      height: 1.3,
-                      color: on
-                          ? Tone.onSelected
-                          : quiet
-                          ? Tone.silver
-                          : Tone.print,
-                    ).copyWith(
-                      decoration: left ? TextDecoration.lineThrough : TextDecoration.none,
-                      decorationColor: Tone.print,
-                    ),
+                style: textStyle(
+                  size: TypeSize.fs15,
+                  weight: 500,
+                  height: 1.3,
+                  color: on
+                      ? Tone.onSelected
+                      : quiet
+                      ? Tone.silver
+                      : Tone.print,
+                ),
                 children: [
                   if (number != null)
                     TextSpan(

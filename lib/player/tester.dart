@@ -136,10 +136,16 @@ class Verdict {
   }
 
   // A torrent looked at before opening (Torrents.peek): people sending, or with the whole film,
-  // mean it's there; nobody at all heard of after the wait means nobody shares it.
+  // mean it's there; nobody at all heard of after the wait means nobody shares it. A torrent not
+  // running (a kept download that's paused, say on mobile data) has no peers to count, which
+  // says nothing either way.
   factory Verdict.fromPeek(TorrentHealth h, {required DateTime at}) => Verdict(
     at: at,
-    alive: h.peers > 0 || h.seeders > 0 ? true : (h.seen == 0 && h.connecting == 0 ? false : null),
+    alive: !h.live
+        ? null
+        : h.peers > 0 || h.seeders > 0
+        ? true
+        : (h.seen == 0 && h.connecting == 0 ? false : null),
     bytes: h.total > 0 ? h.total : null,
     peers: max(h.peers, h.seeders),
   );
@@ -871,15 +877,46 @@ class Tester extends ChangeNotifier {
 
   // A verdict from elsewhere: a first-byte check, or a torrent's reading.
   void heard(String url, Verdict v) {
+    _sweep();
     _verdicts[url] = v.over(of(url));
     notifyListeners();
   }
+
+  // Verdicts past [keep] go, now and then, rather than piling up a title page at a time.
+  DateTime _swept = DateTime(0);
+  void _sweep() {
+    final t = now();
+    if (t.difference(_swept) < const Duration(minutes: 1)) return;
+    _swept = t;
+    _verdicts.removeWhere((_, v) => t.difference(v.at) >= keep);
+  }
+
+  @visibleForTesting
+  int get kept => _verdicts.length;
 
   void answered(String url, HostAnswer a, {String kind = 'file'}) =>
       heard(url, Verdict.fromAnswer(a, kind: kind, at: now()));
 
   // Asked again by hand: what was known about these is forgotten.
   void forget(Iterable<String> urls) => urls.forEach(_verdicts.remove);
+
+  // The most copies one round tests on a debrid account (or at an address not yet seen to land
+  // anywhere, which may be a resolver for one): each test of a resolver's link has the service
+  // fetch that torrent for the account.
+  static const perAccount = 3;
+
+  // A debrid copy its add-on marks as not yet on the service ("[RD download]", "⬇", "⏳",
+  // "uncached"): opening its link would have the service start fetching the torrent into the
+  // person's account. Never tested before Play, only opened when chosen.
+  static bool uncached(Stream s) {
+    final said = '${s.name} ${s.raw['title'] ?? ''} ${s.raw['description'] ?? ''}';
+    return _uncached.hasMatch(said);
+  }
+
+  static final _uncached = RegExp(
+    r'\[[A-Z]{2,3}[^\]]{0,4}download\]|\bun-?cached\b|not cached|⬇|⏳',
+    caseSensitive: false,
+  );
 
   // Web files and lists; not a live stream or a protected one, once known.
   static bool testable(Stream s) =>
@@ -917,6 +954,15 @@ class Tester extends ChangeNotifier {
   // [still]: whether to go on, asked before each test starts. Tests made before Play (a title
   // page's) stop when a player opens, as they'd share its line and its debrid account; one
   // under way runs to its end, a few seconds at most.
+  //
+  // At most [perAccount] copies are tested on each debrid account (or address not yet known to
+  // land anywhere), and none an add-on marks as not on its debrid service yet ([uncached]),
+  // unless [skipUncached] is false: each test of one has the service fetch it into the account.
+  // Torrents are peeked at too, unless [metered] or [still] says not.
+  //
+  // [tested]: told of each copy as its test ends, with what was found. [before]: a wait before
+  // a copy's test starts, when it gives one (the copy Play would start on being got ready on the
+  // same debrid account, whose few connections that takes).
   Future<int> ahead(
     List<Stream> copies, {
     int budget = 16 * 1024 * 1024,
@@ -929,6 +975,11 @@ class Tester extends ChangeNotifier {
     String? playing,
     double playingSpeed = 0,
     bool Function()? still,
+    void Function(Stream, Verdict)? tested,
+    Future<void>? Function(Stream)? before,
+    int perAccount = perAccount,
+    bool skipUncached = true,
+    bool metered = false,
   }) async {
     if (playing != null && playingSpeed > 0) {
       heard(playing, Verdict(at: now(), alive: true, speed: playingSpeed, atLeast: true));
@@ -938,6 +989,7 @@ class Tester extends ChangeNotifier {
     for (final s in copies) {
       if (picked.length >= count) break;
       if (!testable(s) || _testing.contains(s.url) || s.url == playing) continue;
+      if (skipUncached && uncached(s)) continue;
       if (alongside && busy != null && debridOf(s.url) == busy) continue;
       final known = of(s.url);
       if (known != null && (known.dead || known.speed != null)) continue;
@@ -954,10 +1006,22 @@ class Tester extends ChangeNotifier {
     final timed = <Stream>[];
     final speed = viewing?.speed;
     final bits = speed == null || speed <= 0 ? null : (speed * 8).round();
+    // Tests begun on each debrid account (or address whose landing isn't known): asked as each
+    // starts, as where a resolver's links land is learnt from its first.
+    final begun = <String, int>{};
+    void tally(String? key) {
+      if (key != null) begun[key] = (begun[key] ?? 0) + 1;
+    }
+
     Future<void> one(Stream s) async {
       try {
+        final hold = before?.call(s);
+        if (hold != null) await hold.catchError((Object _) {});
         // Each test takes its share up front and gives back what it didn't use.
         if (left < 256 * 1024 || !(still?.call() ?? true)) return;
+        final key = checkKey(s.url);
+        if (key != null && (begun[key] ?? 0) >= perAccount) return;
+        tally(key);
         final share = min(sizeFor(need?.call(s), cap), left);
         left -= share;
         final known = of(s.url);
@@ -974,7 +1038,11 @@ class Tester extends ChangeNotifier {
         );
         left += max(0, share - v.read);
         _found(s, v, toHost: !together && !alongside, floor: alongside);
+        // Its link was seen to land on a debrid account: counted there too.
+        final landed = checkKey(s.url);
+        if (landed != key) tally(landed);
         if (v.speed != null) timed.add(s);
+        tested?.call(s, v);
       } on Object {
         // Nothing learnt; the copy plays or not as before.
       } finally {
@@ -984,22 +1052,31 @@ class Tester extends ChangeNotifier {
 
     Future<void> host(List<Stream> list) async {
       final waiting = [...list];
-      // Where links from a host land isn't known until one is asked: its first test goes alone,
-      // so a resolver's links that land on a debrid host aren't tested several at once.
-      if (perHost > 1 && waiting.length > 1 && !landingKnown(Uri.parse(waiting.first.url))) {
-        await one(waiting.removeAt(0));
-      }
-      final lanes = debridOf(list.first.url) != null ? 1 : max(1, perHost);
-      Future<void> next() async {
-        while (waiting.isNotEmpty) {
+      try {
+        // Where links from a host land isn't known until one is asked: its first test goes
+        // alone, so a resolver's links that land on a debrid host aren't tested several at once.
+        final first = Uri.tryParse(waiting.first.url);
+        if (perHost > 1 && waiting.length > 1 && (first == null || !landingKnown(first))) {
           await one(waiting.removeAt(0));
         }
-      }
+        final lanes = debridOf(list.first.url) != null ? 1 : max(1, perHost);
+        Future<void> next() async {
+          while (waiting.isNotEmpty) {
+            await one(waiting.removeAt(0));
+          }
+        }
 
-      await Future.wait([for (var k = 0; k < min(lanes, waiting.length); k++) next()]);
+        await Future.wait([for (var k = 0; k < min(lanes, waiting.length); k++) next()]);
+      } finally {
+        // None is left marked as under test, whatever went wrong: it's tested another time.
+        _testing.removeAll(waiting.map((s) => s.url));
+      }
     }
 
-    await Future.wait([...byHost.values.map(host), _peekTorrents(copies)]);
+    await Future.wait([
+      ...byHost.values.map(host),
+      _peekTorrents(copies, still: still, metered: metered),
+    ]);
     if (together && !alongside) _shared(timed, speed);
     return budget - left;
   }
@@ -1027,9 +1104,15 @@ class Tester extends ChangeNotifier {
 
   // Torrents not yet known about: whether anyone shares them, so one nobody does is passed over
   // before the player waits on it. Costs no film data.
-  Future<void> _peekTorrents(List<Stream> copies) async {
+  // Not where data costs, nor once [still] says the tests are no longer wanted (Play pressed):
+  // each peek joins the torrent's swarm.
+  Future<void> _peekTorrents(
+    List<Stream> copies, {
+    bool Function()? still,
+    bool metered = false,
+  }) async {
     final look = peek;
-    if (look == null) return;
+    if (look == null || metered || !(still?.call() ?? true)) return;
     final torrents = [
       for (final s in copies)
         if (s.kind == 'torrent' && of(s.url) == null && !_testing.contains(s.url)) s,
@@ -1037,6 +1120,7 @@ class Tester extends ChangeNotifier {
     _testing.addAll(torrents.map((s) => s.url));
     Future<void> one(Stream s) async {
       try {
+        if (!(still?.call() ?? true)) return;
         final h = await look(s.url);
         if (h != null) heard(s.url, Verdict.fromPeek(h, at: now()));
       } on Object {
@@ -1138,17 +1222,18 @@ Future<Verdict> quickRead(
 // Play pressed with nothing tested yet: the best copies are asked at once, Happy Eyeballs
 // fashion (RFC 8305): the first straight away, the next [gap] later, the one after [gap] after
 // that, each with a small read ([look]). The first that answers well plays; copies not yet asked
-// by then aren't. The first copy, the best of them, has a head start of [lead]: another that
-// answers well sooner plays only if the first hasn't answered well by then (a debrid link sent on
-// through a redirect is often slower to answer than a worse copy on a nearby host). Each answer
-// goes to [found], the winner's or not. Null when none answers well within [limit]: the film then
-// opens as it always has.
+// by then aren't. The first copy, the best of them, may have a head start over another: [lead],
+// or [leadOver] that copy when given (best_copies.dart's raceLead: a moment, and only over a
+// copy it's clearly better than). Another that answers well sooner plays only if the first
+// hasn't answered well by then. Each answer goes to [found], the winner's or not. Null when none
+// answers well within [limit]: the film then opens as it always has.
 Future<Stream?> race(
   List<Stream> copies,
   Future<Verdict> Function(Stream) look, {
   Duration gap = const Duration(milliseconds: 250),
   Duration limit = const Duration(seconds: 5),
-  Duration lead = const Duration(seconds: 1),
+  Duration lead = Duration.zero,
+  Duration Function(Stream other)? leadOver,
   void Function(Stream, Verdict)? found,
 }) {
   if (copies.isEmpty) return Future.value();
@@ -1181,11 +1266,12 @@ Future<Stream?> race(
         firstDone = true;
         if (good || next != null) win(good ? s : next);
       } else if (good) {
-        if (firstDone || clock.elapsed >= lead) {
+        final head = leadOver?.call(s) ?? lead;
+        if (firstDone || clock.elapsed >= head) {
           win(s);
         } else if (next == null) {
           next = s;
-          Timer(lead - clock.elapsed, () => win(next));
+          Timer(head - clock.elapsed, () => win(next));
         }
       }
       lost();
@@ -1244,12 +1330,31 @@ String? checkKey(String url) {
 // debrid service counts every connection and bans an account that opens too many. The checks
 // themselves go through the fast lane, which also keeps them within the account's budget beside
 // the films' connections (FastLane.check). Null when every one waiting has to wait.
-int? nextCheck(List<String> urls, Map<String, int> running) {
+//
+// [beside]: the copy opening, before its first picture. None on its host or its debrid account
+// is checked yet: those would take the connections its start needs, and a host that takes only
+// a few would refuse the film's own. (The player checks only [checksBeforePicture] then.)
+int? nextCheck(List<String> urls, Map<String, int> running, {String? beside}) {
   for (final (i, url) in urls.indexed) {
+    if (beside != null && sameSource(url, beside)) continue;
     final key = checkKey(url);
     if (key == null || (running[key] ?? 0) <= 0) return i;
   }
   return null;
+}
+
+// How many copies are checked before the first picture: the next one or two, so a copy to move
+// to is known if this one fails, and the rest only once the film shows.
+const checksBeforePicture = 2;
+
+// Whether two links share what a host counts: the same address (scheme, name and port), or the
+// same debrid account wherever their links land.
+bool sameSource(String a, String b) {
+  final x = Uri.tryParse(a), y = Uri.tryParse(b);
+  if (x == null || y == null) return false;
+  if (x.scheme == y.scheme && x.host == y.host && x.port == y.port) return true;
+  final account = accountOf(x);
+  return account != null && account == accountOf(y);
 }
 
 // --- Keeping up while a film plays ---

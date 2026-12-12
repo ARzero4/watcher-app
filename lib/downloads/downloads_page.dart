@@ -1,4 +1,8 @@
-// Downloads: the queue, live progress, and the settings that shape it.
+// Downloads: the queue and its live progress. A quiet line says how things stand, then one
+// toolbar row: Downloading | Downloaded, Pause or Resume all, Delete watched, and a gear to the
+// download settings, which live in Settings › Downloads & data alone. Every row has the same
+// icon buttons in the same order on every device: what it does next (Play, Pause, Resume, Try
+// again), Show in folder on a computer, then Remove.
 import 'dart:async';
 import 'dart:io';
 
@@ -9,23 +13,21 @@ import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import '../android/host.dart';
 import '../app.dart';
 import '../browse/browse_page.dart' show CentredPage, PageHeading, Intro;
+import '../design/chip_row.dart';
 import '../data/catalogue.dart' as data;
 import '../design/empty_state.dart';
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/widgets.dart' show ThumbTitle;
-import '../main.dart' show tvOverscan;
-import '../player/menu_parts.dart' show MenuSegments;
+import '../player/menu_parts.dart' show IconBox, RowMenuItem, showRowMenu;
 import '../player/streams.dart' show watchHref;
 import '../shell/dialog_buttons.dart';
 import '../shell/note.dart' show showNote, showNoteWith;
 import '../shell/router.dart';
-import '../shell/settings_page.dart' show dialogWidth;
+import '../shell/settings_page.dart' show SettingsSection;
 import 'downloads.dart';
 
-// The speed limits to choose from, in MB/s; 0 is none.
-const downloadLimits = [0, 1, 5, 10, 25];
 final _phone = Platform.isAndroid || Platform.isIOS;
 
 // Downloading or waiting its turn: what Pause stops.
@@ -33,7 +35,7 @@ bool _moving(Download d) => d.state == DownloadState.downloading || d.state == D
 // Paused or failed: what Resume starts again.
 bool _stopped(Download d) => d.state == DownloadState.paused || d.state == DownloadState.failed;
 
-class DownloadsPage extends StatelessWidget {
+class DownloadsPage extends StatefulWidget {
   const DownloadsPage({super.key, required this.router, this.downloads, this.titleOf});
 
   final AppRouter router;
@@ -41,60 +43,117 @@ class DownloadsPage extends StatelessWidget {
   final Downloads? downloads;
   final data.Title? Function(String slug)? titleOf;
 
-  bool _going(Download d) => d.state != DownloadState.done;
+  @override
+  State<DownloadsPage> createState() => _DownloadsPageState();
+}
+
+class _DownloadsPageState extends State<DownloadsPage> {
+  // Downloaded (true) or Downloading (false) once chosen; until then, Downloading while anything
+  // is still coming.
+  bool? showDone;
+
+  static bool _going(Download d) => d.state != DownloadState.done;
+
+  // Each title read once (a database read and a decode), not every second a download moves; read
+  // again once a newer catalogue is in.
+  final _titles = <String, data.Title?>{};
+  Object? _titlesFrom;
+
+  data.Title? titleOf(String slug) {
+    final given = widget.titleOf;
+    final from = given ?? app.catalogueChanged.value;
+    if (from != _titlesFrom) {
+      _titles.clear();
+      _titlesFrom = from;
+    }
+    return _titles.putIfAbsent(slug, () => (given ?? app.catalogue.title)(slug));
+  }
 
   @override
   Widget build(BuildContext context) {
-    final d = downloads ?? app.downloads;
-    final titleOf = this.titleOf ?? app.catalogue.title;
+    final d = widget.downloads ?? app.downloads;
+    final router = widget.router;
     return ListenableBuilder(
       listenable: d,
       builder: (context, _) {
         final width = MediaQuery.sizeOf(context).width;
         final g = gutter(width);
-        final phone = width <= phoneWidth;
-        final running = d.active.length, queued = d.waiting.length;
+        final phone = phoneLayout(MediaQuery.sizeOf(context));
         final going = d.items.where(_going).toList();
         final done = d.items.where((i) => !_going(i)).toList();
+        final doneShown = showDone ?? going.isEmpty;
         // Films and episodes played to their end (not in tests, which have no account).
-        final watched = downloads == null ? d.watched(app.store.finished) : const <Download>[];
-        final status = [
-          if (running > 0) '$running downloading at ${bytes(d.speed)}/s',
-          if (queued > 0)
-            !d.mayDownload
-                ? '$queued waiting for Wi-Fi${d.vpnMetered ? ' (VPN counted as mobile data)' : ''}'
-                : !d.online
-                ? '$queued waiting for a connection'
-                : '$queued waiting',
-        ].join(', ');
-        // "All" only when there's more than one to act on, and something they'd change.
+        final watched = widget.downloads == null
+            ? d.watched(app.store.finished)
+            : const <Download>[];
+        final summary = downloadsSummary(d);
+        // "All" only when there's more than one to act on. Anything stopped is started again
+        // first; once all are going, they can all be paused.
         final many = going.length > 1;
-        final groups = [
-          if (going.isNotEmpty)
-            _Group(
-              title: 'Downloading',
-              actions: [
-                if (many && going.any(_moving)) FilterButton(label: 'Pause all', onTap: d.pauseAll),
-                if (many && going.any(_stopped))
-                  FilterButton(label: 'Resume all', onTap: d.resumeAll),
-              ],
-              rows: _grouped(going, d, titleOf, done: false),
-            ),
-          if (done.isNotEmpty)
-            _Group(
-              title: 'Downloaded',
-              // A swipe can't be seen, so it's said once.
-              note: phone ? 'Tap to play. Swipe left to remove.' : null,
-              actions: [
-                if (watched.isNotEmpty)
-                  FilterButton(
-                    label: 'Delete watched',
-                    onTap: () => _deleteWatched(context, d, watched),
-                  ),
-              ],
-              rows: _grouped(done, d, titleOf, done: true),
-            ),
+        final stopped = going.any(_stopped);
+        final chips = [
+          ListChip(
+            label: 'Downloading',
+            count: going.length,
+            on: !doneShown,
+            onTap: () => setState(() => showDone = false),
+          ),
+          ListChip(
+            label: 'Downloaded',
+            count: done.length,
+            on: doneShown,
+            onTap: () => setState(() => showDone = true),
+          ),
         ];
+        final actions = [
+          if (many && stopped)
+            FilterButton(label: 'Resume all', onTap: d.resumeAll)
+          else if (many && going.any(_moving))
+            FilterButton(label: 'Pause all', onTap: d.pauseAll),
+          if (watched.isNotEmpty)
+            FilterButton(label: 'Delete watched', onTap: () => _deleteWatched(context, d, watched)),
+        ];
+        final gear = IconBox(
+          icon: Icons.settings_outlined,
+          label: 'Download settings',
+          onTap: () => router.go(SettingsSection.data.path),
+        );
+        // One row, 44 high, never stacked. A phone's scrolls sideways under its margins, its
+        // end fading while more is out of sight, the gear kept at the right.
+        final toolbar = SizedBox(
+          height: controlHeight,
+          child: phone
+              ? Row(
+                  children: [
+                    Expanded(
+                      child: ChipRow(
+                        padding: EdgeInsets.only(left: g, right: Space.s2),
+                        children: [
+                          ...chips,
+                          if (actions.isNotEmpty) const ChipDivider(),
+                          ...actions,
+                        ],
+                      ),
+                    ),
+                    gear,
+                    SizedBox(width: g),
+                  ],
+                )
+              : Padding(
+                  padding: EdgeInsets.symmetric(horizontal: g),
+                  child: Row(
+                    children: [
+                      Expanded(child: ChipRow(children: chips)),
+                      for (final a in actions) ...[const SizedBox(width: Space.s3), a],
+                      const SizedBox(width: Space.s3),
+                      gear,
+                    ],
+                  ),
+                ),
+        );
+        final shown = doneShown ? done : going;
+        // Why everything stopped, when it wasn't the viewer's doing, until it's resumed.
+        final held = d.held.trim();
         // Its rows' buttons want more room than a column of settings does.
         return CentredPage(
           width: 960,
@@ -105,43 +164,43 @@ class DownloadsPage extends StatelessWidget {
               children: [
                 PageHeading(
                   title: 'Downloads',
-                  // Why everything stopped, when it wasn't the viewer's doing, until it's resumed.
-                  intro: status.isEmpty && d.held.isEmpty
+                  aside: phone || d.items.isEmpty ? null : summary,
+                  bottom: d.items.isEmpty ? Space.s8 : Space.s6,
+                  intro: phone && d.items.isNotEmpty
+                      ? Intro([summary, held].where((s) => s.isNotEmpty).join('. '))
+                      : held.isEmpty
                       ? null
-                      : Intro([if (status.isNotEmpty) '$status.', d.held].join(' ').trim()),
-                  // On a phone it sits in the top bar, where an icon fits.
-                  action: phone
-                      ? Tap(
-                          onTap: () => showDownloadSettings(context),
-                          label: 'Download settings',
-                          builder: (_, hover) => SizedBox(
-                            width: 44,
-                            height: 44,
-                            child: Icon(
-                              Icons.tune,
-                              size: 24,
-                              color: hover ? Tone.print : Tone.print.withValues(alpha: 0.85),
+                      : Intro(held),
+                ),
+                if (d.items.isEmpty)
+                  Padding(
+                    padding: EdgeInsets.symmetric(horizontal: g),
+                    child: _Empty(router: router),
+                  )
+                else ...[
+                  toolbar,
+                  SizedBox(height: phone ? Space.s3 : Space.s5),
+                  Padding(
+                    padding: EdgeInsets.symmetric(horizontal: g),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Container(height: 1, color: Tone.rule),
+                        if (shown.isEmpty)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: Space.s6),
+                            child: Text(
+                              doneShown
+                                  ? 'Nothing downloaded yet. Finished downloads wait here.'
+                                  : 'Nothing downloading.',
+                              style: textStyle(color: Tone.silver),
                             ),
                           ),
-                        )
-                      : FilterButton(
-                          label: 'Download settings',
-                          onTap: () => showDownloadSettings(context),
-                        ),
-                ),
-                Padding(
-                  padding: EdgeInsets.symmetric(horizontal: g),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (d.items.isEmpty) _Empty(router: router),
-                      for (final (i, group) in groups.indexed) ...[
-                        if (i > 0) SizedBox(height: phone ? Space.s8 : Space.s12),
-                        group,
+                        ..._grouped(shown, d, titleOf, done: doneShown),
                       ],
-                    ],
+                    ),
                   ),
-                ),
+                ],
               ],
             ),
           ),
@@ -151,7 +210,7 @@ class DownloadsPage extends StatelessWidget {
   }
 
   // Films stand alone; a series' episodes gather under the show, where its first one is in the
-  // list. A show with some episodes saved and some still coming sits in both groups.
+  // list. A show with some episodes saved and some still coming sits under both chips.
   List<Widget> _grouped(
     List<Download> items,
     Downloads downloads,
@@ -178,7 +237,7 @@ class DownloadsPage extends StatelessWidget {
           _Row(
             key: ValueKey('download-${o.id}'),
             item: o,
-            router: router,
+            router: widget.router,
             downloads: downloads,
             movie: titleOf(o.slug),
           )
@@ -186,12 +245,36 @@ class DownloadsPage extends StatelessWidget {
           _Show(
             key: ValueKey('show-$o-${done ? 'done' : 'going'}'),
             items: shows[o]!,
-            router: router,
+            router: widget.router,
             downloads: downloads,
             movie: titleOf(o as String),
           ),
     ];
   }
+}
+
+// The page's quiet line: what's moving, waiting, paused or failed, and the room it all takes
+// ("1 downloading at 2.1 MB/s · 3 paused · 4.2 GB").
+String downloadsSummary(Downloads d) {
+  final running = d.active.length, queued = d.waiting.length;
+  final paused = d.items.where((i) => i.state == DownloadState.paused).length;
+  final failed = d.items.where((i) => i.state == DownloadState.failed).length;
+  final size = d.items.fold(
+    0,
+    (n, i) => n + (i.state == DownloadState.done ? i.total : i.received),
+  );
+  return [
+    if (running > 0) '$running downloading at ${bytes(d.speed)}/s',
+    if (queued > 0)
+      !d.mayDownload
+          ? '$queued waiting for Wi-Fi${d.vpnMetered ? ' (VPN counted as mobile data)' : ''}'
+          : !d.online
+          ? '$queued waiting for a connection'
+          : '$queued waiting',
+    if (paused > 0) '$paused paused',
+    if (failed > 0) '$failed failed',
+    if (size > 0) bytes(size),
+  ].join(' · ');
 }
 
 // Nothing saved yet: where saving starts, and a way there.
@@ -208,48 +291,6 @@ class _Empty extends StatelessWidget {
     onAction: () => router.go('/'),
     seed: 21,
   );
-}
-
-// "Downloading" or "Downloaded": a heading, its buttons, and the rows under a hairline.
-class _Group extends StatelessWidget {
-  const _Group({required this.title, required this.rows, this.actions = const [], this.note});
-
-  final String title;
-  final List<Widget> rows, actions;
-  final String? note;
-
-  @override
-  Widget build(BuildContext context) {
-    final phone = phoneLayout(MediaQuery.sizeOf(context));
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        // The buttons move under the heading on a narrow phone.
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: Space.s4,
-          runSpacing: Space.s3,
-          children: [
-            Text(title, style: textStyle(size: 22, weight: 600, height: 1.2)),
-            if (actions.isNotEmpty)
-              Wrap(spacing: Space.s2, runSpacing: Space.s2, children: actions),
-          ],
-        ),
-        if (note != null)
-          Padding(
-            padding: const EdgeInsets.only(top: Space.s1),
-            child: Text(
-              note!,
-              style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
-            ),
-          ),
-        SizedBox(height: phone ? Space.s3 : Space.s6),
-        Container(height: 1, color: Tone.rule),
-        ...rows,
-      ],
-    );
-  }
 }
 
 // On a phone a row is removed with a swipe to the left, after the same question its Remove
@@ -343,13 +384,22 @@ class _ShowState extends State<_Show> {
         : items.fold(0.0, (n, d) => n + (d.state == DownloadState.done ? 1 : d.progress)) /
               items.length;
     // Pausing and resuming are the page's (Pause all, Resume all) or each episode's; the show
-    // has only Remove all, on a phone too, where a swipe also does it.
-    final actions = [
-      FilterButton(
-        label: 'Remove all',
-        onTap: () => _confirmRemoveAll(context, first.title, items),
+    // keeps Remove all behind its "⋯", where a swipe on a phone also does it.
+    final more = IconBox(
+      icon: Icons.more_horiz,
+      label: 'More for ${first.title}',
+      onTap: () => showRowMenu(
+        context,
+        heading: first.title,
+        items: [
+          RowMenuItem(
+            label: items.length == 1 ? 'Remove the episode' : 'Remove all ${items.length} episodes',
+            icon: Icons.delete_outline,
+            onTap: () => _confirmRemoveAll(context, first.title, items),
+          ),
+        ],
       ),
-    ];
+    );
     final heading = Container(
       padding: const EdgeInsets.symmetric(vertical: Space.s4),
       decoration: const BoxDecoration(
@@ -398,13 +448,11 @@ class _ShowState extends State<_Show> {
                       ),
                     ),
                   ),
-                if (actions.isNotEmpty) ...[
-                  const SizedBox(height: Space.s3),
-                  Wrap(spacing: Space.s2, runSpacing: Space.s2, children: actions),
-                ],
               ],
             ),
           ),
+          const SizedBox(width: Space.s3),
+          more,
         ],
       ),
     );
@@ -597,157 +645,12 @@ class _FocusFirstState extends State<_FocusFirst> {
 
 String _count(int n, String thing) => '$n ${n == 1 ? thing : '${thing}s'}';
 
-// The settings open over the Downloads page when asked for, and sit in Settings too: a sheet on
-// a phone, a dialog on a computer.
-Future<void> showDownloadSettings(BuildContext context) {
-  Widget body(BuildContext context) => ListenableBuilder(
-    listenable: app.downloads,
-    builder: (_, _) => DownloadSettings(downloads: app.downloads, stacked: true),
-  );
-  if (phoneLayout(MediaQuery.sizeOf(context))) {
-    return showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: Tone.surface2,
-      showDragHandle: true,
-      isScrollControlled: true,
-      builder: (sheet) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(Space.s5, 0, Space.s5, Space.s5),
-          child: SingleChildScrollView(child: body(sheet)),
-        ),
-      ),
-    );
-  }
-  return showDialog<void>(
-    context: context,
-    barrierColor: Tone.veil,
-    // Kept inside a short screen (a TV's, larger text), the settings scrolling under the title.
-    builder: (dialog) => Padding(
-      padding: onTv ? tvOverscan : const EdgeInsets.all(Space.s4),
-      child: Center(
-        child: Container(
-          width: dialogWidth(dialog, 480),
-          padding: const EdgeInsets.all(Space.s6),
-          decoration: BoxDecoration(
-            color: Tone.surface2,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Tone.edgeSide),
-          ),
-          child: Material(
-            type: MaterialType.transparency,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        'Download settings',
-                        style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
-                      ),
-                    ),
-                    FilterButton(label: 'Done', onTap: () => Navigator.of(dialog).pop()),
-                  ],
-                ),
-                const SizedBox(height: Space.s5),
-                Flexible(child: SingleChildScrollView(child: body(dialog))),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-class DownloadSettings extends StatelessWidget {
-  const DownloadSettings({super.key, required this.downloads, this.stacked = false});
-
-  final Downloads downloads;
-  // One setting under another, for a narrow space.
-  final bool stacked;
-
-  @override
-  Widget build(BuildContext context) {
-    final d = downloads;
-    final narrow = stacked || phoneLayout(MediaQuery.sizeOf(context));
-    // How many parts and films come at once is Watcher's to decide; the speed limit, for a
-    // shared connection, waits under Advanced.
-    final parts = [
-      // The one "Mobile data" choice (Settings has it too); not on a TV, which has none.
-      if (Platform.isAndroid && !onTv)
-        MenuSegments<MobileData>(
-          label: 'Mobile data',
-          value: d.mobileData,
-          options: MobileData.values,
-          onChange: (m) => d.setSettings(mobileData: m),
-          show: (m) => mobileDataNames[m]!,
-        ),
-      MenuSegments<bool>(
-        label: 'Next episodes by themselves',
-        value: d.smart,
-        options: const [true, false],
-        onChange: (on) => d.setSettings(smart: on),
-        show: (on) => on ? 'On' : 'Off',
-      ),
-    ];
-    final advanced = MenuSegments<int>(
-      label: 'Speed limit',
-      value: d.limit ~/ (1024 * 1024),
-      options: downloadLimits,
-      onChange: (n) => d.setSettings(limit: n * 1024 * 1024),
-      show: (n) => n == 0 ? 'None' : '$n MB/s',
-    );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (narrow)
-          for (final p in parts) ...[p, const SizedBox(height: Space.s4)]
-        else
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              for (final (i, p) in parts.indexed) ...[
-                if (i > 0) const SizedBox(width: Space.s6),
-                Expanded(child: p),
-              ],
-            ],
-          ),
-        const SizedBox(height: Space.s4),
-        _Advanced(open: d.limit > 0, child: advanced),
-        const SizedBox(height: Space.s4),
-        FutureBuilder<String>(
-          future: d.place,
-          builder: (_, folder) => Wrap(
-            spacing: Space.s4,
-            runSpacing: Space.s2,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                _phone && d.folder.isEmpty
-                    ? 'Saved in Watcher’s own storage'
-                    : 'Saved to ${folder.data ?? '…'}',
-                style: textStyle(size: TypeSize.fs15, color: Tone.silver),
-              ),
-              // An Android phone picks a folder with Android's own picker; a TV has none.
-              if (!_phone || (Platform.isAndroid && !onTv))
-                FilterButton(label: 'Change folder', onTap: () => changeDownloadFolder(context, d)),
-              if (Platform.isAndroid && d.folder.isNotEmpty)
-                FilterButton(
-                  label: 'Use Watcher’s storage',
-                  onTap: () async {
-                    final before = await d.place;
-                    d.setSettings(folder: '');
-                    if (context.mounted) await _offerMove(context, d, before);
-                  },
-                ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
+// Downloads saved in Watcher's own storage again (Android), with the offer to move what's
+// already saved in the folder chosen before.
+Future<void> useOwnStorage(BuildContext context, Downloads d) async {
+  final before = await d.place;
+  d.setSettings(folder: '');
+  if (context.mounted) await _offerMove(context, d, before);
 }
 
 // Another folder for downloads, chosen with the system's picker (Android's own on a phone),
@@ -796,7 +699,7 @@ Future<void> _chooseOnPhone(BuildContext context, Downloads d) async {
   );
 }
 
-// The download folder changed: the films already saved in the old one can move to the new one
+// The download folder changed: what's already saved in the old one can move to the new one
 // too, asked once. Those that can't move stay where they are and still play.
 Future<void> _offerMove(BuildContext context, Downloads d, String before) async {
   final now = await d.place;
@@ -806,9 +709,8 @@ Future<void> _offerMove(BuildContext context, Downloads d, String before) async 
   final n = there.length;
   final yes = await _askYesNo(
     context,
-    question: n == 1
-        ? 'Move the film already downloaded?'
-        : 'Move the $n films already downloaded?',
+    // Films and episodes alike.
+    question: n == 1 ? 'Move the download already saved?' : 'Move the $n downloads already saved?',
     text: 'They move from $before to the new folder. Otherwise they stay where they are.',
     yes: n == 1 ? 'Move it' : 'Move them',
     no: 'Leave them',
@@ -1023,115 +925,89 @@ class _Row extends StatelessWidget {
       ],
     ];
 
-    // On a phone a finished row plays when tapped, with a small button to remove it (reachable
-    // by a remote or a keyboard, and for whoever doesn't swipe); one still coming keeps two:
-    // pause or resume, and remove. Any row goes with a swipe too.
-    if (narrow) {
-      final buttons = [
-        if (running)
-          _IconButton(icon: Icons.pause, label: 'Pause', onTap: () => downloads.pause(d)),
-        if (d.state == DownloadState.paused)
-          _IconButton(icon: Icons.play_arrow, label: 'Resume', onTap: () => downloads.resume(d)),
-        if (d.state == DownloadState.failed)
-          _IconButton(icon: Icons.refresh, label: 'Try again', onTap: () => downloads.resume(d)),
-        if (!done)
-          _IconButton(icon: Icons.close, label: 'Remove', onTap: () => _confirmRemove(context, d)),
-        if (done)
-          _IconButton(
-            icon: Icons.delete_outline,
-            label: 'Remove',
-            onTap: () => _confirmRemove(context, d),
-          ),
-        // Boxed as the others are, though the whole row plays too.
-        if (done) _IconButton(icon: Icons.play_arrow, label: 'Play', onTap: play),
-      ];
-      Widget row(bool hover) => Container(
-        padding: const EdgeInsets.symmetric(vertical: Space.s3),
-        decoration: BoxDecoration(
-          color: hover ? Tone.surface3 : null,
-          border: const Border(bottom: BorderSide(color: Tone.rule)),
+    // The same buttons in the same order everywhere: what the row does next, Show in folder
+    // where there's a folder to show (a computer), then Remove.
+    final buttons = [
+      if (done)
+        IconBox(icon: Icons.play_arrow, label: 'Play', onTap: play)
+      else if (running)
+        IconBox(icon: Icons.pause, label: 'Pause', onTap: () => downloads.pause(d))
+      else if (d.state == DownloadState.paused)
+        IconBox(icon: Icons.download, label: 'Resume', onTap: () => downloads.resume(d))
+      else if (d.state == DownloadState.failed)
+        IconBox(icon: Icons.refresh, label: 'Try again', onTap: () => downloads.resume(d)),
+      if (done && !_phone)
+        IconBox(
+          icon: Icons.folder_open_outlined,
+          label: 'Show in folder',
+          onTap: () => showInFolder(d.file),
         ),
-        child: LayoutBuilder(
-          builder: (context, box) {
-            // A narrow screen or large text: the buttons go under the words rather than
-            // squeeze them into a thin column.
-            final room =
-                box.maxWidth -
-                (nested ? 0 : 44 + Space.s4) -
-                buttons.length * (controlHeight + Space.s2);
-            final under = room < 200 * MediaQuery.textScalerOf(context).scale(1);
-            if (!under) {
-              return Row(
+      IconBox(icon: Icons.delete_outline, label: 'Remove', onTap: () => _confirmRemove(context, d)),
+    ];
+
+    // On a phone a finished row plays when tapped too, and any row goes with a swipe.
+    Widget row(bool hover) => Container(
+      padding: EdgeInsets.symmetric(vertical: narrow ? Space.s3 : Space.s4),
+      decoration: BoxDecoration(
+        color: hover ? Tone.surface3 : null,
+        border: const Border(bottom: BorderSide(color: Tone.rule)),
+      ),
+      child: LayoutBuilder(
+        builder: (context, box) {
+          // A narrow screen or large text: the buttons go under the words rather than squeeze
+          // them into a thin column.
+          final room =
+              box.maxWidth -
+              (nested ? 0 : 44 + Space.s4) -
+              buttons.length * (controlHeight + Space.s2);
+          final under = room < 200 * MediaQuery.textScalerOf(context).scale(1);
+          if (!under) {
+            return Row(
+              children: [
+                ...thumb,
+                Expanded(child: about),
+                SizedBox(width: narrow ? 0 : Space.s4),
+                for (final b in buttons) ...[const SizedBox(width: Space.s2), b],
+              ],
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   ...thumb,
                   Expanded(child: about),
-                  for (final b in buttons) ...[const SizedBox(width: Space.s2), b],
                 ],
-              );
-            }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    ...thumb,
-                    Expanded(child: about),
+              ),
+              const SizedBox(height: Space.s2),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  for (final (i, b) in buttons.indexed) ...[
+                    if (i > 0) const SizedBox(width: Space.s2),
+                    b,
                   ],
-                ),
-                const SizedBox(height: Space.s2),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    for (final (i, b) in buttons.indexed) ...[
-                      if (i > 0) const SizedBox(width: Space.s2),
-                      b,
-                    ],
-                  ],
-                ),
-              ],
-            );
-          },
-        ),
-      );
-      return _swipeToRemove(
-        key: ValueKey('remove-${d.id}'),
-        remove: () => _confirmRemove(context, d),
-        child: done
-            ? Tap(
-                onTap: play,
-                label: 'Play ${nested ? episode : d.title}',
-                ring: 0,
-                builder: (_, hover) => row(hover),
-              )
-            : row(false),
-      );
-    }
-
-    final actions = <Widget>[
-      if (done) FilterButton(label: 'Play', onTap: play),
-      if (done && !_phone) FilterButton(label: 'Show in folder', onTap: () => showInFolder(d.file)),
-      if (running) FilterButton(label: 'Pause', onTap: () => downloads.pause(d)),
-      if (d.state == DownloadState.paused)
-        FilterButton(label: 'Resume', onTap: () => downloads.resume(d)),
-      if (d.state == DownloadState.failed)
-        FilterButton(label: 'Try again', onTap: () => downloads.resume(d)),
-      FilterButton(label: 'Remove', onTap: () => _confirmRemove(context, d)),
-    ];
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: Space.s4),
-      decoration: const BoxDecoration(
-        border: Border(bottom: BorderSide(color: Tone.rule)),
+                ],
+              ),
+            ],
+          );
+        },
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          ...thumb,
-          Expanded(child: about),
-          const SizedBox(width: Space.s6),
-          Wrap(spacing: Space.s2, runSpacing: Space.s2, children: actions),
-        ],
-      ),
+    );
+    if (!narrow) return row(false);
+    return _swipeToRemove(
+      key: ValueKey('remove-${d.id}'),
+      remove: () => _confirmRemove(context, d),
+      child: done
+          ? Tap(
+              onTap: play,
+              label: 'Play ${nested ? episode : d.title}',
+              ring: 0,
+              builder: (_, hover) => row(hover),
+            )
+          : row(false),
     );
   }
 
@@ -1218,71 +1094,4 @@ class _Thumb extends StatelessWidget {
     if (m.poster == null) return ThumbTitle(movie: m);
     return Picture(url: data.posterUrl(m.poster!, 92), aspect: 2 / 3);
   }
-}
-
-// A small square button with an icon, for a row with little room.
-class _IconButton extends StatelessWidget {
-  const _IconButton({required this.icon, required this.label, required this.onTap});
-
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => Tap(
-    onTap: onTap,
-    label: label,
-    builder: (_, hover) => Container(
-      width: controlHeight,
-      height: controlHeight,
-      decoration: BoxDecoration(
-        color: Tone.control,
-        borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: hover ? Tone.print : Tone.controlEdge),
-      ),
-      child: Icon(icon, size: 18, color: Tone.print),
-    ),
-  );
-}
-
-// Advanced: folded away under its name until opened (open from the start when it holds a
-// choice already made).
-class _Advanced extends StatefulWidget {
-  const _Advanced({required this.child, required this.open});
-
-  final Widget child;
-  final bool open;
-
-  @override
-  State<_Advanced> createState() => _AdvancedState();
-}
-
-class _AdvancedState extends State<_Advanced> {
-  late bool open = widget.open;
-
-  @override
-  Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Tap(
-        onTap: () => setState(() => open = !open),
-        label: 'Advanced',
-        builder: (_, hover) => Row(
-          children: [
-            Text(
-              'Advanced',
-              style: textStyle(
-                size: TypeSize.fs15,
-                weight: 600,
-                color: hover ? Tone.print : Tone.print.withValues(alpha: 0.85),
-              ),
-            ),
-            const SizedBox(width: Space.s1),
-            Icon(open ? Icons.expand_less : Icons.expand_more, size: 20, color: Tone.silver),
-          ],
-        ),
-      ),
-      if (open) ...[const SizedBox(height: Space.s3), widget.child],
-    ],
-  );
 }

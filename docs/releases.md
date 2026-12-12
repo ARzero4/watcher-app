@@ -340,4 +340,4 @@ Each upload also builds a patch from the catalogue sent last time (`tool/build-p
 
 `format` in `watcher.db.json` is the catalogue's shape. Added tables or fields keep it; a change older apps would misread raises it in `tool/build-db.mjs`, and those apps keep their catalogue until updated.
 
-To go back to the previous catalogue, on the VPS: `cd /opt/watcher/data/catalogue && rm -f watcher.db.patch.gz && mv watcher.db.gz.previous watcher.db.gz && mv watcher.db.json.previous watcher.db.json`.
+To go back to the previous catalogue, on the VPS (each publish keeps the set it replaced, `.gz`, `.zst`, patch and note, as `.previous`; tool/publish-catalogue.sh): `cd /opt/watcher/data/catalogue && rm -f watcher.db.zst watcher.db.patch.gz watcher.db.patch.zst && for f in watcher.db.gz watcher.db.zst watcher.db.patch.gz watcher.db.patch.zst; do [ -f $f.previous ] && mv $f.previous $f; done; mv watcher.db.json.previous watcher.db.json` (the note last), under `/opt/moviepedia-collect/daily/publish.lock` when the daily build is installed.

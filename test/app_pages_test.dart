@@ -1,5 +1,5 @@
 // The pages' own sums: My list's A to Z, starting a series again from its beginning, the episode
-// up next, "Not seen yet" after "Mark as not watched", Undo after marking as watched, the title
+// up next, "Not started" after "Mark as not watched", Undo after marking as watched, the title
 // "Because you watched" starts from, and titles only cleared from Continue watching, which aren't
 // seen.
 import 'dart:io';
@@ -54,7 +54,7 @@ void main() {
     final s = store()..saveProgress('show/2:4', 600, 2400);
     final left = s.continueWatching.single;
     expect(placeKey('show', left), 'show/2:4');
-    s.clearProgress(placeKey('show', left));
+    s.forgetResume('show');
     expect(s.resumeOf('show/2:4'), isNull);
     expect(s.progress.containsKey('show'), isFalse, reason: 'no stray marker for the series');
     expect(s.continueWatching, isEmpty);

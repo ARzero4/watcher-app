@@ -7,6 +7,7 @@ import 'package:watcher/shell/settings_page.dart';
 import 'package:watcher/design/tokens.dart';
 import 'package:watcher/shell/licences.dart';
 import 'package:watcher/shell/licences_page.dart';
+import 'package:watcher/main.dart' show tvOverscan;
 import 'package:watcher/shell/window_bar.dart' show WindowButtons;
 
 void main() {
@@ -117,5 +118,20 @@ void main() {
     await tester.tap(find.text('FFmpeg'));
     await tester.pump();
     expect(find.textContaining('GNU LESSER GENERAL PUBLIC LICENSE'), findsWidgets);
+  });
+
+  testWidgets('on a TV the Licences page keeps clear of the edges it may crop', (tester) async {
+    tester.view.physicalSize = const Size(1920, 1080);
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
+    onTv = true;
+    addTearDown(() => onTv = false);
+    registerLicences();
+    await tester.pumpWidget(const MaterialApp(home: LicencesPage(version: '1.2.3')));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 500)));
+    await tester.pump();
+    final back = tester.getRect(find.byIcon(Icons.arrow_back));
+    expect(back.top, greaterThanOrEqualTo(tvOverscan.top));
+    expect(back.left, greaterThanOrEqualTo(tvOverscan.left));
   });
 }

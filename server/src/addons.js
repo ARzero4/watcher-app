@@ -694,11 +694,15 @@ const sign = (address, secret) =>
 export const subtitleHref = (address, secret) =>
   `/api/subtitle?u=${Buffer.from(address).toString('base64url')}&s=${sign(address, secret)}`
 
+// `secret`: the key links are signed with, or a list of those accepted (keys.js).
 export function readSubtitleHref(params, secret) {
   const address = Buffer.from(params.get('u') ?? '', 'base64url').toString('utf8')
   const given = Buffer.from(params.get('s') ?? '')
-  const expected = Buffer.from(sign(address, secret))
-  return given.length === expected.length && timingSafeEqual(given, expected) ? address : null
+  const signedBy = (key) => {
+    const expected = Buffer.from(sign(address, key))
+    return given.length === expected.length && timingSafeEqual(given, expected)
+  }
+  return (Array.isArray(secret) ? secret : [secret]).some(signedBy) ? address : null
 }
 
 // Two-letter codes, and the other three-letter spelling of some, as the three-letter codes

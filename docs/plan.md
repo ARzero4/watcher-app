@@ -2520,6 +2520,63 @@ with the original). Today search knows only the original title plus a short hand
   watched downloads"; moving downloads when the folder changes; update size shown on mobile
   data; "Did you mean…" on an empty search; a thumbs down hides the title from Home shelves.
 
+## Noted, paused (9 Dec, after 1.0.21; to pick up when the owner says resume)
+
+Paused again on 12 Dec, before the 1.0.22 release. All five audit-fix groups (UI, native,
+server, player, data) are done and uncommitted. Next, in order: one full test pass (fix
+test/title_page_test.dart:659 `action` param, list_toolbar_test.dart:418 info, downloads_test
+"saved list claims only what is on disk"); deploy.ps1 plus seed.ps1 -CodeOnly as a pair;
+rebuild the torrent helpers (Windows exe, Android .so, Linux); package 1.0.22 (move 1.0.21 to
+dist\old, drop dist\old\1.0.20), sign and check, commit, push, publish-update.ps1.
+
+State at the pause on 11 Dec (nothing committed since 1.0.21, 59fcd21):
+- Done, uncommitted: declutter of Browse/search/My list (no chips; progress bars)/franchise,
+  Downloads/Settings/Add-ons/Requests, title page/player Options; person page toolbar; Home on
+  wide windows; held poster; Continue watching page; Home film setting (One film, default
+  Interstellar / pick each day / random); header on the window edge.
+- Stopped partway (resume them, check the half-done edits first): the stream-start fix and the
+  player's loading circle (lib/player/fast_lane.dart, tester.dart, watch_page.dart,
+  test/lane_start_test.dart; notes in scratchpad slow_start\); the page-speed fixes A-H
+  (lib/home, lib/data/hidden.dart, library.dart, main.dart, wordmark...; notes in slow_pages\).
+- Then: a full test pass (a "Show on my Home ... Undo" test fails now) and the full codebase
+  audit.
+- Debloat (11 Dec, approved "proceed to all"; uncommitted): cut Play on another device and the
+  phone remote (service: POST /v1/live/command and /v1/live/status, no device list on /v1/live);
+  Year in review; Coming soon and following people (series Notify and new-episode notifications
+  kept; the dot by My list went with the page); controllers on computers (gamepads package,
+  gameinput_guard.cpp, SDL db licence), vibration and the maker-drawn buttons (Android/TV pads
+  and B = Back kept); filters down to Type, Genre, Years, Rating, Language, Your viewing (no
+  leave-out, no remembered filters) and sorts to 5 (Oldest, Director and Lead actor A to Z gone,
+  old addresses sort by Most popular); title page icons to My list, Download, Trailer, Watched,
+  On Home and Notify (series only; I like this, Not for me there, and "From directors you like"
+  gone; a thumbs up synced from older copies counts for nothing); the Requests page (Ask for it
+  on an empty search, a missing season and the note at start stay; service table and routes
+  kept); smart downloads and the speed limit; room reactions (POST /v1/rooms/react); frame-step
+  and A-B loop keys, the Chapters menu page (marks and PgUp/PgDn stay) and the second subtitle
+  language; the TV's My list row (deleted once on the TV) and system/voice search. Intro finding
+  by sound now also skips an episode whose print is kept already. Tidy deletes
+  people-followed.json, coming.json and filters.json; ui.json drops the controller keys; player
+  prefs drop subLang2; downloads drop limit and smart as the list is next saved. Not cut: the
+  picture's Shape (aspect ratio, A key), as no subtitle Shape option existed. A service deploy
+  isn't needed for the new app (old routes just stay unused until it is).
+
+
+- Home on wide windows: headings and poster rows don't share a left edge (headings ~400 px in,
+  rows ~230 px with a faded half card); the edge blur sits too far in: it belongs at the very
+  last edge of the window; some consecutive shelves move the same way (they should alternate);
+  Coming soon's posters have no captions (title, release date); ~150 px of black between a
+  shelf's captions and the next heading; the gap under captions changes with one- or two-line
+  titles; cards cut on both sides make wide windows look off-centre.
+- Person page: Play, role chips, type choice and Sort stacked under the name ("clubbed");
+  make it a summary line plus one toolbar row like My list. A fix was started and stopped
+  partway (lib/browse/person_page.dart may hold half of it: check before going on).
+- A sweep of the whole app for controls clubbed together (started, stopped before reporting).
+- Later (asked 11 Dec): once everything in progress is fixed, read the whole codebase as an audit
+  and fix every bug found, once and for all.
+- In progress 11 Dec: film starts back to 1-2 s (a refusal means "fewer at once", not a
+  whole-host rest; shorter race head start; earlier warm-up; fewer checks before the picture);
+  the loading circle showing while a film plays (root cause, then fixed).
+
 ## Planned: the UI deep dive of 9 Dec, after 1.0.20 (asked 9 Dec; nothing below is built yet)
 
 Two visual reviews: every page and overlay rendered with real fonts and data, then looked at,

@@ -4,6 +4,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/design/tap.dart';
+import 'package:watcher/design/tokens.dart';
+import 'package:watcher/home/widgets.dart'
+    show PlayButton, pageTakesFocus, refocusCard, takesFocusBack;
 
 void main() {
   testWidgets('arrows move between buttons, OK and a controller\'s A press them', (tester) async {
@@ -100,5 +103,50 @@ void main() {
     await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
     await tester.pump();
     expect(done, ['open', 'my list']);
+  });
+
+  testWidgets('a TV\'s Back finds the card it left from, built after Play, holding the focus', (
+    tester,
+  ) async {
+    onTv = true;
+    addTearDown(() {
+      onTv = false;
+      refocusCard.value = null;
+    });
+    refocusCard.value = 'heat';
+    var card = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Material(
+          child: StatefulBuilder(
+            builder: (context, set) {
+              // The card comes a frame later, as a list builds it once the page is scrolled back.
+              if (!card) {
+                WidgetsBinding.instance.addPostFrameCallback((_) => set(() => card = true));
+              }
+              return Column(
+                children: [
+                  PlayButton(label: 'Play', autofocus: pageTakesFocus, onTap: () {}),
+                  if (card)
+                    Tap(
+                      label: 'Heat',
+                      autofocus: takesFocusBack('heat'),
+                      onTap: () {},
+                      builder: (_, _) => const SizedBox(width: 120, height: 180),
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    final at = FocusManager.instance.primaryFocus?.context?.findAncestorWidgetOfExactType<Tap>();
+    expect(at?.label, 'Heat');
+    // Opened afresh, nothing to give back: Play has it.
+    expect(refocusCard.value, isNull);
+    expect(pageTakesFocus, isTrue);
   });
 }

@@ -82,9 +82,7 @@ void main() {
       addTearDown(tester.view.reset);
       await tester.pumpWidget(
         MaterialApp(
-          home: Scaffold(
-            body: SingleChildScrollView(child: AccountCard(now: DateTime(2026, 6, 1))),
-          ),
+          home: Scaffold(body: SingleChildScrollView(child: const AccountCard())),
         ),
       );
       await tester.tap(find.text('Sign out'));

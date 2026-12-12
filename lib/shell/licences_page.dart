@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import '../browse/browse_page.dart' show PageColumn, PageHeading;
 import '../design/tap.dart';
 import '../design/tokens.dart';
+import '../main.dart' show tvOverscan;
 import 'page_frame.dart';
 import 'settings_page.dart' show credits;
 import 'window_bar.dart';
@@ -119,7 +120,9 @@ class _LicencesPageState extends State<LicencesPage> {
           }
           return KeyEventResult.ignored;
         },
+        // On a TV, clear of the edges it may crop, as every other page is.
         child: SafeArea(
+          minimum: onTv ? tvOverscan : EdgeInsets.zero,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [

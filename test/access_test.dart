@@ -127,6 +127,36 @@ void main() {
     expect(told?.http, 401, reason: 'the sign-in page is shown at once');
   });
 
+  test('an error that isn’t the service’s own shape is a plain failure, not a crash', () async {
+    for (final error in [
+      'Bad gateway',
+      42,
+      ['x'],
+      <String, Object>{'code': 7, 'message': 8},
+    ]) {
+      final answer = Answer(http: 403, data: {'error': error});
+      expect(answer.refused, isFalse);
+      expect(answer.code, isNull);
+      expect(answer.device, isNull);
+      expect(answer.message, 'Something went wrong. Try again.');
+    }
+    // A renewal answered so passes, and keeps the sign-in.
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    server.listen((request) async {
+      request.response
+        ..statusCode = 401
+        ..headers.contentType = ContentType.json
+        ..write(jsonEncode({'error': 'Unauthorized'}));
+      await request.response.close();
+    });
+    addTearDown(() => server.close(force: true));
+    final vault = MemoryVault()..value = 'token';
+    final api = Api(vault, pc('x'), address: 'http://127.0.0.1:${server.port}')..session = 'old';
+    final answer = await api.renew();
+    expect(answer.passing, isTrue);
+    expect(vault.value, 'token');
+  });
+
   group('with the service', skip: address.isEmpty ? 'needs tool/test-with-server.mjs' : false, () {
     test('join, restart, a second PC, unlink, wrong password', () async {
       final vault = MemoryVault();
@@ -134,12 +164,12 @@ void main() {
       final joined = await first.signUp(await makeInvite(), 'Ravi', 'correct horse');
       expect(joined.ok, isTrue, reason: joined.message);
       expect(first.username, 'ravi');
-      expect((await first.send('GET', '/v1/me')).data['username'], 'ravi');
+      expect((await first.send('GET', '/v1/sync')).ok, isTrue);
 
       final used = vault.value;
       final restarted = Api(vault, pc('desk'), address: address);
       expect((await restarted.renew()).ok, isTrue);
-      expect((await restarted.send('GET', '/v1/me')).ok, isTrue);
+      expect((await restarted.send('GET', '/v1/sync')).ok, isTrue);
       final stale = Api(MemoryVault()..value = used, pc('desk'), address: address);
       expect((await stale.renew()).ok, isFalse, reason: 'the old token was replaced');
 
@@ -155,7 +185,7 @@ void main() {
       final person = people.first as Map<String, dynamic>;
       final device = (person['devices'] as List).first as Map<String, dynamic>;
       await adminCall('DELETE', '/people/${person['id']}/devices/${device['id']}');
-      expect((await restarted.send('GET', '/v1/me')).http, 401);
+      expect((await restarted.send('GET', '/v1/sync')).http, 401);
       expect((await other.signIn('ravi', 'correct horse')).ok, isTrue);
     });
 

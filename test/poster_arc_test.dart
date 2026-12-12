@@ -12,7 +12,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:watcher/data/catalogue.dart' as data;
 import 'package:watcher/design/tap.dart';
 import 'package:watcher/design/tokens.dart';
+import 'package:watcher/home/conveyor.dart' show forgetShelves;
 import 'package:watcher/home/poster_options.dart';
+import 'package:watcher/home/shelves.dart';
+import 'package:watcher/home/widgets.dart' show PosterCard;
 import 'package:watcher/shell/note.dart' show phoneNavShown;
 import 'package:watcher/shell/router.dart';
 
@@ -276,16 +279,175 @@ void main() {
       expect(lit.center.dy, closeTo(poster.center.dy, 0.5));
       expect(lit.width, closeTo(150 * LiftedPoster.scale, 0.5));
       expect(lit.height, closeTo(225 * LiftedPoster.scale, 0.5));
-      final ring = tester.widget<DecoratedBox>(
-        find.descendant(of: find.byType(LiftedPoster), matching: find.byType(DecoratedBox)),
-      );
+      final boxes = [
+        for (final e
+            in find
+                .descendant(of: find.byType(LiftedPoster), matching: find.byType(DecoratedBox))
+                .evaluate())
+          (e.widget as DecoratedBox),
+      ];
+      final ring = boxes.singleWhere((b) => (b.decoration as BoxDecoration).border != null);
       final border = (ring.decoration as BoxDecoration).border! as Border;
       expect(border.top.width, 2);
       expect(border.top.color, Tone.print);
+      // In its own colours: nothing is drawn over it but the ring, the shadow goes under it.
+      expect((ring.decoration as BoxDecoration).boxShadow, isNull);
+      final shadow = boxes.singleWhere((b) => (b.decoration as BoxDecoration).boxShadow != null);
+      expect(shadow.position, DecorationPosition.background);
       // A tap on it closes them.
       await tester.tapAt(lit.center);
       await tester.pumpAndSettle();
       expect(find.byType(LiftedPoster), findsNothing);
+    });
+
+    // The lit copy against the card's own poster: the same rect grown 4% about its middle.
+    void onCard(WidgetTester tester, Rect poster, String what) {
+      final lit = tester.getRect(find.byKey(const Key('poster')));
+      expect(lit.center.dx, closeTo(poster.center.dx, 1), reason: what);
+      expect(lit.center.dy, closeTo(poster.center.dy, 1), reason: what);
+      expect(lit.width, closeTo(poster.width * LiftedPoster.scale, 1), reason: what);
+      expect(lit.height, closeTo(poster.height * LiftedPoster.scale, 1), reason: what);
+    }
+
+    Rect posterOfCard(WidgetTester tester, Finder card) {
+      final r = tester.getRect(card);
+      return Rect.fromLTWH(r.left, r.top, r.width, r.width * 1.5);
+    }
+
+    testWidgets('the lit poster stays on the card\'s own when the page moves under it', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1366, 768);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final scroll = ScrollController(initialScrollOffset: 200);
+      addTearDown(scroll.dispose);
+      late BuildContext at;
+      // A still row (Continue watching's) part way down a page that scrolls.
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RouterScope(
+              router: AppRouter(),
+              child: SingleChildScrollView(
+                controller: scroll,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const SizedBox(height: 500),
+                    Row(
+                      children: [
+                        for (var i = 0; i < 4; i++)
+                          Padding(
+                            padding: const EdgeInsets.only(left: 20),
+                            child: SizedBox(
+                              key: Key('card $i'),
+                              width: 160,
+                              height: 300,
+                              child: Builder(
+                                builder: (c) {
+                                  if (i == 1) at = c;
+                                  return const ColoredBox(color: Color(0xFF333333));
+                                },
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 1500),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      showPosterOptions(
+        at,
+        movie,
+        given: options(),
+        poster: const ColoredBox(key: Key('poster'), color: Color(0xFF884422)),
+      );
+      await tester.pumpAndSettle();
+      final card = find.byKey(const Key('card 1'));
+      onCard(tester, posterOfCard(tester, card), 'as opened');
+      // The page moves on under the dimming (a wheel's glide finishing): the lit copy goes with
+      // the card, and the options with it.
+      final before = tester.getRect(find.text('Play'));
+      scroll.jumpTo(80);
+      await tester.pump();
+      onCard(tester, posterOfCard(tester, card), 'the page scrolled');
+      expect(tester.getRect(find.text('Play')).top, closeTo(before.top + 120, 1));
+      // And as it settles, moved a moment after opening.
+      scroll.jumpTo(140);
+      await tester.pump(const Duration(milliseconds: 16));
+      onCard(tester, posterOfCard(tester, card), 'moved again');
+    });
+
+    testWidgets('the lit poster is on the card\'s own on a shelf caught moving', (tester) async {
+      tester.view.physicalSize = const Size(1366, 1200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      forgetShelves();
+      final shelf = data.Shelf(
+        title: 'Moving',
+        href: null,
+        id: 'moving',
+        rows: [
+          for (var i = 0; i < 30; i++)
+            data.Title(
+              slug: 'm$i',
+              title: 'M $i',
+              year: 2000,
+              type: 'movie',
+              genres: const [],
+              runtime: 90,
+              episodes: null,
+              director: const ['Someone'],
+              cast: const [],
+              poster: null,
+            ),
+        ],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RouterScope(
+            router: AppRouter(),
+            child: CustomScrollView(
+              slivers: [
+                MovingShelves(
+                  head: const SizedBox(height: 120),
+                  router: AppRouter(),
+                  shelves: [shelf],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      // Under way: a few seconds of sliding, so its cards sit part way between steps.
+      for (var i = 0; i < 150; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final cards = find.byType(PosterCard);
+      final card = cards.at(2);
+      final was = tester.getRect(card);
+      expect(was.left % 1, isNot(0), reason: 'caught between whole points');
+      showPosterOptions(
+        tester.element(card),
+        shelf.rows.first,
+        given: options(),
+        poster: const ColoredBox(key: Key('poster'), color: Color(0xFF884422)),
+      );
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      // It stood still under them, and the lit copy is over its poster.
+      expect(tester.getRect(card).left, closeTo(was.left, 1));
+      onCard(tester, posterOfCard(tester, card), 'moving shelf');
+      Navigator.of(tester.element(find.byKey(const Key('poster')))).pop();
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpWidget(const SizedBox());
     });
 
     testWidgets('holding OK opens them on the first, and picks nothing until OK again', (

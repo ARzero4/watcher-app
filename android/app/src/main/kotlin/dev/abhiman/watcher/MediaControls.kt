@@ -66,7 +66,13 @@ class MediaControls(private val activity: Activity, messenger: BinaryMessenger) 
 
     private val buttons = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.getStringExtra(TOKEN) != token) return
+            // Before Android 13 any app can reach this, and extras it can't read would throw.
+            val said = try {
+                intent.getStringExtra(TOKEN)
+            } catch (e: Exception) {
+                null
+            }
+            if (said != token) return
             when (intent.action) {
                 PLAY -> send("play")
                 PAUSE -> send("pause")
@@ -79,8 +85,6 @@ class MediaControls(private val activity: Activity, messenger: BinaryMessenger) 
     companion object {
         private const val NOTE_ID = 4110
         private const val NOTE_CHANNEL = "playback"
-        private const val PLAY_ON_ID = 4113
-        private const val PLAY_ON_CHANNEL = "play_on"
         private const val PLAY = "dev.abhiman.watcher.MEDIA_PLAY"
         private const val PAUSE = "dev.abhiman.watcher.MEDIA_PAUSE"
         private const val NEXT = "dev.abhiman.watcher.MEDIA_NEXT"
@@ -149,50 +153,8 @@ class MediaControls(private val activity: Activity, messenger: BinaryMessenger) 
                     keepSound(call.argument<Boolean>("on") == true)
                     result.success(null)
                 }
-                // Another of the person's devices asked this one to play a film while Watcher
-                // wasn't showing, which Android doesn't let an app come forward for by itself.
-                "askToOpen" -> {
-                    askToOpen(call.argument<String>("title") ?: "", call.argument<String>("place") ?: "")
-                    result.success(null)
-                }
                 else -> result.notImplemented()
             }
-        }
-    }
-
-    // "Tap to play <title>": a tap opens Watcher at [place] (a film's player), as a title in the
-    // TV's Continue watching row does (MainActivity's openPlace, which Dart checks).
-    private fun askToOpen(title: String, place: String) {
-        if (place.isEmpty()) return
-        val manager = activity.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                manager.createNotificationChannel(
-                    NotificationChannel(PLAY_ON_CHANNEL, "Played from your other devices", NotificationManager.IMPORTANCE_HIGH)
-                        .apply { description = "A film your phone or computer asked this device to play" }
-                )
-            }
-            val open = PendingIntent.getActivity(
-                activity,
-                PLAY_ON_ID,
-                Intent(activity, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    .setAction(WatchNext.OPEN_PLACE)
-                    .putExtra(WatchNext.PLACE, place)
-                    .putExtra(WatchNext.SEAL, WatchNext.seal(activity)),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            @Suppress("DEPRECATION")
-            val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(activity, PLAY_ON_CHANNEL)
-            else Notification.Builder(activity).setPriority(Notification.PRIORITY_HIGH)
-            b.setSmallIcon(android.R.drawable.ic_media_play)
-                .setContentTitle(if (title.isEmpty()) "Tap to play" else "Tap to play $title")
-                .setContentText("Asked from your other device")
-                .setContentIntent(open)
-                .setAutoCancel(true)
-            manager.notify(PLAY_ON_ID, b.build())
-        } catch (e: Exception) {
-            // Notifications not allowed: it waits until Watcher is opened.
         }
     }
 

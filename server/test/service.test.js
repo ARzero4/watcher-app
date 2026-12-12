@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { createHmac, randomUUID } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { beforeEach, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { gunzipSync, gzipSync } from 'node:zlib'
 
 import { build } from '../src/main.js'
 
@@ -121,19 +124,19 @@ test('one PC and one phone: others are refused until the admin unlinks', async (
   const old = person.devices.find((d) => d.slot === 'pc')
   await admin('DELETE', `/people/${person.id}/devices/${old.id}`)
 
-  assert.equal((await viewer('GET', '/v1/me', null, bearer(made.body.session))).status, 401)
+  assert.equal((await viewer('GET', '/v1/sync', null, bearer(made.body.session))).status, 401)
   assert.equal((await signIn('ravi', pc('c'))).status, 200)
   assert.equal((await signIn('ravi', pc())).body.error.code, 'DEVICE_LIMIT')
 })
 
 test('a session opens the service, and disabling stops it straight away', async () => {
   const { body } = await signUp()
-  assert.equal((await viewer('GET', '/v1/me', null, bearer(body.session))).status, 200)
-  assert.equal((await viewer('GET', '/v1/me')).status, 401)
-  assert.equal((await viewer('GET', '/v1/me', null, bearer(`${body.session}x`))).status, 401)
+  assert.equal((await viewer('GET', '/v1/sync', null, bearer(body.session))).status, 200)
+  assert.equal((await viewer('GET', '/v1/sync')).status, 401)
+  assert.equal((await viewer('GET', '/v1/sync', null, bearer(`${body.session}x`))).status, 401)
   const { body: people } = await read(await admin('GET', '/people'))
   await admin('POST', `/people/${people.items[0].id}/disable`, { reason: 'test' })
-  assert.equal((await viewer('GET', '/v1/me', null, bearer(body.session))).status, 401)
+  assert.equal((await viewer('GET', '/v1/sync', null, bearer(body.session))).status, 401)
   assert.equal((await signIn('ravi', pc())).body.error.code, 'DISABLED')
   await admin('POST', `/people/${people.items[0].id}/enable`, {})
   assert.equal((await signIn('ravi', pc())).status, 200)
@@ -152,7 +155,7 @@ test('a renewal needs the same hardware; a lost reply can be retried, and a copy
   const retry = await renew(body.renewal)
   assert.equal(retry.status, 200, 'the replaced token works again shortly after')
   assert.equal(logged('renewal_reuse').length, 0)
-  assert.equal((await viewer('GET', '/v1/me', null, bearer(retry.body.session))).status, 200)
+  assert.equal((await viewer('GET', '/v1/sync', null, bearer(retry.body.session))).status, 200)
   const copied = await renew(body.renewal)
   assert.equal(copied.status, 401, 'once the app uses its new session, the old token is a copy')
   assert.equal(logged('renewal_reuse').length, 1)
@@ -168,7 +171,7 @@ test('a lost renewal reply can be retried hours later, with no alarm', async () 
   const woke = await renew(body.renewal)
   assert.equal(woke.status, 200)
   assert.equal(logged('renewal_reuse').length, 0)
-  assert.equal((await viewer('GET', '/v1/me', null, bearer(woke.body.session))).status, 200)
+  assert.equal((await viewer('GET', '/v1/sync', null, bearer(woke.body.session))).status, 200)
 })
 
 test('a replaced renewal token shown after a day ends the device’s renewals, quietly', async () => {
@@ -340,9 +343,12 @@ test('skip times are fetched per series, once, the first time someone asks', asy
   // The first ask starts the series' fetch.
   const first = await ask('tt0903747', show)
   assert.ok(['fetching', 'ready'].includes(first.state))
-  await s.viewer.segmentsIdle?.()
-  await new Promise((done) => setTimeout(done, 50))
-  const later = await ask('tt0903747', show)
+  // The fetch runs in the background: looked at again until it's done (a busy machine is slower).
+  let later = await ask('tt0903747', show)
+  for (let i = 0; later.state !== 'ready' && i < 50; i++) {
+    await new Promise((done) => setTimeout(done, 40))
+    later = await ask('tt0903747', show)
+  }
   assert.equal(later.state, 'ready')
   assert.deepEqual(later.episodes['1:1'], { intro: [10, 70], recap: null, credits: [2501, null] })
   assert.equal(later.episodes['1:3'], undefined)
@@ -598,6 +604,47 @@ test('an app reading format 3 gets format3/ while both are built, zstd where the
   assert.equal(JSON.parse((await get('/v1/catalogue')).text).format, 3)
   assert.equal((await get('/v1/catalogue/file?format=3')).text, 'v4z')
   rmSync(join(cat, 'watcher.db.zst'))
+})
+
+test('an app that names the version it read gets that version’s files, or a 409 once the note names another', async () => {
+  const { body } = await signUp()
+  const h = bearer(body.session)
+  const cat = join(dir, 'catalogue')
+  const get = async (path, headers = {}) => {
+    const answer = await viewer('GET', path, null, { ...h, ...headers })
+    return { status: answer.status, tag: answer.headers.get('etag'), text: await answer.text() }
+  }
+  // As the publish leaves it: v1's files in v/v1/ and as the folder's own, the note naming v1.
+  mkdirSync(join(cat, 'v/v1'), { recursive: true })
+  for (const [name, text] of [['watcher.db.zst', 'z1'], ['watcher.db.gz', 'g1'], ['watcher.db.patch.zst', 'p1']]) {
+    writeFileSync(join(cat, 'v/v1', name), text)
+    writeFileSync(join(cat, name), text)
+  }
+  writeFileSync(join(cat, 'watcher.db.json'), '{"version":"v1","format":3,"bytes":2}')
+  assert.deepEqual(await get('/v1/catalogue/file?format=3&v=v1'), { status: 200, tag: '"v1.zst"', text: 'z1' })
+  assert.equal((await get('/v1/catalogue/file?v=v1')).text, 'g1')
+  assert.equal((await get('/v1/catalogue/patch?format=3&v=v1')).text, 'p1')
+  // A publish half done: v2's files in, the note not yet. The folder's own .zst is v2's already,
+  // but an app naming v1 still gets v1's; one naming v2 is told to read the note again.
+  mkdirSync(join(cat, 'v/v2'))
+  writeFileSync(join(cat, 'v/v2/watcher.db.zst'), 'z2')
+  writeFileSync(join(cat, 'watcher.db.zst'), 'z2')
+  assert.equal((await get('/v1/catalogue/file?format=3&v=v1')).text, 'z1')
+  const early = await viewer('GET', '/v1/catalogue/file?format=3&v=v2', null, h)
+  assert.equal(early.status, 409)
+  assert.deepEqual(await early.json(), { error: { code: 'CATALOGUE_CHANGED', message: 'The catalogue changed meanwhile. Read watcher.db.json again.' }, version: 'v1' })
+  // The note flips: a resume of v1 is refused, not joined to v2's bytes.
+  writeFileSync(join(cat, 'watcher.db.json'), '{"version":"v2","format":3,"bytes":2}')
+  assert.equal((await get('/v1/catalogue/file?format=3&v=v1', { range: 'bytes=1-' })).status, 409)
+  assert.equal((await get('/v1/catalogue/patch?format=3&v=v1')).status, 409)
+  const resumed = await get('/v1/catalogue/file?format=3&v=v2', { range: 'bytes=1-', 'if-range': '"v2.zst"' })
+  assert.deepEqual([resumed.status, resumed.text], [206, '2'])
+  // An app that sends no version gets the folder's own, as before; so does one naming the
+  // version of a catalogue published before versions had folders of their own.
+  assert.equal((await get('/v1/catalogue/file?format=3')).text, 'z2')
+  rmSync(join(cat, 'v'), { recursive: true })
+  assert.equal((await get('/v1/catalogue/file?format=3&v=v2')).text, 'z2')
+  assert.equal((await get('/v1/catalogue/file?format=3&v=..')).status, 409)
 })
 
 test('apps update from what was published, and only from the files it lists', async () => {
@@ -1683,6 +1730,30 @@ test('a sign-up sent again after its reply was lost signs in to the account it m
   assert.equal((await send('ravi', 'correct horse')).body.error.code, 'BAD_INVITE', 'not after a day')
 })
 
+test('passwords guessed through a sign-up sent again count against the account, as sign-ins do', async () => {
+  now = 1_000_000_000_000
+  const proxySecret = 'p'.repeat(40)
+  s = build({ ...settings(), WATCHER_PROXY_SECRET: proxySecret }, net, clock)
+  const { code } = await invite()
+  const send = (ip, password) =>
+    viewer('POST', '/v1/signup', { invite: code, username: 'ravi', password, device: pc() }, {
+      'x-real-ip': ip,
+      'x-watcher-proxy': proxySecret,
+    }).then(read)
+  assert.equal((await send('1.2.3.4', 'correct horse')).status, 201)
+  // Guesses from 20 /64s, each under the sign-up limit of its own: each fails as a bad invite.
+  for (let i = 0; i < 20; i++) assert.equal((await send(`2001:db8:${i.toString(16)}::1`, `wrong password ${i}`)).body.error.code, 'BAD_INVITE')
+  assert.equal(s.db.prepare("SELECT count FROM limits WHERE name = 'signin-account:ravi'").get()?.count, 20)
+  // The next, even with the right password, waits; sign-ins elsewhere too.
+  const held = await send('2001:db8:99::1', 'correct horse')
+  assert.equal(held.status, 429)
+  assert.match(held.body.error.message, /failed sign-ins for this account/)
+  const elsewhere = await viewer('POST', '/v1/signin', { username: 'ravi', password: 'correct horse', device: pc() }, { 'x-real-ip': '2001:db8:98::1', 'x-watcher-proxy': proxySecret })
+  assert.equal(elsewhere.status, 429)
+  // Where the account was made, it still works.
+  assert.equal((await send('1.2.3.4', 'correct horse')).status, 201)
+})
+
 test('a save made from an older copy of the synced data is refused, not let undo a newer one', async () => {
   const { body } = await signUp()
   const h = bearer(body.session)
@@ -1730,11 +1801,11 @@ test('synced data is checked before it’s saved', async () => {
 test('each device’s app version reaches the admin, and apps that don’t say still work', async () => {
   const { body } = await signUp()
   const device = async () => (await read(await admin('GET', '/people'))).body.items[0].devices[0]
-  assert.equal((await viewer('GET', '/v1/me', null, bearer(body.session))).status, 200)
+  assert.equal((await viewer('GET', '/v1/sync', null, bearer(body.session))).status, 200)
   assert.equal((await device()).appVersion, null)
   assert.equal((await device()).appSeenAt, null)
   for (const app of ['1.4.0 windows', '<script> windows', 'x'.repeat(100)])
-    assert.equal((await viewer('GET', '/v1/me', null, { ...bearer(body.session), 'x-watcher-app': app })).status, 200)
+    assert.equal((await viewer('GET', '/v1/sync', null, { ...bearer(body.session), 'x-watcher-app': app })).status, 200)
   assert.equal((await device()).appVersion, '1.4.0')
   assert.ok((await device()).appSeenAt)
   const renewed = await read(await viewer('POST', '/v1/renew', { renewal: body.renewal, hardware: pc().hardware }, { 'x-watcher-app': '1.5.0 windows' }))
@@ -1837,7 +1908,7 @@ test('the deploy puts back what fails, and backups can be restored and pulled', 
   const deploy = serverFile('deploy/deploy.sh')
   assert.match(deploy, /cp -p "\$SITE" "\$SITE\.bak"/)
   assert.match(deploy, /cp -p "\$SITE\.bak" "\$SITE"/)
-  assert.match(deploy, /docker tag watcher-api:previous "\$IMAGE" && docker compose up -d --no-build --force-recreate/)
+  assert.match(deploy, /docker tag watcher-api:previous "\$IMAGE" && docker tag watcher-api:previous watcher-api:latest &&\s+docker compose up -d --no-build --force-recreate/)
   assert.match(deploy, /deploy-build\.log/)
   assert.match(deploy, /rm -rf "\$HOME_DIR\/src"/)
   assert.match(deploy, /grep -qF "\$TUNNEL_KEY" "\$KEYS"/)
@@ -2085,6 +2156,43 @@ test('a ranged file answers If-Range: the part while unchanged, the whole file o
   assert.equal(await changed.text(), 'abcdef')
 })
 
+test('each thing signed has a key of its own; what the one secret signed before still works for a while', async () => {
+  const { signSession, verifySession } = await import('../src/accounts.js')
+  const { LEGACY_MS } = await import('../src/keys.js')
+  const { subtitleHref } = await import('../src/addons.js')
+  now = Date.now()
+  s = build(settings(), net, clock)
+  net.lookup = PUBLIC
+  const secret = settings().WATCHER_TOKEN_SECRET
+  const made = (await signUp()).body
+  assert.equal(verifySession(made.session, secret, now), null, 'not signed with the secret itself')
+  const user = s.db.prepare('SELECT id FROM users').get().id
+  const oldSession = () => {
+    const d = s.db.prepare('SELECT id, session_nonce FROM devices').get()
+    return signSession({ u: user, d: d.id, e: now + 5 * 60 * 1000, n: d.session_nonce }, secret)
+  }
+  const oldSubtitle = subtitleHref('https://93.184.216.34/a.srt', secret).replace(/^\/api\//, '/v1/')
+  // Signed the old way: a session, and a subtitle link (502: let through, the site didn't answer).
+  assert.equal((await viewer('GET', '/v1/sync', null, bearer(oldSession()))).status, 200)
+  assert.equal((await viewer('GET', oldSubtitle, null, bearer(made.session))).status, 502)
+  // A device stored the old way is the same device, and is stored the new way from then on.
+  const oldHash = createHmac('sha256', secret).update(pc().hardware).digest('hex')
+  s.db.prepare('UPDATE devices SET hardware = ?').run(oldHash)
+  const back = await signIn('ravi', pc())
+  assert.equal(back.status, 200)
+  assert.notEqual(s.db.prepare('SELECT hardware FROM devices').get().hardware, oldHash)
+  assert.equal((await signIn('ravi', pc('c'))).body.error.code, 'DEVICE_LIMIT')
+  // Thirty days on, the old signatures are refused, also after a restart.
+  now += LEGACY_MS
+  s = build(settings(), net, clock)
+  const fresh = (await signIn('ravi', pc())).body.session
+  assert.equal((await viewer('GET', '/v1/sync', null, bearer(fresh))).status, 200)
+  assert.equal((await viewer('GET', '/v1/sync', null, bearer(oldSession()))).status, 401)
+  assert.equal((await viewer('GET', oldSubtitle, null, bearer(fresh))).status, 403)
+  // The device's hardware still matches, stored the new way.
+  assert.equal((await signIn('ravi', pc())).status, 200)
+})
+
 test('a subtitle site that fails is a 502, not the service’s fault', async () => {
   const { body } = await signUp()
   net.lookup = PUBLIC
@@ -2130,7 +2238,7 @@ test('the hourly tidy-up notes a failure instead of throwing', async () => {
 })
 
 test('signing out and a new password end sessions at once; a renewal keeps the one before', async () => {
-  const me = (session) => viewer('GET', '/v1/me', null, bearer(session)).then((r) => r.status)
+  const me = (session) => viewer('GET', '/v1/sync', null, bearer(session)).then((r) => r.status)
   const { body } = await signUp()
   assert.equal(await me(body.session), 200)
   assert.equal((await viewer('POST', '/v1/signout', null, bearer(body.session))).status, 200)
@@ -2159,7 +2267,7 @@ test('signing out and a new password end sessions at once; a renewal keeps the o
 })
 
 test('a password changed in the app needs the current one, and signs out every other device', async () => {
-  const me = (session) => viewer('GET', '/v1/me', null, bearer(session)).then((r) => r.status)
+  const me = (session) => viewer('GET', '/v1/sync', null, bearer(session)).then((r) => r.status)
   const { body } = await signUp()
   const phoneIn = (await signIn('ravi', phone())).body
   const change = (session, current, password) =>
@@ -2469,7 +2577,7 @@ test('renewals are limited per address', async () => {
     const r = await renew(renewal)
     assert.equal(r.status, 200, `renewal ${i}`)
     renewal = r.body.renewal
-    await viewer('GET', '/v1/me', null, bearer(r.body.session))
+    await viewer('GET', '/v1/sync', null, bearer(r.body.session))
   }
   assert.equal((await renew(renewal)).status, 429)
   now += 10 * 60 * 1000 + 1
@@ -2555,13 +2663,58 @@ test('a deploy leaves the VPS’s catalogue alone, and swaps one in under its lo
   const swap = sh.slice(sh.indexOf('if [ -f "$UPLOAD/watcher.db.json" ]'), sh.indexOf("echo 'catalogue unchanged'"))
   assert.ok(swap.indexOf('flock -w 3600 8') > 0, 'takes publish.lock')
   assert.match(sh, /exec 8>"\$DAILY_ROOT\/publish\.lock"/)
-  assert.ok(swap.indexOf('flock -w 3600 8') < swap.indexOf('install -m 644'))
-  assert.ok(swap.indexOf('mv -f "$CAT/watcher.db.gz.next" "$CAT/watcher.db.gz"') < swap.indexOf('mv -f "$CAT/watcher.db.json.next"'))
+  assert.ok(swap.indexOf('flock -w 3600 8') < swap.indexOf('publish_catalogue "$UPLOAD" "$CAT"'))
   assert.doesNotMatch(swap, /\bcp "\$UPLOAD/)
+  // The swap is the one every publish makes, sent with the catalogue.
+  assert.match(serverFile('deploy/deploy.ps1'), /tool\\publish-catalogue\.sh/)
+  assert.match(readFileSync(new URL('../../tool/vps-catalogue.sh', import.meta.url), 'utf8'), /publish_catalogue "\$work" "\$dest"/)
+  assert.match(readFileSync(new URL('../../tool/update-catalogue.ps1', import.meta.url), 'utf8'), /publish_catalogue "`\$up" "`\$dir"/)
   const site = serverFile('deploy/api.abhiman.dev.conf')
   assert.match(site, /limit_req_zone \$watcher_client zone=watcher_auth:10m rate=10r\/m;/)
   assert.ok(site.indexOf('^/v1/(signin|signup|reset|renew)$') < site.indexOf('location ~ ^/v1/ {'), 'the strict one is matched first')
   assert.doesNotMatch(site, /limit_req_zone \$binary_remote_addr/)
+})
+
+// Bash, to run the publish's swap: Git's on Windows, the system's elsewhere.
+const BASH = process.platform === 'win32' ? 'C:\\Program Files\\Git\\bin\\bash.exe' : '/bin/bash'
+test('every publish keeps each version’s files apart, the note last, and the set it replaced as .previous', { skip: !existsSync(BASH) && 'no bash here' }, () => {
+  const tool = fileURLToPath(new URL('../../tool/publish-catalogue.sh', import.meta.url)).replaceAll('\\', '/')
+  const root = dir.replaceAll('\\', '/')
+  const build = (name, version, files) => {
+    mkdirSync(join(dir, name))
+    writeFileSync(join(dir, name, 'watcher.db.json'), JSON.stringify({ version, format: 3 }))
+    writeFileSync(join(dir, name, 'watcher.db.gz'), gzipSync(`gz ${version}`))
+    for (const f of files) writeFileSync(join(dir, name, f), `${f} ${version}`)
+  }
+  const publish = (from) => {
+    const r = spawnSync(BASH, ['-c', 'set -euo pipefail; . "$1"; publish_catalogue "$2" "$3"', 'publish', tool, `${root}/${from}`, `${root}/serve`], { encoding: 'utf8' })
+    assert.equal(r.status, 0, r.stderr)
+  }
+  const serve = join(dir, 'serve')
+  const text = (path) => readFileSync(join(serve, path), 'utf8')
+  // What a publish from before left: the folder's own files only.
+  build('serve', 'v0', ['watcher.db.zst'])
+  build('b1', 'v1', ['watcher.db.zst', 'watcher.db.patch.zst'])
+  publish('b1')
+  assert.equal(JSON.parse(text('watcher.db.json')).version, 'v1')
+  assert.equal(text('watcher.db.zst'), 'watcher.db.zst v1')
+  assert.equal(text('v/v1/watcher.db.patch.zst'), 'watcher.db.patch.zst v1')
+  assert.equal(text('v/v0/watcher.db.zst'), 'watcher.db.zst v0', 'the version served before gets its folder')
+  assert.equal(text('watcher.db.zst.previous'), 'watcher.db.zst v0')
+  assert.equal(JSON.parse(text('watcher.db.json.previous')).version, 'v0')
+  // A format 2 build: no .zst nor patch of v1 left beside v2's note; v0's folder goes.
+  build('b2', 'v2', [])
+  publish('b2')
+  assert.deepEqual(readdirSync(join(serve, 'v')).sort(), ['v1', 'v2'])
+  assert.ok(!existsSync(join(serve, 'watcher.db.zst')) && !existsSync(join(serve, 'watcher.db.patch.zst')))
+  assert.equal(text('watcher.db.zst.previous'), 'watcher.db.zst v1', 'the .previous set is the one replaced, whole')
+  assert.equal(text('watcher.db.patch.zst.previous'), 'watcher.db.patch.zst v1')
+  assert.equal(gunzipSync(readFileSync(join(serve, 'watcher.db.gz'))).toString(), 'gz v2')
+  // A version that isn't one is refused, with nothing changed.
+  build('b3', '../x', [])
+  const bad = spawnSync(BASH, ['-c', '. "$1"; publish_catalogue "$2" "$3"', 'publish', tool, `${root}/b3`, `${root}/serve`], { encoding: 'utf8' })
+  assert.notEqual(bad.status, 0)
+  assert.equal(JSON.parse(text('watcher.db.json')).version, 'v2')
 })
 
 const askFor = (h, body) => viewer('POST', '/v1/requests', body, h).then(read)
@@ -2730,7 +2883,7 @@ test('the requests tables come with an upgrade, and a deleted account takes its 
   assert.equal(s.db.prepare('SELECT count(*) n FROM request_askers').get().n, 0)
 })
 
-// ---- Play on another device, and watch together (together.js) ----
+// ---- Watch together (together.js) ----
 
 // The events of a live stream as they come: next(name) waits a moment for the next of that name.
 function listen(response) {
@@ -2741,12 +2894,16 @@ function listen(response) {
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let ended = false
   const wake = () => waiting.splice(0).forEach((w) => w())
   ;(async () => {
     try {
       for (;;) {
         const { value, done } = await reader.read()
-        if (done) break
+        if (done) {
+          ended = true
+          break
+        }
         buffer += decoder.decode(value, { stream: true })
         let at
         while ((at = buffer.indexOf('\n\n')) >= 0) {
@@ -2783,6 +2940,10 @@ function listen(response) {
       return found
     },
     close: () => reader.cancel(),
+    // Whether the service ended it.
+    get ended() {
+      return ended
+    },
   }
 }
 
@@ -2790,56 +2951,47 @@ const live = async (session, kind = '') =>
   listen(await viewer('GET', `/v1/live${kind ? `?kind=${kind}` : ''}`, null, bearer(session)))
 const post = (session, path, body) => viewer('POST', path, body, bearer(session)).then(read)
 
-test('a person’s devices see each other on, and one steers the other', async () => {
+test('play on another device and reactions are gone: older apps get 404, and hear of no devices', async () => {
   const pcSession = (await signUp('ravi', pc())).body.session
   const tvSession = (await signIn('ravi', phone())).body.session
-  const sita = (await signUp('sita', pc('c'))).body.session
   const desk = await live(pcSession)
-  const hello = await desk.next('hello')
-  assert.ok(hello.device)
+  assert.ok((await desk.next('hello')).device)
   const tv = await live(tvSession, 'tv')
   const tvId = (await tv.next('hello')).device
-  // The PC is told the TV came on, as a TV.
-  const seen = await desk.last('devices')
-  assert.deepEqual(seen.devices.map((d) => [d.id, d.kind, d.label]), [[tvId, 'tv', 'Pixel']])
-  // Open a title on the TV at a place, then pause it.
-  assert.equal((await post(pcSession, '/v1/live/command', { to: tvId, type: 'open', slug: 'dark', ep: '1:2', position: 301.5 })).status, 200)
-  const opened = await tv.next('command')
-  assert.deepEqual(opened.command, { type: 'open', slug: 'dark', ep: '1:2', title: '', position: 301.5 })
-  assert.equal(opened.fromLabel, 'Desk')
-  await post(pcSession, '/v1/live/command', { to: tvId, type: 'skip', by: -10 })
-  assert.deepEqual((await tv.next('command')).command, { type: 'skip', by: -10 })
-  // Odd commands, devices that aren't on and other people's devices are refused.
-  assert.equal((await post(pcSession, '/v1/live/command', { to: tvId, type: 'format' })).status, 400)
-  assert.equal((await post(pcSession, '/v1/live/command', { to: tvId, type: 'seek', at: -4 })).status, 400)
-  assert.equal((await post(pcSession, '/v1/live/command', { to: 'nobody', type: 'play' })).status, 404)
-  assert.equal((await post(sita, '/v1/live/command', { to: tvId, type: 'play' })).status, 404)
-  // The TV says how it's playing, which the PC shows as its remote.
-  await post(tvSession, '/v1/live/status', { slug: 'dark', ep: '1:2', position: 310, duration: 3000, playing: true, volume: 0.5, extra: 'x' })
-  const status = await desk.next('status')
-  assert.equal(status.from, tvId)
-  assert.equal(status.status.position, 310)
-  assert.equal(status.status.playing, true)
-  assert.equal(status.status.extra, undefined)
-  // Its own skip size, the intro it offers to skip, and its sound and subtitle choices.
-  await post(tvSession, '/v1/live/status', {
-    slug: 'dark', position: 320, playing: true, skip: 30, skipOffer: 'intro',
-    sounds: [{ id: '1', label: 'Hindi' }, { id: '2', label: 'English' }, { id: 'bad id!', label: 'x' }],
-    sound: '2', subtitleLangs: [{ id: 'eng', label: 'English' }], subtitleLang: '',
-  })
-  const more = (await desk.next('status')).status
-  assert.deepEqual([more.skip, more.skipOffer, more.sounds.length, more.sound, more.subtitleLang], [30, 'intro', 2, '2', ''])
-  await post(pcSession, '/v1/live/command', { to: tvId, type: 'sound', id: '1' })
-  assert.deepEqual((await tv.next('command')).command, { type: 'sound', id: '1' })
-  await post(pcSession, '/v1/live/command', { to: tvId, type: 'skipPart' })
-  assert.deepEqual((await tv.next('command')).command, { type: 'skipPart' })
-  assert.equal((await post(pcSession, '/v1/live/command', { to: tvId, type: 'subtitleLang', lang: 'x y' })).status, 400)
-  // The TV goes off: the PC is told.
-  await tv.close()
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.deepEqual((await desk.last('devices')).devices, [])
+  assert.equal(await desk.next('devices', 100), null)
   assert.equal((await post(pcSession, '/v1/live/command', { to: tvId, type: 'play' })).status, 404)
+  assert.equal((await post(tvSession, '/v1/live/status', { slug: 'dark', position: 1, playing: true })).status, 404)
+  assert.equal((await post(pcSession, '/v1/rooms/react', { code: 'ABCDEF', reaction: '😂' })).status, 404)
+  // Nor did any app ever ask these: gone too.
+  assert.equal((await viewer('GET', '/v1/rooms/mine', null, bearer(pcSession))).status, 404)
+  assert.equal((await viewer('GET', '/v1/me', null, bearer(pcSession))).status, 404)
+  await tv.close()
   await desk.close()
+})
+
+test('an account disabled or deleted loses its live stream and its room at once', async () => {
+  const ravi = (await signUp('ravi', pc())).body.session
+  const sita = (await signUp('sita', pc('c'))).body.session
+  const ravisLive = await live(ravi)
+  const sitasLive = await live(sita)
+  const { code } = (await post(ravi, '/v1/rooms', { slug: 'heat', title: 'Heat', position: 0, playing: false })).body.room
+  await post(sita, '/v1/rooms/join', { code })
+  await ravisLive.last('room')
+  const id = s.accounts.userBy('username', 'sita').id
+  await admin('POST', `/people/${id}/disable`, { reason: 'test' })
+  // Ravi is told she left; her stream ends.
+  assert.deepEqual((await ravisLive.last('room')).room.members.map((m) => m.name), ['ravi'])
+  await sitasLive.next('nothing', 100)
+  assert.equal(sitasLive.ended, true)
+  assert.equal(s.live.counts.streams, 1)
+  // Deleted, the same, and its own add-on list goes too.
+  s.store.write(`watcher:device-addons:${s.accounts.userBy('username', 'ravi').id}`, [])
+  const raviId = s.accounts.userBy('username', 'ravi').id
+  await admin('DELETE', `/people/${raviId}`, { confirm: 'ravi' })
+  await ravisLive.next('nothing', 100)
+  assert.equal(ravisLive.ended, true)
+  assert.deepEqual(s.live.counts, { streams: 0, rooms: 0 })
+  assert.equal(s.db.prepare('SELECT count(*) n FROM kv WHERE key = ?').get(`watcher:device-addons:${raviId}`).n, 0)
 })
 
 test('a room keeps friends on different accounts at the same place', async () => {
@@ -2868,11 +3020,6 @@ test('a room keeps friends on different accounts at the same place', async () =>
   await post(ravi, '/v1/rooms/state', { code, playing: false, position: 0, slug: 'dark', ep: '1:1' })
   assert.deepEqual([(await sitasLive.last('room')).room.slug, (await sitasLive.last('room', 50))], ['dark', null])
   assert.equal((await post(ravi, '/v1/rooms/state', { code, playing: 'yes', position: 1 })).status, 400)
-  // Reactions, one at a time each.
-  assert.equal((await post(sita, '/v1/rooms/react', { code, reaction: '😂' })).status, 200)
-  assert.deepEqual(await ravisLive.next('reaction').then((r) => [r.name, r.reaction]), ['sita', '😂'])
-  assert.equal((await post(sita, '/v1/rooms/react', { code, reaction: '😂' })).status, 429)
-  assert.equal((await post(ravi, '/v1/rooms/react', { code, reaction: 'spam' })).status, 400)
   // Someone not in it can't steer it.
   const tom = (await signUp('tom', pc('d'))).body.session
   assert.equal((await post(tom, '/v1/rooms/state', { code, playing: true, position: 5 })).status, 404)
@@ -2880,7 +3027,7 @@ test('a room keeps friends on different accounts at the same place', async () =>
   await post(ravi, '/v1/rooms/leave', { code })
   const after = await sitasLive.last('room')
   assert.deepEqual([after.room.host, after.room.members.map((m) => m.name)], ['sita', ['sita']])
-  assert.equal((await read(await viewer('GET', '/v1/rooms/mine', null, bearer(ravi)))).body.room, null)
+  assert.equal((await post(ravi, '/v1/rooms/leave', { code })).status, 404, 'Ravi is in no room')
   // The last to leave closes it.
   await post(sita, '/v1/rooms/leave', { code })
   assert.equal((await post(ravi, '/v1/rooms/join', { code })).status, 404)
@@ -3019,7 +3166,23 @@ const hiddenNow = async (h, headers = {}) => {
   return { status: r.status, tag: r.headers.get('etag'), body: r.status === 200 ? await r.json() : null }
 }
 
+// The service started again, the old one's copy of the catalogue let go first (as a process
+// ending does; Windows won't replace a file still open).
+const restart = () => {
+  s.catalogue.close()
+  s.results.close()
+  s = build(settings(), net, clock)
+}
+const CHECKED = [
+  { slug: 'heat-1995', title: 'Heat', year: 1995, imdb: 'tt0113277' },
+  { slug: 'lost-film-2001', title: 'Lost Film', year: 2001, imdb: 'tt0000001' },
+  { slug: 'gone-show-2010', title: 'Gone Show', year: 2010, imdb: 'tt0000002', seasons: [1] },
+  { slug: 'old-2000', title: 'Old', year: 2000, imdb: 'tt0000003' },
+]
+
 test('the apps get the source check’s no-source titles as soon as its file changes, with a tag', async () => {
+  await writeCatalogue('v1', CHECKED)
+  await s.hidden.settled()
   const ravi = bearer((await signUp('ravi', pc())).body.session)
   assert.equal((await viewer('GET', '/v1/hidden')).status, 401, 'signed in only')
   const first = await hiddenNow(ravi)
@@ -3045,7 +3208,8 @@ test('the apps get the source check’s no-source titles as soon as its file cha
   // At a start, with the file damaged, its newest backup that reads is used.
   writeFileSync(join(dir, 'availability.backup-20261206.json'), JSON.stringify({ version: 1, titles: { 'old-2000': none } }))
   writeFileSync(join(dir, 'availability.backup-20261207.json'), JSON.stringify({ version: 1, titles: { 'lost-film-2001': none } }))
-  s = build(settings(), net, clock)
+  restart()
+  await s.hidden.settled()
   const restarted = bearer((await signIn('ravi', pc())).body.session)
   assert.deepEqual((await hiddenNow(restarted)).body.slugs, ['lost-film-2001'])
   // A check run the guard held marks nothing new: its file says so by itself (ok: false only
@@ -3053,6 +3217,47 @@ test('the apps get the source check’s no-source titles as soon as its file cha
   writeCheck({ 'lost-film-2001': some, 'x-2020': { ok: null } })
   s.hidden.refreshCheck()
   assert.deepEqual((await hiddenNow(restarted)).body.slugs, [])
+})
+
+test('until the served catalogue is open the check’s titles are left out; a restart serves the list from before at once', async () => {
+  writeCheck({ 'lost-film-2001': none, 'heat-1995': none })
+  s.hidden.refreshCheck()
+  const ravi = bearer((await signUp('ravi', pc())).body.session)
+  // No catalogue to tell Watcher's own or titles not out yet from the rest: none of the check's
+  // titles, and checked false, so the apps keep to their catalogue's own page.
+  const before = (await hiddenNow(ravi)).body
+  assert.deepEqual([before.slugs, before.checked], [[], false])
+  await admin('POST', '/hidden', { slug: 'old-2000' })
+  assert.deepEqual((await hiddenNow(ravi)).body.slugs, ['old-2000'], 'the admin’s still count')
+  // Open: the check's titles the catalogue has (heat isn't in this one).
+  await writeCatalogue('v1', CHECKED.filter((t) => t.slug !== 'heat-1995'))
+  s.hidden.refreshCheck()
+  await s.hidden.settled()
+  const open = (await hiddenNow(ravi)).body
+  assert.deepEqual([open.slugs, open.checked], [['lost-film-2001', 'old-2000'], true])
+  // Restarted: the same list, the same version, before the catalogue is even read, so no app
+  // fetches it again; and a stream opening is told that version.
+  restart()
+  assert.equal(s.hidden.version(), open.version)
+  const again = bearer((await signIn('ravi', pc())).body.session)
+  assert.equal((await hiddenNow(again, { 'if-none-match': `"${open.version}"` })).status, 304)
+  const stream = await live((await signIn('ravi', pc())).body.session)
+  assert.equal((await stream.next('hidden')).version, open.version)
+  await s.hidden.settled()
+  assert.equal(s.hidden.version(), open.version, 'the same once read')
+  stream.close()
+  // A catalogue that can never be read: the list from before is served only so long.
+  const { BOOT_MS } = await import('../src/hidden.js')
+  writeFileSync(join(dir, 'catalogue/watcher.db.gz'), 'not gzip')
+  writeFileSync(join(dir, 'catalogue/watcher.db.json'), JSON.stringify({ version: 'v9' }))
+  s.catalogue.close()
+  rmSync(join(dir, '.sources-catalogue.db'), { force: true })
+  now = Date.now()
+  restart()
+  await s.hidden.settled()
+  assert.equal(s.hidden.version(), open.version)
+  now += BOOT_MS
+  assert.deepEqual([s.hidden.served().slugs, s.hidden.served().checked], [['old-2000'], false])
 })
 
 test('the admin hides a title or shows one anyway, found by name, and every app is told at once', async () => {
@@ -3106,7 +3311,7 @@ test('the admin hides a title or shows one anyway, found by name, and every app 
   assert.equal(s.hidden.version(), greeted.version, 'the same list has the same version')
   assert.equal(logged('title_unhidden').length, 1)
   assert.equal(logged('title_show_anyway_undone').length, 1)
-  assert.equal(readdirSync(dir).filter((f) => f.startsWith('.hidden')).length, 0, 'the unpacked copy is gone')
+  assert.equal(readdirSync(dir).filter((f) => f.startsWith('.hidden') && f.endsWith('.db')).length, 0, 'no unpacked copy of its own')
   stream.close()
   // Kept across a restart.
   await admin('POST', '/hidden', { slug: 'heat-1995' })

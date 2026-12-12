@@ -1,5 +1,8 @@
 // Planning what to save of an HLS or DASH stream: the picture this device plays, an encrypted
-// start piece, and lists that don't follow their own rules. No host is asked: each list is given.
+// start piece, and lists that don't follow their own rules. No host is asked: each list is given
+// (but for how a host's refusals read, asked of one on this device).
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/downloads/playlists.dart';
 
@@ -170,6 +173,75 @@ void main() {
     expect(
       [for (final p in video.pieces) (p.url, p.from, p.to)],
       [('$_base/film.mp4', 100, 199), ('$_base/film.mp4', 200, 299)],
+    );
+  });
+
+  test('DASH in several periods is saved whole, or refused, never cut short', () async {
+    String period(String attributes, {String init = 'init.mp4', String media = 'v'}) =>
+        '<Period $attributes><AdaptationSet contentType="video" mimeType="video/mp4">'
+        '<SegmentTemplate timescale="1" duration="4" initialization="$init" '
+        'media="$media-\$Number\$.m4s"/><Representation id="v" bandwidth="1"/>'
+        '</AdaptationSet></Period>';
+    // The second period's length is until the stream ends; an empty marker period adds nothing.
+    final joined = await planDash(
+      '$_base/two.mpd',
+      _from({
+        '/two.mpd':
+            '<MPD type="static" mediaPresentationDuration="PT20S">'
+            '${period('id="1" duration="PT8S"')}<Period id="marker"/>'
+            '${period('id="2" start="PT8S"', media: 'w')}</MPD>',
+      }),
+    );
+    expect(
+      [for (final p in joined.video.pieces) Uri.parse(p.url).pathSegments.last],
+      ['v-1.m4s', 'v-2.m4s', 'w-1.m4s', 'w-2.m4s', 'w-3.m4s'],
+    );
+    expect(joined.video.start!.url, '$_base/init.mp4');
+    // Periods of another encoding (an advert with its own start piece) can't be joined.
+    await expectLater(
+      planDash(
+        '$_base/ad.mpd',
+        _from({
+          '/ad.mpd':
+              '<MPD type="static" mediaPresentationDuration="PT16S">'
+              '${period('duration="PT8S"')}${period('duration="PT8S"', init: 'ad.mp4')}</MPD>',
+        }),
+      ),
+      throwsA(isA<PlaylistError>().having((e) => e.message, 'message', contains('parts'))),
+    );
+  });
+
+  test('lengths with years and months read as they say', () {
+    expect(isoSeconds('P0Y0M0DT1H2M3.5S'), 3723.5);
+    expect(isoSeconds('PT1H30M'), 5400);
+    expect(isoSeconds('P1DT1S'), 86401);
+    expect(isoSeconds('P1M'), 30 * 86400, reason: 'months before the T');
+    expect(isoSeconds(null), 0);
+    expect(isoSeconds('soon'), 0);
+  });
+
+  test('a list refused is a refusal; busy or failing for now is tried again', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    server.listen((request) {
+      final status = int.parse(request.uri.pathSegments.last);
+      request.response.statusCode = status;
+      if (status == 429) request.response.headers.set('retry-after', '7');
+      request.response.close();
+    });
+    final at = 'http://127.0.0.1:${server.port}';
+    for (final status in [401, 403, 404, 410]) {
+      await expectLater(fetchText('$at/$status', const {}), throwsA(isA<PlaylistError>()));
+    }
+    for (final status in [429, 500, 502, 503]) {
+      await expectLater(
+        fetchText('$at/$status', const {}),
+        throwsA(isA<PlaylistUnavailable>().having((e) => e.status, 'status', status)),
+      );
+    }
+    await expectLater(
+      fetchText('$at/429', const {}),
+      throwsA(isA<PlaylistUnavailable>().having((e) => e.retryAfter, 'retryAfter', '7')),
     );
   });
 }

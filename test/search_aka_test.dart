@@ -61,15 +61,15 @@ void main() {
   test('a title is found by its other names', () {
     final all = Catalogue.readAll(build());
     expect(all.first.aka, 'ddlj');
-    expect(search('ddlj', '', all).single.title, 'Dilwale Dulhania Le Jayenge');
-    expect(search('k3g', '', all).single.slug, 'k3g-2001');
-    expect(search('kabhi khushi kabhi gum', '', all).single.slug, 'k3g-2001');
+    expect(search('ddlj', all).single.title, 'Dilwale Dulhania Le Jayenge');
+    expect(search('k3g', all).single.slug, 'k3g-2001');
+    expect(search('kabhi khushi kabhi gum', all).single.slug, 'k3g-2001');
   });
 
   test('a catalogue from before the other names searches as it did', () {
     final all = Catalogue.readAll(build(aka: false));
     expect(all.every((m) => m.aka.isEmpty), isTrue);
-    expect(search('ddlj', '', all), isEmpty);
-    expect(search('dilwale', '', all).single.slug, 'ddlj-1995');
+    expect(search('ddlj', all), isEmpty);
+    expect(search('dilwale', all).single.slug, 'ddlj-1995');
   });
 }

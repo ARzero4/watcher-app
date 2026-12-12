@@ -60,7 +60,7 @@ void main() {
     addTearDown(() => dir.deleteSync(recursive: true));
     // Off Wi-Fi nothing starts by itself, so the queue stays as it's set here.
     final d = Downloads(File('${dir.path}${Platform.pathSeparator}list.json'))
-      ..setSettings(folder: dir.path, wifiOnly: true)
+      ..setSettings(folder: dir.path, mobileData: MobileData.wifi)
       ..setNetwork(false);
     addTearDown(d.dispose);
     Download item(String id, String kind) => Download(
@@ -95,7 +95,7 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('folder');
     addTearDown(() => dir.deleteSync(recursive: true));
     final d = Downloads(File('${dir.path}${Platform.pathSeparator}list.json'))
-      ..setSettings(folder: dir.path, wifiOnly: true)
+      ..setSettings(folder: dir.path, mobileData: MobileData.wifi)
       ..setNetwork(false);
     addTearDown(d.dispose);
     final torrent =
@@ -120,7 +120,7 @@ void main() {
     final dir = Directory.systemTemp.createTempSync('folder');
     addTearDown(() => dir.deleteSync(recursive: true));
     final d = Downloads(File('${dir.path}${Platform.pathSeparator}list.json'))
-      ..setSettings(folder: dir.path, wifiOnly: true)
+      ..setSettings(folder: dir.path, mobileData: MobileData.wifi)
       ..setNetwork(false);
     addTearDown(d.dispose);
     final film = Download(

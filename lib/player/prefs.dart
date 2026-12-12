@@ -41,6 +41,8 @@ const retiredPrefs = {
   'nightMode',
   'skipButtons',
   'autoSkip',
+  // 11 Dec's cuts: the second subtitle language.
+  'subLang2',
 };
 
 // How far a key, a double tap, the media keys or a remote skip: fixed, as double taps add up and
@@ -79,9 +81,7 @@ const _defaults = <String, Object>{
   // turns them off and on, keeping the language.
   'subtitles': true,
   'subLang': 'eng',
-  // A second subtitle language shown under the first, smaller (learning a language, or two
-  // people watching); '' for none.
-  'subLang2': '',
+
   'audioLang': 'hin',
   'surround': 'automatic',
   'delays': <String, double>{},
@@ -111,9 +111,6 @@ const _defaults = <String, Object>{
   // On a phone: the film's sound carries on with the screen off or Watcher left, the picture
   // coming back on return (lib/android/background_sound.dart).
   'keepSound': false,
-  // No longer chosen (retiredPrefs): the lane loads ahead while paused except where data costs.
-  // Read only by the app's Settings until its row goes; never saved again.
-  'loadPaused': true,
   // On a phone's mobile data: the lane at full speed, as on Wi-Fi (more connections, reading
   // further ahead), rather than as a player reads, which uses less data on a film left early.
   'mobileFull': false,
@@ -138,6 +135,10 @@ class PlayerPrefs extends ChangeNotifier {
         }
         // Subtitles' old default, no language, can't be told from a choice: English now.
         if (e.key == 'subLang' && e.value == '') continue;
+        // A value of the wrong kind (a damaged or hand-edited file) is left at the default
+        // rather than failing where it's read; a forced aspect only as a ratio that reads.
+        if (_defaults.containsKey(e.key) && !_sameKind(e.value, _defaults[e.key])) continue;
+        if (e.key == 'aspect' && e.value != '' && ratioOf(e.value! as String) == null) continue;
         _chosen[e.key] = e.value;
       }
       values.addAll(_chosen);
@@ -308,6 +309,24 @@ class PlayerPrefs extends ChangeNotifier {
   });
 }
 
+bool _sameKind(Object? value, Object? usual) => switch (usual) {
+  bool() => value is bool,
+  num() => value is num,
+  String() => value is String,
+  Map() => value is Map,
+  List() => value is List,
+  _ => true,
+};
+
+// A forced aspect such as "16:9" as its width over height; null for one that doesn't read.
+double? ratioOf(String aspect) {
+  final parts = aspect.split(':');
+  if (parts.length != 2) return null;
+  final a = double.tryParse(parts[0]), b = double.tryParse(parts[1]);
+  if (a == null || b == null || !a.isFinite || !b.isFinite || a <= 0 || b <= 0) return null;
+  return a / b;
+}
+
 // What mpv is told for a picture setting: 0 means unchanged, and 100 is its limit.
 int level(double value) => ((value - 1) * 100).round().clamp(-100, 100);
 
@@ -320,9 +339,9 @@ int level(double value) => ((value - 1) * 100).round().clamp(-100, 100);
 }) {
   var x = zoom;
   var y = zoom;
-  if (aspect.isNotEmpty && width > 0 && height > 0) {
-    final [a, b] = aspect.split(':').map(double.parse).toList();
-    final ratio = a / b / (width / height);
+  final forced = ratioOf(aspect);
+  if (forced != null && width > 0 && height > 0) {
+    final ratio = forced / (width / height);
     if (ratio > 1) {
       y /= ratio;
     } else {
@@ -345,11 +364,7 @@ String bestFit({
   required double screenHeight,
 }) {
   if (width <= 0 || height <= 0 || screenWidth <= 0 || screenHeight <= 0) return 'contain';
-  var picture = width / height;
-  if (aspect.isNotEmpty) {
-    final [a, b] = aspect.split(':').map(double.parse).toList();
-    picture = a / b;
-  }
+  final picture = ratioOf(aspect) ?? width / height;
   final screen = screenWidth / screenHeight;
   final lost = 1 - min(picture, screen) / max(picture, screen);
   return lost <= fillsWithin ? 'cover' : 'contain';

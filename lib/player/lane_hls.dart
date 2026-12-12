@@ -44,9 +44,13 @@ class _List {
   final Uri uri;
   // A list of single pictures for previews, which the player doesn't read.
   final bool frames;
-  // Segments by number, and the start pieces (EXT-X-MAP) in the order found.
+  // Segments by number, and the start pieces (EXT-X-MAP) by the number each was given when
+  // found (its address on the lane: a live list's that it no longer names are let go, so the
+  // numbers aren't places in a list), and the start piece in force for each segment.
   final segs = SplayTreeMap<int, _Seg>();
-  final starts = <_Seg>[];
+  final starts = SplayTreeMap<int, _Seg>();
+  final startOf = <int, int>{};
+  int _nextStart = 0;
   // Where the player last asked, and whether it reads this list: only then is it fetched ahead.
   int? at;
   bool reading = false;
@@ -140,6 +144,15 @@ class _Mismatch implements Exception {
   const _Mismatch();
 }
 
+// A host too busy to answer now (429, 503): asked again, after what it said to wait if it did,
+// and with fewer at once from it.
+class _Busy implements Exception {
+  const _Busy(this.status, this.wait);
+
+  final int status;
+  final Duration? wait;
+}
+
 // A segment's bytes as they arrive. Its length is often known only once the host answers, or
 // once it's all here.
 class _Piece {
@@ -162,6 +175,10 @@ class _Piece {
   int? status;
   String? type;
   bool started = false, done = false, dropped = false;
+  // The player is waiting for it: it goes before any fetched ahead (see _Hls._makeRoom).
+  bool awaited = false;
+  // The request fetching it now, stopped at once when it's let go.
+  LaneRequest? request;
   Object? _error;
   Completer<void> _changed = Completer<void>();
 
@@ -171,8 +188,12 @@ class _Piece {
     final need = filled + chunk.length;
     if (need > _bytes.length) {
       final known = length ?? most;
-      final room = known != null && known >= need ? known : max(need, _bytes.length * 2);
-      _bytes = Uint8List(max(room, 256 * 1024))..setRange(0, filled, _bytes);
+      // Its length known: just that (a start piece is a few hundred bytes); otherwise room to
+      // grow into.
+      final room = known != null && known >= need
+          ? known
+          : max(max(need, _bytes.length * 2), 256 * 1024);
+      _bytes = Uint8List(room)..setRange(0, filled, _bytes);
     }
     _bytes.setRange(filled, need, chunk);
     filled = need;
@@ -189,7 +210,7 @@ class _Piece {
     done = true;
     length = filled;
     // Memory set aside past its end (its length wasn't known as it came) is given back.
-    if (_bytes.length - filled > 256 * 1024) _bytes = Uint8List.fromList(view(0, filled));
+    if (_bytes.length - filled > 64 * 1024) _bytes = Uint8List.fromList(view(0, filled));
     _tell();
   }
 
@@ -256,7 +277,8 @@ String? tsStreams(Uint8List b) {
     if (p == null || b[at + 1] & 0x40 == 0) continue;
     // Past the pointer to where the table starts.
     final t = p + 1 + b[p];
-    if (t + 8 > at + 188) continue;
+    // The table's head, as far as the stream map's (PMT) programme info length.
+    if (t + 12 > at + 188) continue;
     final length = (b[t + 1] & 0x0f) << 8 | b[t + 2];
     final end = min(t + 3 + length - 4, at + 188);
     if (pid(at) == 0 && b[t] == 0x00) {
@@ -311,9 +333,10 @@ class _Hls extends _Film {
   // track and subtitles offered with it.
   int? _slot, _choice;
   _Media? _sound;
-  // Pictures found not to line up with the one offered (or whose host wouldn't give a segment
-  // the lane stepped to), and what streams each carries.
-  final _unlike = <int>{};
+  // Pictures not stepped to, until when: found not to carry the same streams as the one offered
+  // (null: for good), or whose host wouldn't give a segment the lane stepped to (a while), and
+  // what streams each carries.
+  final _unlike = <int, DateTime?>{};
   final _streams = <int, String?>{};
   // The speed of the last moments, in bytes a second, over a short and a longer memory; how much
   // has been measured; and when the picture last changed.
@@ -355,13 +378,52 @@ class _Hls extends _Film {
     _tidy = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
   }
 
-  // Development only: whether the ticks are running.
-  bool get ticking => _tidy != null;
-
   // At full speed, segments fetched at once in all and from one host, and how many seconds are
   // kept ready ahead of the player; otherwise as a player fetches them, with one more on the way.
   static int get atOnce => !FastLane.full ? 2 : (Platform.isAndroid ? 6 : 8);
   static int get perHost => !FastLane.full ? 2 : 4;
+
+  // Each host's most at once for this film (by scheme, name and port): [perHost], or fewer when
+  // the lane learned the host refuses past a few (_Host's limit, from any film), and one fewer
+  // each time it says it's too busy (429, 503); and until when it asked not to be asked ahead
+  // (its Retry-After, a minute at most).
+  final _hostMost = <String, int>{};
+  final _hostRest = <String, DateTime>{};
+
+  int _mostFrom(Uri u) {
+    final origin = _Host._origin(u);
+    final had = _hostMost[origin];
+    if (had != null) return had;
+    final limit = _Host._learned[origin]?.limit;
+    return limit == null ? perHost : limit.clamp(1, perHost);
+  }
+
+  bool _resting(Uri u, DateTime now) {
+    final until = _hostRest[_Host._origin(u)];
+    return until != null && now.isBefore(until);
+  }
+
+  // A host said it's too busy with [working] of this film's under way to it.
+  void _busyHost(Uri u, int working, Duration? wait) {
+    final origin = _Host._origin(u);
+    _hostMost[origin] = max(1, min(_mostFrom(u), working) - 1);
+    if (wait != null && wait > Duration.zero) {
+      final until = DateTime.now().add(
+        wait > const Duration(minutes: 1) ? const Duration(minutes: 1) : wait,
+      );
+      final had = _hostRest[origin];
+      if (had == null || until.isAfter(had)) _hostRest[origin] = until;
+    }
+  }
+
+  // Fetches under way from [u]'s host.
+  int _workingAt(Uri u) {
+    final origin = _Host._origin(u);
+    return _pieces.values
+        .where((p) => p.started && !p.done && !p.failed && _Host._origin(p.seg.uri) == origin)
+        .length;
+  }
+
   static double get target => !FastLane.full ? 20 : (Platform.isAndroid ? 30 : 60);
   // The most held in memory at once, so 4K segments don't pile up on a phone.
   static int get _most => (Platform.isAndroid ? 96 : 192) * 1024 * 1024;
@@ -427,6 +489,7 @@ class _Hls extends _Film {
       _rewriteList(0, main.text, main.base, base);
       return _goLive([0]);
     }
+    if (!_safe(main.text, main.base)) return false;
     _main = main;
     _readMain(main.text, main.base);
     if (_variants.isEmpty) return false;
@@ -595,13 +658,13 @@ class _Hls extends _Film {
             .skip(i + 1)
             .map((l) => l.trim())
             .firstWhere((l) => l.isNotEmpty && !l.startsWith('#'), orElse: () => '');
-        final u = at.resolve(next);
-        if (next.isEmpty || !_web(u)) continue;
+        final u = _resolve(at, next);
+        if (next.isEmpty || u == null || !_web(u)) continue;
         _variants.add(_Variant(_list(u), line, _attributes(line)));
       } else if (line.startsWith('#EXT-X-MEDIA:')) {
         final a = _attributes(line);
         final address = a['URI'];
-        final u = address == null ? null : at.resolve(address);
+        final u = address == null ? null : _resolve(at, address);
         _medias.add(_Media(line, a, u != null && _web(u) ? _list(u) : null));
       }
     }
@@ -628,8 +691,10 @@ class _Hls extends _Film {
         ..at = at
         ..reading = true
         ..used = now;
-      for (final (j, s) in list.starts.indexed) {
-        _early('i$n/$j', s);
+      // The start piece in force where the player reads first (and, resuming, at the opening it
+      // reads before that), not every one the list names: a live list's earlier ones are past.
+      for (final j in {?list.startOf[at + 1], if (resuming && !live) ?list.startOf[first]}) {
+        if (list.starts[j] case final s?) _early('i$n/$j', s);
       }
       if (resuming && !live && at > first) {
         list
@@ -682,7 +747,9 @@ class _Hls extends _Film {
   // with a key are handed over unlocked, so they can stand in too.
   bool _steppable(int n) {
     final list = lists[n];
-    return list.ended && list.starts.isEmpty && list.segs.isNotEmpty;
+    // A DASH track's list is the lane's own (made, not read from a host), and DASH pictures
+    // don't step: its address is the DASH list's, which isn't an HLS one to read.
+    return list.make == null && list.ended && list.starts.isEmpty && list.segs.isNotEmpty;
   }
 
   // Whether the picture in list [n] can be stepped from or to, either kind: MPEG-TS
@@ -698,7 +765,7 @@ class _Hls extends _Film {
         list.ended &&
         list.segs.isNotEmpty &&
         list.starts.length == 1 &&
-        list.starts.single.key == null;
+        list.starts.values.single.key == null;
   }
 
   bool _fmp4(int n) => lists[n].starts.isNotEmpty;
@@ -711,7 +778,8 @@ class _Hls extends _Film {
 
   _Init? _initOf(int n) {
     if (_inits.containsKey(n)) return _inits[n];
-    final piece = _pieces['i$n/0'];
+    final starts = lists[n].starts;
+    final piece = starts.isEmpty ? null : _pieces['i$n/${starts.firstKey()}'];
     final bytes =
         _initBytes[n] ?? (piece != null && piece.done ? piece.view(0, piece.filled) : null);
     if (bytes == null) return null;
@@ -733,7 +801,7 @@ class _Hls extends _Film {
             lists[v.list].kept = t;
             _rewriteList(v.list, t.text, t.base, base);
             if (!_fmp4(slot.list) || !_canStep(v.list) || !_fmp4(v.list)) return;
-            final start = lists[v.list].starts.single;
+            final start = lists[v.list].starts.values.single;
             final bytes = start.from == null
                 ? (await _whole(start.uri).catchError((Object _) => null))?.bytes
                 : await _bytesOf(start.uri, start.from!, start.to!);
@@ -772,9 +840,17 @@ class _Hls extends _Film {
     final seen = <int>{};
     return [
       for (final v in _variants)
-        if (seen.add(v.list) && (v.list == slot || (!_unlike.contains(v.list) && _aligned(v.list))))
-          v,
+        if (seen.add(v.list) && (v.list == slot || (_liked(v.list) && _aligned(v.list)))) v,
     ]..sort((a, b) => a.bandwidth - b.bandwidth);
+  }
+
+  // Whether picture [n] may be stepped to now (see [_unlike]).
+  bool _liked(int n) {
+    if (!_unlike.containsKey(n)) return true;
+    final until = _unlike[n];
+    if (until == null || DateTime.now().isBefore(until)) return false;
+    _unlike.remove(n);
+    return true;
   }
 
   // Seconds of the picture here ahead of where the player reads.
@@ -896,9 +972,10 @@ class _Hls extends _Film {
   }
 
   // Whether the lane can carry a list as it is: its keys are plain AES-128 from a web address
-  // (or none), which the lane unlocks, and its segments are on the web. Anything else, such as
-  // a stream protected for other players (SAMPLE-AES, a key in another format), is left to the
-  // player.
+  // (or none), which the lane unlocks, and its segments, start pieces and other lists are on the
+  // web. Anything else, such as a stream protected for other players (SAMPLE-AES, a key in
+  // another format), or one that points the player at a file on this device or an address that
+  // doesn't read, is left to the player.
   static bool _safe(String text, Uri base) {
     for (final raw in const LineSplitter().convert(text)) {
       final line = raw.trim();
@@ -910,15 +987,30 @@ class _Hls extends _Film {
         final format = a['KEYFORMAT'];
         if (format != null && format != 'identity') return false;
         final key = a['URI'];
-        if (key == null || !_web(base.resolve(key))) return false;
-      } else if (line.isNotEmpty && !line.startsWith('#') && !_web(base.resolve(line))) {
+        if (key == null || !_web(_resolve(base, key))) return false;
+      } else if (line.startsWith('#')) {
+        // Any other tag's address (a start piece, another list, a preview's).
+        final address = line.contains('URI=') ? _attributes(line)['URI'] : null;
+        if (address != null && !_web(_resolve(base, address))) return false;
+      } else if (line.isNotEmpty && !_web(_resolve(base, line))) {
         return false;
       }
     }
     return true;
   }
 
-  static bool _web(Uri u) => u.isScheme('http') || u.isScheme('https');
+  static bool _web(Uri? u) => u != null && (u.isScheme('http') || u.isScheme('https'));
+
+  // [address] as read from [base]; null when it doesn't read as an address.
+  static Uri? _resolve(Uri base, String address) {
+    final u = Uri.tryParse(address.trim());
+    if (u == null) return null;
+    try {
+      return base.resolveUri(u);
+    } on Object {
+      return null;
+    }
+  }
 
   static Map<String, String> _attributes(String line) => {
     for (final m in RegExp(r'([A-Z0-9-]+)=("([^"]*)"|[^,]*)').allMatches(line))
@@ -983,9 +1075,10 @@ class _Hls extends _Film {
     final main = _main!;
     final picture = _variantOf(_slot!)!;
     final out = StringBuffer('#EXTM3U\n');
+    // (The main list was found safe (see [_safe]): every address in it is on the web.)
     String here(Map<String, String> a, String line) => line.replaceFirstMapped(_uriAttribute, (m) {
-      final u = main.base.resolve(m[1]!);
-      return _web(u) ? 'URI="$at/l/${_list(u)}/${_name(u, list: true)}"' : 'URI="$u"';
+      final u = _resolve(main.base, m[1]!);
+      return u != null && _web(u) ? 'URI="$at/l/${_list(u)}/${_name(u, list: true)}"' : 'URI=""';
     });
     for (final raw in const LineSplitter().convert(main.text)) {
       final line = raw.trim();
@@ -1020,7 +1113,7 @@ class _Hls extends _Film {
 
   // Any other address in a tag, made whole, as it no longer sits beside the host's list.
   static String _absolute(String line, Uri at) =>
-      line.replaceFirstMapped(_uriAttribute, (m) => 'URI="${at.resolve(m[1]!)}"');
+      line.replaceFirstMapped(_uriAttribute, (m) => 'URI="${_resolve(at, m[1]!) ?? ''}"');
 
   // A list of segments with each segment and start piece pointing to [here]. Byte ranges go:
   // each of the lane's segments is just those bytes. Keys go too: the lane unlocks each segment
@@ -1038,6 +1131,9 @@ class _Hls extends _Film {
     // Where a range with no start begins: after the last one from the same file.
     final next = <Uri, int>{};
     final listed = <int>{};
+    // The start piece in force, and those the list names.
+    int? start;
+    final named = <int>{};
     for (final raw in const LineSplitter().convert(text)) {
       final line = raw.trim();
       if (line.isEmpty) continue;
@@ -1054,25 +1150,28 @@ class _Hls extends _Film {
         (from, to) = _range(line.substring(17), null);
       } else if (line.startsWith('#EXT-X-MAP:')) {
         final a = _attributes(line);
-        final u = at.resolve(a['URI'] ?? '');
-        if (!_web(u)) {
-          out.writeln(_absolute(line, at));
-          continue;
-        }
+        final u = _resolve(at, a['URI'] ?? '');
+        // Not reached: a list with a start piece off the web plays directly (_safe).
+        if (u == null || !_web(u)) continue;
         final (f, t) = a['BYTERANGE'] == null ? (null, null) : _range(a['BYTERANGE']!, 0);
         // Locked with the key in force, as the following segment is (mpv does the same).
-        final start = _Seg(u, f, t, 0, key, ivFor(number));
-        var j = list.starts.indexWhere((s) => s.uri == u && s.from == f && s.to == t);
-        if (j < 0) {
-          list.starts.add(start);
-          j = list.starts.length - 1;
+        var j = list.starts.entries
+            .where((e) => e.value.uri == u && e.value.from == f && e.value.to == t)
+            .firstOrNull
+            ?.key;
+        if (j == null) {
+          j = list._nextStart++;
+          list.starts[j] = _Seg(u, f, t, 0, key, ivFor(number));
         }
+        start = j;
+        named.add(j);
         out.writeln('#EXT-X-MAP:URI="$here/i/$n/$j/${_name(u)}"');
       } else if (line.startsWith('#EXT-X-KEY:')) {
         final a = _attributes(line);
         final method = a['METHOD'] ?? 'NONE';
         if (method == 'AES-128' && a['URI'] != null) {
-          key = at.resolve(a['URI']!);
+          // (Found on the web by [_safe] before any list is rewritten.)
+          key = _resolve(at, a['URI']!);
           iv = a['IV'] == null ? null : _hex(a['IV']!);
         } else if (method == 'NONE') {
           key = iv = null;
@@ -1081,7 +1180,14 @@ class _Hls extends _Film {
           out.writeln(_absolute(line, at));
         }
       } else if (!line.startsWith('#')) {
-        final u = at.resolve(line);
+        final u = _resolve(at, line);
+        if (u == null) {
+          // Not reached: a list with an address that doesn't read plays directly (_safe).
+          number++;
+          from = to = null;
+          seconds = 0;
+          continue;
+        }
         if (from != null && to == null) {
           // A range with only a length: from where the last one ended.
           final length = from;
@@ -1091,6 +1197,7 @@ class _Hls extends _Film {
         if (to != null) next[u] = to + 1;
         if (_web(u)) {
           list.segs[number] = _Seg(u, from, to, seconds, key, ivFor(number));
+          if (start != null) list.startOf[number] = start;
           listed.add(number);
           out.writeln('$here/s/$n/$number/${_segName(u, fmp4: list.starts.isNotEmpty)}');
         } else {
@@ -1105,10 +1212,20 @@ class _Hls extends _Film {
     }
     list.ended = text.contains('#EXT-X-ENDLIST');
     list.listed = listed.toList()..sort();
-    // A live list moves on: segments it no longer names are forgotten, past a few.
+    // A live list moves on: segments it no longer names are forgotten, past a few, and so are
+    // start pieces neither it nor those few name (a live stream whose start piece's address
+    // changes, with a fresh token or for each break, would otherwise keep every one).
     if (listed.isNotEmpty) {
       final oldest = listed.reduce(min) - 8;
       list.segs.removeWhere((k, _) => k < oldest);
+      list.startOf.removeWhere((k, _) => k < oldest);
+    }
+    if (!list.ended) {
+      final keep = {...named, ...list.startOf.values};
+      for (final j in list.starts.keys.where((j) => !keep.contains(j)).toList()) {
+        list.starts.remove(j);
+        if (_pieces.remove('i$n/$j') case final p?) _letGo(p);
+      }
     }
     return '$out';
   }
@@ -1306,7 +1423,8 @@ class _Hls extends _Film {
     if (!still) _wake();
     try {
       final kind = path.firstOrNull;
-      final n = path.length > 1 ? int.tryParse(path[1]) : null;
+      final at = path.length > 1 ? int.tryParse(path[1]) : null;
+      final n = at != null && at >= 0 ? at : null;
       switch (still && _live ? null : kind) {
         case 'm':
           if (_main == null) return await _sendList(request, 0, here);
@@ -1331,29 +1449,86 @@ class _Hls extends _Film {
           list.window = null;
           if (n == _slot) _asked(list, number);
           if (piece == null && await _refuse(request, key)) return;
-          piece ??= _pieces[key] = _newPiece(n, number);
-          if (!piece.started) _start(key, piece);
+          // (Another may have started it while the refusal was looked up.)
+          piece = _pieces[key] ??= _newPiece(n, number);
+          piece.awaited = true;
+          if (!piece.started) {
+            _makeRoom(piece);
+            _start(key, piece);
+          }
           _pump();
           return await _send(request, piece);
         case 'i' when n != null && n < lists.length && path.length > 2:
           final j = int.tryParse(path[2]);
-          final starts = lists[n].starts;
-          if (j == null || j >= starts.length) break;
+          final start = j == null ? null : lists[n].starts[j];
+          if (start == null) break;
           final key = 'i$n/$j';
           if (_pieces[key] == null && await _refuse(request, key)) return;
-          final piece = _pieces[key] ??= _Piece(starts[j]);
-          if (!piece.started) _start(key, piece);
+          final piece = _pieces[key] ??= _Piece(start);
+          piece.awaited = true;
+          if (!piece.started) {
+            _makeRoom(piece);
+            _start(key, piece);
+          }
           return await _send(request, piece);
       }
       response.statusCode = HttpStatus.notFound;
       await response.close();
     } on Object {
+      // Something went wrong before an answer was sent: the player hears so, rather than an
+      // empty list or segment. (Once the answer has begun its status can't change.)
+      try {
+        response.statusCode = HttpStatus.badGateway;
+      } on Object {
+        // Already begun.
+      }
       try {
         await response.close();
       } on Object {
         // Already gone.
       }
     }
+  }
+
+  // The player waits for [piece], whose host has its most at once under way for this film:
+  // the fetch ahead furthest from where its list is read (one the player isn't waiting for) is
+  // let go, so the one waited for doesn't queue behind it, or go over what the host allows.
+  void _makeRoom(_Piece piece) {
+    final uri = piece.seg.uri;
+    if (_workingAt(uri) < _mostFrom(uri) && _running < atOnce) return;
+    final origin = _Host._origin(uri);
+    final mine = [
+      for (final e in _pieces.entries)
+        if (e.value.started &&
+            !e.value.done &&
+            !e.value.failed &&
+            !e.value.awaited &&
+            e.value.list != null &&
+            _Host._origin(e.value.seg.uri) == origin)
+          e,
+    ];
+    if (mine.isEmpty) return;
+    final now = DateTime.now();
+    // How far it is from where its list is read, or where a film resuming part-way resumes.
+    int far(_Piece p) {
+      final list = lists[p.list!];
+      final resume = list.resuming(now);
+      final from = (p.number! - (list.at ?? 0)).abs();
+      return resume == null ? from : min(from, (p.number! - resume).abs());
+    }
+
+    final e = mine.reduce((a, b) => far(a.value) >= far(b.value) ? a : b);
+    _pieces.remove(e.key);
+    _letGo(e.value);
+  }
+
+  // A piece no one will read: its fetch stops at once, so its connection is free for the next
+  // (after a seek, the stretch skipped would otherwise hold the host's connections a while).
+  static void _letGo(_Piece p) {
+    p
+      ..dropped = true
+      ..fail(const HttpException('Let go'));
+    p.request?.abort(const HttpException('Let go'));
   }
 
   // A segment that failed a moment ago is answered as it was then, without asking the host:
@@ -1397,6 +1572,13 @@ class _Hls extends _Film {
     if (got == null || !list.ended) list.kept = null;
     try {
       got ??= list.make != null ? await list.make!() : await _text(list.uri);
+      // A list that now points somewhere the lane won't send the player (see [_safe]).
+      if (got != null && !_safe(got.text, got.base)) {
+        list.kept = null;
+        request.response.statusCode = HttpStatus.badGateway;
+        await request.response.close();
+        return;
+      }
     } on _HostSaid catch (e) {
       // A live list's host in trouble for a moment: the last list again, which the player
       // reads as nothing new yet, rather than an error that can end the stream.
@@ -1632,14 +1814,15 @@ class _Hls extends _Film {
     bool idle(_List l) => now.difference(l.used) > const Duration(seconds: 20);
     void drop(String key, _Piece p) {
       _pieces.remove(key);
-      p
-        ..dropped = true
-        ..fail(const HttpException('Let go'));
+      _letGo(p);
     }
 
     for (final e in _pieces.entries.toList()) {
       final p = e.value;
-      if (p.list == null) continue;
+      if (p.list == null) {
+        if (!_startWanted(e.key, now)) drop(e.key, p);
+        continue;
+      }
       final list = lists[p.list!];
       final number = p.number!;
       bool within(int? at) =>
@@ -1672,7 +1855,7 @@ class _Hls extends _Film {
     final live = _pieces.values.where((p) => p.started && !p.done && !p.failed).toList();
     var running = live.length;
     final byHost = <String, int>{};
-    String hostOf(Uri u) => '${u.host}:${u.port}';
+    String hostOf(Uri u) => _Host._origin(u);
     for (final p in live) {
       byHost.update(hostOf(p.seg.uri), (n) => n + 1, ifAbsent: () => 1);
     }
@@ -1698,7 +1881,11 @@ class _Hls extends _Film {
       if (running >= atOnce || held >= _most) break;
       final piece = _pieces[key] ?? _newPiece(n, number);
       final host = hostOf(piece.seg.uri);
-      if ((byHost[host] ?? 0) >= perHost || !_roomAt(piece.seg.uri)) continue;
+      if ((byHost[host] ?? 0) >= _mostFrom(piece.seg.uri) ||
+          _resting(piece.seg.uri, now) ||
+          !_roomAt(piece.seg.uri)) {
+        continue;
+      }
       _pieces[key] = piece;
       _start(key, piece);
       running++;
@@ -1708,6 +1895,26 @@ class _Hls extends _Film {
       held += piece.seg.length ?? (bits > 0 ? (bits * piece.seg.seconds / 8).round() : 0);
       if (piece.seg.length == null && bits == 0) held += 2 * 1024 * 1024;
     }
+  }
+
+  // Whether start piece [key] ("i<list>/<number>") is still wanted: its list still names it, and
+  // for a live list, it's in force where the player reads (or the player is waiting for it). A
+  // film with an end keeps its few.
+  bool _startWanted(String key, DateTime now) {
+    final m = RegExp(r'^i(\d+)/(\d+)$').firstMatch(key);
+    if (m == null) return true;
+    final n = int.parse(m[1]!), j = int.parse(m[2]!);
+    if (n >= lists.length) return false;
+    final list = lists[n];
+    if (!list.starts.containsKey(j)) return false;
+    final piece = _pieces[key];
+    if (list.ended || (piece != null && piece.awaited && !piece.done)) return true;
+    final at = list.at;
+    if (at == null) return true;
+    for (var k = at - 1; k <= at + liveAhead + 1; k++) {
+      if (list.startOf[k] == j) return true;
+    }
+    return false;
   }
 
   // Fetches one piece, carrying on after a dropped connection from the byte it reached, and
@@ -1729,14 +1936,24 @@ class _Hls extends _Film {
     _Seg? unlocking;
     var got = 0;
     int? size;
+    // How long the host last asked to be left (Retry-After).
+    Duration? rest;
     while (!piece.done) {
       final seg = piece.seg;
       if (_closed || piece.dropped) throw const HttpException('Stopped');
-      // A picture stepped to whose segment keeps failing: the picture offered instead.
-      if (tries >= 2 && _fallBack(piece)) tries = 0;
+      // A picture stepped to whose segment keeps failing: the picture offered instead, for this
+      // segment and a while (it may be a moment's trouble), not for good.
+      if (tries >= 2 && _fallBack(piece, forGood: false)) tries = 0;
       if (tries >= 6) throw last ?? const HttpException('Stopped');
       if (tries > 0) {
-        await Future<void>.delayed(Duration(milliseconds: min(8000, 500 << (tries - 1))));
+        var wait = Duration(milliseconds: min(8000, 500 << (tries - 1)));
+        // A host that said how long to wait is waited for that long (a minute at most).
+        if (rest != null && rest > wait) {
+          wait = rest > const Duration(minutes: 1) ? const Duration(minutes: 1) : rest;
+        }
+        rest = null;
+        await Future<void>.delayed(wait);
+        if (_closed || piece.dropped) throw const HttpException('Stopped');
       }
       final locked = seg.key != null;
       // Nothing handed over yet, or another segment now: it's unlocked from its start.
@@ -1759,7 +1976,8 @@ class _Hls extends _Film {
       try {
         request = await _laneGet(FastLane._clientFor(seg.uri), seg.uri);
         _asking.add(request);
-        if (_closed) {
+        piece.request = request;
+        if (_closed || piece.dropped) {
           request.abort();
           throw const HttpException('Stopped');
         }
@@ -1775,9 +1993,15 @@ class _Hls extends _Film {
         final packed = _packed(response);
         if ((!ranged && status != 200) || (packed && (start > 0 || seg.to != null))) {
           FastLane._discard(response);
+          // Too busy: fewer at once from that host, and as long a wait as it asked for.
+          if (status == 429 || status == 503) {
+            final wait = _retryAfter(response.header(HttpHeaders.retryAfterHeader));
+            _busyHost(seg.uri, _workingAt(seg.uri), wait);
+            throw _Busy(status, wait);
+          }
           // A refusal that asking again won't change is the player's to hear; others are tried
           // again.
-          if (status >= 400 && status < 500 && status != 408 && status != 429) {
+          if (status >= 400 && status < 500 && status != 408) {
             throw _HostSaid(status);
           }
           throw HttpException('Host answered $status');
@@ -1902,11 +2126,13 @@ class _Hls extends _Film {
             opener != null && !_closed && !piece.dropped && (size != null ? got >= size : !cut);
         if (opened) take(opener.close());
         if (waiting != null) {
-          // A fragmented-MP4 segment that came short is fetched again whole.
+          // A segment that came short (or was let go, after a seek) before enough of it was here
+          // to check: fetched again from its start, and nothing judged of its picture. Only one
+          // all here is checked, however short.
           final all = opener != null
               ? opened
               : (piece.length != null ? waiting!.length >= piece.length! : !cut);
-          if (fmp4 && !all) {
+          if (!all || piece.dropped || _closed) {
             waiting = null;
           } else {
             release();
@@ -1931,11 +2157,14 @@ class _Hls extends _Film {
         }
         // From a picture stepped to: the picture offered instead, rather than the player
         // hearing a refusal for a segment it can have.
-        if (_fallBack(piece)) {
+        if (_fallBack(piece, forGood: false, minutes: 10)) {
           tries = 0;
           continue;
         }
         rethrow;
+      } on _Busy catch (e) {
+        last = HttpException('Host answered ${e.status}');
+        rest = e.wait;
       } on _Mismatch {
         // That picture doesn't carry the same streams: never again, and this segment comes from
         // the picture offered.
@@ -1948,6 +2177,7 @@ class _Hls extends _Film {
       } finally {
         _give(account);
         if (request != null) _asking.remove(request);
+        if (identical(piece.request, request)) piece.request = null;
       }
       if (piece.filled > before) {
         tries = 0;
@@ -1981,7 +2211,7 @@ class _Hls extends _Film {
     } on Object {
       return false;
     }
-    if (got == null || _closed || piece.dropped) return false;
+    if (got == null || _closed || piece.dropped || !_safe(got.text, got.base)) return false;
     _rewriteList(n, got.text, got.base, base);
     if (list.ended) list.kept = got;
     final fresh = list.segs[number];
@@ -2025,16 +2255,21 @@ class _Hls extends _Film {
   }
 
   // Segment [piece] of the picture offered, being fetched from a picture stepped to, comes from
-  // the picture offered instead, and the lane doesn't step to that picture again: its segments
-  // don't carry the same streams, or its host won't give them. False when there's nothing to
+  // the picture offered instead, and the lane doesn't step to that picture again: for good when
+  // its segments don't carry the same streams; for [minutes] when its host refused, or a minute
+  // when its segment kept failing (it may be a moment's trouble). False when there's nothing to
   // fall back to: it is the picture offered, or some of it was handed over already.
-  bool _fallBack(_Piece piece) {
+  bool _fallBack(_Piece piece, {bool forGood = true, int minutes = 1}) {
     final slot = _slot, variant = piece.variant;
     if (slot == null || piece.list != slot || variant == null || variant == slot) return false;
     if (piece.filled > 0) return false;
     final own = lists[slot].segs[piece.number!];
     if (own == null) return false;
-    _unlike.add(variant);
+    if (forGood) {
+      _unlike[variant] = null;
+    } else if (!_unlike.containsKey(variant) || _unlike[variant] != null) {
+      _unlike[variant] = DateTime.now().add(Duration(minutes: minutes));
+    }
     if (_choice == variant) _choice = slot;
     piece
       ..seg = own

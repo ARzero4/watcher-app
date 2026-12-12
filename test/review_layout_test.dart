@@ -8,7 +8,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/browse/dropdown.dart';
-import 'package:watcher/browse/my_list_page.dart' show ListChip;
+import 'package:watcher/design/chip_row.dart';
 import 'package:watcher/browse/person_page.dart' show PersonButton;
 import 'package:watcher/browse/results_view.dart';
 import 'package:watcher/data/catalogue.dart' as data;
@@ -111,10 +111,12 @@ void main() {
   group('the header', () {
     const widths = [721.0, 850.0, 1000.0, 1200.0, 1366.0, 1400.0, 1401.0, 1600.0, 1920.0, 2560.0];
 
-    test('the wordmark starts and the last icon ends at the page\'s edges', () {
+    test('the wordmark starts and the last icon ends at the window\'s edge margin', () {
       for (final w in widths) {
         final e = Header.edgesFor(w);
-        final g = gutter(w);
+        // The window's own margin, as Home's shelves have, not the page's 1600 column: the
+        // header sits the same on every page however wide the window.
+        final g = edge(w);
         if (e.inline) {
           // No room in the margin: the arrow in the row, on the page's edge.
           expect(e.left, moreOrLessEquals(g), reason: 'at $w');
@@ -163,14 +165,13 @@ void main() {
                 width: 210,
                 child: Dropdown(
                   label: 'Sort by',
-                  single: true,
                   options: const [Option('a', 'A to Z', -1)],
                   chosen: const ['a'],
                   onToggle: (_) {},
                 ),
               ),
               FilterButton(label: 'Select', onTap: () {}),
-              ViewSwitch(place: 'mylist', choice: choice),
+              ViewSwitch(choice: choice),
               PersonButton(label: 'Movies', onTap: () {}),
             ],
           ),
@@ -276,20 +277,18 @@ void main() {
         home: CustomScrollView(
           controller: scroll,
           slivers: [
-            SliverToBoxAdapter(
-              child: MovingShelves(
-                head: const SizedBox(height: 600),
-                router: AppRouter(),
-                shelves: [
-                  for (var s = 0; s < 6; s++)
-                    data.Shelf(
-                      title: 'Shelf $s',
-                      href: null,
-                      id: 'shelf-$s',
-                      rows: [for (var i = 0; i < 30; i++) film(s * 100 + i)],
-                    ),
-                ],
-              ),
+            MovingShelves(
+              head: const SizedBox(height: 600),
+              router: AppRouter(),
+              shelves: [
+                for (var s = 0; s < 6; s++)
+                  data.Shelf(
+                    title: 'Shelf $s',
+                    href: null,
+                    id: 'shelf-$s',
+                    rows: [for (var i = 0; i < 30; i++) film(s * 100 + i)],
+                  ),
+              ],
             ),
           ],
         ),

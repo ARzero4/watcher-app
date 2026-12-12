@@ -235,12 +235,14 @@ void main() {
       rows: [for (var i = 0; i < 20; i++) film(id.hashCode % 1000 * 100 + i)],
     );
     Widget page(List<String> ids) => MaterialApp(
-      home: SingleChildScrollView(
-        child: MovingShelves(
-          head: const SizedBox(height: 10),
-          router: AppRouter(),
-          shelves: [for (final id in ids) shelf(id)],
-        ),
+      home: CustomScrollView(
+        slivers: [
+          MovingShelves(
+            head: const SizedBox(height: 10),
+            router: AppRouter(),
+            shelves: [for (final id in ids) shelf(id)],
+          ),
+        ],
       ),
     );
     Map<String, (int, Trail)> ways() => {
@@ -376,4 +378,139 @@ void main() {
     expect(shownTitles(tester).intersection(left), hasLength(greaterThan(left.length - 2)));
     await tester.pumpWidget(const SizedBox());
   });
+
+  group('a shelf brought back', () {
+    Widget shelf(List<data.Title> rows, Set<String> seen, Trail trail, {int direction = 1}) =>
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: Conveyor(
+                shelf: data.Shelf(title: 'Shelf', href: null, rows: rows, id: 'shelf'),
+                seen: seen,
+                direction: direction,
+                trail: trail,
+                onOpen: (_) {},
+                onHead: null,
+              ),
+            ),
+          ),
+        );
+
+    Future<Trail> setUpScreen(WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final trail = Trail();
+      addTearDown(trail.dispose);
+      return trail;
+    }
+
+    testWidgets('with its list changed, it starts afresh with its own titles, not blank', (
+      tester,
+    ) async {
+      final trail = await setUpScreen(tester);
+      final seen = <String>{};
+      final rows = [for (var i = 0; i < 5; i++) film(i)];
+      await tester.pumpWidget(shelf(rows, seen, trail));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(shownTitles(tester), isNotEmpty);
+      await tester.pumpWidget(const SizedBox());
+      // A title gone from it (hidden, or a newer catalogue): it can't come back as it was.
+      await tester.pumpWidget(shelf(rows.sublist(0, 4), seen, trail));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(shownTitles(tester), isNotEmpty);
+      expect(shownTitles(tester).every((t) => t != 'Film 4'), isTrue);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('with other titles in a list as long (another country), it shows those', (
+      tester,
+    ) async {
+      final trail = await setUpScreen(tester);
+      final seen = <String>{};
+      await tester.pumpWidget(shelf([for (var i = 0; i < 8; i++) film(i)], seen, trail));
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(shelf([for (var i = 20; i < 28; i++) film(i)], seen, trail));
+      await tester.pump(const Duration(milliseconds: 16));
+      final shown = shownTitles(tester);
+      expect(shown, isNotEmpty);
+      for (final t in shown) {
+        expect(int.parse(t.split(' ').last), greaterThanOrEqualTo(20), reason: t);
+      }
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('turned round by a shelf above it, it still comes back as it was', (tester) async {
+      final trail = await setUpScreen(tester);
+      final seen = <String>{};
+      final rows = [for (var i = 0; i < 40; i++) film(i)];
+      await tester.pumpWidget(shelf(rows, seen, trail));
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.drag(find.byType(Conveyor), const Offset(-900, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+      final left = shownTitles(tester);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(shelf(rows, seen, trail, direction: -1));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(shownTitles(tester).intersection(left), hasLength(greaterThan(left.length - 2)));
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
+  for (final keep in [true, false]) {
+    testWidgets('a title page\'s head ${keep ? 'is kept' : 'is let go'} well out of sight', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final scroll = ScrollController();
+      addTearDown(scroll.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: CustomScrollView(
+            controller: scroll,
+            slivers: [
+              MovingShelves(
+                head: const _Counter(),
+                keepHead: keep,
+                router: AppRouter(),
+                between: [
+                  for (var i = 0; i < 3; i++) SizedBox(key: ValueKey('part-$i'), height: 3000),
+                ],
+                shelves: const [],
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.tap(find.text('0'));
+      await tester.pump();
+      expect(find.text('1'), findsOneWidget);
+      scroll.jumpTo(8000);
+      await tester.pump();
+      scroll.jumpTo(0);
+      await tester.pump();
+      expect(find.text(keep ? '1' : '0'), findsOneWidget);
+    });
+  }
+}
+
+// A head with something of its own to lose: a count, a tap adding one.
+class _Counter extends StatefulWidget {
+  const _Counter();
+
+  @override
+  State<_Counter> createState() => _CounterState();
+}
+
+class _CounterState extends State<_Counter> {
+  int n = 0;
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    onTap: () => setState(() => n++),
+    child: SizedBox(height: 100, child: Text('$n')),
+  );
 }

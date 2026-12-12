@@ -7,12 +7,10 @@ import 'dart:io';
 import 'package:archive/archive.dart' show ZstdEncoder;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqlite3/sqlite3.dart';
-import 'package:watcher/android/new_people.dart';
 import 'package:watcher/data/catalogue.dart';
 import 'package:watcher/data/catalogue_file.dart' show applyPatch;
 import 'package:watcher/data/filters.dart';
 import 'package:watcher/data/people.dart';
-import 'package:watcher/data/people_follow.dart';
 import 'package:watcher/data/store.dart';
 import 'package:watcher/title/more_info.dart';
 
@@ -185,6 +183,35 @@ void main() {
     expect(p.leads!['inception-2010'], 'Leonardo DiCaprio');
   });
 
+  // A catalogue whose people can't be read (tables of the right names, but not the shape asked
+  // for): the searches fail on their thread, and a page waiting on them must still be told.
+  test('credit lookups that fail still let a waiting page go', () async {
+    final path = '${dir.path}/odd.db';
+    final db = sqlite3.open(path)
+      ..execute('CREATE TABLE persons (id INTEGER PRIMARY KEY)')
+      ..execute('CREATE TABLE credits (title INTEGER)')
+      ..execute('CREATE TABLE titles (at INTEGER PRIMARY KEY)');
+    addTearDown(db.close);
+    peopleSource = () => db;
+    Future<void> ticks() async {
+      final ticked = creditSearches.value;
+      await Future.doWhile(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        return creditSearches.value == ticked;
+      }).timeout(const Duration(seconds: 10));
+    }
+
+    expect(creditsPending('christopher nolan'), isTrue);
+    await ticks();
+    expect(creditsPending('christopher nolan'), isFalse);
+    expect(creditHits('christopher nolan'), isEmpty);
+
+    final p = People.of(db);
+    expect(p.directors, isNull);
+    await ticks();
+    expect(p.directors, isEmpty);
+  });
+
   test(
     'the firsts for the sorts are read away from the screen, then the lists sorted again',
     () async {
@@ -227,7 +254,6 @@ void main() {
       1,
     );
     expect(view.results, hasLength(6), reason: 'the choice is ignored');
-    expect(sortsFor('movies', readFilters(const {})).map((s) => s.value), isNot(contains('lead')));
   });
 
   test('the people filter keeps titles with all of them or any, shown as chips', () {
@@ -252,21 +278,14 @@ void main() {
     expect(writeFilters(const {'people': 'x'}, noFilters(), defaultSort), isEmpty);
   });
 
-  test('sorts by director and by lead actor go by surname, nobody known last', () {
+  test('My list\'s sorts by director and by lead actor go by surname, nobody known last', () {
     final path = build();
     // The firsts are read away from the screen in the app; here at once.
     People.of(use(path)).readFirstsNow();
     final rows = Catalogue.readAll(path);
-    final store = Store(File('${dir.path}/s.json'));
-    final sorts = sortsFor('movies', readFilters(const {})).map((s) => s.value);
-    expect(sorts, containsAll(['director', 'lead']));
-    expect(
-      sortsFor('series', readFilters(const {})).map((s) => s.value),
-      isNot(contains('director')),
-    );
-    final byDirector = browse('movies', {'sort': 'director'}, store, rows, 3).results;
+    final films = rows.where((m) => !m.series).toList()..sort(byDirector);
     // Allen, Almodóvar, then Nolan's in the order they came out.
-    expect(byDirector.map((m) => m.slug), [
+    expect(films.map((m) => m.slug), [
       'vicky-cristina-barcelona-2008',
       'volver-2006',
       'memento-2000',
@@ -274,9 +293,9 @@ void main() {
       'dunkirk-2017',
       'tenet-2020',
     ]);
-    final byLead = browse('all', {'sort': 'lead'}, store, rows, 3).results.map((m) => m.slug);
+    final byLeads = ([...rows]..sort(byLead)).map((m) => m.slug);
     // Cruz (twice), DiCaprio, McConaughey (a series' lead), Pearce, Washington, Whitehead.
-    expect(byLead, [
+    expect(byLeads, [
       'volver-2006',
       'vicky-cristina-barcelona-2008',
       'inception-2010',
@@ -285,60 +304,6 @@ void main() {
       'tenet-2020',
       'dunkirk-2017',
     ]);
-  });
-
-  test('From directors you like: other films of the directors of what was liked or finished', () {
-    final path = build();
-    final p = People.of(use(path));
-    final rows = {for (final m in Catalogue.readAll(path)) m.slug: m};
-    final store = Store(File('${dir.path}/s.json'));
-    expect(fromDirectorsYouLike(store, rows, p), isEmpty);
-    store.setRating('inception-2010', 1);
-    final liked = fromDirectorsYouLike(store, rows, p).map((m) => m.slug).toSet();
-    expect(liked, {'tenet-2020', 'dunkirk-2017', 'memento-2000'});
-    store.setRating('tenet-2020', -1);
-    expect(fromDirectorsYouLike(store, rows, p).map((m) => m.slug), isNot(contains('tenet-2020')));
-  });
-
-  test('following someone shows their new titles once, and tells them once', () {
-    final before = People.of(use(build()));
-    final followed = FollowedPeople(File('${dir.path}/followed.json'));
-    followed.follow('michael caine', 'Michael Caine', before.slugsOf('michael caine'));
-    expect(followed.fresh(before), isEmpty);
-    // A newer catalogue has another of his.
-    final after = People.of(
-      use(build(more: [('michael caine', 'Michael Caine', 'cast', 1, 'memento-2000', null)])),
-    );
-    expect(followed.fresh(after).single.slugs, ['memento-2000']);
-    // Kept on the device.
-    final again = FollowedPeople(File('${dir.path}/followed.json'));
-    expect(again.follows('michael caine'), isTrue);
-    final told = again.untold(after);
-    expect(told.single.slugs, ['memento-2000']);
-    expect(again.untold(after), isEmpty, reason: 'told once');
-    expect(again.fresh(after), hasLength(1), reason: 'still new in Coming soon');
-    again.looked(after);
-    expect(again.fresh(after), isEmpty);
-    again.unfollow('michael caine');
-    expect(FollowedPeople(File('${dir.path}/followed.json')).any, isFalse);
-  });
-
-  test('a notification names the person and the titles', () {
-    String name(String slug) => {'a': 'Alpha', 'b': 'Beta'}[slug] ?? slug;
-    final one = NewPeopleAlerts.noteFor([
-      (fold: 'x y', name: 'X Y', slugs: ['a']),
-    ], name);
-    expect(one, (title: 'New from X Y', text: 'Alpha', place: '/title/a'));
-    final two = NewPeopleAlerts.noteFor([
-      (fold: 'x y', name: 'X Y', slugs: ['a', 'b']),
-    ], name);
-    expect(two, (title: '2 new from X Y', text: 'Alpha, Beta', place: '/person/x%20y'));
-    final many = NewPeopleAlerts.noteFor([
-      (fold: 'x', name: 'X', slugs: ['a']),
-      (fold: 'z', name: 'Z', slugs: ['b']),
-    ], name);
-    expect(many.title, '2 new from people you follow');
-    expect(many.place, '');
   });
 
   test('a search finds titles through anyone credited, after those found by name', () async {

@@ -29,4 +29,11 @@ void main() {
     expect(mac.any((k) => k.$1.contains('Ctrl')), isFalse);
     expect(mac.any((k) => k.$1 == '⌘ + F'), isTrue);
   });
+
+  test('a phone\'s controller sets the volume with the right stick; a TV\'s doesn\'t', () {
+    List<(String, String)> pad(ControlsFor here) =>
+        controlParts(here, pad: true).firstWhere((p) => p.$1 == 'Game controller').$2;
+    expect(pad(ControlsFor.phone).last, ('Right stick', 'Volume up or down'));
+    expect(pad(ControlsFor.tv).where((k) => k.$2.contains('Volume')), isEmpty);
+  });
 }

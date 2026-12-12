@@ -50,6 +50,10 @@ class CatalogueFile {
   File get _version => File('$path.version');
   File get _nextVersion => File('$path.next.version');
   File get _patch => File('$path.patch.gz');
+  // What SQLite writes beside the waiting copy while a patch goes in. One left by an app closed
+  // mid-patch is a hot journal: SQLite would roll it into the next copy (or refuse to open it
+  // read-only), so it goes before anything is written there.
+  List<File> get _nextJournals => sqliteSidecars(_next.path);
 
   bool get present => _db.existsSync();
 
@@ -151,7 +155,21 @@ class CatalogueFile {
         });
   }
 
+  // The note says one version and the file another for a few seconds while a catalogue is
+  // published. Each download names the version it's for (?v=), and a service that's serving
+  // another answers 409: the note is read again and the download starts over for that one, a
+  // few times at most, rather than join two versions or throw a finished one away.
   Future<String?> _update() async {
+    for (var tries = 1; ; tries++) {
+      try {
+        return await _updateOnce();
+      } on _Moved {
+        if (tries >= 3) return 'The catalogue is being updated. Try again in a minute.';
+      }
+    }
+  }
+
+  Future<String?> _updateOnce() async {
     final info = await api.send('GET', '/v1/catalogue$_asking');
     if (!info.ok) return info.message;
     final version = info.data['version'] as String;
@@ -176,7 +194,7 @@ class CatalogueFile {
         patch['from'] is String &&
         patch['from'] == await _local()) {
       Future<void> clear() async {
-        for (final f in [_patch, _next, _nextVersion]) {
+        for (final f in [_patch, _next, _nextVersion, ..._nextJournals]) {
           try {
             if (await f.exists()) await f.delete();
           } on FileSystemException {
@@ -188,6 +206,9 @@ class CatalogueFile {
       try {
         await _patched(patch['bytes'] as int, patch['from'] as String, version);
         return null;
+      } on _Moved {
+        await clear();
+        rethrow;
       } on FileSystemException catch (e) {
         await clear();
         return diskFull(e)
@@ -232,6 +253,7 @@ class CatalogueFile {
       if (!keepPart) ...[_part, _partVersion],
       _next,
       _nextVersion,
+      ..._nextJournals,
     ]) {
       try {
         if (await f.exists()) await f.delete();
@@ -253,10 +275,18 @@ class CatalogueFile {
     if (have == 0) await _partVersion.writeAsString(version);
     final response = await api
         .open(
-          '/v1/catalogue/file$_asking',
+          '/v1/catalogue/file$_asking&v=${Uri.encodeQueryComponent(version)}',
           headers: {if (have > 0) HttpHeaders.rangeHeader: 'bytes=$have-'},
         )
         .timeout(_idle);
+    if (response.statusCode == 409) {
+      // Another version is served now: what's here of this one is no start for it.
+      await response.drain<void>();
+      for (final f in [_part, _partVersion]) {
+        if (await f.exists()) await f.delete();
+      }
+      throw const _Moved();
+    }
     if (response.statusCode != 200 && response.statusCode != 206) {
       await response.drain<void>();
       throw HttpException('The catalogue answered ${response.statusCode}');
@@ -279,7 +309,13 @@ class CatalogueFile {
   // The patch, applied to a copy of the catalogue in use, away from the screen's thread. The
   // copy waits to take over like a whole download.
   Future<void> _patched(int total, String from, String version) async {
-    final response = await api.open('/v1/catalogue/patch$_asking').timeout(_idle);
+    final response = await api
+        .open('/v1/catalogue/patch$_asking&v=${Uri.encodeQueryComponent(version)}')
+        .timeout(_idle);
+    if (response.statusCode == 409) {
+      await response.drain<void>();
+      throw const _Moved();
+    }
     if (response.statusCode != 200) {
       await response.drain<void>();
       // Not there (or refused): the whole file comes instead.
@@ -298,6 +334,7 @@ class CatalogueFile {
     }
     if (done != total) throw const HttpException('The patch download ended early');
     await _unready();
+    await _dropJournals();
     await _db.copy(_next.path);
     // A copy keeps the old file's time on Windows and macOS: made new, so tidying (tidy.dart)
     // never takes it for an hours-old leftover while the patch goes in.
@@ -309,10 +346,18 @@ class CatalogueFile {
     await _patch.delete();
   }
 
+  // Throws when one is held, so nothing is written where SQLite could roll it back in.
+  Future<void> _dropJournals() async {
+    for (final f in _nextJournals) {
+      if (await f.exists()) await f.delete();
+    }
+  }
+
   // Unpacked away from the screen's thread, then checked before it's let take over: one that
   // doesn't pass goes, with the download, and the next try fetches it afresh.
   Future<void> _unpack(String version) async {
     await _unready();
+    await _dropJournals();
     final part = _part.path, db = _next.path;
     await Isolate.run(() => unpackCatalogue(part, db));
     await Isolate.run(() => checkCatalogue(db, version: version));
@@ -320,6 +365,11 @@ class CatalogueFile {
     await _part.delete();
     if (await _partVersion.exists()) await _partVersion.delete();
   }
+}
+
+// The service serves another version than the note said (409, while one is published).
+class _Moved implements Exception {
+  const _Moved();
 }
 
 // What a download is, by its first bytes: gzip (format 1 and 2, and what an older service
@@ -344,6 +394,11 @@ Future<_Packing> _packingOf(String path) async {
   }
 }
 
+// The files SQLite may keep beside the database at [path]: its rollback journal, and a WAL's.
+List<File> sqliteSidecars(String path) => [
+  for (final end in const ['-journal', '-wal', '-shm']) File('$path$end'),
+];
+
 // The downloaded catalogue at [from], unpacked to [to]. zstd is read by archive's decoder, in
 // Dart: about 0.8 s for 190 MB on a desktop, a few seconds on a phone, with its checksum checked.
 // Damage throws a FormatException.
@@ -367,10 +422,13 @@ Future<void> unpackCatalogue(String from, String to) async {
 // damage, which takes a moment, so it's done for a new file, not at every start. Throws a
 // FormatException when it doesn't pass.
 void checkCatalogue(String path, {String? version, bool whole = true}) {
-  // Only a file SQLite finds damaged (CORRUPT) or not a database at all (NOTADB) is damage. Any
-  // other error (busy or locked by another program, can't open, a passing read error, out of
-  // memory, no permission) is passed on as it is, and the file is kept.
-  bool held(SqliteException e) => !const {11, 26}.contains(e.resultCode & 0xff);
+  // For the file in use, only one SQLite finds damaged (CORRUPT) or not a database at all
+  // (NOTADB) is damage. Any other error (busy or locked by another program, can't open, a passing
+  // read error, out of memory, no permission) is passed on as it is, and the file is kept. A new
+  // file ([version] given) is only Watcher's own, just written: any error at all (a table it
+  // lacks, a journal it can't roll back) means it isn't the catalogue, and it's fetched afresh
+  // rather than unpacked and refused again at every try.
+  bool held(SqliteException e) => version == null && !const {11, 26}.contains(e.resultCode & 0xff);
   final Database db;
   try {
     db = sqlite3.open(path, mode: OpenMode.readOnly);

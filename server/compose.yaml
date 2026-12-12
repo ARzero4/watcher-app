@@ -1,9 +1,15 @@
 # On the VPS, in /opt/watcher. Both ports stay on loopback: nginx reaches the first, and only
 # the SSH tunnel reaches the second.
+# deploy.sh writes .env beside this, from what deploy.ps1 built: WATCHER_IMAGE_TAG (the commit)
+# names the image, and WATCHER_BUILD (the release and the commit) is baked into it, which the
+# service reports (admin /health). api.env, the container's own settings, isn't read for these.
 services:
   watcher-api:
-    image: watcher-api:${WATCHER_VERSION:-latest}
-    build: .
+    image: watcher-api:${WATCHER_IMAGE_TAG:-latest}
+    build:
+      context: .
+      args:
+        WATCHER_BUILD: ${WATCHER_BUILD:-unknown}
     container_name: watcher-api
     restart: unless-stopped
     env_file: api.env

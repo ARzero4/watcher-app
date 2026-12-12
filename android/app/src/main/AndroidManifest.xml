@@ -8,8 +8,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- A game controller's vibration, as feedback for its buttons (Pads.kt). -->
-    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- From Android 14 the downloads run as a job the viewer started (DownloadJob), which
          Android lets carry on in the background with no daily limit. -->
     <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
@@ -91,22 +89,7 @@
                 <data android:scheme="watcher" android:host="join"/>
                 <data android:scheme="watcher" android:host="invite"/>
             </intent-filter>
-            <!-- The system's search and a TV's voice search (xml/searchable.xml): a search opens
-                 Watcher's own, and a result its title. -->
-            <intent-filter>
-                <action android:name="android.intent.action.SEARCH"/>
-            </intent-filter>
-            <meta-data
-                android:name="android.app.searchable"
-                android:resource="@xml/searchable" />
         </activity>
-        <!-- Titles in Watcher's catalogue, for the system's search (SearchProvider). Only the
-             system's search may read it. -->
-        <provider
-            android:name=".SearchProvider"
-            android:authorities="dev.abhiman.watcher.search"
-            android:exported="true"
-            android:readPermission="android.permission.GLOBAL_SEARCH" />
         <!-- A film's sound carrying on with the screen off, when asked for (PlaybackService). -->
         <service
             android:name=".PlaybackService"

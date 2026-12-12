@@ -269,18 +269,6 @@ class StreamInfo {
     _ => '${height}p',
   };
 
-  // "1080p, HDR, Web download, 2.4 GB, Hindi, 5.1" — whatever is known.
-  String get summary => [
-    ?resolution,
-    if (dolbyVision) 'Dolby Vision' else if (hdr) 'HDR',
-    ?source,
-    if (bytes != null) _bytes(bytes!),
-    for (final l in languages) languageLabels[l] ?? l,
-    if (multiAudio && languages.length < 2) 'several languages',
-    if (atmos) 'Atmos' else if (channels != null && channels! > 2) '$channels',
-    if (seeders != null) '$seeders seeding',
-  ].join(', ');
-
   static String _bytes(int n) =>
       n >= 1e9 ? '${(n / 1e9).toStringAsFixed(1)} GB' : '${(n / 1e6).round()} MB';
 }
@@ -467,26 +455,6 @@ List<Stream> sameQuality(Stream chosen, List<Stream> offered) {
   return [for (final m in matches) m.$1];
 }
 
-// How the chooser lists streams.
-enum StreamSort { best, quality, smallest, largest, addon }
-
-const streamSortLabels = {
-  StreamSort.best: 'Best for you',
-  StreamSort.quality: 'Picture quality',
-  StreamSort.smallest: 'Smallest file',
-  StreamSort.largest: 'Largest file',
-  StreamSort.addon: 'Add-on',
-};
-
-// The resolutions to narrow to: everything, or one band.
-const resolutionBands = {'': 'Any', '2160': '4K', '1080': '1080p', '720': '720p', 'lower': 'Lower'};
-
-bool inBand(StreamInfo i, String band) => switch (band) {
-  '' => true,
-  'lower' => i.height != null && i.height! < 720,
-  _ => i.height == int.parse(band) || (band == '2160' && (i.height ?? 0) > 2160),
-};
-
 // What "Best for you" weighs: the screen's own resolution (its shorter side, in pixels), how
 // fast streams have been arriving here (bytes a second, from earlier films), and the film's
 // running time, which with a stream's size tells how fast it has to arrive. On a phone, also
@@ -577,42 +545,3 @@ bool heardWell(StreamInfo i, Viewing v) =>
     i.languages.isEmpty ||
     i.multiAudio ||
     placeIn(v.languages, i.languages) != null;
-
-// The streams in the chosen order, after the chosen narrowing. The original list order breaks
-// every tie, as add-ons put their best first.
-List<Stream> sortStreams(
-  List<Stream> streams, {
-  StreamSort by = StreamSort.best,
-  Viewing viewing = const Viewing(),
-  String band = '',
-  String onlyLanguage = '',
-  bool hideCamera = false,
-}) {
-  final info = {for (final s in streams) s: StreamInfo.of(s)};
-  final kept = [
-    for (final (i, s) in streams.indexed)
-      if (inBand(info[s]!, band) &&
-          (onlyLanguage.isEmpty || info[s]!.languages.contains(onlyLanguage)) &&
-          !(hideCamera && info[s]!.camera))
-        (i, s),
-  ];
-  int compare((int, Stream) a, (int, Stream) b) {
-    final x = info[a.$2]!, y = info[b.$2]!;
-    final order = switch (by) {
-      StreamSort.best => bestScore(x, viewing) - bestScore(y, viewing),
-      StreamSort.quality =>
-        (y.height ?? 0) - (x.height ?? 0) != 0
-            ? (y.height ?? 0) - (x.height ?? 0)
-            : y.sourceRank - x.sourceRank != 0
-            ? y.sourceRank - x.sourceRank
-            : (y.hdr ? 1 : 0) - (x.hdr ? 1 : 0),
-      // Streams with no size known go after those with one.
-      StreamSort.smallest => (x.bytes ?? 1 << 62).compareTo(y.bytes ?? 1 << 62),
-      StreamSort.largest => (y.bytes ?? -1).compareTo(x.bytes ?? -1),
-      StreamSort.addon => a.$2.addon.toLowerCase().compareTo(b.$2.addon.toLowerCase()),
-    };
-    return order != 0 ? order : a.$1 - b.$1;
-  }
-
-  return (kept..sort(compare)).map((e) => e.$2).toList();
-}

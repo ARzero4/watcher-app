@@ -1,5 +1,5 @@
-// The filters: the new ones, leaving an option out, the chips of what's chosen above the results
-// and Clear all, the filters remembered per kind, the address read and written back, and the
+// The filters: what each gives, the chips of what's chosen above the results and Clear all, the
+// address read and written back (older addresses' left-out options and groups let go), and the
 // panel with a keyboard or a remote.
 import 'dart:io';
 
@@ -10,7 +10,6 @@ import 'package:watcher/browse/chosen_filters.dart';
 import 'package:watcher/browse/dropdown.dart';
 import 'package:watcher/browse/filter_sheet.dart';
 import 'package:watcher/data/catalogue.dart' as data;
-import 'package:watcher/data/filter_memory.dart';
 import 'package:watcher/data/filters.dart';
 import 'package:watcher/data/library.dart';
 import 'package:watcher/data/store.dart';
@@ -118,23 +117,16 @@ void main() {
     ),
   ];
 
-  test('each new filter gives the titles it says', () {
+  test('each filter gives the titles it says', () {
     final store = memoryStore();
     Browsed view(String kind, Map<String, String> params) =>
         browse(kind, params, store, rows, _version++);
 
     expect(slugs(view('all', {'language': 'hi'})), ['short-hindi']);
     expect(slugs(view('all', {'language': 'en,ja'})), hasLength(4));
-    expect(slugs(view('series', {'network': 'netflix'})), ['one-season', 'many-seasons']);
-    // A network named with marks has no dash at either end, so it isn't read as one left out.
-    expect(slugs(view('series', {'network': 'tv'})), ['few-seasons']);
-    expect(slugs(view('series', {'seasons': 'one'})), ['one-season']);
-    expect(slugs(view('series', {'seasons': 'few,many'})), ['many-seasons', 'few-seasons']);
-    expect(slugs(view('movies', {'length': 'short'})), ['short-hindi']);
-    expect(slugs(view('movies', {'length': 'mid'})), ['mid-english']);
-    expect(slugs(view('movies', {'length': 'long'})), ['long-english']);
-    // A series has no film length, and a film no seasons.
-    expect(slugs(view('all', {'length': 'mid'})), ['mid-english']);
+    // Groups no longer offered (Length, Seasons, Network, Country, Format) are let go.
+    expect(slugs(view('series', {'network': 'netflix', 'seasons': 'one'})), hasLength(3));
+    expect(slugs(view('movies', {'length': 'short'})), hasLength(3));
     expect(slugs(view('movies', {'from': '1980', 'to': '1999'})), ['mid-english']);
     expect(slugs(view('movies', {'from': '1980'})), ['mid-english', 'long-english']);
     expect(slugs(view('movies', {'to': '1980'})), ['short-hindi']);
@@ -149,7 +141,7 @@ void main() {
     expect(languageLabel('hi'), 'Hindi');
   });
 
-  test('not seen yet and in my list, under your viewing', () {
+  test('your viewing, named as My list\'s chips: not started, watching, watched, on my list', () {
     final store = memoryStore();
     store.saveProgress('mid-english', 600, 6000);
     store.saveProgress('long-english', 8900, 9000);
@@ -165,6 +157,11 @@ void main() {
     ]);
     expect(slugs(view({'viewing': 'in-list'})), ['one-season']);
     expect(slugs(view({'viewing': 'in-progress'})), ['mid-english']);
+    // Played to its end, or marked by hand.
+    expect(slugs(view({'viewing': 'watched'})), ['long-english']);
+    store.setWatched('few-seasons', true);
+    expect(slugs(view({'viewing': 'watched'})), containsAll(['long-english', 'few-seasons']));
+    store.setWatched('few-seasons', false);
     // The older "not started" still reads from an address, but isn't offered.
     expect(slugs(view({'viewing': 'not-started'})), hasLength(5));
     final viewing = facets(
@@ -172,45 +169,33 @@ void main() {
       readFilters(const {}),
       rows,
       store,
-    ).firstWhere((f) => f.group.key == 'viewing').options.map((o) => o.value);
-    expect(viewing, ['not-seen', 'in-progress', 'in-list']);
+    ).firstWhere((f) => f.group.key == 'viewing').options;
+    expect([for (final o in viewing) o.value], ['not-seen', 'in-progress', 'watched', 'in-list']);
+    expect(
+      [for (final o in viewing) o.label],
+      ['Not started', 'Watching', 'Watched', 'On my list'],
+    );
   });
 
-  test(
-    'an option left out takes its titles away; a second tap turns it off, a hold leaves it out',
-    () {
-      final store = memoryStore();
-      final view = browse('movies', {'genre': '-horror'}, store, rows, _version++);
-      expect(slugs(view), ['mid-english']);
-      expect(view.chosen, 1);
-      expect(describe(view.active, view.sort, view.found), 'Not Horror.');
-      expect(
-        slugs(browse('all', {'language': 'en', 'network': '-netflix'}, store, rows, _version++)),
-        ['mid-english', 'long-english'],
-      );
+  test('a tap chooses an option and a second takes it off; one left out before is let go', () {
+    final store = memoryStore();
+    final view = browse('movies', {'genre': '-horror'}, store, rows, _version++);
+    expect(slugs(view), hasLength(3));
+    expect(view.chosen, 0);
+    expect(describe(view.active, view.sort, view.found), '');
 
-      final genre = groups.firstWhere((g) => g.key == 'genre');
-      var state = readFilters(const {});
-      state = pick(state, genre, 'horror');
-      expect(state['genre'], ['horror']);
-      state = pick(state, genre, 'horror');
-      expect(state['genre'], isEmpty);
-      state = pick(state, genre, 'horror', hold: true);
-      expect(state['genre'], ['-horror']);
-      // A tap on one left out takes it off too.
-      state = pick(state, genre, 'horror');
-      expect(state['genre'], isEmpty);
-      state = pick(state, genre, 'comedy', hold: true);
-      expect(state['genre'], ['-comedy']);
-      state = pick(state, genre, 'comedy', hold: true);
-      expect(state['genre'], isEmpty);
-      // A single choice is replaced, left out or not.
-      final viewing = groups.firstWhere((g) => g.key == 'viewing');
-      state = pick(pick(state, viewing, 'in-list'), viewing, 'in-progress', hold: true);
-      expect(state['viewing'], ['-in-progress']);
-      expect(pick(state, viewing, '')['viewing'], isEmpty);
-    },
-  );
+    final genre = groups.firstWhere((g) => g.key == 'genre');
+    var state = readFilters(const {});
+    state = pick(state, genre, 'horror');
+    expect(state['genre'], ['horror']);
+    state = pick(pick(state, genre, 'comedy'), genre, 'horror');
+    expect(state['genre'], ['comedy']);
+    // A single choice is replaced.
+    final viewing = groups.firstWhere((g) => g.key == 'viewing');
+    state = pick(pick(state, viewing, 'in-list'), viewing, 'in-progress');
+    expect(state['viewing'], ['in-progress']);
+    expect(pick(state, viewing, '')['viewing'], isEmpty);
+  });
 
   test('an option that would give nothing stays, counted 0, and the most used come first', () {
     final store = memoryStore();
@@ -227,16 +212,80 @@ void main() {
     ]);
   });
 
+  // Kept by the list itself: another list of the same size with the same first and last titles
+  // (a refilter swapping one in the middle, another search) is counted afresh.
+  test('the panel’s totals and names follow a new list with the same size and ends', () {
+    final store = memoryStore();
+    final first = title('first', genres: const ['Drama']);
+    final last = title('last', genres: const ['Drama']);
+    List<(String, int)> genres(List<data.Title> pool) => [
+      for (final o in facets(
+        'movies',
+        const {},
+        pool,
+        store,
+      ).firstWhere((f) => f.group.key == 'genre').options)
+        (o.value, o.total),
+    ];
+    expect(
+      genres([
+        first,
+        title('mid', genres: const ['Comedy']),
+        last,
+      ]),
+      [('drama', 2), ('comedy', 1)],
+    );
+    expect(
+      genres([
+        first,
+        title('other', genres: const ['Horror']),
+        last,
+      ]),
+      [('drama', 2), ('horror', 1)],
+    );
+  });
+
+  test('hidden titles asked about don’t push the searches kept out of their place', () {
+    final store = memoryStore();
+    final shown = [title('alien'), title('aliens')];
+    final found = search('alien', shown);
+    final view = browse('all', const {'q': 'alien'}, store, shown, ++_version);
+    for (var i = 0; i < 10; i++) {
+      // A new list of hidden titles each time, as Library.hidden's filtered copy is.
+      expect(hiddenOffered('all', view, store, [title('alien-$i')]), hasLength(1));
+    }
+    expect(identical(search('alien', shown), found), isTrue);
+  });
+
+  test('each title’s words, spelt loosely, come with the catalogue, not at the first search', () {
+    final spelt = spellingsOf('dilwale dulhania', 'shah rukh khan', 'ddlj');
+    expect(spelt.looseWords.split(' '), [loose('dilwale'), loose('dulhania'), loose('ddlj')]);
+    final m = data.Title(
+      slug: 'ddlj',
+      title: 'Dilwale Dulhania',
+      year: 1995,
+      type: 'movie',
+      genres: const [],
+      runtime: 180,
+      episodes: null,
+      director: const [],
+      cast: const [],
+      poster: null,
+      fold: 'dilwale dulhania',
+      spelt: spelt,
+    );
+    // One letter out, found by those words.
+    expect(search('dulhxnia', [m]), [m]);
+  });
+
   test('the address round trip keeps every choice', () {
     const params = {
       'q': 'night',
-      'genre': 'comedy,-horror',
+      'genre': 'comedy,horror',
       'from': '1970',
       'to': '1989',
       'language': 'en',
-      'network': '-netflix',
-      'seasons': 'few',
-      'length': 'short,long',
+      'rating': '7',
       'viewing': 'not-seen',
       'sort': 'newest',
     };
@@ -255,47 +304,8 @@ void main() {
     expect(filterHref('movies', const {'genre': 'drama'}, noFilters(), defaultSort), '/movies');
   });
 
-  test('a kind\'s last filters are kept on this device and come back', () {
-    final folder = Directory.systemTemp.createTempSync('watcher-memory-');
-    addTearDown(() => folder.deleteSync(recursive: true));
-    final file = File('${folder.path}/filters.json');
-    final memory = FilterMemory(file);
-    memory.keep('movies', {'genre': 'horror', 'q': 'night', 'list': '1', 'sort': 'newest'});
-    memory.keep('all', {'genre': 'comedy'});
-    expect(memory.of('movies'), {'genre': 'horror', 'sort': 'newest'});
-    expect(memory.of('all'), isNull);
-    expect(FilterMemory(file).of('movies'), {'genre': 'horror', 'sort': 'newest'});
-    memory.keep('movies', const {});
-    expect(FilterMemory(file).of('movies'), isNull);
-
-    // Brought back only on a page with no filters of its own, and not into a search.
-    const kept = {'genre': 'horror'};
-    expect(rememberedHref('movies', const {}, kept), '/movies?genre=horror');
-    expect(rememberedHref('all', const {'type': 'movie'}, kept), '/all?type=movie&genre=horror');
-    expect(rememberedHref('movies', const {'genre': 'comedy'}, kept), isNull);
-    expect(rememberedHref('movies', const {'q': 'x'}, kept), isNull);
-    expect(rememberedHref('movies', const {}, null), isNull);
-  });
-
-  test('changes made in place are kept for the kind; a phone\'s chip is the kind', () {
-    final memory = FilterMemory();
-    filterMemory = memory;
-    final router = AppRouter();
-    keepFilters(router);
-    router.go('/movies?genre=comedy');
-    // Opened from elsewhere: not a choice made on the list.
-    expect(memory.of('movies'), isNull);
-    router.go('/movies?genre=horror&language=hi', replace: true);
-    expect(memory.of('movies'), {'genre': 'horror', 'language': 'hi'});
-    router.go('/all?type=series&network=netflix', replace: true);
-    expect(memory.of('series'), {'network': 'netflix'});
-    router.go('/all?type=series', replace: true);
-    expect(memory.of('series'), isNull);
-  });
-
   group('the chips above the results', () {
     Future<AppRouter> show(WidgetTester tester, String address, {bool phone = false}) async {
-      filterMemory = FilterMemory();
       if (phone) {
         tester.view.physicalSize = const Size(400, 800);
         tester.view.devicePixelRatio = 1;
@@ -309,10 +319,12 @@ void main() {
           home: Material(
             child: ListenableBuilder(
               listenable: router,
-              builder: (_, _) => ChosenFilters(
-                router: router,
-                kind: kind,
-                view: browse(kind, router.here.queryParameters, store, rows, _version++),
+              builder: (_, _) => Wrap(
+                children: chosenChips(
+                  router: router,
+                  kind: kind,
+                  view: browse(kind, router.here.queryParameters, store, rows, _version++),
+                ),
               ),
             ),
           ),
@@ -324,14 +336,13 @@ void main() {
     testWidgets('show each choice, and its x takes it off', (tester) async {
       final router = await show(
         tester,
-        '/movies?genre=comedy,-horror&from=1980&to=1989&sort=newest&q=x',
+        '/movies?genre=comedy,horror&from=1980&to=1989&sort=newest&q=x',
       );
       expect(find.text('Comedy'), findsOneWidget);
       expect(find.text('Horror'), findsOneWidget);
       expect(find.text('1980s'), findsOneWidget);
-      expect(find.text('Newest first'), findsOneWidget);
-      final struck = tester.widget<Text>(find.text('Horror'));
-      expect(struck.style?.decoration, TextDecoration.lineThrough);
+      // The sort is in the toolbar's own Sort, not a chip.
+      expect(find.text('Newest first'), findsNothing);
 
       await tester.tap(find.text('Horror'));
       await tester.pump();
@@ -339,33 +350,37 @@ void main() {
       await tester.tap(find.text('1980s'));
       await tester.pump();
       expect(router.here.queryParameters.containsKey('from'), isFalse);
-      await tester.tap(find.text('Newest first'));
-      await tester.pump();
-      expect(router.here.queryParameters, {'genre': 'comedy', 'q': 'x'});
+      expect(router.here.queryParameters, {'genre': 'comedy', 'sort': 'newest', 'q': 'x'});
     });
 
-    testWidgets('Clear all takes every filter off, and keeps the search', (tester) async {
+    testWidgets('Clear takes every filter and the sort off, and keeps the search', (tester) async {
       final router = await show(tester, '/movies?genre=comedy&language=en&sort=title&q=x');
-      await tester.tap(find.text('Clear all'));
+      await tester.tap(find.text('Clear'));
       await tester.pump();
       expect(router.here.toString(), '/movies?q=x');
-      expect(find.text('Clear all'), findsNothing);
+      expect(find.text('Clear'), findsNothing);
     });
 
-    testWidgets('on a phone the type is its chip, so it isn\'t shown and Clear all keeps it', (
-      tester,
-    ) async {
-      final router = await show(tester, '/all?type=series&network=netflix', phone: true);
-      expect(find.text('Series'), findsNothing);
-      expect(find.text('Netflix'), findsOneWidget);
-      await tester.tap(find.text('Clear all'));
-      await tester.pump();
-      expect(router.here.toString(), '/all?type=series');
+    for (final phone in [false, true]) {
+      testWidgets('on All the type is lit in its own chips, so it isn\'t shown and Clear keeps it'
+          '${phone ? ', on a phone too' : ''}', (tester) async {
+        final router = await show(tester, '/all?type=series&language=en', phone: phone);
+        expect(find.text('Series'), findsNothing);
+        expect(find.text('English'), findsOneWidget);
+        await tester.tap(find.text('Clear'));
+        await tester.pump();
+        expect(router.here.toString(), '/all?type=series');
+      });
+    }
+
+    testWidgets('two types aren\'t lit in the type chips: shown here', (tester) async {
+      await show(tester, '/all?type=series,movie');
+      expect(find.text('Series'), findsOneWidget);
     });
 
     testWidgets('nothing chosen shows nothing', (tester) async {
       await show(tester, '/movies?list=1');
-      expect(find.text('Clear all'), findsNothing);
+      expect(find.text('Clear'), findsNothing);
     });
   });
 
@@ -412,6 +427,41 @@ void main() {
       return router;
     }
 
+    testWidgets('on All its Type is left out while the page\'s toolbar has the type chips', (
+      tester,
+    ) async {
+      final store = memoryStore();
+      final router = AppRouter()..go('/all?genre=horror');
+      final mixed = [
+        ...films,
+        title('s', type: 'series', episodes: 8, genres: const ['Horror']),
+      ];
+      Future<void> pump() => tester.pumpWidget(
+        MaterialApp(
+          home: Material(
+            child: SizedBox(
+              width: 420,
+              height: 900,
+              child: FilterPanel(
+                router: router,
+                phone: false,
+                rows: mixed,
+                store: store,
+                version: _version++,
+              ),
+            ),
+          ),
+        ),
+      );
+      await pump();
+      expect(find.text('Type'), findsOneWidget);
+      filtersOnPage.value++;
+      addTearDown(() => filtersOnPage.value--);
+      await pump();
+      expect(find.text('Type'), findsNothing);
+      expect(find.text('Genre'), findsOneWidget);
+    });
+
     testWidgets('a keyboard or remote opens it on its first group; arrows, OK and Back', (
       tester,
     ) async {
@@ -441,7 +491,7 @@ void main() {
       expect(find.text('Filter and sort'), findsNothing);
     });
 
-    testWidgets('touch leaves the focus alone; a long press leaves an option out', (tester) async {
+    testWidgets('touch leaves the focus alone; a tap chooses an option', (tester) async {
       final router = await open(tester);
       await tester.tap(find.text('Filter'));
       await tester.pumpAndSettle();
@@ -450,13 +500,10 @@ void main() {
         isNull,
       );
       expect(find.text('Show 3 titles'), findsOneWidget);
-      await tester.longPress(find.textContaining('Comedy'));
-      await tester.pump();
-      expect(router.here.queryParameters['genre'], '-comedy');
-      expect(find.text('Show 2 titles'), findsOneWidget);
       await tester.tap(find.textContaining('Horror'));
       await tester.pump();
-      expect(router.here.queryParameters['genre'], '-comedy,horror');
+      expect(router.here.queryParameters['genre'], 'horror');
+      expect(find.text('Show 2 titles'), findsOneWidget);
     });
 
     testWidgets('years are typed as a range, or picked by decade', (tester) async {

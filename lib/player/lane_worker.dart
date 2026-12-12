@@ -25,7 +25,6 @@ class Lane {
   final _waiting = <int, Completer<Object?>>{};
   var _next = 0;
   int _received = 0;
-  int _used = 0;
   LaneSummary? _playing;
 
   // Bytes brought in from hosts so far, as the lane last said (it says twice a second while it
@@ -46,24 +45,21 @@ class Lane {
         lane.ahead * 2 < FastLane.ahead * FastLane.part;
   }
 
-  // Bytes brought in since the player last closed: what the film has cost in data.
-  int get used => _used;
-
   Future<SendPort?> get _started => _worker ??= _start();
 
   // Whether the lane has a thread of its own (for tests and the Info panel).
   Future<bool> get onItsOwnThread async => await _started != null;
 
   Future<SendPort?> _start() async {
-    ReceivePort? exits;
+    ReceivePort? exits, answers;
     try {
       // Found here: the folder plugin answers only on this thread.
       final folder = await FastLane.diskFolder();
       // Where links were seen to land, kept on this device, for this thread's own judging.
       unawaited(FastLane.loadLandings());
-      final answers = ReceivePort();
+      final calls = answers = ReceivePort();
       final ready = Completer<SendPort>();
-      answers.listen((message) {
+      calls.listen((message) {
         if (message is SendPort) return ready.complete(message);
         final m = message as List<Object?>;
         switch (m[0]) {
@@ -71,7 +67,6 @@ class Lane {
             _stats(m, 1);
           case 'done':
             _received = m[3] as int;
-            _used = m[4] as int;
             _waiting.remove(m[1] as int)?.complete(m[2]);
         }
       });
@@ -79,12 +74,12 @@ class Lane {
       final heard = exits = ReceivePort();
       heard.listen((_) {
         heard.close();
-        answers.close();
+        calls.close();
         _lost();
       });
       final isolate = await Isolate.spawn(
         _run,
-        [answers.sendPort, folder?.path, _network],
+        [calls.sendPort, folder?.path, _network],
         debugName: 'fast lane',
         errorsAreFatal: false,
         onExit: heard.sendPort,
@@ -92,8 +87,12 @@ class Lane {
       _isolate = isolate;
       return await ready.future.timeout(const Duration(seconds: 10));
     } on Object {
-      // No thread of its own: the lane runs here.
-      if (_isolate == null) exits?.close();
+      // No thread of its own: the lane runs here. One that started but never said it was ready
+      // is ended, with its ports, rather than left running beside this one.
+      _isolate?.kill(priority: Isolate.immediate);
+      _isolate = null;
+      exits?.close();
+      answers?.close();
       final network = _network;
       if (network != null) unawaited(FastLane.setNetwork(network));
       return null;
@@ -109,6 +108,9 @@ class Lane {
     _isolate = null;
     _worker = Future.value(null);
     _playing = null;
+    // This thread's lane takes up what was learned of hosts on this network, as the lost one had.
+    final network = _network;
+    if (network != null) unawaited(FastLane.setNetwork(network));
     final waiting = [..._waiting.values];
     _waiting.clear();
     for (final w in waiting) {
@@ -124,15 +126,14 @@ class Lane {
 
   void _stats(List<Object?> m, int at) {
     _received = m[at] as int;
-    _used = m[at + 1] as int;
-    final hosts = m[at + 2] as int?;
+    final hosts = m[at + 1] as int?;
     _playing = hosts == null
         ? null
         : (
             hosts: hosts,
-            connections: m[at + 3] as int,
-            fetching: m[at + 4] as int,
-            ahead: m[at + 5] as int,
+            connections: m[at + 2] as int,
+            fetching: m[at + 3] as int,
+            ahead: m[at + 4] as int,
           );
   }
 
@@ -181,15 +182,6 @@ class Lane {
     _stats(_now(FastLane.shared), 0);
     return result;
   }
-
-  // As FastLane.wrap: the address to play.
-  Future<String> wrap(
-    String url,
-    Map<String, String> headers, {
-    List<({String url, Map<String, String> headers})> mirrors = const [],
-    ({int total, String? type})? known,
-    double? resume,
-  }) async => (await open(url, headers, mirrors: mirrors, known: known, resume: resume)).address;
 
   // As FastLane.open: the address to play, and what the host said to the lane's first request,
   // which is the copy's check (see LaneOpen). One that takes longer than [deadline] (a host that
@@ -249,7 +241,13 @@ class Lane {
   // counted with the lane's until [giveBack]. None when the lane doesn't answer at once.
   Future<int> borrow(String account, int want) async {
     try {
-      return await _call('borrow', [account, want], limit: const Duration(seconds: 2)) as int;
+      return await _call(
+        'borrow',
+        [account, want],
+        limit: const Duration(seconds: 2),
+        // Room the lane gave after the wait was over is given back, or it'd stay taken.
+        late: (n) => giveBack(account, n is int ? n : 0),
+      ) as int;
     } on Object {
       return 0;
     }
@@ -270,11 +268,12 @@ class Lane {
     required int bytesPerSecond,
     int seconds = 20,
     Duration limit = const Duration(seconds: 25),
+    ({int total, String? type})? known,
   }) async {
     try {
       return await _call(
         'warm',
-        [url, headers, fraction, bytesPerSecond, seconds, limit],
+        [url, headers, fraction, bytesPerSecond, seconds, limit, known],
         // Its own limit, and the host's first answer before it.
         limit: limit + const Duration(seconds: 15),
       ) as bool;
@@ -374,6 +373,16 @@ class Lane {
 
   void discard(String address) => _tell('discard', [address]);
 
+  // As FastLane.stopOpening: the race at Play went to another copy, and the opens of these
+  // still waiting for their host's first answer stop now.
+  void stopOpening(Iterable<String> urls) {
+    final list = urls.toList();
+    if (list.isNotEmpty) _tell('stopOpening', [list]);
+  }
+
+  // As FastLane.pictured: the film at [address] shows its first picture.
+  void pictured(String address) => _tell('pictured', [address]);
+
   // A player closing lets go of its own film: [address], the one it last handed the engine,
   // and the one last kept when no other player has loaded since. A copy warmed for the next
   // episode or on a title page stays (each lets go of itself when it isn't taken). With no
@@ -384,7 +393,6 @@ class Lane {
     final films = {?address, if (mine) kept.address};
     if (mine || (kept != null && kept.address == address)) _kept = null;
     if (mine) {
-      _used = 0;
       _unfollow?.call();
       _unfollow = null;
     }
@@ -394,29 +402,16 @@ class Lane {
 
 // Full speed on Wi-Fi and on a computer (which reports itself as on Wi-Fi); on a phone's mobile
 // data only when chosen in Settings, as reading ahead there costs data that may never be watched.
-// Loading ahead into the store while paused follows the same rule, when it's on.
-({bool full, bool ahead}) laneRules({
-  required bool wifi,
-  required bool mobileFull,
-  required bool loadPaused,
-}) {
+// Loading ahead into the store while paused follows the same rule.
+({bool full, bool ahead}) laneRules({required bool wifi, required bool mobileFull}) {
   final full = wifi || mobileFull;
-  return (full: full, ahead: full && loadPaused);
+  return (full: full, ahead: full);
 }
 
-// "310 MB used", "1.2 GB used": what a film has cost in data so far; null before anything.
-String? dataUsed(int bytes) {
-  if (bytes < 1024 * 1024) return null;
-  final mb = bytes / (1024 * 1024);
-  if (mb < 1000) return '${mb.round()} MB used';
-  final gb = mb / 1024;
-  return '${gb.toStringAsFixed(gb < 10 ? 1 : 0)} GB used';
-}
-
-// What the lane says of itself: bytes in all, bytes for this film, and the film playing.
+// What the lane says of itself: bytes in all, and the film playing.
 List<Object?> _now(FastLane lane) {
   final p = lane.playing;
-  return [lane.received, lane.used, p?.hosts, p?.connections, p?.fetching, p?.ahead];
+  return [lane.received, p?.hosts, p?.connections, p?.fetching, p?.ahead];
 }
 
 Future<Object?> _do(FastLane lane, String method, List<Object?> a) async {
@@ -479,6 +474,7 @@ Future<Object?> _do(FastLane lane, String method, List<Object?> a) async {
           bytesPerSecond: a[3] as int,
           seconds: a[4] as int,
           limit: a[5] as Duration,
+          known: a.length > 6 ? a[6] as ({int total, String? type})? : null,
         );
       } on Object {
         return false;
@@ -493,6 +489,10 @@ Future<Object?> _do(FastLane lane, String method, List<Object?> a) async {
       lane.keepOnly(a[0] as String);
     case 'discard':
       lane.discard(a[0] as String);
+    case 'stopOpening':
+      lane.stopOpening((a[0] as List).cast<String>());
+    case 'pictured':
+      lane.pictured(a[0] as String);
     case 'release':
       lane.release((a.firstOrNull as List?)?.cast<String>());
   }
@@ -531,6 +531,6 @@ void _run(List<Object?> start) {
     tell();
     final result = await _do(lane, m[1] as String, m[2] as List<Object?>);
     tell();
-    if (id != 0) reply.send(['done', id, result, lane.received, lane.used]);
+    if (id != 0) reply.send(['done', id, result, lane.received]);
   });
 }

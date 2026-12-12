@@ -19,17 +19,16 @@ import '../app.dart';
 import '../browse/filter_sheet.dart';
 import '../data/filters.dart';
 import '../data/library.dart';
+import '../data/people.dart' show creditHits;
 import '../data/recent_searches.dart';
 import '../design/display_size.dart' show displayScale;
 import '../design/tap.dart';
 import '../design/tokens.dart';
-import '../data/coming.dart' show Following;
 import '../input/moves.dart' show SkipFirstMove;
 import 'router.dart';
 import 'settings_page.dart' show SettingsSection;
 import 'window_bar.dart';
 import 'wordmark.dart';
-import 'year_page.dart' show yearReviewed;
 
 // Search (/all) is the box beside them, and Add-ons and the country are in Settings.
 const links = [
@@ -110,13 +109,12 @@ class Header extends StatelessWidget {
   // shape from page to page. Otherwise the links go to a second row.
   static bool fitsOneRow(double width, [TextScaler? scaler]) {
     final s = scaler ?? _scaler;
-    final side = gutter(width);
+    final side = edge(width);
     // Up to the wordmark: the window's margin, with the Back arrow in it or in the row.
     final lead = _inline(side) ? max(side, macButtonsWidth) + backArrowWidth + backArrowGap : side;
     final link = textStyle(size: TypeSize.fs15, weight: 500);
     final widths = [for (final (_, label) in links) _widthOf(label, link, s)];
-    // With the dot a new episode puts by My list.
-    final nav = widths.fold(0.0, (a, b) => a + b) + _linkGap * (widths.length - 1) + Space.s1 + 7;
+    final nav = widths.fold(0.0, (a, b) => a + b) + _linkGap * (widths.length - 1);
     final filter =
         Space.s4 * 2 +
         2 +
@@ -183,17 +181,18 @@ class Header extends StatelessWidget {
     );
   }
 
-  // Where the header's parts sit in a computer's window this wide. The wordmark starts at the
-  // page's left edge, with the Back arrow ([arrow] wide, then [gap]) hanging in the margin before
-  // it, about 24 clear of it to the eye. A margin with no room for that ([inline]: a narrower
-  // window, or a Mac's own buttons in the corner) has the arrow in the row instead, on the page's
-  // edge, the same gap before the wordmark, and only where there's somewhere to go back to. The
-  // last icon, Settings, ends at the page's right edge: its glyph, not the empty part of its
-  // target. [top] is the room above the rows, for the window's buttons.
+  // Where the header's parts sit in a computer's window this wide: on the window's edge margin
+  // (edge(), as Home's shelves), not the page's 1600 column, so it sits the same on every page
+  // however wide the window. The wordmark starts at that left edge, with the Back arrow ([arrow]
+  // wide, then [gap]) hanging in the margin before it, about 24 clear of it to the eye. A margin
+  // with no room for that ([inline]: a narrower window, or a Mac's own buttons in the corner) has
+  // the arrow in the row instead, on the edge, the same gap before the wordmark, and only where
+  // there's somewhere to go back to. The last icon, Settings, ends at the right edge: its glyph,
+  // not the empty part of its target. [top] is the room above the rows, for the window's buttons.
   static ({double left, double arrow, double gap, double right, double top, bool inline}) edgesFor(
     double width,
   ) {
-    final side = gutter(width);
+    final side = edge(width);
     const slot = backArrowWidth + backArrowGap;
     final inline = _inline(side);
     final left = inline ? max(side, macButtonsWidth) : max(0.0, side - slot);
@@ -265,7 +264,7 @@ class Header extends StatelessWidget {
     } else {
       // Too narrow for one: the links go to a short second row, starting on the page's left
       // edge (where the wordmark starts, or the arrow in the row), not in the margin.
-      final indent = max(0.0, gutter(width) - left);
+      final indent = max(0.0, edge(width) - left);
       rows = Padding(
         padding: EdgeInsets.fromLTRB(left, top, right, _belowLinks),
         child: Column(
@@ -344,7 +343,7 @@ class _TvBar extends StatelessWidget {
               : const [],
         ),
         child: ListenableBuilder(
-          listenable: Listenable.merge([app.library, app.store, _unfinished]),
+          listenable: Listenable.merge([app.library, app.store, _unfinished, filtersOnPage]),
           builder: (context, _) => Row(
             children: [
               SizedBox(
@@ -359,14 +358,17 @@ class _TvBar extends StatelessWidget {
               const SizedBox(width: Space.s6),
               if (search) ...[
                 Expanded(child: SearchBox(router: router)),
-                const SizedBox(width: Space.s2),
-                FilterButton(
-                  label: 'Filter',
-                  keepRoom: true,
-                  height: 40,
-                  count: _chosenFilters(router, chips: false),
-                  onTap: () => _openFilters(context, router),
-                ),
+                // Not while the list's own toolbar has one (filter_sheet.dart's filtersOnPage).
+                if (filtersOnPage.value == 0) ...[
+                  const SizedBox(width: Space.s2),
+                  FilterButton(
+                    label: 'Filter',
+                    keepRoom: true,
+                    height: 40,
+                    count: _chosenFilters(router, chips: false),
+                    onTap: () => _openFilters(context, router),
+                  ),
+                ],
               ] else ...[
                 Expanded(
                   child: SingleChildScrollView(
@@ -385,7 +387,7 @@ class _TvBar extends StatelessWidget {
                 onTap: () => router.go('/downloads'),
               ),
               _IconTap(
-                icon: router.path == '/settings' ? Icons.settings : Icons.settings_outlined,
+                icon: router.place == '/settings' ? Icons.settings : Icons.settings_outlined,
                 label: 'Settings',
                 onTap: () => router.go('/settings'),
               ),
@@ -513,9 +515,6 @@ void openFiltersFor(BuildContext context, AppRouter router) => _openFilters(cont
 // The last search, which the Search tab comes back to.
 Uri? _lastSearch;
 
-// A page's own button, put in a phone's bar by the page's heading, such as Downloads' settings.
-final phoneBarAction = ValueNotifier<Widget?>(null);
-
 // What a phone's bar calls a page, so the page needs no heading of its own.
 const _barNames = {
   '/list': 'My list',
@@ -525,8 +524,6 @@ const _barNames = {
   '/addons': 'Add-ons',
   '/franchises': 'Franchises',
   '/controls': 'Controls',
-  '/requests': 'Requests',
-  '/coming': 'Coming soon',
 };
 // The tabs' own pages. Back from one goes Home, so they need no Back arrow.
 const _tabPages = {'/', '/list', '/downloads', '/settings'};
@@ -554,19 +551,13 @@ class _PhoneBarState extends State<_PhoneBar> {
   void initState() {
     super.initState();
     widget.router.addListener(onRoute);
-    phoneBarAction.addListener(refresh);
     onRoute();
   }
 
   @override
   void dispose() {
     widget.router.removeListener(onRoute);
-    phoneBarAction.removeListener(refresh);
     super.dispose();
-  }
-
-  void refresh() {
-    if (mounted) setState(() {});
   }
 
   // Each search is remembered as it changes, for the Search tab to come back to.
@@ -603,14 +594,17 @@ class _PhoneBarState extends State<_PhoneBar> {
           const SizedBox(width: Space.s1),
           Expanded(child: SearchBox(router: router, phone: true)),
           const SizedBox(width: Space.s1),
+          // Not while the list's own toolbar has one (filter_sheet.dart's filtersOnPage).
           ListenableBuilder(
-            listenable: Listenable.merge([app.library, app.store]),
-            builder: (context, _) => _IconTap(
-              icon: Icons.tune,
-              label: 'Filter',
-              count: _chosenFilters(router),
-              onTap: () => _openFilters(context, router),
-            ),
+            listenable: Listenable.merge([app.library, app.store, filtersOnPage]),
+            builder: (context, _) => filtersOnPage.value > 0
+                ? const SizedBox.shrink()
+                : _IconTap(
+                    icon: Icons.tune,
+                    label: 'Filter',
+                    count: _chosenFilters(router),
+                    onTap: () => _openFilters(context, router),
+                  ),
           ),
           const WindowButtons(),
         ],
@@ -634,11 +628,7 @@ class _PhoneBarState extends State<_PhoneBar> {
         ],
       );
     } else {
-      // Year in review is called what its page says, "Your 2026".
-      final name = path == '/year'
-          ? 'Your ${yearReviewed(DateTime.now())}'
-          : _barNames[path] ?? SettingsSection.at(path)?.title;
-      final action = phoneBarAction.value;
+      final name = _barNames[path] ?? SettingsSection.at(path)?.title;
       row = Row(
         children: [
           // A tab's own page has no Back arrow: Back from it goes Home, as the Home tab does.
@@ -656,11 +646,6 @@ class _PhoneBarState extends State<_PhoneBar> {
                     style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
                   ),
           ),
-          if (action != null) ...[
-            const SizedBox(width: Space.s2),
-            action,
-            const SizedBox(width: Space.s2),
-          ],
           const WindowButtons(),
         ],
       );
@@ -943,7 +928,7 @@ class PhoneNav extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([_unfinished, app.following]),
+    listenable: _unfinished,
     builder: (context, _) {
       final tab = router.path == '/addons' ? '/settings' : router.place;
       // The bar's colour runs on under the gesture bar.
@@ -962,8 +947,6 @@ class PhoneNav extends StatelessWidget {
               label: 'My list',
               icon: tab == '/list' ? Icons.bookmark : Icons.bookmark_border,
               current: tab == '/list',
-              // A followed series has a new episode (Coming soon).
-              dot: app.following.any,
               onTap: () => open('/list'),
             ),
             _NavItem(
@@ -1005,7 +988,6 @@ class _NavItem extends StatelessWidget {
     required this.current,
     required this.onTap,
     this.count = 0,
-    this.dot = false,
   });
 
   final String label;
@@ -1013,7 +995,6 @@ class _NavItem extends StatelessWidget {
   final bool current;
   final VoidCallback onTap;
   final int count;
-  final bool dot;
 
   @override
   Widget build(BuildContext context) => Expanded(
@@ -1031,18 +1012,6 @@ class _NavItem extends StatelessWidget {
               children: [
                 Icon(icon, size: 24, color: current ? Tone.print : Tone.silver),
                 if (count > 0) Positioned(top: -4, right: -10, child: _Badge(count)),
-                if (dot && count == 0)
-                  const Positioned(
-                    top: -1,
-                    right: -3,
-                    child: SizedBox(
-                      width: 8,
-                      height: 8,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(color: Tone.print, shape: BoxShape.circle),
-                      ),
-                    ),
-                  ),
               ],
             ),
             if (!phoneSideways) ...[
@@ -1081,9 +1050,10 @@ class _Tools extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([app.library, app.store, _unfinished]),
+    listenable: Listenable.merge([app.library, app.store, _unfinished, filtersOnPage]),
     builder: (context, _) {
-      final listing = browsePaths.contains(router.path);
+      // Not while the list's own toolbar has a Filter (filter_sheet.dart's filtersOnPage).
+      final listing = browsePaths.contains(router.path) && filtersOnPage.value == 0;
       final place = ListPlace(router);
       final rows = app.library.rows;
       final view = rows == null || !listing
@@ -1121,7 +1091,7 @@ class _Tools extends StatelessWidget {
             onTap: () => router.go('/downloads'),
           ),
           _IconTap(
-            icon: router.path == '/settings' ? Icons.settings : Icons.settings_outlined,
+            icon: router.place == '/settings' ? Icons.settings : Icons.settings_outlined,
             label: 'Settings',
             onTap: () => router.go('/settings'),
           ),
@@ -1138,54 +1108,28 @@ class _Nav extends StatelessWidget {
   final AppRouter router;
   final double gap;
 
-  Widget group(Iterable<(String, String)> items, bool fresh) => Wrap(
+  Widget group(Iterable<(String, String)> items) => Wrap(
     spacing: gap,
     runSpacing: Space.s1,
     children: [
       for (final (href, label) in items)
-        _NavLink(
-          label: label,
-          current: router.path == href,
-          onTap: () => router.go(href),
-          // A followed series has a new episode: a dot by My list, which leads to Coming soon.
-          news: fresh && href == '/list',
-        ),
+        _NavLink(label: label, current: router.path == href, onTap: () => router.go(href)),
     ],
   );
 
   @override
-  Widget build(BuildContext context) {
-    Following? following;
-    try {
-      following = app.following;
-    } on Error {
-      // A bar shown on its own (in a test): no badge.
-    }
-    Widget nav() {
-      final fresh = following?.any ?? false;
-      return Wrap(
-        spacing: gap,
-        runSpacing: Space.s1,
-        children: [group(links.take(4), fresh), group(links.skip(4), fresh)],
-      );
-    }
-
-    return following == null
-        ? nav()
-        : ListenableBuilder(listenable: following, builder: (_, _) => nav());
-  }
+  Widget build(BuildContext context) => Wrap(
+    spacing: gap,
+    runSpacing: Space.s1,
+    children: [group(links.take(4)), group(links.skip(4))],
+  );
 }
 
 class _NavLink extends StatelessWidget {
-  const _NavLink({
-    required this.label,
-    required this.current,
-    required this.onTap,
-    this.news = false,
-  });
+  const _NavLink({required this.label, required this.current, required this.onTap});
 
   final String label;
-  final bool current, news;
+  final bool current;
   final VoidCallback onTap;
 
   // On a TV each is at least 48 across and high, for the remote's ring to sit around.
@@ -1193,29 +1137,9 @@ class _NavLink extends StatelessWidget {
   Widget build(BuildContext context) => Tap(
     onTap: onTap,
     builder: (_, hover) {
-      final drawn = Semantics(
-        link: true,
-        selected: current,
-        child: news ? _withDot(link(hover)) : link(hover),
-      );
+      final drawn = Semantics(link: true, selected: current, child: link(hover));
       return onTv ? MinTarget(child: drawn) : drawn;
     },
-  );
-
-  Widget _withDot(Widget child) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      child,
-      const SizedBox(width: Space.s1),
-      Semantics(
-        label: 'New episodes',
-        child: Container(
-          width: 7,
-          height: 7,
-          decoration: const BoxDecoration(color: Tone.print, shape: BoxShape.circle),
-        ),
-      ),
-    ],
   );
 
   Widget link(bool hover) => CustomPaint(
@@ -1277,6 +1201,7 @@ void searchAgain(String words, AppRouter router) {
 bool _searchHadFocus = false;
 // A search typed but not yet looked for, waiting for a pause in the typing.
 Timer? _searchWait;
+Timer? _creditsAhead;
 const searchPause = Duration(milliseconds: 150);
 
 // Whether someone is typing a search, so nothing swaps the page out from under them.
@@ -1492,6 +1417,10 @@ class _SearchBoxState extends State<SearchBox> {
       if (router.here == from) look(value, router);
       suggest(value);
     });
+    // The titles found through people are looked for, away from the screen, a moment into the
+    // pause, so they're mostly in by the time the list is built and it's built once with them.
+    _creditsAhead?.cancel();
+    _creditsAhead = Timer(const Duration(milliseconds: 40), () => creditHits(value));
     if (value.trim().isEmpty) suggest('');
   }
 
@@ -1666,9 +1595,11 @@ class _Suggestions extends StatelessWidget {
       String? note,
       required VoidCallback onTap,
       Widget? end,
+      // What [end] does, for a screen reader, which hears the row as one: an action of its own.
+      (String, VoidCallback)? also,
     }) {
       final reached = at++ == active;
-      return Tap(
+      final tap = Tap(
         onTap: onTap,
         ring: 0,
         label: text,
@@ -1704,6 +1635,13 @@ class _Suggestions extends StatelessWidget {
           ),
         ),
       );
+      if (also case (final label, final act)) {
+        return Semantics(
+          customSemanticsActions: {CustomSemanticsAction(label: label): act},
+          child: tap,
+        );
+      }
+      return tap;
     }
 
     return Material(
@@ -1751,6 +1689,7 @@ class _Suggestions extends StatelessWidget {
                     lead: const Icon(Icons.history, size: 18, color: Tone.silver),
                     text: w,
                     onTap: () => onRecent(w),
+                    also: ('Forget $w', () => onForget(w)),
                     end: Tap(
                       onTap: () => onForget(w),
                       label: 'Forget $w',

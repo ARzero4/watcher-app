@@ -19,7 +19,8 @@ import '../player/streams.dart' show watchHref;
 import '../shell/note.dart';
 import '../shell/router.dart';
 import '../title/title_page.dart' show episodeIsOut, episodeName, upNext;
-import 'conveyor.dart' show StillTrail, Trail;
+import 'conveyor.dart' show StillTrail, Trail, cardWidth, shelfMargin;
+import 'poster_options.dart' show posterOptionsOpen, showPosterOptions;
 import 'widgets.dart';
 
 const _shown = 7;
@@ -50,7 +51,7 @@ void removeFromContinue(BuildContext context, data.Title m) {
   store.forgetResume(m.slug);
   showNote(
     context,
-    'Removed ${m.title} from Continue watching.',
+    'Removed from Continue watching.',
     duration: const Duration(seconds: 6),
     action: 'Undo',
     onAction: () => store.putBack(before),
@@ -58,16 +59,31 @@ void removeFromContinue(BuildContext context, data.Title m) {
 }
 
 // False for the next episode of a series waiting at its start when that episode isn't out yet:
-// there's nothing to carry on with until it is.
+// there's nothing to carry on with until it is. Each episode looked up once a day (its seasons
+// are a database read), not at every redraw of Home.
 bool waitingOut(Map<String, dynamic> place, data.Title m) {
   final ep = place['ep'] as String?;
   if (ep == null || !upNext(place)) return true;
+  final catalogue = app.catalogue;
+  final day = DateTime.now().difference(DateTime(2000)).inDays;
+  if (!identical(_outFrom, catalogue) || _outDay != day) {
+    _out.clear();
+    _outFrom = catalogue;
+    _outDay = day;
+  }
+  final key = '${m.slug}/$ep';
+  if (_out[key] case final known?) return known;
   try {
-    return episodeIsOut(app.catalogue.seasons(m.slug), ep);
+    return _out[key] = episodeIsOut(catalogue.seasons(m.slug), ep);
   } on Object {
+    // Can't be read just now: shown, and looked at again next time.
     return true;
   }
 }
+
+final _out = <String, bool>{};
+Object? _outFrom;
+int? _outDay;
 
 // The titles of these places, looked up once each while Watcher runs.
 final _titles = <String, data.Title?>{};
@@ -112,17 +128,22 @@ class ContinueShelf extends StatelessWidget {
         Positioned(
           top: Space.s1,
           right: Space.s1,
-          child: Tap(
-            label: 'Remove ${m.title} from Continue watching',
-            onTap: () => removeFromContinue(context, m),
-            builder: (_, hover) => Container(
-              width: 28,
-              height: 28,
-              decoration: BoxDecoration(
-                color: hover ? Tone.surface3 : const Color(0xB3000000),
-                shape: BoxShape.circle,
+          // Not while a poster's options are open: it would show through beside them.
+          child: ValueListenableBuilder<bool>(
+            valueListenable: posterOptionsOpen,
+            builder: (context, open, button) => open ? const SizedBox(width: 28) : button!,
+            child: Tap(
+              label: 'Remove ${m.title} from Continue watching',
+              onTap: () => removeFromContinue(context, m),
+              builder: (_, hover) => Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: hover ? Tone.surface3 : const Color(0xB3000000),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(Icons.close, size: 16, color: Tone.print),
               ),
-              child: const Icon(Icons.close, size: 16, color: Tone.print),
             ),
           ),
         ),
@@ -132,21 +153,29 @@ class ContinueShelf extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final width = MediaQuery.sizeOf(context).width;
-    final g = gutter(width);
+    // On the edge margin Home's shelves keep (shelfMargin).
+    final g = shelfMargin(width, bleed: true);
+    final wide = width > 1100;
+    // On a wide window, the moving shelves' cards on the places theirs come to rest on, as many
+    // as fit, seven at most.
+    final w = wide
+        ? cardWidth(width)
+        : width <= phoneWidth
+        ? width * 0.3
+        : (width * 0.22).clamp(150.0, double.infinity);
+    final fits = wide ? max(1, ((width - 2 * g + Space.s5) / (w + Space.s5)).round()) : _shown;
     // Titles no longer in the catalogue are left out before counting, so the row still has
     // seven where there are seven.
     final known = [
       for (final p in places)
         if (titleOfPlace(p) case final m? when waitingOut(p, m)) (p, m),
     ];
-    final shown = known.take(_shown).toList();
+    final shown = known.take(min(_shown, fits)).toList();
     if (shown.isEmpty) return const SizedBox.shrink();
-    final wide = width > 1100;
-    final w = wide
-        ? (width - 2 * g - 6 * Space.s5) / 7
-        : width <= phoneWidth
-        ? width * 0.3
-        : (width * 0.22).clamp(150.0, double.infinity);
+    final more = known.length > shown.length;
+    // Room for two lines of title under every card, so the space under the row is the same
+    // whatever its titles (shelfAfter).
+    final reserve = w * 1.5 + Space.s2 + 2 + captionRoom(MediaQuery.textScalerOf(context).scale(1));
     List<Widget> cards(GlobalKey Function(int i) keyOf) => [
       for (final (i, (p, m)) in shown.indexed) ...[
         if (i > 0) const SizedBox(width: Space.s5),
@@ -155,7 +184,7 @@ class ContinueShelf extends StatelessWidget {
     ];
     // See all's target is taller than the heading's line on a touch screen: the gap under it is
     // that much less, so the cards sit as far under the words as on every other shelf.
-    final over = known.length > _shown && bigTargets
+    final over = more && bigTargets
         ? max(
             0.0,
             touchTarget - headingSize(width) * 1.2 * MediaQuery.textScalerOf(context).scale(1),
@@ -177,15 +206,17 @@ class ContinueShelf extends StatelessWidget {
             child: Row(
               children: [
                 const Expanded(child: ShelfHeading(title: 'Continue watching')),
-                if (known.length > _shown)
-                  LinkButton(label: 'See all', onTap: () => router.go('/continue')),
+                if (more) LinkButton(label: 'See all', onTap: () => router.go('/continue')),
               ],
             ),
           ),
           if (wide)
             Padding(
               padding: EdgeInsets.symmetric(horizontal: g),
-              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: cards(keyOf)),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: reserve),
+                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: cards(keyOf)),
+              ),
             )
           else
             ScrollConfiguration(
@@ -194,7 +225,10 @@ class ContinueShelf extends StatelessWidget {
               child: SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
                 padding: EdgeInsets.fromLTRB(g, 0, g, Space.s3),
-                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: cards(keyOf)),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: reserve),
+                  child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: cards(keyOf)),
+                ),
               ),
             ),
         ],
@@ -239,7 +273,10 @@ class ContinuePage extends StatelessWidget {
   );
 }
 
-class _Row extends StatelessWidget {
+// One place to resume: a tap carries on from it; ⋯, a long press or a right click opens its
+// options (Resume, Details, Remove from Continue watching, Mark as watched), lit from its
+// thumbnail, so the title has the row's width to itself.
+class _Row extends StatefulWidget {
   const _Row({required this.place, required this.movie, required this.router});
 
   final Map<String, dynamic> place;
@@ -247,8 +284,30 @@ class _Row extends StatelessWidget {
   final AppRouter router;
 
   @override
+  State<_Row> createState() => _RowState();
+}
+
+class _RowState extends State<_Row> {
+  final thumb = GlobalKey();
+
+  Widget picture(int pixels) => widget.movie.poster != null
+      ? Picture(url: data.posterUrl(widget.movie.poster!, pixels), aspect: 2 / 3)
+      : ThumbTitle(movie: widget.movie);
+
+  void options() {
+    final at = thumb.currentContext;
+    if (at == null) return;
+    showPosterOptions(
+      at,
+      widget.movie,
+      inContinue: true,
+      poster: picture((44 * MediaQuery.devicePixelRatioOf(context)).round()),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final m = movie;
+    final m = widget.movie;
     return Container(
       padding: const EdgeInsets.symmetric(vertical: Space.s3),
       decoration: const BoxDecoration(
@@ -258,16 +317,13 @@ class _Row extends StatelessWidget {
         children: [
           Expanded(
             child: Tap(
-              onTap: () => router.go(placeHref(place)),
+              onTap: () => widget.router.go(placeHref(widget.place)),
+              onHold: options,
+              label: 'Resume ${m.title}, ${placeLine(widget.place)}',
               ring: 0,
               builder: (_, hover) => Row(
                 children: [
-                  SizedBox(
-                    width: 44,
-                    child: m.poster != null
-                        ? Picture(url: data.posterUrl(m.poster!, 92), aspect: 2 / 3)
-                        : ThumbTitle(movie: m),
-                  ),
+                  SizedBox(key: thumb, width: 44, child: picture(92)),
                   const SizedBox(width: Space.s4),
                   Expanded(
                     child: Column(
@@ -275,13 +331,17 @@ class _Row extends StatelessWidget {
                       children: [
                         Text(
                           m.title,
-                          style: textStyle(weight: 600).copyWith(
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: textStyle(weight: 600, height: 1.35).copyWith(
                             decoration: hover ? TextDecoration.underline : TextDecoration.none,
                             decorationColor: Tone.print,
                           ),
                         ),
                         Text(
-                          placeLine(place),
+                          placeLine(widget.place),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: textStyle(size: TypeSize.fs15, color: Tone.silver),
                         ),
                       ],
@@ -291,9 +351,20 @@ class _Row extends StatelessWidget {
               ),
             ),
           ),
-          LinkButton(label: 'Details', onTap: () => router.go(data.hrefOf(m))),
-          const SizedBox(width: Space.s4),
-          LinkButton(label: 'Remove', onTap: () => removeFromContinue(context, m)),
+          const SizedBox(width: Space.s2),
+          Tap(
+            onTap: options,
+            label: 'More for ${m.title}',
+            builder: (_, hover) => Container(
+              width: controlHeight,
+              height: controlHeight,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: hover ? Tone.controlHover : const Color(0x00000000),
+              ),
+              child: const Icon(Icons.more_horiz, size: 24, color: Tone.print),
+            ),
+          ),
         ],
       ),
     );

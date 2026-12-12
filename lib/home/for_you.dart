@@ -8,8 +8,8 @@ import '../data/store.dart';
 
 // The title watched most lately, by the newest place saved for it or one of its episodes. A
 // title only cleared or taken out of Continue watching doesn't count (Store.played), unless it's
-// marked as watched, so one removed after a few seconds doesn't choose the shelf. A title given
-// a thumbs down never starts it.
+// marked as watched, so one removed after a few seconds doesn't choose the shelf. A title marked
+// Not for me never starts it.
 Title? lastWatched(Store store, Map<String, Title> bySlug) {
   bool real(MapEntry<String, dynamic> e) {
     final slug = e.key.split('/').first;
@@ -32,8 +32,7 @@ Title? lastWatched(Store store, Map<String, Title> bySlug) {
 // Titles like [seed]: the same kind, sharing genres (two, or its only one), more alike first
 // (its language and countries count too), then the most popular. With [unseenOnly], nothing
 // already started, finished, watched or saved to My list (one only cleared still counts as new).
-// Thumbs count: nothing given a thumbs down, and titles like one given a thumbs down go further
-// back, like one given a thumbs up further on.
+// Nothing marked Not for me, and titles like one marked so go further back.
 List<Title> alike(
   Title seed,
   List<Title> rows,
@@ -44,13 +43,12 @@ List<Title> alike(
   final need = seed.genres.length >= 2 ? 2 : 1;
   final mine = seed.genres.toSet();
   final rated = store.ratings;
-  // The genres of each title rated, up and down, looked up only when there are any.
-  final liked = <Set<String>>[], disliked = <Set<String>>[];
+  // The genres of each title marked Not for me, looked up only when there are any.
+  final disliked = <Set<String>>[];
   if (rated.isNotEmpty) {
     for (final m in rows) {
-      final r = rated[m.slug];
-      if (r == null || m.genres.isEmpty) continue;
-      (r > 0 ? liked : disliked).add(m.genres.toSet());
+      if (rated[m.slug] == null || m.genres.isEmpty) continue;
+      disliked.add(m.genres.toSet());
     }
   }
   int near(List<Set<String>> sets, List<String> genres) {
@@ -84,8 +82,7 @@ List<Title> alike(
     final score =
         shared * 2 +
         (seed.language != null && m.language == seed.language ? 3 : 0) +
-        (m.countries.any(seed.countries.contains) ? 1 : 0) +
-        (liked.isEmpty ? 0 : min<int>(2, near(liked, m.genres))) -
+        (m.countries.any(seed.countries.contains) ? 1 : 0) -
         (disliked.isEmpty ? 0 : 3 * min<int>(2, near(disliked, m.genres)));
     final entry = (score, m);
     if (scored.length == keep && !before(entry, scored.last)) continue;

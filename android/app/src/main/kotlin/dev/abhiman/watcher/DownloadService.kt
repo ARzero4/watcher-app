@@ -44,7 +44,8 @@ class DownloadService : Service() {
         // apart from the progress.
         private const val DONE_CHANNEL = "finished"
         @Volatile private var doneChannelMade = false
-        // The notification's buttons, sent to MainActivity's receiver as these broadcasts.
+        // The notification's buttons: Pause all is sent to MainActivity's receiver as a broadcast;
+        // Resume opens MainActivity, with the seal under RESUME_ALL.
         const val PAUSE_ALL = "dev.abhiman.watcher.DOWNLOADS_PAUSE"
         const val RESUME_ALL = "dev.abhiman.watcher.DOWNLOADS_RESUME"
         const val TOKEN = "token"
@@ -155,14 +156,33 @@ class DownloadService : Service() {
         }
 
         // Everything was paused from the notification: an ordinary one stays, with Resume, so
-        // they can be carried on from there too. Swiped away, nothing changes.
+        // they can be carried on from there too. Swiped away, nothing changes. The notification
+        // outlives the app when Android closes it, so Resume opens Watcher on Downloads and
+        // resumes them there (MainActivity's openDownloads), rather than speak to a receiver
+        // that's gone with the app. It carries the seal, so no other app can ask the same.
         fun paused(context: Context, title: String, text: String) {
             val n = build(context, title, text, -2, false)
+            val resume = PendingIntent.getActivity(
+                context,
+                RESUME_ALL.hashCode(),
+                Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(OPEN_DOWNLOADS, true)
+                    .putExtra(RESUME_ALL, WatchNext.seal(context)),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
             manager(context).notify(
                 WAIT_ID,
                 Notification.Builder.recoverBuilder(context, n)
                     .setSmallIcon(android.R.drawable.ic_media_pause)
-                    .setActions(button(context, RESUME_ALL, "Resume", android.R.drawable.ic_media_play))
+                    .setAutoCancel(true)
+                    .setActions(
+                        Notification.Action.Builder(
+                            Icon.createWithResource(context, android.R.drawable.ic_media_play),
+                            "Resume",
+                            resume,
+                        ).build(),
+                    )
                     .build(),
             )
         }

@@ -3,7 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show BuildContext, InheritedWidget;
 
 // The top-level places. Back from the player goes to where Play was pressed, from a page to the
-// page it was opened from (Coming soon, a franchise, the title before), back to the place the
+// page it was opened from (a franchise, a person, the title before), back to the place the
 // way started from, then Home, and from Home out of the app. The way between places isn't kept,
 // films watched aren't stepped through again, and a page opened a second time cuts the way back
 // to it.
@@ -49,8 +49,6 @@ class AppRouter extends ChangeNotifier {
       if (p == '/' || sections.contains(p)) return p;
       // Settings' own pages (Watching, Account and the rest) belong to it.
       if (p.startsWith('/settings/')) return '/settings';
-      // Coming soon is opened from My list, and belongs to it.
-      if (p == '/coming') return '/list';
     }
     return '/';
   }

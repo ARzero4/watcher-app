@@ -358,30 +358,6 @@ const foldings = <String, String>{
   "：": ":",
 };
 
-// slug: (title, intro)
-const programmes = <String, (String, String)>{
-  "crime-and-mystery": (
-    "Crime and mystery",
-    "Fritz Lang, Orson Welles and Frank Sinatra, plus two Sherlock Holmes cases. Seven American crime films from 1943 to 1954.",
-  ),
-  "comedies-and-musicals": (
-    "Comedies and musicals",
-    "Cary Grant and Rosalind Russell, Laurel and Hardy, Bob Hope, Fred Astaire, John Wayne and four Chaplin shorts.",
-  ),
-  "horror-and-science-fiction": (
-    "Horror and science fiction",
-    "Haunted houses, a frozen monster on the Trans-Siberian Express, and invaders from space. Six films from 1933 to 1973.",
-  ),
-  "before-sound": (
-    "Before sound",
-    "Five silent films from 1916 to 1925: German Expressionism, Eisenstein's Odessa Steps, Lon Chaney's Phantom and the first dinosaur epic.",
-  ),
-  "stories-retold": (
-    "Stories retold",
-    "Kipling, Swift, Frances Hodgson Burnett, Rostand and the Ramayana, adapted for the screen.",
-  ),
-};
-
 // The films Watcher has its own copy of. slug: (address, lower quality address)
 const curated = <String, (String, String?)>{
   "his-girl-friday": (

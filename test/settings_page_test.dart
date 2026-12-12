@@ -8,6 +8,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:watcher/data/catalogue.dart' as data;
 import 'package:watcher/data/store.dart';
 import 'package:watcher/data/ui_memory.dart';
 import 'package:watcher/design/tokens.dart';
@@ -26,19 +27,19 @@ class _NoUpdates implements UpdateSource {
   Future<void> fetch(String name, File to, void Function(int have) progress) async {}
 }
 
-// The settings each page holds on a computer (phones add Direct to screen and Mobile data; a
-// controller that vibrates adds its switch), with the year in review as in December.
+// The settings each page holds on a computer (phones add Direct to screen and Mobile data).
 const _holds = {
   SettingsSection.watching: [
     'Country',
     'Top of Home',
+    'Choose the film',
     'Display size',
     'Intros',
     'Open films in fullscreen',
   ],
-  SettingsSection.data: ['Next episodes by themselves', 'Speed limit', 'Download folder'],
+  SettingsSection.data: ['Download folder'],
   SettingsSection.notifications: ['New episodes'],
-  SettingsSection.account: ['Change password', 'Requests', 'Your 2026 in review', 'Sign out'],
+  SettingsSection.account: ['Change password', 'Sign out'],
   SettingsSection.about: ['Updates', 'Version 1.2.3', 'Controls', 'Licences'],
 };
 
@@ -68,13 +69,25 @@ class _Pages extends StatelessWidget {
 void main() {
   late Directory folder;
   late Downloads downloads;
-  var today = DateTime(2026, 12, 9);
 
-  setUp(() => folder = Directory.systemTemp.createTempSync('watcher-settings-'));
-  tearDown(() => folder.deleteSync(recursive: true));
+  // As an Android phone or tablet, where Notifications are; computers and TVs have none
+  // (tested on their own below).
+  setUp(() {
+    folder = Directory.systemTemp.createTempSync('watcher-settings-');
+    notifiesHere = true;
+  });
+  tearDown(() {
+    notifiesHere = null;
+    folder.deleteSync(recursive: true);
+  });
 
   // 1000 wide: a computer's window too narrow for two panes.
-  Future<AppRouter> show(WidgetTester tester, {double width = 1000, double height = 1600}) async {
+  Future<AppRouter> show(
+    WidgetTester tester, {
+    double width = 1000,
+    double height = 1600,
+    List<data.Title> titles = const [],
+  }) async {
     tester.view.physicalSize = Size(width, height);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -90,7 +103,8 @@ void main() {
       updates: Updater(source: _NoUpdates(), kind: null),
       username: 'sam',
       version: '1.2.3',
-      now: () => today,
+      titles: () async => titles,
+      nameOf: (slug) => titles.where((m) => m.slug == slug).firstOrNull?.title,
     );
     settingsData = () => data;
     final router = AppRouter()..go('/settings');
@@ -153,9 +167,9 @@ void main() {
     // Each kind says what it's set to, in a line.
     // Every summary in a sentence's case.
     expect(find.text('India, recommended size, skip button for intros'), findsOneWidget);
-    expect(find.text('No speed limit'), findsOneWidget);
+    expect(find.text('Where they’re saved'), findsOneWidget);
     expect(find.text('New episodes on'), findsOneWidget);
-    expect(find.text('Password, requests, your 2026 in review, sign out'), findsOneWidget);
+    expect(find.text('Password, sign out'), findsOneWidget);
   });
 
   testWidgets('every setting is reachable through its kind, and Back returns', (tester) async {
@@ -179,15 +193,65 @@ void main() {
     expect(router.path, '/settings');
   });
 
-  testWidgets('the year in review is offered in December and January only', (tester) async {
-    today = DateTime(2027, 2, 3);
-    addTearDown(() => today = DateTime(2026, 12, 9));
-    final router = await show(tester);
-    expect(find.text('Password, requests, sign out'), findsOneWidget);
-    router.go('/settings/account');
+  testWidgets('Top of Home: One film, Interstellar until another is chosen from a search', (
+    tester,
+  ) async {
+    data.Title t(String slug, String name, int rank) => data.Title(
+      slug: slug,
+      title: name,
+      year: 2000,
+      type: 'movie',
+      genres: const [],
+      runtime: 100,
+      episodes: null,
+      director: const [],
+      cast: const [],
+      poster: null,
+      rank: rank,
+      fold: name.toLowerCase(),
+    );
+    final router = await show(
+      tester,
+      titles: [
+        t('interstellar-2014', 'Interstellar', 0),
+        t('heat-1995', 'Heat', 1),
+        t('alien-1979', 'Alien', 2),
+      ],
+    );
+    final d = settingsData();
+    router.go('/settings/watching');
     await tester.pumpAndSettle();
-    expect(find.textContaining('in review'), findsNothing);
-    expect(find.text('Sign out'), findsOneWidget);
+    expect(find.text('One film'), findsOneWidget);
+    expect(find.text('Interstellar'), findsOneWidget);
+    // The three choices, each said in a line.
+    await tester.tap(find.text('Top of Home'));
+    await tester.pumpAndSettle();
+    expect(find.text('A new pick each day'), findsOneWidget);
+    expect(find.text('Random'), findsOneWidget);
+    expect(find.text('Interstellar, until you choose another'), findsOneWidget);
+    expect(find.textContaining('a day each'), findsNothing);
+    await tester.tap(find.text('Random'));
+    await tester.pumpAndSettle();
+    expect(heroChoiceIn(d.memory), HeroChoice.random);
+    // Choosing the film is for One film only.
+    expect(find.text('Choose the film'), findsNothing);
+    d.memory.set('hero', HeroChoice.film.name);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Choose the film'));
+    await tester.pumpAndSettle();
+    // Before anything is typed: the film now, ticked, and the most popular.
+    expect(find.text('Heat'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'hea');
+    await tester.pumpAndSettle();
+    expect(find.text('Alien'), findsNothing);
+    await tester.tap(find.text('Heat'));
+    await tester.pumpAndSettle();
+    expect(d.store.homeFilm, 'heat-1995');
+    expect(d.store.list, isEmpty);
+    expect(heroChoiceIn(d.memory), HeroChoice.film);
+    // The row says the film chosen.
+    expect(find.text('Heat'), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
   });
 
   testWidgets('keys: the first row has the focus, and Back puts it on the one opened', (
@@ -322,7 +386,7 @@ void main() {
       final router = await show(tester, width: 1366, height: 768);
       for (final (path, chosen, holds) in [
         ('/settings/account', 'Account', 'Signed in as sam'),
-        ('/settings/data', 'Downloads & data', 'Speed limit'),
+        ('/settings/data', 'Downloads & data', 'Download folder'),
         ('/settings/notifications', 'Watching', 'New episodes'),
       ]) {
         router.go(path);
@@ -391,5 +455,96 @@ void main() {
       expect(find.text('Signed in as sam'), findsOneWidget);
       expect(find.byIcon(Icons.chevron_right), findsWidgets);
     });
+  });
+
+  group('where nothing notifies (a computer, a TV)', () {
+    setUp(() => notifiesHere = false);
+
+    test('Notifications is no page: its address is Watching', () {
+      expect(SettingsSection.shown, isNot(contains(SettingsSection.notifications)));
+      expect(SettingsSection.at('/settings/notifications'), SettingsSection.watching);
+    });
+
+    testWidgets('no Notifications row, nor New episodes beside Watching', (tester) async {
+      await show(tester);
+      expect(find.text('Notifications'), findsNothing);
+      expect(find.text('New episodes on'), findsNothing);
+      for (final s in SettingsSection.shown) {
+        expect(find.text(s.title), findsOneWidget);
+      }
+      await show(tester, width: 1366, height: 768);
+      expect(find.text('New episodes'), findsNothing);
+      expect(find.text('Country'), findsOneWidget);
+    });
+  });
+
+  testWidgets('a screen reader hears what each setting is set to, with its name', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final router = await show(tester);
+    router.go('/settings/watching');
+    await tester.pumpAndSettle();
+    expect(find.bySemanticsLabel('Country, India'), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp(r'^Intros, ')), findsOneWidget);
+    // In a short list of choices, which one is chosen.
+    await tester.tap(find.text('Intros'));
+    await tester.pumpAndSettle();
+    final prefs = settingsData().prefs;
+    final chosen = introChoices[prefs.intros]!;
+    expect(
+      tester.getSemantics(find.bySemanticsLabel(chosen).last),
+      isSemantics(label: chosen, isSelected: true),
+    );
+    final other = introChoices.entries.firstWhere((e) => e.key != prefs.intros).value;
+    expect(
+      tester.getSemantics(find.bySemanticsLabel(other).last),
+      isSemantics(label: other, isSelected: false),
+    );
+    semantics.dispose();
+  });
+
+  testWidgets('the film search leaves out titles marked Not for me, which Home never shows', (
+    tester,
+  ) async {
+    data.Title t(String slug, String name, int rank) => data.Title(
+      slug: slug,
+      title: name,
+      year: 2000,
+      type: 'movie',
+      genres: const [],
+      runtime: 100,
+      episodes: null,
+      director: const [],
+      cast: const [],
+      poster: null,
+      rank: rank,
+      fold: name.toLowerCase(),
+    );
+    final router = await show(
+      tester,
+      titles: [t('heat-1995', 'Heat', 1), t('alien-1979', 'Alien', 2)],
+    );
+    final d = settingsData();
+    d.store.setRating('alien-1979', -1);
+    d.memory.set('hero', HeroChoice.film.name);
+    router.go('/settings/watching');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Choose the film'));
+    await tester.pumpAndSettle();
+    expect(find.text('Heat'), findsOneWidget);
+    expect(find.text('Alien'), findsNothing);
+    // A computer's box has the focus at once, to type straight away.
+    expect(tester.widget<TextField>(find.byType(TextField)).autofocus, isTrue);
+  });
+
+  testWidgets('on a TV, the searches don\'t bring up the keyboard as they open', (tester) async {
+    onTv = true;
+    addTearDown(() => onTv = false);
+    final router = await show(tester, width: 960, height: 540);
+    settingsData().memory.set('hero', HeroChoice.film.name);
+    router.go('/settings/watching');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Choose the film'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(find.byType(TextField)).autofocus, isFalse);
   });
 }

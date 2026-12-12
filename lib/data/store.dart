@@ -20,17 +20,23 @@ const _regionMark = '#region';
 // Watched, or not: `#seen/<slug>`, time 1 or 0. Its duration is 1, so it's kept for good rather
 // than pruned like the list's marks, and it's never a place to resume from.
 const _seenMark = '#seen/';
-// Thumbs up or down: `#rate/<slug>`, time 1 (up), 2 (down) or 0 (neither). Its duration is 1,
-// so it's kept for good, as the watched mark is.
+// Not for me: `#rate/<slug>`, time 2 (not for me) or 0 (taken back). Its duration is 1, so it's
+// kept for good, as the watched mark is. Time 1 was a thumbs up, which older copies set; it
+// counts for nothing now.
 const _rateMark = '#rate/';
-// A title chosen for the top of Home: `#fav/<slug>`, time 1 (on) or 0 (off), duration 1, kept
-// for good. Up to [mostFavourites]; they take turns, a day each.
+// The film at the top of Home with One film (Settings): `#home/<slug>`, time 1 for the one
+// chosen, kept for good (duration 1); one chosen before is turned off (time 0, duration 0) and
+// pruned in time. The newest one on is the film, so the two devices agree on the last chosen.
+const _homeMark = '#home/';
+// The film there until the person chooses their own: the owner's favourite.
+const defaultHomeFilm = 'interstellar-2014';
+// From before One film: up to five titles taking turns, `#fav/<slug>`, time 1 (on). Only read, for
+// the one chosen last, and turned off once a film is chosen.
 const _favMark = '#fav/';
-const mostFavourites = 5;
 // Markers older than this are dropped: by then both devices have seen them.
 const _keepMarks = Duration(days: 120);
 // A finished episode or film keeps how far it went (its time, with duration 0), for the episode
-// list's ticks and the year in review, for two years rather than 120 days.
+// list's ticks, for two years rather than 120 days.
 const _keepFinished = Duration(days: 730);
 
 // How long a change waits before it's sent to the account. A change to My list or the country
@@ -207,16 +213,30 @@ class Store extends ChangeNotifier {
     if (parked.isNotEmpty) 'parked': parked,
   });
 
+  // A write that fails (a full disk, a file another program holds) is tried again by itself,
+  // a little later each time up to [retryMost], so a change isn't left only in memory until the
+  // next one comes.
   Future<void> _drain() async {
+    var wait = retryFirst;
     try {
       while (_dirty) {
         _dirty = false;
-        await writeSafelyAsync(file, _json());
+        if (await writeSafelyAsync(file, _json())) {
+          wait = retryFirst;
+          continue;
+        }
+        _dirty = true;
+        await Future<void>.delayed(wait);
+        wait = wait * 2 > retryMost ? retryMost : wait * 2;
       }
     } finally {
       _writing = null;
     }
   }
+
+  @visibleForTesting
+  static Duration retryFirst = const Duration(seconds: 2);
+  static const retryMost = Duration(minutes: 1);
 
   // Done once everything changed so far is on disk; the app waits for it as it closes.
   Future<void> flush() => _writing ?? Future.value();
@@ -388,38 +408,28 @@ class Store extends ChangeNotifier {
 
   // Whether a saved entry is a place played to its end (or marked watched by hand): no length
   // left, and how far it went kept. One cleared, or marked not watched, has no time either, and
-  // isn't (smart downloads ask this of an episode before deleting its file).
+  // isn't.
   static bool isFinished(Object? entry) =>
       entry is Map && ((entry['duration'] as num?) ?? 0) == 0 && ((entry['time'] as num?) ?? 0) > 0;
 
-  // Marked watched by hand (setEpisodesWatched) rather than played: its time is the mark's 1.
-  static bool markedByHand(Object? entry) =>
-      isFinished(entry) && ((entry as Map)['time'] as num) <= _handMark;
+  // An episode marked watched by hand (setEpisodesWatched) rather than played: its time is 1.
   static const _handMark = 1;
 
-  // 1 for thumbs up, -1 for thumbs down, 0 for neither.
-  int rating(String slug) => switch ((progress['$_rateMark$slug'] as Map?)?['time']) {
-    1 => 1,
-    2 => -1,
-    _ => 0,
-  };
+  // -1 for Not for me, 0 otherwise.
+  int rating(String slug) => (progress['$_rateMark$slug'] as Map?)?['time'] == 2 ? -1 : 0;
 
-  // Every title rated, up (1) or down (-1).
+  // Every title marked Not for me (-1).
   Map<String, int> get ratings => {
     for (final k in progress.keys)
       if (k.startsWith(_rateMark) && rating(k.substring(_rateMark.length)) != 0)
         k.substring(_rateMark.length): rating(k.substring(_rateMark.length)),
   };
 
-  // The same thumb again takes it off.
+  // Not for me (a value below 0), or taken back (0).
   void setRating(String slug, int value) {
     progress = {
       ...progress,
-      '$_rateMark$slug': {
-        'time': value > 0 ? 1 : (value < 0 ? 2 : 0),
-        'duration': 1,
-        'updated': _now,
-      },
+      '$_rateMark$slug': {'time': value < 0 ? 2 : 0, 'duration': 1, 'updated': _now},
     };
     _save();
   }
@@ -442,11 +452,6 @@ class Store extends ChangeNotifier {
       ...progress,
       key: {'time': 0, 'duration': 0, 'updated': _now + 0.5},
     };
-  }
-
-  void clearProgress(String key) {
-    _clear(key);
-    _save();
   }
 
   // Out of Continue watching: every place to resume the title or its episodes from.
@@ -512,32 +517,36 @@ class Store extends ChangeNotifier {
     _save();
   }
 
-  // The titles chosen for the top of Home, the one chosen first first.
-  List<String> get favourites {
-    final on = [
-      for (final MapEntry(:key, :value) in progress.entries)
-        if (key.startsWith(_favMark) && value is Map && ((value['time'] as num?) ?? 0) > 0)
-          (key.substring(_favMark.length), (value['updated'] as num?) ?? 0),
-    ]..sort((a, b) => a.$2.compareTo(b.$2));
-    return [for (final (slug, _) in on) slug];
+  // The film chosen for the top of Home, or null for none chosen (Interstellar shows). One
+  // chosen before One film (the last of the old favourites) counts until another is chosen.
+  String? get homeFilm {
+    String? film;
+    num newest = -1;
+    for (final MapEntry(:key, :value) in progress.entries) {
+      if (!key.startsWith(_homeMark) && !key.startsWith(_favMark)) continue;
+      if (value is! Map || ((value['time'] as num?) ?? 0) <= 0) continue;
+      final at = (value['updated'] as num?) ?? 0;
+      // A new choice beats an old favourite made in the same moment.
+      if (at > newest || (at == newest && key.startsWith(_homeMark))) {
+        newest = at;
+        film = key.substring(key.indexOf('/') + 1);
+      }
+    }
+    return film;
   }
 
-  bool favourite(String slug) => favourites.contains(slug);
-
-  // On or off: "On Home" is a mark on a title in My list, not a list of its own, so turning it on
-  // puts the title in My list too. A sixth takes the place of the one chosen longest ago.
-  void setFavourite(String slug, bool on) {
+  // [slug] is the film at the top of Home now; null goes back to none chosen. Every other one, the
+  // old favourites too, is turned off. My list isn't touched.
+  void setHomeFilm(String? slug) {
     final now = _now;
-    final before = favourites;
-    if (on && !list.contains(slug)) {
-      list = [slug, ...list];
-      _mark('$_listMark$slug', time: 1);
-    }
     progress = {
       ...progress,
-      if (on && !before.contains(slug) && before.length >= mostFavourites)
-        '$_favMark${before.first}': {'time': 0, 'duration': 1, 'updated': now},
-      '$_favMark$slug': {'time': on ? 1 : 0, 'duration': 1, 'updated': now},
+      for (final MapEntry(:key, :value) in progress.entries)
+        if ((key.startsWith(_homeMark) || key.startsWith(_favMark)) &&
+            value is Map &&
+            ((value['time'] as num?) ?? 0) > 0)
+          key: {'time': 0, 'duration': 0, 'updated': now},
+      if (slug != null) '$_homeMark$slug': {'time': 1, 'duration': 1, 'updated': now},
     };
     _save();
   }
@@ -598,13 +607,6 @@ class Store extends ChangeNotifier {
     final on = !list.contains(slug);
     list = on ? [slug, ...list] : list.where((s) => s != slug).toList();
     _mark('$_listMark$slug', time: on ? 1 : 0);
-    // Out of My list is off Home too: On Home is one of My list's marks.
-    if (!on && favourite(slug)) {
-      progress = {
-        ...progress,
-        '$_favMark$slug': {'time': 0, 'duration': 1, 'updated': _now},
-      };
-    }
     _save();
   }
 

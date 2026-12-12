@@ -3,6 +3,9 @@
 # it adds only its own nginx site and the secret header that site sends, a certbot hook that
 # reloads nginx, the tunnel user's key and the backup cron file. A step that fails puts back
 # what it replaced.
+# deploy.ps1 says what it built: WATCHER_IMAGE_TAG (the commit, -dirty with changes not
+# committed), the image's tag beside latest, and WATCHER_BUILD (the release and the commit), baked
+# into the image and reported on the admin's /health.
 set -euo pipefail
 
 UPLOAD=/root/watcher-upload
@@ -39,7 +42,8 @@ roll_back() {
   owner=$(docker run --rm --network none --entrypoint sh watcher-api:previous -c 'echo "$(id -u):$(id -g)"')
   chown -R "$owner" "$HOME_DIR/data"
   # pipefail makes compose's own failure count, not tail's success.
-  if ! { docker tag watcher-api:previous "$IMAGE" && docker compose up -d --no-build --force-recreate 2>&1 | tail -4; }; then
+  if ! { docker tag watcher-api:previous "$IMAGE" && docker tag watcher-api:previous watcher-api:latest &&
+      docker compose up -d --no-build --force-recreate 2>&1 | tail -4; }; then
     echo 'the previous version could not be started either'
     exit 1
   fi
@@ -68,6 +72,8 @@ rm -rf "$HOME_DIR/src"
 # Archives made on Windows mark everything writable by everyone, and root runs files from here,
 # so permissions come from the umask instead and anything an earlier deploy left open is closed.
 tar --no-same-permissions -xzf "$UPLOAD/service.tgz" -C "$HOME_DIR"
+# Shipped by earlier deploys by mistake (the tests' copy); the service's own is data/hand-names.json.
+rm -f "$HOME_DIR/hand-names.json"
 # Posters and the catalogue come only when they changed (deploy.ps1 compares them first).
 if [ -f "$UPLOAD/art.tgz" ]; then
   # Unpacked beside the old ones and swapped in, so a poster taken out on the PC goes here too
@@ -83,35 +89,22 @@ else
   echo 'posters unchanged'
 fi
 if [ -f "$UPLOAD/watcher.db.json" ]; then
-  # Swapped in as the VPS's daily publish does it (WatcherApp/tool/vps-catalogue.sh), under the
-  # same lock so the two never overlap: each file in by a rename, the patch first and the note
-  # naming them last, so a device never reads of a version or a patch not there yet, and never
-  # downloads half a file. The catalogue replaced is kept as .previous.
+  # Swapped in as the VPS's daily publish does it (WatcherApp/tool/vps-catalogue.sh), by the same
+  # publish_catalogue (tool/publish-catalogue.sh, which deploy.ps1 sends with a catalogue) and
+  # under the same lock, so the two never overlap: the version's files in v/<version>/, each of
+  # the folder's own in by a rename, the note naming them last, so a device never reads of a
+  # version or a patch not there yet, never downloads half a file, and one naming the version it
+  # read gets that version's files. The set replaced is kept as .previous; what wasn't sent goes
+  # (deploy.ps1 sends the .zst and the patch the note goes with), so a format 3 app is never sent
+  # a .zst or a patch from another version than the note names.
   CAT="$HOME_DIR/data/catalogue"
   if [ -d "$DAILY_ROOT" ]; then
     exec 8>"$DAILY_ROOT/publish.lock"
     flock -w 3600 8 || { echo 'the daily publish held the catalogue for an hour, so the deploy stopped after the code was unpacked'; exit 1; }
   fi
-  gzip -t "$UPLOAD/watcher.db.gz"
-  cp -p "$CAT/watcher.db.gz" "$CAT/watcher.db.gz.previous" 2>/dev/null || true
-  cp -p "$CAT/watcher.db.json" "$CAT/watcher.db.json.previous" 2>/dev/null || true
-  # The patch and format 3's .zst (deploy.ps1 sends those the note goes with), then the .gz, and
-  # the note naming them last.
-  for file in watcher.db.patch.gz watcher.db.patch.zst watcher.db.zst; do
-    [ -f "$UPLOAD/$file" ] || continue
-    case $file in *.gz) gzip -t "$UPLOAD/$file" ;; esac
-    install -m 644 "$UPLOAD/$file" "$CAT/$file.next"
-    mv -f "$CAT/$file.next" "$CAT/$file"
-  done
-  install -m 644 "$UPLOAD/watcher.db.gz" "$CAT/watcher.db.gz.next"
-  install -m 644 "$UPLOAD/watcher.db.json" "$CAT/watcher.db.json.next"
-  mv -f "$CAT/watcher.db.gz.next" "$CAT/watcher.db.gz"
-  mv -f "$CAT/watcher.db.json.next" "$CAT/watcher.db.json"
-  # What wasn't sent goes, as the VPS's publish does: a format 3 app is never sent a .zst or a
-  # patch from another version than the note names.
-  for file in watcher.db.patch.gz watcher.db.patch.zst watcher.db.zst; do
-    [ -f "$UPLOAD/$file" ] || rm -f "$CAT/$file"
-  done
+  [ -f "$UPLOAD/publish-catalogue.sh" ] || { echo 'publish-catalogue.sh was not sent with the catalogue, so it was not swapped in'; exit 1; }
+  . <(tr -d '\r' < "$UPLOAD/publish-catalogue.sh")
+  publish_catalogue "$UPLOAD" "$CAT"
   # The lock goes at once: nothing after this touches the catalogue.
   exec 8>&-
   echo "catalogue updated: $(cat "$CAT/watcher.db.json")"
@@ -137,7 +130,6 @@ if [ ! -f "$HOME_DIR/api.env" ]; then
   {
     echo "WATCHER_TOKEN_SECRET=$(openssl rand -hex 32)"
     echo "WATCHER_DASHBOARD_SERVICE_TOKEN=$(openssl rand -hex 32)"
-    echo 'WATCHER_VERSION=1.0.0'
   } > "$HOME_DIR/api.env"
   echo created
 else
@@ -177,6 +169,15 @@ umask 022
 
 echo '=== container'
 cd "$HOME_DIR"
+# What deploy.ps1 built, for compose (its .env): the image's tag and the build it reports. An
+# older deploy.ps1 sends neither: latest, and the build unknown.
+tag=${WATCHER_IMAGE_TAG:-latest}
+build=${WATCHER_BUILD:-unknown}
+[[ $tag =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || { echo "not an image tag: $tag"; exit 1; }
+[[ $build =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$ ]] || { echo "not a build name: $build"; exit 1; }
+printf 'WATCHER_IMAGE_TAG=%s\nWATCHER_BUILD=%s\n' "$tag" "$build" > "$HOME_DIR/.env.next"
+mv -f "$HOME_DIR/.env.next" "$HOME_DIR/.env"
+echo "building $build as watcher-api:$tag"
 IMAGE=$(docker compose config --images | head -1)
 # The whole build log is kept; a failed build changes nothing, as the old container still runs.
 if ! docker compose build --pull > "$HOME_DIR/deploy-build.log" 2>&1; then
@@ -186,6 +187,8 @@ if ! docker compose build --pull > "$HOME_DIR/deploy-build.log" 2>&1; then
   exit 1
 fi
 chmod 600 "$HOME_DIR/deploy-build.log"
+# latest is always the newest build, whatever its own tag.
+[ "$IMAGE" = watcher-api:latest ] || docker tag "$IMAGE" watcher-api:latest
 chown -R "$NODE_UID:$NODE_UID" "$HOME_DIR/data"
 if ! docker compose up -d --no-build 2>&1 | tail -4; then
   echo 'the new version could not be started, so the previous one goes back'

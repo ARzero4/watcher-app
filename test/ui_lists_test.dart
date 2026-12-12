@@ -1,5 +1,5 @@
-// The UI deep dive of 9 Dec, section 3: My list's toolbar, columns and Select mode, the year in
-// review, search's chips and captions, and the one page frame, at 1366, 1920 and a TV's 960, and
+// The UI deep dive of 9 Dec, section 3: My list's toolbar, columns and Select mode, search's
+// chips and captions, and the one page frame, at 1366, 1920 and a TV's 960, and
 // on phones at 360 and 412, where no chip row may run off the screen.
 import 'dart:io';
 
@@ -7,7 +7,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:watcher/browse/browse_page.dart';
-import 'package:watcher/browse/dropdown.dart';
 import 'package:watcher/browse/my_list_page.dart';
 import 'package:watcher/browse/results_view.dart';
 import 'package:watcher/data/catalogue.dart' as data;
@@ -15,13 +14,11 @@ import 'package:watcher/data/filters.dart';
 import 'package:watcher/data/library.dart';
 import 'package:watcher/data/store.dart';
 import 'package:watcher/data/view_choice.dart';
-import 'package:watcher/data/year_review.dart';
 import 'package:watcher/design/stars.dart';
 import 'package:watcher/design/tap.dart';
 import 'package:watcher/design/tokens.dart';
 import 'package:watcher/home/conveyor.dart' show TrailView;
 import 'package:watcher/home/widgets.dart' show Intertitle;
-import 'package:watcher/shell/year_page.dart';
 
 Future<void> load(String family, String file) async {
   final loader = FontLoader(family)
@@ -90,69 +87,8 @@ void main() {
     }
   });
 
-  List<Widget> chips({String lit = 'All'}) => [
-    for (final l in ['All', 'Movies', 'Series', 'Anime'])
-      ListChip(label: l, on: l == lit, onTap: () {}),
-    const ChipDivider(),
-    for (final l in ['Not started', 'Watching', 'Watched', 'On Home'])
-      ListChip(label: l, on: l == lit, onTap: () {}),
-  ];
-
-  Widget sortBox() => Dropdown(
-    label: 'Sort by',
-    single: true,
-    options: const [Option('added', 'Recently added', -1)],
-    chosen: const ['added'],
-    onToggle: (_) {},
-  );
-
   group('My list on a computer', () {
-    for (final (name, size, tv) in [
-      ('1366', const Size(1366, 768), false),
-      ('1920', const Size(1920, 1080), false),
-      ('TV', const Size(960, 540), true),
-    ]) {
-      testWidgets('one toolbar 44 high at $name: chips, Sort, the pill and Select', (tester) async {
-        onTv = tv;
-        await sized(tester, size);
-        final g = gutter(size.width);
-        await tester.pumpWidget(
-          page(
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: g),
-              child: MyListToolbar(
-                chips: ChipRow(children: chips(lit: 'On Home')),
-                sort: sortBox(),
-                view: ViewSwitch(choice: views, compact: size.width < 1500),
-                select: FilterButton(label: 'Select', onTap: () {}),
-              ),
-            ),
-          ),
-        );
-        await tester.pump();
-        expect(tester.takeException(), isNull);
-        expect(tester.getSize(find.byType(MyListToolbar)).height, controlHeight);
-        // Everything on the one line, Select ending on the page's right edge.
-        final select = tester.getRect(find.text('Select'));
-        expect(select.right, lessThanOrEqualTo(size.width - g));
-        for (final kind in [ListChip, Dropdown, ViewSwitch, FilterButton]) {
-          expect(
-            tester.getCenter(find.byType(kind).first).dy,
-            moreOrLessEquals(controlHeight / 2, epsilon: 1),
-            reason: '$kind',
-          );
-        }
-        // The lit chip is in view, clear of Sort.
-        final lit = tester.getRect(find.text('On Home'));
-        expect(lit.right, lessThan(tester.getRect(find.byType(Dropdown)).left));
-        expect(lit.left, greaterThanOrEqualTo(g));
-        if (!tv) {
-          // A computer's chips all fit, nothing scrolled away.
-          expect(tester.getRect(find.text('All')).left, greaterThanOrEqualTo(g));
-        }
-      });
-    }
-
+    // Its one toolbar row at each size is in list_toolbar_test.dart.
     test('the list\'s columns: Genre and Added only with room for them', () {
       expect(listColumns(1920 - 2 * gutter(1920)), (genre: true, added: true));
       expect(listColumns(1366 - 2 * gutter(1366)), (genre: true, added: true));
@@ -206,6 +142,49 @@ void main() {
       );
       expect(genre.data, isNot(endsWith('…')));
       expect(genre.data, startsWith('Science Fiction'));
+    });
+
+    test('a TV\'s Select actions sit under the toolbar, a computer\'s float along the bottom', () {
+      expect(myListBarAt(const Size(1366, 768)), isTrue);
+      onTv = true;
+      expect(myListWideAt(const Size(960, 540)), isTrue);
+      expect(myListBarAt(const Size(960, 540)), isFalse);
+    });
+
+    // A TV at Larger or Largest is narrower than its 960 in the app's own space.
+    for (final (width, ticking) in [(820.0, false), (820.0, true), (700.0, false)]) {
+      testWidgets(
+        'too narrow for the columns ($width${ticking ? ', ticking' : ''}): rows instead',
+        (tester) async {
+          onTv = true;
+          await sized(tester, Size(width, 540));
+          final m = title('heat', name: 'Heat');
+          final inside = width - 2 * gutter(width);
+          final fits = listTableFits(inside, ticking: ticking);
+          await tester.pumpWidget(
+            page(
+              CustomScrollView(
+                slivers: [
+                  ListTable(
+                    movies: [m],
+                    onTap: (_) {},
+                    chosen: ticking ? {} : null,
+                    facts: (_) => (watched: false, part: null, episode: null, added: null),
+                    narrow: const SliverToBoxAdapter(child: Text('rows')),
+                  ),
+                ],
+              ),
+            ),
+          );
+          expect(tester.takeException(), isNull);
+          expect(find.text('rows'), fits ? findsNothing : findsOneWidget);
+          expect(find.byType(ListTableRow), fits ? findsOneWidget : findsNothing);
+        },
+      );
+    }
+    test('the columns fit a laptop, not a TV at a larger size', () {
+      expect(listTableFits(1100 - 2 * gutter(1100), ticking: true), isTrue);
+      expect(listTableFits(700 - 2 * gutter(700)), isFalse);
     });
   });
 
@@ -298,64 +277,6 @@ void main() {
     });
   });
 
-  group('phones: no chip row runs off the screen', () {
-    for (final (width, text) in [(360.0, 1.0), (360.0, 1.3), (360.0, 1.6), (412.0, 1.0)]) {
-      testWidgets('at $width, text ${text}x', (tester) async {
-        handheld = true;
-        addTearDown(() => handheld = false);
-        await sized(tester, Size(width, 800), text: text);
-        final g = gutter(width);
-        Future<void> show(String lit) async {
-          await tester.pumpWidget(
-            page(
-              SizedBox(
-                width: width,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(
-                      height: controlHeight,
-                      child: ChipRow(
-                        padding: EdgeInsets.symmetric(horizontal: g),
-                        children: chips(lit: lit),
-                      ),
-                    ),
-                    const SizedBox(height: Space.s3),
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: g),
-                      child: NarrowListControls(
-                        sort: sortBox(),
-                        select: FilterButton(label: 'Select', onTap: () {}),
-                        view: ViewSwitch(choice: views, compact: true),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-          await tester.pumpAndSettle();
-        }
-
-        await show('All');
-        expect(tester.takeException(), isNull);
-        // The first chip starts on the page's edge, whole.
-        expect(tester.getRect(find.text('All')).left, greaterThanOrEqualTo(g));
-        // Sort, Select and the pill on one line, inside the page's edges.
-        final select = tester.getRect(find.text('Select'));
-        final pill = tester.getRect(find.byType(ViewSwitch));
-        expect(pill.center.dy, moreOrLessEquals(select.center.dy, epsilon: 2));
-        expect(pill.right, lessThanOrEqualTo(width - g + 0.5));
-        expect(tester.getRect(find.byType(Dropdown)).width, greaterThan(80));
-        // The last chip lit is brought whole into view, clear of the fade.
-        await show('On Home');
-        final lit = tester.getRect(find.text('On Home'));
-        expect(lit.right, lessThanOrEqualTo(width));
-        expect(lit.left, greaterThanOrEqualTo(0));
-      });
-    }
-  });
-
   group('captions', () {
     test('in the shelves\' order: credit, then length and rating, or why, or the place', () {
       final m = title('interstellar', name: 'Interstellar');
@@ -433,18 +354,21 @@ void main() {
       expect(typeCounts(drama, store), {'movie': 5, 'series': 3});
     });
 
-    testWidgets('one List | Posters pill everywhere; a phone\'s is its icons, still named', (
+    testWidgets('a phone\'s view is one square button showing the other way, and says so', (
       tester,
     ) async {
       await sized(tester, const Size(412, 800));
       final semantics = tester.ensureSemantics();
       await tester.pumpWidget(page(ViewToggle(choice: views)));
-      expect(find.byType(ViewSwitch), findsOneWidget);
+      expect(find.byType(ViewSwitch), findsNothing);
       expect(find.text('List'), findsNothing);
-      expect(find.bySemanticsLabel(RegExp('^Posters')), findsOneWidget);
-      expect(tester.getSize(find.byType(ViewSwitch)).height, controlHeight);
+      expect(tester.getSize(find.byType(ViewToggle)), Size.square(controlHeight));
+      // Posters at first: it offers the list.
+      expect(find.bySemanticsLabel('Show as a list'), findsOneWidget);
       await tester.tap(find.byIcon(Icons.view_list));
+      await tester.pump();
       expect(views.of(), ResultsView.list);
+      expect(find.byIcon(Icons.grid_view), findsOneWidget);
       semantics.dispose();
     });
 
@@ -526,91 +450,17 @@ void main() {
             width: 1366,
             child: PageHeading(
               title: 'My list',
-              aside: myListSummary(titles: 23, watching: 6, fresh: 4),
-              action: FilterButton(label: 'Coming soon', onTap: () {}),
+              aside: myListSummary(titles: 23, folders: 2, watching: 6),
             ),
           ),
         ),
       );
-      expect(find.text('23 titles · 6 watching · 4 with new episodes'), findsOneWidget);
+      expect(find.text('23 titles · 2 folders · 6 watching'), findsOneWidget);
       final title = tester.getRect(find.text('My list'));
-      final aside = tester.getRect(find.text('23 titles · 6 watching · 4 with new episodes'));
+      final aside = tester.getRect(find.text('23 titles · 2 folders · 6 watching'));
       expect(aside.left, greaterThan(title.right));
       expect(aside.bottom, moreOrLessEquals(title.bottom, epsilon: 8));
       expect(myListSummary(titles: 1), '1 title');
     });
-  });
-
-  group('the year in review', () {
-    Store watched(Directory dir) {
-      final store = Store(File('${dir.path}/y.json'));
-      store.saveProgress('interstellar', 4 * 3600, 4 * 3600 + 60);
-      store.saveProgress('heat', 2 * 3600, 2 * 3600 + 60);
-      for (var e = 1; e <= 4; e++) {
-        store.saveProgress('dark/1:$e', 2700, 3000);
-      }
-      return store;
-    }
-
-    final titles = {
-      'interstellar': title('interstellar', name: 'Interstellar'),
-      'heat': title('heat', name: 'Heat', genres: const ['Crime', 'Drama']),
-      'dark': title('dark', name: 'Dark', type: 'series', episodes: 26, genres: const ['Drama']),
-    };
-
-    test('the most watched, the months and the genres\' shares, from what\'s kept', () {
-      final r = yearInReview(watched(folder), DateTime.now().year, (s) => titles[s]);
-      expect(r.top.map((t) => t.slug), ['interstellar', 'dark', 'heat']);
-      expect(r.top.first.hours, closeTo(4, 0.01));
-      expect(r.months, hasLength(12));
-      expect(r.months[DateTime.now().month - 1], closeTo(r.hours, 0.01));
-      expect(r.genreShares.first.genre, 'Drama');
-      expect(r.genreShares.fold(0.0, (a, s) => a + s.share), lessThanOrEqualTo(1.0001));
-      expect(r.binge?.episodes, 4);
-      expect(hoursLabel(0.5), '30 min');
-      expect(hoursLabel(2.5), '2.5 h');
-      expect(hoursLabel(2), '2 h');
-      expect(hoursLabel(31.4), '31 h');
-    });
-
-    for (final (name, size, tv, twoColumns) in [
-      ('1366', const Size(1366, 768), false, true),
-      ('1920', const Size(1920, 1080), false, true),
-      ('TV', const Size(960, 540), true, false),
-      ('phone 360', const Size(360, 800), false, false),
-    ]) {
-      testWidgets('laid out at $name', (tester) async {
-        onTv = tv;
-        await sized(tester, size);
-        final r = yearInReview(watched(folder), DateTime.now().year, (s) => titles[s]);
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: SingleChildScrollView(
-                child: YearReviewView(review: r, ended: false, titleOf: (s) => titles[s]),
-              ),
-            ),
-          ),
-        );
-        expect(tester.takeException(), isNull);
-        expect(find.text('Your ${r.year}'), findsOneWidget);
-        // The four numbers across the hero's foot: four on a line, or two on a phone.
-        final hours = tester.getRect(find.text('Hours watched'));
-        final episodes = tester.getRect(find.text('Episodes'));
-        expect(hours.top == episodes.top, size.width > phoneWidth);
-        final most = tester.getRect(find.text('Most watched'));
-        final genres = tester.getRect(find.text('Genres'));
-        if (twoColumns) {
-          expect(genres.left, greaterThan(size.width * 0.55));
-          expect(genres.top, moreOrLessEquals(most.top, epsilon: 1));
-        } else {
-          expect(genres.top, greaterThan(most.bottom));
-          expect(genres.left, most.left);
-        }
-        expect(find.byType(MonthBars), findsOneWidget);
-        expect(find.textContaining('%'), findsWidgets);
-        expect(find.text('4 episodes of Dark'), findsOneWidget);
-      });
-    }
   });
 }

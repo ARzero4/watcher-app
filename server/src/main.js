@@ -11,7 +11,9 @@ import { noteViewerAsksIn } from './addons.js'
 import { adminApi } from './admin.js'
 import { openDb } from './db.js'
 import { CHECK_EVERY_MS, hiddenTitles } from './hidden.js'
+import { keysFrom } from './keys.js'
 import { titleRequests } from './requests.js'
+import { resultsState } from './results.js'
 import { servedCatalogue } from './served.js'
 import { shareLinks } from './shares.js'
 import { sourceChecks } from './sources.js'
@@ -31,7 +33,9 @@ export function build(env, net, clock = Date.now) {
   const config = {
     secret,
     adminToken,
-    version: env.WATCHER_VERSION ?? 'dev',
+    // What deploy.ps1 built (the release and its commit, baked into the image, deploy.sh), else
+    // api.env's WATCHER_VERSION from before that.
+    version: env.WATCHER_BUILD || env.WATCHER_VERSION || 'dev',
     catalogue: env.WATCHER_CATALOGUE ?? '/data/catalogue',
     art: env.WATCHER_ART ?? '/data/art',
     // TMDB posters kept for phones that can't reach TMDB well.
@@ -59,7 +63,9 @@ export function build(env, net, clock = Date.now) {
   // which waits while a viewer has just asked one (availability.js).
   noteViewerAsksIn(join(config.work, '.addon-asks.json'))
   const { db, store } = openDb(dbPath, clock)
-  const accounts = makeAccounts({ db, secret, clock })
+  // A key of its own for each thing signed, from the one secret (keys.js).
+  config.keys = keysFrom(secret, { db, clock })
+  const accounts = makeAccounts({ db, secret, clock, keys: config.keys })
   const torrents = torrentLedger({ db, clock })
   const shares = shareLinks({ db, clock })
   const requests = titleRequests({ db, store, config, clock })
@@ -67,13 +73,16 @@ export function build(env, net, clock = Date.now) {
   const live = liveHub({ clock })
   // The catalogue being served, unpacked once and read by both below (served.js).
   const catalogue = servedCatalogue({ config, clock })
-  const hidden = hiddenTitles({ db, config, clock, live, catalogue })
+  // The source check's results, in memory and written off this thread, shared by both below
+  // (results.js).
+  const results = resultsState({ file: config.availability, clock })
+  const hidden = hiddenTitles({ db, config, clock, live, catalogue, results })
   hidden.refreshCheck()
   // Titles checked for a source as the apps are about to show them (sources.js).
-  const sources = sourceChecks({ config, store, db, torrents, net, clock, hidden, env, served: catalogue })
+  const sources = sourceChecks({ config, store, db, torrents, net, clock, env, served: catalogue, results })
   return {
     viewer: viewerApi({ db, accounts, store, config, net, clock, torrents, shares, requests, live, hidden, sources }),
-    admin: adminApi({ db, accounts, store, config, net, clock, torrents, shares, requests, hidden }),
+    admin: adminApi({ db, accounts, store, config, net, clock, torrents, shares, requests, hidden, live }),
     store,
     db,
     accounts,
@@ -81,6 +90,8 @@ export function build(env, net, clock = Date.now) {
     hidden,
     live,
     sources,
+    results,
+    catalogue,
   }
 }
 

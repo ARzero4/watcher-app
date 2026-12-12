@@ -1,12 +1,12 @@
-// Android only. The HTTPS library checks certificates through Android's Java runtime, which a
-// helper program started by the app doesn't have, so .torrent files are checked against the
-// certificates Android itself trusts, read from disk.
+// Android only. The HTTPS library checks certificates through Android's Java runtime, which the
+// helper (loaded by the app, on threads of its own) doesn't have set up, so .torrent files and
+// trackers over HTTPS are checked against the certificates Android itself trusts, read from disk.
 use reqwest::{Certificate, ClientBuilder};
 
 // The newest Androids keep their certificates in the Conscrypt module; older ones in /system.
 const STORES: [&str; 2] = ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"];
 
-fn trusted() -> Vec<Certificate> {
+pub fn trusted() -> Vec<Certificate> {
     for store in STORES {
         let Ok(entries) = std::fs::read_dir(store) else { continue };
         let found: Vec<Certificate> = entries

@@ -5,6 +5,7 @@
 // the row has gone. Stars: far apart, never under text, half as many on a TV, none on phones,
 // still with less motion asked for.
 import 'dart:async';
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
@@ -22,52 +23,98 @@ import 'package:watcher/home/widgets.dart';
 import 'package:watcher/input/moves.dart';
 import 'package:watcher/shell/router.dart';
 
-data.Title film(int i, {String? poster}) => data.Title(
-  slug: 'film-$i',
-  title: 'Film $i',
-  year: 2000,
-  type: 'movie',
-  genres: const [],
-  runtime: 90,
-  episodes: null,
-  director: const ['Someone'],
-  cast: const [],
-  poster: poster,
-);
+data.Title film(int i, {String? poster, String? title, int year = 2000, String? released}) =>
+    data.Title(
+      slug: 'film-$i',
+      title: title ?? 'Film $i',
+      year: year,
+      record: released == null ? null : {'released': released},
+      type: 'movie',
+      genres: const [],
+      runtime: 90,
+      episodes: null,
+      director: const ['Someone'],
+      cast: const [],
+      poster: poster,
+    );
 
-List<data.Title> films(int from, [int count = 30]) => [
-  for (var i = from; i < from + count; i++) film(i),
+List<data.Title> films(int from, [int count = 30, bool long = false]) => [
+  for (var i = from; i < from + count; i++)
+    film(i, title: long ? 'A film called $i, long enough for two lines' : null),
 ];
 
-data.Shelf shelf(String id, int from) =>
-    data.Shelf(title: 'Shelf $id', href: null, id: id, rows: films(from));
+data.Shelf shelf(String id, int from, {bool long = false}) =>
+    data.Shelf(title: 'Shelf $id', href: null, id: id, rows: films(from, 30, long));
 
-// Still, as with less motion asked for, so the shelves stay where they start.
-Widget page(List<data.Shelf> shelves, {int? sky, bool still = true}) => MaterialApp(
-  home: Builder(
-    builder: (context) => MediaQuery(
-      data: MediaQuery.of(context).copyWith(disableAnimations: still),
-      child: CustomScrollView(
-        slivers: [
-          SliverToBoxAdapter(
-            child: MovingShelves(
-              head: const SizedBox(height: 40),
-              router: AppRouter(),
-              shelves: shelves,
-              sky: sky,
+// Still, as with less motion asked for, so the shelves stay where they start. [bleed]: Home's.
+Widget page(List<data.Shelf> shelves, {int? sky, bool still = true, bool bleed = false}) =>
+    MaterialApp(
+      home: Builder(
+        builder: (context) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(disableAnimations: still),
+          // Every shelf built and on screen: a page taller than the window, as they're built only
+          // near it.
+          child: SingleChildScrollView(
+            child: SizedBox(
+              height: 6000,
+              child: CustomScrollView(
+                slivers: [
+                  MovingShelves(
+                    head: const SizedBox(height: 40),
+                    router: AppRouter(),
+                    shelves: shelves,
+                    sky: sky,
+                    bleed: bleed,
+                  ),
+                ],
+              ),
             ),
           ),
-        ],
+        ),
       ),
-    ),
-  ),
-);
+    );
 
 const screens = [
   ('laptop', Size(1366, 768), 1.0, false),
   ('desktop', Size(1920, 1080), 1.0, false),
   ('TV', Size(960, 540), 2.0, true),
 ];
+
+// Every size Home is drawn at: phones (text at 1 and 1.6), computers, a wide one and a TV.
+const allScreens = [
+  ('phone 360', Size(360, 780), 3.0, false, 1.0),
+  ('phone 360, text 1.6', Size(360, 780), 3.0, false, 1.6),
+  ('phone 412', Size(412, 915), 2.6, false, 1.0),
+  ('laptop', Size(1366, 768), 1.0, false, 1.0),
+  ('desktop', Size(1920, 1080), 1.0, false, 1.0),
+  ('wide 2560', Size(2560, 1440), 1.0, false, 1.0),
+  ('TV', Size(960, 540), 2.0, true, 1.0),
+];
+
+// The way each shelf moves, top to bottom.
+List<int> waysOf(WidgetTester tester) => [
+  for (final c in tester.widgetList<Conveyor>(find.byType(Conveyor))) c.direction,
+];
+
+// The shelves that show anything, top to bottom, and their ways.
+List<int> shownWays(WidgetTester tester) => [
+  for (final e in find.byType(Conveyor).evaluate())
+    if (find
+        .descendant(of: find.byWidget(e.widget), matching: find.byType(PosterCard))
+        .evaluate()
+        .isNotEmpty)
+      (e.widget as Conveyor).direction,
+];
+
+void alternate(List<int> ways, String what) {
+  for (var i = 1; i < ways.length; i++) {
+    expect(
+      ways[i],
+      -ways[i - 1],
+      reason: '$what: shelves ${i - 1} and $i move the same way, $ways',
+    );
+  }
+}
 
 void sized(WidgetTester tester, Size size, double dpr, bool tv) {
   onTv = tv;
@@ -128,27 +175,191 @@ void main() {
     });
   }
 
-  for (final (name, size, dpr, tv) in screens) {
-    testWidgets('on a $name, the space between shelves', (tester) async {
+  for (final (name, size, dpr, tv, text) in allScreens) {
+    testWidgets('on a $name, Home\'s headings and rows share the window\'s edge margin', (
+      tester,
+    ) async {
       sized(tester, size, dpr, tv);
-      await tester.pumpWidget(page([shelf('a', 0), shelf('b', 30)]));
+      tester.platformDispatcher.textScaleFactorTestValue = text;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpWidget(page([shelf('a', 0), shelf('b', 30), shelf('c', 60)], bleed: true));
       await tester.pump();
-      // The lowest line under the first shelf's posters, and the next heading's top.
-      final under = [
-        for (final e
-            in find.descendant(of: conveyorOf('a'), matching: find.byType(Text)).evaluate())
-          if ((e.widget as Text).data != 'Shelf a')
-            tester.getBottomLeft(find.byWidget(e.widget)).dy,
-      ].reduce((a, b) => a > b ? a : b);
-      final next = tester.getTopLeft(find.text('Shelf b')).dy;
-      if (size.height <= 800) {
-        expect(next - under, moreOrLessEquals(72, epsilon: 1));
-      } else {
-        expect(next - under, greaterThan(96));
+      expect(tester.takeException(), isNull);
+      final e = edge(size.width);
+      final w = cardWidth(size.width);
+      for (final id in ['a', 'b', 'c']) {
+        final c = tester.widget<Conveyor>(conveyorOf(id));
+        final heading = tester.getTopLeft(find.text('Shelf $id')).dx;
+        // Never further in than 64, however wide the window.
+        expect(heading, moreOrLessEquals(e), reason: id);
+        expect(heading, lessThanOrEqualTo(64));
+        final cards = [
+          for (final el in cardsOf(id).evaluate()) tester.getRect(find.byWidget(el.widget)),
+        ];
+        // A card at rest on the heading's edge, and the row running on to the window's edge:
+        // a card ends on the right margin too, so the window looks centred.
+        expect(cards.any((r) => (r.left - heading).abs() < 0.5), isTrue, reason: '$id: $cards');
+        if (!phoneLayout(size)) {
+          expect(
+            cards.any((r) => (r.right - (size.width - e)).abs() < 0.5),
+            isTrue,
+            reason: '$id (moving ${c.direction}): no card on the right margin',
+          );
+        }
+        // And on past the margin, into the fade, on the side it comes in from.
+        expect(
+          cards.map((r) => r.left).reduce(min) < e - 0.5 ||
+              cards.map((r) => r.right).reduce(max) > size.width - e + 0.5,
+          isTrue,
+          reason: '$id: $cards',
+        );
+        expect(cards.every((r) => (r.width - w).abs() < 0.01), isTrue);
       }
-      expect(shelfGap(size), size.height <= 800 ? 72 : Space.s24);
+      // The fade: from nothing at the window's very edge to whole on the margin, both sides.
+      expect(shelfFadeFrom(size, bleed: true), 0);
+      expect(shelfFade(size, bleed: true) * size.width, moreOrLessEquals(e));
+      // Painted over the band's ends, not masked out of a layer of its own.
+      expect(find.descendant(of: conveyorOf('a'), matching: find.byType(ShaderMask)), findsNothing);
+      final fade =
+          tester
+                  .widget<CustomPaint>(
+                    find.descendant(
+                      of: conveyorOf('a'),
+                      matching: find.byWidgetPredicate(
+                        (w) => w is CustomPaint && w.painter is EdgeFade,
+                      ),
+                    ),
+                  )
+                  .painter!
+              as EdgeFade;
+      expect(fade.from, 0);
+      expect(fade.fade * size.width, moreOrLessEquals(e));
+      alternate(waysOf(tester), name);
     });
   }
+
+  for (final (name, size, dpr, tv, text) in allScreens) {
+    testWidgets('on a $name, the same space under every shelf, one line of title or two', (
+      tester,
+    ) async {
+      sized(tester, size, dpr, tv);
+      tester.platformDispatcher.textScaleFactorTestValue = text;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpWidget(
+        page([shelf('a', 0), shelf('b', 30, long: true), shelf('c', 60)], bleed: true),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      // The lowest line under a shelf's posters, and the next heading's top.
+      double under(String id) => [
+        for (final e in find.descendant(of: conveyorOf(id), matching: find.byType(Text)).evaluate())
+          if ((e.widget as Text).data != 'Shelf $id')
+            tester.getBottomLeft(find.byWidget(e.widget)).dy,
+      ].reduce(max);
+      double top(String id) => tester.getTopLeft(find.text('Shelf $id')).dy;
+      // Each shelf as tall as the next, whatever its titles.
+      expect(
+        tester.getSize(conveyorOf('a')).height,
+        moreOrLessEquals(tester.getSize(conveyorOf('b')).height),
+      );
+      final oneLine = top('b') - under('a');
+      final twoLines = top('c') - under('b');
+      if (phoneLayout(size)) {
+        // A phone's pages keep their own, tighter spacing.
+        expect(twoLines, inInclusiveRange(Space.s6, Space.s16));
+      } else {
+        // 48 under two lines of title, 19.5 more under one: never the 100-odd of before.
+        expect(twoLines, moreOrLessEquals(shelfAfter, epsilon: 2));
+        expect(oneLine, moreOrLessEquals(shelfAfter + 19.5 * text, epsilon: 2));
+        expect(oneLine, inInclusiveRange(48, 72));
+      }
+    });
+  }
+
+  testWidgets('neighbouring shelves move apart, whatever comes, goes or changes places', (
+    tester,
+  ) async {
+    sized(tester, const Size(1366, 4000), 1, false);
+    final sequences = [
+      ['a', 'b', 'c'],
+      // One arriving between two (New on Watcher, once the catalogue is read).
+      ['a', 'x', 'b', 'c'],
+      // Two above, one between.
+      ['m', 'n', 'a', 'x', 'y', 'b', 'c'],
+      // One going from between two.
+      ['m', 'n', 'a', 'y', 'b', 'c'],
+      ['m', 'a', 'b', 'c'],
+      // Places changed.
+      ['c', 'a', 'm', 'b'],
+      ['b', 'c'],
+      ['z', 'b', 'q', 'c', 'r'],
+    ];
+    final start = {for (final (i, id) in 'abcmnxyzqr'.split('').indexed) id: i * 30};
+    for (final ids in sequences) {
+      await tester.pumpWidget(page([for (final id in ids) shelf(id, start[id]!)]));
+      await tester.pump();
+      await tester.pump();
+      alternate(waysOf(tester), ids.join());
+    }
+  });
+
+  testWidgets('a shelf with nothing to show takes no place: those either side move apart', (
+    tester,
+  ) async {
+    sized(tester, const Size(1366, 4000), 1, false);
+    // 'b' has only titles 'a' shows already: nothing left for it.
+    await tester.pumpWidget(
+      page([
+        data.Shelf(title: 'Shelf a', href: null, id: 'a', rows: films(0, 3)),
+        data.Shelf(title: 'Shelf b', href: null, id: 'b', rows: films(0, 3)),
+        shelf('c', 60),
+        shelf('d', 90),
+      ]),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(cardsOf('b'), findsNothing);
+    expect(shownWays(tester), hasLength(3));
+    alternate(shownWays(tester), 'a, c, d');
+    // No gap of its own either: a's foot to c's heading as between any two.
+    final under = tester.getBottomLeft(conveyorOf('a')).dy;
+    final next = tester.getTopLeft(conveyorOf('c')).dy;
+    expect(next - under, moreOrLessEquals(shelfAfter - conveyorFoot));
+  });
+
+  testWidgets('Coming soon\'s posters say when each comes out, under the name', (tester) async {
+    sized(tester, const Size(1920, 1080), 1, false);
+    final soon = [
+      for (var i = 0; i < 40; i++)
+        film(700 + i, year: DateTime.now().year + 1, released: '${DateTime.now().year + 1}-03-14'),
+    ];
+    await tester.pumpWidget(
+      page([
+        shelf('a', 0),
+        data.Shelf(title: 'Coming soon', href: null, id: 'soon', rows: soon),
+      ], bleed: true),
+    );
+    await tester.pump();
+    final cards = cardsOf('soon');
+    expect(cards, findsWidgets);
+    for (final e in cards.evaluate().take(4)) {
+      final card = find.byWidget(e.widget);
+      final m = (e.widget as PosterCard).movie;
+      expect(find.descendant(of: card, matching: find.text(m.title)), findsWidgets);
+      expect(
+        find.descendant(
+          of: card,
+          matching: find.text('Comes out 14 Mar ${DateTime.now().year + 1}'),
+        ),
+        findsOneWidget,
+      );
+    }
+    // Other shelves keep their credit.
+    expect(
+      find.descendant(of: cardsOf('a').first, matching: find.text('Someone, 2000')),
+      findsOneWidget,
+    );
+  });
 
   testWidgets('a poster pointed at grows 3% with a 1 point ring at 40%, on a computer only', (
     tester,

@@ -546,13 +546,14 @@ export async function checkTitles(titles, deps) {
   const counts = new Map(
     order.map(({ addon: a, rank, rate, found, skipped }) => [
       a.key,
-      { key: a.key, name: addonName(a), host: hostOf(a.url), rank, rateBefore: rate, foundBefore: found, skipped: skipped ?? deps.skip?.get(a.key) ?? null, skips: 0, asked: 0, requests: 0, answered: 0, playable: 0, errors: 0, busy: 0, cached: 0, benched: null, benchSkips: 0, given: 0, firstAnswers: 0, firstPlayable: 0, stolen: 0, deferred: 0 },
+      { key: a.key, name: addonName(a), host: hostOf(a.url), rank, rateBefore: rate, foundBefore: found, skipped: skipped ?? deps.skip?.get(a.key) ?? null, skips: 0, asked: 0, requests: 0, answered: 0, playable: 0, errors: 0, busy: 0, cached: 0, benched: null, benchSkips: 0, given: 0, firstAnswers: 0, firstPlayable: 0, stolen: 0, deferred: 0, newAnswers: 0, newPlayable: 0 },
     ])
   )
   const ask = deps.ask ?? askStreams
-  // Found nothing in this many answers, and nothing last time: not asked again this run.
+  // Found nothing in this many answers, and nothing last time: not asked again this run. Answers
+  // about titles already marked "no source" (deps.uncounted) don't count.
   const dead = (count) =>
-    settings.deadAfter > 0 && !count.skipped && !count.foundBefore && count.playable === 0 && count.answered + count.cached >= settings.deadAfter
+    settings.deadAfter > 0 && !count.skipped && !count.foundBefore && count.playable === 0 && count.newAnswers >= settings.deadAfter
 
   // Each host's refusals this call: rounds of busy answers in a row (a burst of requests in flight
   // together answered busy is one round), and whether it's benched. Benching ends every wait for
@@ -634,9 +635,9 @@ export async function checkTitles(titles, deps) {
   // One id (a film, or a series' episode), each add-on in turn until one has a copy, by `by`. One
   // that can't give a source is passed over; "none" needs every other to have answered without one.
   const seen = new Map()
-  const idResult = (type, id, by, first, patient) => {
+  const idResult = (type, id, by, first, patient, counted) => {
     const key = `${type}|${id}`
-    if (!seen.has(key)) seen.set(key, askAll(type, id, by, first, patient))
+    if (!seen.has(key)) seen.set(key, askAll(type, id, by, first, patient, counted))
     return seen.get(key)
   }
   // A host not worth waiting for now: asked to wait, its gap raised past CONGESTED_GAP_MS, or more
@@ -670,7 +671,9 @@ export async function checkTitles(titles, deps) {
   // Not `patient` (a title's first go), a congested host isn't waited for: the title's own add-on
   // is then the least busy useful one instead (stealing), and a congested one it would need is
   // left for the title's second go, at the end ('later'). Patient, congested ones are asked last.
-  async function askAll(type, id, by, first, patient) {
+  // `counted`: its answers count in newAnswers and newPlayable (deps.uncounted, the service's
+  // checks: titles already marked "no source" don't, sources.js).
+  async function askAll(type, id, by, first, patient, counted = true) {
     let unknown = false
     let later = false
     let heard = false
@@ -722,13 +725,15 @@ export async function checkTitles(titles, deps) {
       const firstTurn = !heard && own !== null && addon === own.addon
       heard = true
       if (firstTurn) count.firstAnswers++
+      if (counted) count.newAnswers++
       if (offersSource(streams)) {
         count.playable++
         if (firstTurn) count.firstPlayable++
+        if (counted) count.newPlayable++
         return 'ok'
       }
       if (dead(count)) {
-        count.skipped = `no source in ${count.answered + count.cached} answers, nor last run`
+        count.skipped = `no source in ${count.newAnswers} answers, nor last run`
         deps.log?.(`  ${count.name}: ${count.skipped}; not asked again this run`)
       }
     }
@@ -747,7 +752,7 @@ export async function checkTitles(titles, deps) {
     for (const id of t.ids) {
       if (halt.signal.aborted || now() >= last) return 'unknown'
       if (patient) seen.delete(`${t.type}|${id}`)
-      const r = await idResult(t.type, id, Math.min(now() + limits.idMs, last), first, patient)
+      const r = await idResult(t.type, id, Math.min(now() + limits.idMs, last), first, patient, !deps.uncounted?.has(t.slug))
       if (r === 'ok') return 'ok'
       if (r === 'unknown') unknown = true
       if (r === 'later') later = true

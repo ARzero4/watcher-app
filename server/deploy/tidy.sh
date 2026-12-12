@@ -4,10 +4,12 @@
 #   bash /opt/watcher/deploy/tidy.sh --dry-run   lists what would go, with sizes; deletes nothing
 #   bash /opt/watcher/deploy/tidy.sh             deletes it
 # What goes:
-#   - data/catalogue: a file half swapped in (*.next) more than an hour old, under the publish
-#     lock, and a patch watcher.db.json no longer names. The service serves only the current
-#     catalogue and the one patch from the version before (viewer.js), and devices ask for nothing
-#     else, so the catalogue, its note, the patch and the .previous copy (to put back by hand) stay
+#   - data/catalogue: a file or folder half swapped in (*.next) more than an hour old, under the
+#     publish lock, a patch watcher.db.json no longer names, and a version's folder (v/<version>/,
+#     tool/publish-catalogue.sh) for neither the version served nor the one in .previous. The
+#     service serves only the current catalogue and the one patch from the version before
+#     (viewer.js), and devices ask for nothing else, so the catalogue, its note, the patch, those
+#     two versions' folders and the .previous set (to put back by hand) stay
 #   - data/releases: packages of versions other than latest.json's and the one before (as
 #     tool/publish-update.ps1 keeps), and an upload's incoming/ untouched for a day. Versions newer
 #     than latest.json's are an upload under way, and stay
@@ -16,10 +18,9 @@
 #   - backups/watcher-*.db older than 14 days, always keeping the newest 3 (backup.sh keeps 14
 #     days too, but this keeps some when backups have stopped)
 #   - leftovers a day old: a database copy backup.sh didn't move (data/backup-*.db), catalogues
-#     unpacked by a step that stopped (data/.requests-catalogue.db, .hidden-catalogue.db,
-#     .availability-catalogue.db and .sources-catalogue.db.tmp; the service keeps
-#     .sources-catalogue.db open, so it stays), a poster swap (data/.art-new, data/.art-old) and
-#     pictures half fetched (data/posters/w*/*.part)
+#     unpacked by a step that stopped (data/.requests-catalogue.db, .availability-catalogue.db and
+#     .sources-catalogue.db.tmp; the service keeps .sources-catalogue.db open, so it stays), a
+#     poster swap (data/.art-new, data/.art-old) and pictures half fetched (data/posters/w*/*.part)
 #   - TMDB pictures fetched when asked for (data/posters, every size but the pack's, w342, which
 #     fill-pictures.js fetched ahead): those not looked at in TIDY_PICTURE_DAYS (30), and then the
 #     least recently looked at until they take no more than TIDY_PICTURES_MB (3072). The service
@@ -27,9 +28,10 @@
 #   - /var/log/watcher-backup.log cut to its last 2,000 lines once over 1 MB
 #   - Docker: Watcher's own images only. Untagged ones (left by each build) and watcher-api tags
 #     other than latest and previous, made more than 7 days ago and used by no container. An image
-#     counts as Watcher's by its label (dev.abhiman.app=watcher) or, for those built before the
-#     label, by its build (user 10001:10001, /app, node src/main.js). The build cache is left
-#     alone: Docker can't clear it for one project, and it's shared with mwk's and Spleet's builds
+#     counts as Watcher's by its label alone (dev.abhiman.app=watcher, which every build has had
+#     since the Dockerfile set it): another project's image built to the same layout is never
+#     taken for one. The build cache is left alone: Docker can't clear it for one project, and
+#     it's shared with mwk's and Spleet's builds
 # Nothing of mwk or Spleet is touched: every path is under /opt/watcher (or the one log above),
 # and images are removed without -f, so one in use stays.
 set -euo pipefail
@@ -102,9 +104,20 @@ if [ -d "$cat_dir" ]; then
   if [ ! -d "$(dirname "$PUBLISH_LOCK")" ] || flock -n 8; then
     # The folder's own catalogue and, while two formats are built, format3/'s (vps-catalogue.sh).
     drop_each 'half swapped in by a publish that stopped' \
-      find "$cat_dir" -maxdepth 2 -type f -name '*.next' -mmin +60
+      find "$cat_dir" -maxdepth 3 -name '*.next' -mmin +60 -prune
     for edition in "$cat_dir" "$cat_dir"/format*/; do
       edition=${edition%/}
+      # Versions' folders: the one served and the one in .previous stay.
+      served=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$edition/watcher.db.json" 2>/dev/null | head -1 || true)
+      before=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$edition/watcher.db.json.previous" 2>/dev/null | head -1 || true)
+      if [ -n "$served" ]; then
+        for version_dir in "$edition"/v/*/; do
+          [ -d "$version_dir" ] || continue
+          version_dir=${version_dir%/}
+          case ${version_dir##*/} in "$served" | "$before" | *.next) continue ;; esac
+          drop "$version_dir" "the files of catalogue ${version_dir##*/}, neither served nor the one before"
+        done
+      fi
       for patch in "$edition/watcher.db.patch.gz" "$edition/watcher.db.patch.zst"; do
         if [ -f "$patch" ] && [ -f "$edition/watcher.db.json" ] &&
             ! grep -q '"patch"' "$edition/watcher.db.json"; then
@@ -150,7 +163,7 @@ drop_each 'an accounts backup older than 14 days (the newest 3 are kept)' \
 
 # Leftovers of steps that stopped.
 drop_each 'left by a step that stopped' \
-  find "$DATA" -maxdepth 1 \( -name 'backup-*.db' -o -name '.requests-catalogue.db' -o -name '.hidden-catalogue.db' \
+  find "$DATA" -maxdepth 1 \( -name 'backup-*.db' -o -name '.requests-catalogue.db' \
     -o -name '.availability-catalogue.db' -o -name '.sources-catalogue.db.tmp' -o -name '.art-new' -o -name '.art-old' \) -mmin +1440
 drop_each 'a picture half fetched' \
   find "$DATA/posters" -mindepth 2 -maxdepth 2 -type f -name '*.part' -mmin +1440
@@ -195,10 +208,9 @@ if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
   used=$(docker ps -aq | xargs -r docker inspect -f '{{.Image}}' 2>/dev/null || true)
   # And what latest and previous name: another tag of the same image frees nothing.
   used+=$'\n'$(docker image inspect -f '{{.Id}}' watcher-api:latest watcher-api:previous 2>/dev/null || true)
+  # Watcher's by its label only.
   watchers() {
-    local id=$1
-    docker image inspect -f '{{index .Config.Labels "dev.abhiman.app"}}|{{.Config.User}}|{{.Config.WorkingDir}}|{{json .Config.Cmd}}' "$id" 2>/dev/null |
-      grep -qxE 'watcher\|.*|[^|]*\|10001:10001\|/app\|\["node","src/main.js"\]'
+    [ "$(docker image inspect -f '{{index .Config.Labels "dev.abhiman.app"}}' "$1" 2>/dev/null)" = watcher ]
   }
   old_enough() {
     local created

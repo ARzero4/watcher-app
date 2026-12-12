@@ -6,7 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/data/catalogue.dart';
 import 'package:watcher/data/filters.dart';
 import 'package:watcher/data/library.dart';
-import 'package:watcher/data/names.dart' show programmes;
 import 'package:watcher/data/store.dart';
 import 'package:watcher/shell/router.dart';
 
@@ -64,7 +63,7 @@ void main() {
   test('an address from the curated programmes lists as it would without one', () {
     final store = memoryStore();
     final rows = [film('Alpha'), film('Beta', type: 'series')];
-    final name = programmes.keys.first;
+    const name = 'crime-and-mystery';
     final view = browse('all', {'type': 'movie', 'programme': name}, store, rows, 1);
     expect(view.results.map((m) => m.title), ['Alpha']);
     expect(browse('all', {'programme': name}, store, rows, 2).results, hasLength(2));

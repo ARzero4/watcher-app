@@ -11,6 +11,7 @@ import '../design/tokens.dart';
 import '../home/widgets.dart' show MoreText;
 import '../shell/router.dart';
 import 'browse_page.dart';
+import 'list_toolbar.dart';
 
 class FranchisePage extends StatefulWidget {
   const FranchisePage({super.key, required this.id, required this.router});
@@ -88,8 +89,6 @@ class _FranchisePageState extends State<FranchisePage> {
     final phone = width <= phoneWidth;
     final line = Intro(
       '${films.length} film${films.length == 1 ? '' : 's'}, in the order they came out.',
-      action: saved ? 'Remove from my list' : 'Add to my list',
-      onAction: () => app.store.toggleList(f.slug),
     );
     // The folder's own words, when the catalogue has them (TMDB's collection's): a phone shows
     // the first few lines, and the rest on "More".
@@ -106,6 +105,7 @@ class _FranchisePageState extends State<FranchisePage> {
           child: PageHeading(
             title: f.name,
             phoneTitle: true,
+            bottom: Space.s5,
             intro: words == null
                 ? line
                 : Column(
@@ -119,11 +119,29 @@ class _FranchisePageState extends State<FranchisePage> {
                   ),
           ),
         ),
+        // One row under the summary: the folder in My list or not, and List | Posters.
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: EdgeInsets.only(bottom: phone ? Space.s5 : Space.s6),
+            child: ListToolbar(
+              tools: [
+                ToolButton(
+                  label: 'My list',
+                  icon: saved ? Icons.bookmark : Icons.bookmark_border,
+                  withIcon: true,
+                  on: saved,
+                  onTap: () => app.store.toggleList(f.slug),
+                ),
+                if (films.isNotEmpty) viewTool(context),
+              ],
+            ),
+          ),
+        ),
         IndexSliver(
           movies: films,
           kind: 'movies',
           router: widget.router,
-          place: 'folders',
+          switchable: false,
           empty: 'None of its films are in the catalogue now.',
         ),
       ],
@@ -189,7 +207,6 @@ class FranchisesPage extends StatelessWidget {
           movies: folders,
           kind: 'movies',
           router: router,
-          place: 'folders',
           empty: 'They arrive with the next catalogue.',
         ),
       ],

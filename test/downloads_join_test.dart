@@ -123,7 +123,8 @@ void main() {
   Future<(Downloads, Download)> pausedAt(int n, int size, int hold) async {
     holdFrom = hold;
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 3, folder: folder.path);
+      ..boost = 3
+      ..setSettings(folder: folder.path);
     await d.add(slug: 'film', title: 'A Film', stream: stream('$base/join/list-$n-$size.m3u8'));
     final item = d.items.single;
     await until(() => item.piecesDone == hold);
@@ -136,7 +137,8 @@ void main() {
     // The earlier the piece, the longer it takes: later ones are in first.
     delayOf = (i) => Duration(milliseconds: (40 - i) * 4);
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 6, folder: folder.path);
+      ..boost = 6
+      ..setSettings(folder: folder.path);
     await d.add(
       slug: 'film',
       title: 'A Film',
@@ -233,7 +235,8 @@ void main() {
   test('the disk holds little more than one copy of the film as it arrives', () async {
     const n = 96, size = 1024 * 1024;
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 6, folder: folder.path);
+      ..boost = 6
+      ..setSettings(folder: folder.path);
     await d.add(slug: 'film', title: 'A Film', stream: stream('$base/join/list-$n-$size.m3u8'));
     final item = d.items.single;
     var peak = 0, looked = 0;

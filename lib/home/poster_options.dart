@@ -1,26 +1,28 @@
 // A poster's own options, floating over it: a long press on a phone, a held OK on a remote or a
 // right click on a computer. Never more than five, by what the card is:
-//   out, with a source: Play or Resume, My list, Show on my Home, Details, and Not for me on
-//   Home's shelves;
+//   out, with a source: Play or Resume, My list, Show on my Home (the film at the top of Home),
+//   Details, and Not for me on Home's shelves;
 //   a series not started: Details, My list, Show on my Home, and Not for me on Home's shelves;
-//   not out yet: the day it comes out (to its page), Notify me (a series), My list;
+//   not out yet: the day it comes out (to its page), Notify me (a series, where Watcher
+//   notifies: an Android phone or tablet), My list;
 //   no source: My list, Details;
 //   in Continue watching: Resume or Play next, Details, Remove, and Mark as watched (a film);
 //   a folder: Open, My list.
-// Download, the trailer, thumbs and the rest are on the title page. Nothing changes until one is
+// Download, the trailer and the rest are on the title page. Nothing changes until one is
 // picked, so a press held by mistake does nothing. The poster they're for stays lit above the
 // dimming, a little larger and ringed, so it's clear which title they're for.
 import 'dart:math';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../app.dart';
-import '../browse/coming_page.dart' show comesOut;
 import '../data/catalogue.dart' as data;
-import '../data/coming.dart' show Release, followedTitles, releaseOf;
+import '../data/coming.dart' show Release, comesOut, followedTitles, releaseOf;
 import '../data/series_alerts.dart';
 import '../data/store.dart';
+import '../data/ui_memory.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../player/streams.dart' show watchHref;
@@ -77,6 +79,26 @@ Release? releaseFor(data.Title m) {
   }
 }
 
+// What a card on the Coming soon shelf says under its name: the day it comes out ("Comes out
+// 14 Dec"), or the year with no day known; null once it's out (or can't be read), for the usual
+// credit. Each title read once a day, not at every redraw of its card.
+String? releaseCaption(data.Title m) {
+  final day = DateTime.now().difference(DateTime(2000)).inDays;
+  if (_captionsDay != day || _captions.length > 400) {
+    _captions.clear();
+    _captionsDay = day;
+  }
+  return _captions.putIfAbsent(m.slug, () {
+    final r = releaseFor(m);
+    if (r == null || r.out) return null;
+    if (r.day == null && m.year != null) return 'Comes out in ${m.year}';
+    return comesOut(r);
+  });
+}
+
+final _captions = <String, String?>{};
+int? _captionsDay;
+
 // The options for one card. [inContinue]: the card is in Continue watching. [onHome]: it's on
 // one of Home's shelves, where Not for me takes it off.
 List<PosterOption> posterOptions(
@@ -86,8 +108,11 @@ List<PosterOption> posterOptions(
   bool inContinue = false,
   bool onHome = false,
   Store? given,
+  UiMemory? memory,
 }) {
   final store = given ?? app.store;
+  // What the top of Home shows: the app's, or a test's (none: One film).
+  final ui = memory ?? (given == null ? app.memory : null);
   final messenger = ScaffoldMessenger.maybeOf(context);
   // Each change says what it did, with Undo.
   void said(String text, VoidCallback undo) =>
@@ -107,6 +132,8 @@ List<PosterOption> posterOptions(
     },
     on: listed,
     toggle: 'My list',
+    // Gone from My list's own page as it's taken out.
+    removes: listed,
   );
   final details = PosterOption('Details', Icons.info_outline, () => router.go('/title/${m.slug}'));
   if (m.folder) {
@@ -148,7 +175,7 @@ List<PosterOption> posterOptions(
     return [
       // The day, to the title's page: nothing to play yet.
       PosterOption(comesOut(release), Icons.event_outlined, () => router.go('/title/${m.slug}')),
-      if (m.series)
+      if (m.series && notifies)
         () {
           final on = followedTitles(store).contains(m.slug);
           return PosterOption(
@@ -180,37 +207,49 @@ List<PosterOption> posterOptions(
     toggle: 'Not for me',
     removes: rating >= 0,
   );
-  // At the top of Home: one of the person's favourites, taking turns a day each.
-  final favourite = store.favourite(m.slug);
-  final onMyHome = PosterOption(
-    favourite ? 'Take off my Home' : 'Show on my Home',
-    favourite ? Icons.star : Icons.star_outline,
-    () {
-      if (favourite) {
-        store.setFavourite(m.slug, false);
-        said('Taken off your Home.', () => store.setFavourite(m.slug, true));
-        return;
-      }
-      final pushed = store.favourites.length >= mostFavourites ? store.favourites.first : null;
-      store.setFavourite(m.slug, true);
-      showNoteWith(
-        messenger,
-        pushed == null
-            ? 'It takes its turn at the top of Home.'
-            : 'It takes its turn at the top of Home, in place of the one chosen longest ago.',
-        action: 'Undo',
-        onAction: () {
-          store.setFavourite(m.slug, false);
-          if (pushed != null) store.setFavourite(pushed, true);
-        },
-      );
-    },
-    on: favourite,
-    toggle: 'Show on my Home',
+  // The film at the top of Home (One film): lit once it is. Not a switch: it can't be turned
+  // off, only another title put there, so it says what it is or does.
+  final home = onMyHome(store, ui, m.slug);
+  final onMyHomeOption = PosterOption(
+    home ? 'On your Home' : 'Show on my Home',
+    home ? Icons.star : Icons.star_outline,
+    () => showOnMyHome(store, ui, m.slug, messenger),
+    on: home,
   );
   // A series not started is chosen on its page.
-  if (play == null) return [details, myList, onMyHome, if (onHome) notForMe];
-  return [playing(play), myList, onMyHome, details, if (onHome) notForMe];
+  if (play == null) return [details, myList, onMyHomeOption, if (onHome) notForMe];
+  return [playing(play), myList, onMyHomeOption, details, if (onHome) notForMe];
+}
+
+// Whether [slug] is what the top of Home shows now: the one film, with One film chosen.
+bool onMyHome(Store store, UiMemory? memory, String slug) =>
+    heroChoiceIn(memory) == HeroChoice.film && (store.homeFilm ?? defaultHomeFilm) == slug;
+
+// "Show on my Home", on a poster or a title's page: the title becomes the one film and One film
+// the choice (and it's no longer Not for me), with Undo putting back what there was. My list isn't
+// touched. Already there, it only says so.
+void showOnMyHome(Store store, UiMemory? memory, String slug, ScaffoldMessengerState? messenger) {
+  if (onMyHome(store, memory, slug)) {
+    showNoteWith(messenger, 'It’s already at the top of Home.');
+    return;
+  }
+  final film = store.homeFilm;
+  final choice = memory?.get<String>('hero');
+  // Home never shows one marked Not for me: choosing it takes that off.
+  final rating = store.rating(slug);
+  if (rating < 0) store.setRating(slug, 0);
+  store.setHomeFilm(slug);
+  memory?.set('hero', HeroChoice.film.name);
+  showNoteWith(
+    messenger,
+    'It’s now at the top of Home.',
+    action: 'Undo',
+    onAction: () {
+      if (rating < 0) store.setRating(slug, rating);
+      store.setHomeFilm(film);
+      memory?.set('hero', choice);
+    },
+  );
 }
 
 // True while a poster's options are open: the moving shelf on Home stands still under them.
@@ -237,15 +276,29 @@ Future<void> showPosterOptions(
   // Measured where the dialog is laid out: the app's own space, which a smaller or larger display
   // size scales on screen (a phone's default draws everything smaller), not the screen's.
   final space = navigator.overlay?.context.findRenderObject();
-  final card =
-      box.localToGlobal(Offset.zero, ancestor: space is RenderBox ? space : null) & box.size;
-  // The poster itself, without the name under it: 2 by 3, from the card's top.
-  final posterRect = Rect.fromLTWH(
-    card.left,
-    card.top,
-    card.width,
-    min(card.height, card.width * 1.5),
+  final card = MatrixUtils.transformRect(
+    box.getTransformTo(space is RenderBox ? space : null),
+    Offset.zero & box.size,
   );
+  // The poster itself, without the name under it: 2 by 3, from the card's top, where it is on
+  // screen now (a shelf's slide and the page's scroll counted). Asked again as the options open,
+  // so the poster lit over the dimming stays on the card's own if the page moves under it.
+  Rect? posterNow() {
+    if (!box.attached || !box.hasSize) return null;
+    final now = navigator.overlay?.context.findRenderObject();
+    final w = box.size.width;
+    return MatrixUtils.transformRect(
+      box.getTransformTo(now is RenderBox ? now : null),
+      Rect.fromLTWH(0, 0, w, min(box.size.height, w * 1.5)),
+    );
+  }
+
+  final posterRect = posterNow()!;
+  // Every scrollable the card is in (the page, a row that scrolls sideways).
+  final scrolls = <ScrollPosition>[];
+  for (var s = Scrollable.maybeOf(context); s != null; s = Scrollable.maybeOf(s.context)) {
+    scrolls.add(s.position);
+  }
   // On a TV the options keep to the card's own shelf, from a little above its poster to a little
   // under its names, so they never cover a shelf's heading.
   final band = onTv ? Rect.fromLTRB(0, card.top - Space.s6, 0, card.bottom + Space.s6) : null;
@@ -268,6 +321,8 @@ Future<void> showPosterOptions(
       transitionDuration: const Duration(milliseconds: 260),
       pageBuilder: (dialog, animation, _) => _Floating(
         poster: posterRect,
+        track: posterNow,
+        scrolls: scrolls,
         lifted: poster,
         band: band,
         options: options,
@@ -506,6 +561,8 @@ List<Size> measureNames(List<PosterOption> options, TextScaler scale) => [
 class _Floating extends StatefulWidget {
   const _Floating({
     required this.poster,
+    required this.track,
+    required this.scrolls,
     required this.lifted,
     required this.band,
     required this.options,
@@ -516,6 +573,9 @@ class _Floating extends StatefulWidget {
   });
 
   final Rect poster;
+  // Where the card's poster is now, while it's on screen.
+  final Rect? Function() track;
+  final List<ScrollPosition> scrolls;
   final Widget? lifted;
   final Rect? band;
   final List<PosterOption> options;
@@ -528,8 +588,21 @@ class _Floating extends StatefulWidget {
   State<_Floating> createState() => _FloatingState();
 }
 
-class _FloatingState extends State<_Floating> {
+class _FloatingState extends State<_Floating> with SingleTickerProviderStateMixin {
   final scope = FocusScopeNode(debugLabel: 'poster options');
+  // Where the card's poster is: the lit copy and the options keep to it if the page under them
+  // moves as they open (a glide of the wheel finishing, the page settling) or is scrolled.
+  late Rect poster = widget.poster;
+  late final Ticker settling;
+
+  void follow([Duration? at]) {
+    if (at != null && at > const Duration(seconds: 1)) settling.stop();
+    final now = widget.track();
+    if (!mounted || now == null) return;
+    final moved = (now.topLeft - poster.topLeft).distance > 0.25 || now.size != poster.size;
+    if (moved) setState(() => poster = now);
+  }
+
   // OK went down since the options opened: until it has, the OK that opened them (still held,
   // repeating, then let go) picks nothing.
   bool fresh = false;
@@ -537,6 +610,11 @@ class _FloatingState extends State<_Floating> {
   @override
   void initState() {
     super.initState();
+    // Watched every frame for a moment as they open, then whenever the page scrolls.
+    settling = createTicker(follow)..start();
+    for (final s in widget.scrolls) {
+      s.addListener(follow);
+    }
     // Opened with keys: the arrows are on the first option straight away.
     if (!widget.byKey) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -558,6 +636,10 @@ class _FloatingState extends State<_Floating> {
 
   @override
   void dispose() {
+    for (final s in widget.scrolls) {
+      s.removeListener(follow);
+    }
+    settling.dispose();
     scope.dispose();
     super.dispose();
   }
@@ -566,7 +648,7 @@ class _FloatingState extends State<_Floating> {
   Widget build(BuildContext context) {
     final options = widget.options;
     final arc = ArcLayout.around(
-      widget.poster,
+      poster,
       MediaQuery.sizeOf(context),
       optionsInsets(MediaQuery.paddingOf(context), MediaQuery.sizeOf(context)),
       measureNames(options, MediaQuery.textScalerOf(context)),
@@ -592,7 +674,7 @@ class _FloatingState extends State<_Floating> {
                 children: [
                   if (widget.lifted case final lifted?)
                     Positioned.fromRect(
-                      rect: widget.poster,
+                      rect: poster,
                       child: LiftedPoster(
                         grow: reduced ? 1 : widget.animation.value.clamp(0.0, 1.0),
                         child: lifted,
@@ -634,8 +716,9 @@ class _FloatingState extends State<_Floating> {
   }
 }
 
-// The poster held, over the dimming: 4% larger and ringed in 2 points of the page's white, as it
-// [grow]s from the card's own size. It takes no taps: one on it closes the options.
+// The poster held, over the dimming: 4% larger about its middle and ringed in 2 points of the
+// page's white, as it [grow]s from the card's own size, in its own colours (the shadow goes
+// under it, not over it). It takes no taps: one on it closes the options.
 class LiftedPoster extends StatelessWidget {
   const LiftedPoster({super.key, required this.grow, required this.child});
 
@@ -650,12 +733,16 @@ class LiftedPoster extends StatelessWidget {
       child: Transform.scale(
         scale: 1 + (scale - 1) * grow,
         child: DecoratedBox(
-          position: DecorationPosition.foreground,
-          decoration: BoxDecoration(
-            border: Border.all(color: Tone.print, width: ring),
-            boxShadow: const [BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.6), blurRadius: 24)],
+          decoration: const BoxDecoration(
+            boxShadow: [BoxShadow(color: Color.fromRGBO(0, 0, 0, 0.6), blurRadius: 24)],
           ),
-          child: child,
+          child: DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              border: Border.all(color: Tone.print, width: ring),
+            ),
+            child: child,
+          ),
         ),
       ),
     ),

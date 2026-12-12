@@ -8,9 +8,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/browse/results_view.dart' show posterColumns;
 import 'package:watcher/data/catalogue.dart';
 import 'package:watcher/data/store.dart';
+import 'package:watcher/data/ui_memory.dart';
 import 'package:watcher/data/view_choice.dart';
 import 'package:watcher/home/poster_options.dart';
 import 'package:watcher/shell/router.dart';
+import 'package:watcher/title/title_menu.dart' show TitleDo, describe;
 
 Title title(String slug, {String type = 'movie', int? episodes, String? trailer}) => Title(
   slug: slug,
@@ -128,13 +130,93 @@ void main() {
     expect(s.list, ['alien']);
     final again = posterOptions(_context, title('alien'), router, given: s)[1];
     expect(again.label, 'Remove from my list');
-    // A switch is read out as what it is, with its state.
-    expect((again.toggle, again.on), ('My list', true));
+    // A switch is read out as what it is, with its state; taking it out of My list takes the
+    // card off My list's page, so the focus moves on to its neighbour.
+    expect((again.toggle, again.on, again.removes), ('My list', true, true));
+    expect(mine.firstWhere((o) => o.label == 'Add to my list').removes, isFalse);
     // Not for me takes it off Home.
     final off = posterOptions(_context, title('alien'), router, onHome: true, given: s).last;
     expect((off.label, off.removes), ('Not for me', true));
     off.onPick();
     expect(s.rating('alien'), -1);
+  });
+
+  testWidgets('Show on my Home: the film at the top of Home, with Undo; My list untouched', (
+    tester,
+  ) async {
+    final s = store();
+    final memory = UiMemory(File('${folder.path}/ui.json'))..set('hero', 'pick');
+    late BuildContext context;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (c) {
+              context = c;
+              return const SizedBox();
+            },
+          ),
+        ),
+      ),
+    );
+    PosterOption option(String slug) => posterOptions(
+      context,
+      title(slug),
+      AppRouter(),
+      given: s,
+      memory: memory,
+    ).firstWhere((o) => o.icon == Icons.star || o.icon == Icons.star_outline);
+    // A pick each day is chosen: not even Interstellar is on Home.
+    expect(option(defaultHomeFilm).on, isFalse);
+    final heat = option('heat');
+    expect((heat.label, heat.on), ('Show on my Home', false));
+    heat.onPick();
+    expect(s.homeFilm, 'heat');
+    expect(heroChoiceIn(memory), HeroChoice.film);
+    expect(s.list, isEmpty, reason: 'it no longer goes in My list');
+    await tester.pumpAndSettle();
+    expect(find.text('It’s now at the top of Home.'), findsOneWidget);
+    final lit = option('heat');
+    expect((lit.label, lit.icon, lit.on), ('On your Home', Icons.star, true));
+    // Undo: the film and the choice there were.
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(s.homeFilm, isNull);
+    expect(heroChoiceIn(memory), HeroChoice.pick);
+    // One film, none chosen: Interstellar is on Home, and Show on my Home there only says so.
+    memory.set('hero', 'film');
+    final interstellar = option(defaultHomeFilm);
+    expect((interstellar.label, interstellar.on), ('On your Home', true));
+    interstellar.onPick();
+    await tester.pumpAndSettle();
+    expect(find.text('It’s already at the top of Home.'), findsOneWidget);
+    expect(s.homeFilm, isNull);
+    expect(heroChoiceIn(memory), HeroChoice.film);
+    // Chosen over another: Undo brings that one back.
+    s.setHomeFilm('alien');
+    option('heat').onPick();
+    expect(s.homeFilm, 'heat');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect(s.homeFilm, 'alien');
+    // One marked Not for me, which Home never shows, is no longer that once it's chosen.
+    s.setRating('heat', -1);
+    option('heat').onPick();
+    expect((s.homeFilm, s.rating('heat')), ('heat', 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Undo'));
+    await tester.pumpAndSettle();
+    expect((s.homeFilm, s.rating('heat')), ('alien', -1));
+  });
+
+  test('a title page\'s On Home reads as the film at the top of Home', () {
+    final off = describe(TitleDo.onHome, on: false);
+    final on = describe(TitleDo.onHome, on: true);
+    // A button, not a switch: it can't be turned off, only another title put there.
+    expect((off.label, off.tip, off.toggled), ('On Home', 'Show on my Home', null));
+    expect((on.label, on.tip, on.toggled), ('On Home', 'On your Home', null));
+    expect(on.icon, Icons.star);
   });
 
   test('rows or posters is kept per place on this device', () {

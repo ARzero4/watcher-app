@@ -10,6 +10,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../access/invite_link.dart' show InviteLinks;
 import '../design/tap.dart' show FilterButton;
 import '../design/tokens.dart';
 import 'streams.dart' show watchHref;
@@ -80,13 +81,20 @@ class RoomLinks {
       heard(a);
     }
     if (!Platform.isWindows && !Platform.isLinux && !Platform.isMacOS) return;
+    // A link handed over is a room's or an invite's (watcher://invite/<CODE>): macOS hands both
+    // only this way, and an open Watcher on Windows and Linux gets them only this way.
+    void either(Object? said) {
+      heard(said);
+      InviteLinks.heard(said);
+    }
+
     _channel.setMethodCallHandler((call) async {
-      if (call.method == 'open') heard(call.arguments);
+      if (call.method == 'open') either(call.arguments);
       return null;
     });
     if (!Platform.isMacOS) return;
     try {
-      heard(await _channel.invokeMethod<String>('waiting'));
+      either(await _channel.invokeMethod<String>('waiting'));
     } on PlatformException {
       // None.
     } on MissingPluginException {

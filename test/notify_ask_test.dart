@@ -87,20 +87,7 @@ void main() {
     expect(memory.existsSync(), isTrue);
   });
 
-  testWidgets('following a person and a first download say their own why', (tester) async {
-    final android = FakeAndroid();
-    await show(tester, android.ask(memory), NotifyWhy.person);
-    await tester.tap(find.text('do it'));
-    await tester.pumpAndSettle();
-    expect(
-      find.text('Allow notifications so Watcher can tell you when they have a new title.'),
-      findsOneWidget,
-    );
-    await tester.tap(find.text('Allow'));
-    await tester.pumpAndSettle(const Duration(seconds: 2));
-    expect(android.asks, 1);
-
-    memory.deleteSync();
+  testWidgets('a first download says its own why', (tester) async {
     final again = FakeAndroid();
     await show(tester, again.ask(memory), NotifyWhy.download);
     await tester.tap(find.text('do it'));
@@ -120,7 +107,7 @@ void main() {
     await tester.tap(find.text('Allow'));
     await tester.pumpAndSettle(const Duration(seconds: 2));
     expect(android.asks, 1);
-    // Another bell, a person, a download: no sheet, no question.
+    // Another bell, a download: no sheet, no question.
     for (final why in NotifyWhy.values) {
       await show(tester, ask, why);
       await tester.tap(find.text('do it'));

@@ -30,12 +30,16 @@ void main() {
     final many = NewEpisodeAlerts.noteFor([_ep('dark', 2, 5), _ep('severance', 1, 1)], name);
     expect(many.title, '2 new episodes');
     expect(many.text, 'Dark, Severance');
-    expect(many.place, '/coming');
+    expect(many.place, '/list');
   });
 
-  test('a notification may open Coming soon, and nothing else under it', () {
-    expect(placeFrom('/coming'), '/coming');
-    expect(placeFrom('/coming?x=1'), isNull);
-    expect(placeFrom('/watch/dark?ep=2%3A5'), '/watch/dark?ep=2%3A5');
-  });
+  test(
+    'a notification may open My list (an older one, Coming soon, too), and nothing under it',
+    () {
+      expect(placeFrom('/list'), '/list');
+      expect(placeFrom('/coming'), '/list');
+      expect(placeFrom('/coming?x=1'), isNull);
+      expect(placeFrom('/watch/dark?ep=2%3A5'), '/watch/dark?ep=2%3A5');
+    },
+  );
 }

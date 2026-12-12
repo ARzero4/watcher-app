@@ -61,6 +61,8 @@ void main() {
   // How many times /tok/list.m3u8 was asked, and what its last two pieces wait for.
   var tokens = 0;
   var held = Completer<void>();
+  // How many times /busylist/list.m3u8 is turned away (busy, then failing) before it's given.
+  var listRefusals = 0;
 
   // [bytes], or the part of them the request asks for, [wait] apart for every 64 KB.
   Future<void> send(HttpRequest request, Uint8List bytes, {Duration? wait}) async {
@@ -103,6 +105,7 @@ void main() {
     ifRanges.clear();
     tokens = 0;
     held = Completer<void>();
+    listRefusals = 0;
     Downloads.retryUnit = const Duration(seconds: 1);
     Downloads.syncEvery = const Duration(seconds: 10);
     Downloads.retryDelays = const [
@@ -239,6 +242,20 @@ void main() {
         }
         return send(request, film);
       }
+      if (path.startsWith('/busylist/')) {
+        if (path == '/busylist/list.m3u8') {
+          if (listRefusals > 0) {
+            r.statusCode = listRefusals-- == 2 ? 503 : 500;
+            return r.close();
+          }
+          r.write(
+            '#EXTM3U\n${[for (var i = 0; i < 4; i++) '#EXTINF:4,\np$i.ts\n'].join()}'
+            '#EXT-X-ENDLIST\n',
+          );
+          return r.close();
+        }
+        return send(request, pieces[int.parse(RegExp(r'p(\d)').firstMatch(path)![1]!)]);
+      }
       if (path.startsWith('/fit/')) {
         // Four plain pieces, from a host that answers a range past a piece's end with 416.
         if (path == '/fit/list.m3u8') {
@@ -300,6 +317,10 @@ void main() {
         if (request.headers.value('range') == 'bytes=0-0') return send(request, film);
         r.statusCode = 410;
         return r.close();
+      }
+      if (path == '/paced.mkv') {
+        // The film at 512 KB a second a connection, as a download takes it on a slow line.
+        return send(request, film, wait: const Duration(milliseconds: 125));
       }
       if (path == '/limited.mkv') {
         // The whole film, slowly enough to be paused part way.
@@ -463,7 +484,8 @@ void main() {
 
   test('a host that ignores ranges, or gives no total, sends the film whole', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 4, folder: folder.path);
+      ..boost = 4
+      ..setSettings(folder: folder.path);
     for (final name in ['whole', 'nototal']) {
       final item = await save(d, '$base/$name.mkv', 'file');
       expect(await File(item.file).readAsBytes(), film, reason: name);
@@ -497,7 +519,8 @@ void main() {
 
   test('a plain file arrives in parts at once, with the headers it needs', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await save(d, '$base/film.mkv', 'file');
     expect(await File(item.file).readAsBytes(), film);
     expect(item.file, endsWith('A Film (1940).mkv'));
@@ -515,7 +538,8 @@ void main() {
     'a slow connection doesn’t hold up the end: the others take what’s left of its part',
     () async {
       final d = Downloads(File('${folder.path}/list.json'))
-        ..setSettings(boost: 4, folder: folder.path);
+        ..boost = 4
+        ..setSettings(folder: folder.path);
       final clock = Stopwatch()..start();
       final item = await save(d, '$base/slow.mkv', 'file');
       // All of its 6 MB part at 512 KB a second would take 12 s.
@@ -532,7 +556,8 @@ void main() {
   test('HLS pieces come over a few kept-open connections, not one each', () async {
     final d = Downloads(File('${folder.path}/list.json'))
       ..soundFor = ((_) => 'hin')
-      ..setSettings(boost: 1, folder: folder.path);
+      ..boost = 1
+      ..setSettings(folder: folder.path);
     await save(d, '$base/hls/master.m3u8', 'hls');
     // Three lists, a key and eight pieces, over the job's six connections (pieces are asked for
     // at least six at once, even at boost 1), and at most one more where a kept-open one had
@@ -544,7 +569,8 @@ void main() {
 
   test('a link that expires part way fails with the reason, without trying again', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 3, folder: folder.path);
+      ..boost = 3
+      ..setSettings(folder: folder.path);
     await d.add(slug: 'film', title: 'A Film', stream: stream('$base/expires.mkv', 'file'));
     final item = await settle(d.items.single);
     expect(item.state, DownloadState.failed);
@@ -555,7 +581,8 @@ void main() {
 
   test('paused part way, a download carries on from what it has', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     await d.add(slug: 'film', title: 'A Film', stream: stream('$base/limited.mkv', 'file'));
     final item = d.items.single;
     for (var i = 0; i < 200 && item.received < 3 * 1024 * 1024; i++) {
@@ -641,7 +668,8 @@ void main() {
   test('encrypted HLS is decrypted, joined in order, and keeps the chosen sound', () async {
     final d = Downloads(File('${folder.path}/list.json'))
       ..soundFor = ((_) => 'hin')
-      ..setSettings(boost: 3, folder: folder.path);
+      ..boost = 3
+      ..setSettings(folder: folder.path);
     final item = await save(d, '$base/hls/master.m3u8', 'hls');
     expect(item.file, endsWith('.ts'));
     expect(await File(item.file).readAsBytes(), [for (final p in pieces) ...p]);
@@ -655,7 +683,8 @@ void main() {
     keyRefusals = 1;
     final d = Downloads(File('${folder.path}/list.json'))
       ..soundFor = ((_) => 'hin')
-      ..setSettings(boost: 1, folder: folder.path);
+      ..boost = 1
+      ..setSettings(folder: folder.path);
     final item = await save(d, '$base/hls/master.m3u8', 'hls');
     expect(await File(item.file).readAsBytes(), [for (final p in pieces) ...p]);
     expect(requests.where((r) => r.startsWith('/hls/key.bin')).length, 2);
@@ -703,7 +732,7 @@ void main() {
   test('each episode of a season pack is its own download, by its file in the torrent', () async {
     // Off Wi-Fi nothing starts, so no torrent is ever opened here.
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(folder: folder.path, wifiOnly: true)
+      ..setSettings(folder: folder.path, mobileData: MobileData.wifi)
       ..setNetwork(false);
     s.Stream pack(int file) => s.Stream({
       'url': 'magnet:?xt=urn:btih:abc',
@@ -724,7 +753,7 @@ void main() {
 
   test('a film or an episode is downloaded once, whatever copy is chosen', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(folder: folder.path, wifiOnly: true)
+      ..setSettings(folder: folder.path, mobileData: MobileData.wifi)
       ..setNetwork(false);
     s.Stream copy(String quality) =>
         s.Stream({'url': '$base/$quality.mkv', 'kind': 'file', 'name': quality, 'addon': 'Test'});
@@ -753,7 +782,8 @@ void main() {
     File('${folder.path}/A Film (1940).ts').writeAsStringSync('kept');
     final d = Downloads(File('${folder.path}/list.json'))
       ..soundFor = ((_) => 'hin')
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await save(d, '$base/hls/master.m3u8', 'hls');
     expect(item.file, endsWith('A Film (1940) (2).ts'));
     expect(item.audio, endsWith('A Film (1940) (2).sound.ts'));
@@ -764,12 +794,13 @@ void main() {
 
   test('removing a running download waits for it to let go, then deletes its parts', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, limit: 512 * 1024, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     await d.add(
       slug: 'film',
       title: 'A Film',
       stream: s.Stream({
-        'url': '$base/film.mkv',
+        'url': '$base/paced.mkv',
         'kind': 'file',
         'name': 'file',
         'addon': 'Test',
@@ -885,7 +916,8 @@ void main() {
     () async {
       shortParts = 2;
       final d = Downloads(File('${folder.path}/list.json'))
-        ..setSettings(boost: 2, folder: folder.path);
+        ..boost = 2
+        ..setSettings(folder: folder.path);
       final item = await save(d, '$base/film.mkv', 'file');
       expect(await File(item.file).readAsBytes(), film);
       expect(item.parts.every((p) => p[2] == p[1] - p[0] + 1), isTrue);
@@ -927,7 +959,7 @@ void main() {
   test('pieces left from a different plan are thrown away, not joined', () async {
     final d = Downloads(File('${folder.path}/list.json'))
       ..soundFor = ((_) => 'hin')
-      ..setSettings(folder: folder.path, wifiOnly: true)
+      ..setSettings(folder: folder.path, mobileData: MobileData.wifi)
       ..setNetwork(false);
     await d.add(
       slug: 'film',
@@ -1009,17 +1041,19 @@ void main() {
       ..writeAsStringSync(
         jsonEncode({
           'items': [],
-          'settings': {'boost': 8, 'atOnce': 6, 'wifiOnly': false, 'limit': 1024},
+          'settings': {'boost': 8, 'atOnce': 6, 'wifiOnly': false, 'limit': 1024, 'smart': true},
         }),
       );
-    final d = Downloads(list)..setSettings(smart: true);
+    final d = Downloads(list)..setSettings(folder: '');
     addTearDown(d.dispose);
     final saved = (jsonDecode(list.readAsStringSync()) as Map)['settings'] as Map;
     expect(saved.containsKey('boost'), isFalse);
     expect(saved.containsKey('atOnce'), isFalse);
     expect(saved.containsKey('wifiOnly'), isFalse);
     expect(saved['mobileData'], 'save');
-    expect(saved['limit'], 1024);
+    // The speed limit and smart downloads are gone too.
+    expect(saved.containsKey('limit'), isFalse);
+    expect(saved.containsKey('smart'), isFalse);
   });
 
   test('Watcher fetches by itself on a phone only on Wi-Fi, or with Use freely, never under '
@@ -1050,7 +1084,7 @@ void main() {
 
   test('downloads added at once each get their own id', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(folder: folder.path, wifiOnly: true)
+      ..setSettings(folder: folder.path, mobileData: MobileData.wifi)
       ..setNetwork(false);
     await Future.wait([
       for (var i = 0; i < 5; i++)
@@ -1067,7 +1101,8 @@ void main() {
 
   test('a link that sends each part on to its file is asked once, not for every part', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 4, folder: folder.path);
+      ..boost = 4
+      ..setSettings(folder: folder.path);
     final item = await save(d, '$base/resolve.mkv', 'file');
     expect(await File(item.file).readAsBytes(), long);
     expect(requests.where((r) => r.startsWith('/land/1.mkv bytes=')).length, greaterThan(3));
@@ -1078,7 +1113,8 @@ void main() {
   test('where a link led is asked of the link again once it stops working', () async {
     landLasts = 2;
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await save(d, '$base/resolve.mkv', 'file');
     expect(await File(item.file).readAsBytes(), long);
     expect(resolves, inInclusiveRange(2, 3));
@@ -1089,7 +1125,8 @@ void main() {
   test('downloads together open no more connections to a debrid host than the lane', () async {
     Downloads.isDebrid = (_) => true;
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 8, folder: folder.path);
+      ..boost = 8
+      ..setSettings(folder: folder.path);
     final one = await start(d, '$base/capped.mkv?a', 'file');
     final two = await start(d, '$base/capped.mkv?b', 'file', slug: 'two');
     await settle(one);
@@ -1103,7 +1140,8 @@ void main() {
 
   test('a host that turns connections away as busy keeps the ones it takes', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 4, folder: folder.path);
+      ..boost = 4
+      ..setSettings(folder: folder.path);
     final clock = Stopwatch()..start();
     final item = await save(d, '$base/busy.mkv', 'file');
     expect(await File(item.file).readAsBytes(), long);
@@ -1119,7 +1157,8 @@ void main() {
       // Waiting its own way would take a few milliseconds here.
       Downloads.retryUnit = const Duration(milliseconds: 1);
       final d = Downloads(File('${folder.path}/list.json'))
-        ..setSettings(boost: 1, folder: folder.path);
+        ..boost = 1
+        ..setSettings(folder: folder.path);
       final clock = Stopwatch()..start();
       final item = await save(d, '$base/once-busy.mkv', 'file');
       expect(clock.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 900)));
@@ -1137,7 +1176,8 @@ void main() {
     Downloads.retryUnit = const Duration(milliseconds: 1);
     badFails = 5;
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await save(d, '$base/badpart.mkv', 'file');
     expect(await File(item.file).readAsBytes(), long);
     expect(badFails, 0, reason: 'one connection gave up on it after five tries');
@@ -1152,7 +1192,8 @@ void main() {
       Duration(milliseconds: 200),
     ];
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await start(d, '$base/broken.mkv', 'file');
     var runs = 0;
     var was = item.state;
@@ -1172,7 +1213,8 @@ void main() {
   test('a link that stopped working isn’t tried again by itself', () async {
     Downloads.retryDelays = const [Duration(milliseconds: 50)];
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 3, folder: folder.path);
+      ..boost = 3
+      ..setSettings(folder: folder.path);
     final item = await settle(await start(d, '$base/expires.mkv', 'file'));
     expect(item.state, DownloadState.failed);
     expect(item.cause, 'link');
@@ -1185,7 +1227,8 @@ void main() {
 
   test('parts of a film of another size are never stitched in', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await settle(await start(d, '$base/grows.mkv', 'file'));
     expect(item.state, DownloadState.failed);
     expect(item.cause, 'changed');
@@ -1197,7 +1240,8 @@ void main() {
 
   test('parts are asked for only if the film is still the one first planned', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await save(d, '$base/tagged.mkv', 'file');
     expect(await File(item.file).readAsBytes(), film);
     expect(ifRanges, isNotEmpty);
@@ -1222,8 +1266,8 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 200));
     expect(list.existsSync(), isFalse);
     // A change is saved at once, as before.
-    d.setSettings(limit: 3 * 1024 * 1024);
-    expect(jsonDecode(list.readAsStringSync())['settings']['limit'], 3 * 1024 * 1024);
+    d.setSettings(mobileData: MobileData.free);
+    expect(jsonDecode(list.readAsStringSync())['settings']['mobileData'], 'free');
     expect(list.readAsStringSync(), isNot(first));
     d.dispose();
   });
@@ -1233,8 +1277,10 @@ void main() {
     // Slow enough for the list to be saved a few times on the way, and what's written made sure
     // of on disk more often than a download does.
     Downloads.syncEvery = const Duration(seconds: 2);
-    final d = Downloads(list)..setSettings(boost: 2, limit: 1024 * 1024, folder: folder.path);
-    final item = await start(d, '$base/film.mkv', 'file');
+    final d = Downloads(list)
+      ..boost = 2
+      ..setSettings(folder: folder.path);
+    final item = await start(d, '$base/paced.mkv', 'file');
     var looked = 0;
     while (item.state != DownloadState.done && item.state != DownloadState.failed) {
       await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -1261,7 +1307,8 @@ void main() {
         Downloads.isDebrid = (_) => debrid;
         mostUnderway = 0;
         final d = Downloads(File('${folder.path}/list.json'))
-          ..setSettings(boost: 1, folder: folder.path);
+          ..boost = 1
+          ..setSettings(folder: folder.path);
         final item = await settle(
           await start(d, '$base/many/list.m3u8?$debrid', 'hls', slug: 'many$debrid'),
         );
@@ -1276,7 +1323,8 @@ void main() {
     'a DASH track that is one whole file comes in parts at once, and carries on when paused',
     () async {
       final d = Downloads(File('${folder.path}/list.json'))
-        ..setSettings(boost: 2, folder: folder.path);
+        ..boost = 2
+        ..setSettings(folder: folder.path);
       final item = await start(d, '$base/single-slow.mpd', 'dash');
       for (var i = 0; i < 300 && item.received < 3 * 1024 * 1024; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -1305,7 +1353,9 @@ void main() {
     Downloads.retryUnit = const Duration(milliseconds: 1);
     Downloads.retryDelays = const [Duration(milliseconds: 1500)];
     final list = File('${folder.path}/list.json');
-    final d = Downloads(list)..setSettings(boost: 2, folder: folder.path);
+    final d = Downloads(list)
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await start(d, '$base/broken.mkv', 'file');
     for (var i = 0; i < 300 && !item.error.contains('Trying again'); i++) {
       await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -1332,7 +1382,9 @@ void main() {
     Downloads.retryUnit = const Duration(milliseconds: 1);
     Downloads.retryDelays = const [Duration(milliseconds: 300)];
     final list = File('${folder.path}/list.json');
-    final d = Downloads(list)..setSettings(boost: 2, folder: folder.path);
+    final d = Downloads(list)
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await start(d, '$base/broken.mkv', 'file');
     for (var i = 0; i < 300 && !item.error.contains('Trying again'); i++) {
       await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -1382,7 +1434,8 @@ void main() {
 
   test('a host of several servers with their own ETags still sends its parts', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await save(d, '$base/balanced.mkv', 'file');
     expect(await File(item.file).readAsBytes(), film);
     // Once another server's answer showed the film was the same, parts went without the tag.
@@ -1397,7 +1450,8 @@ void main() {
 
   test('a piece that was all here when the app stopped isn’t asked for past its end', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 1, folder: folder.path);
+      ..boost = 1
+      ..setSettings(folder: folder.path);
     final item = await start(d, '$base/fit/list.m3u8', 'hls');
     // Stopped before it began, then given what an earlier run left: the plan's note, and the
     // third piece whole but not yet put in place.
@@ -1417,7 +1471,8 @@ void main() {
 
   test('pieces carry on after a pause though the host’s addresses carry a new token', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 1, folder: folder.path);
+      ..boost = 1
+      ..setSettings(folder: folder.path);
     final item = await start(d, '$base/tok/list.m3u8', 'hls');
     for (var i = 0; i < 300 && item.piecesDone < 2; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -1444,7 +1499,8 @@ void main() {
       Downloads.retryUnit = const Duration(milliseconds: 1);
       Downloads.retryDelays = const [Duration(minutes: 10)];
       final d = Downloads(File('${folder.path}/list.json'))
-        ..setSettings(boost: 2, folder: folder.path);
+        ..boost = 2
+        ..setSettings(folder: folder.path);
       final item = await start(d, '$base/broken.mkv', 'file');
       for (var i = 0; i < 300 && !item.error.contains('Trying again'); i++) {
         await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -1471,7 +1527,8 @@ void main() {
 
   test('a film whose name is held by a file it can’t see is saved under the next name', () async {
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     // A folder of the film's name stands for a file left by Watcher before it was installed
     // again: not seen as a file, and nothing can be put in its place.
     final named = '${folder.path}${Platform.pathSeparator}A Film (1940).mkv';
@@ -1487,7 +1544,8 @@ void main() {
     Downloads.freeSpace = (_) async => 1000;
     addTearDown(() => Downloads.freeSpace = was);
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 2, folder: folder.path);
+      ..boost = 2
+      ..setSettings(folder: folder.path);
     final item = await settle(await start(d, '$base/film.mkv', 'file'));
     expect(item.state, DownloadState.failed);
     expect(item.cause, 'disk');
@@ -1505,7 +1563,9 @@ void main() {
 
     test('every episode is listed at once, and copies are looked up only as each starts', () async {
       final d = Downloads(File('${folder.path}/list.json'))
-        ..setSettings(boost: 2, atOnce: 3, folder: folder.path);
+        ..boost = 2
+        ..atOnce = 3
+        ..setSettings(folder: folder.path);
       addTearDown(d.dispose);
       final looked = <String>[];
       final wait = Completer<s.Stream?>();
@@ -1538,7 +1598,9 @@ void main() {
 
     test('Remove all while copies are being looked up leaves nothing behind', () async {
       final d = Downloads(File('${folder.path}/list.json'))
-        ..setSettings(boost: 2, atOnce: 3, folder: folder.path);
+        ..boost = 2
+        ..atOnce = 3
+        ..setSettings(folder: folder.path);
       addTearDown(d.dispose);
       final wait = Completer<s.Stream?>();
       var looks = 0;
@@ -1572,7 +1634,8 @@ void main() {
 
     test('a queued episode downloads from the copy found for it', () async {
       final d = Downloads(File('${folder.path}/list.json'))
-        ..setSettings(boost: 2, folder: folder.path);
+        ..boost = 2
+        ..setSettings(folder: folder.path);
       addTearDown(d.dispose);
       d.copyFinder = (item, like) async => stream('$base/film.mkv', 'file');
       await d.addEpisodes(
@@ -1592,7 +1655,9 @@ void main() {
   test('finished downloads move with the download folder, and watched ones can go', () async {
     final from = Directory('${folder.path}/old')..createSync();
     final to = '${folder.path}${Platform.pathSeparator}new';
-    final d = Downloads(File('${folder.path}/list.json'))..setSettings(boost: 2, folder: from.path);
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..boost = 2
+      ..setSettings(folder: from.path);
     addTearDown(d.dispose);
     final item = await save(d, '$base/film.mkv', 'file');
     expect(item.file, startsWith(from.path));
@@ -1619,5 +1684,198 @@ void main() {
     expect(d.items.map((x) => x.slug), ['b']);
     d.putBack(first, 0);
     expect(d.items.map((x) => x.slug), ['a', 'b']);
+  });
+
+  test('a list the host is busy or failing for is asked again, not refused', () async {
+    Downloads.retryUnit = const Duration(milliseconds: 1);
+    listRefusals = 2;
+    final d = Downloads(File('${folder.path}/list.json'))..setSettings(folder: folder.path);
+    addTearDown(d.dispose);
+    final item = await save(d, '$base/busylist/list.m3u8', 'hls');
+    expect(await File(item.file).readAsBytes(), [for (final p in pieces) ...p]);
+    expect(requests.where((r) => r.startsWith('/busylist/list.m3u8')).length, 3);
+  });
+
+  test('removing a download waiting to try a part again doesn’t wait the wait out', () async {
+    // Four seconds before the first try again.
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..boost = 1
+      ..setSettings(folder: folder.path);
+    addTearDown(d.dispose);
+    final item = await start(d, '$base/broken.mkv', 'file');
+    bool asked() => requests.any((r) => r.startsWith('/broken.mkv bytes=0-') && !r.endsWith('-0'));
+    for (var i = 0; i < 100 && !asked(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    final clock = Stopwatch()..start();
+    await d.remove(item);
+    expect(clock.elapsed, lessThan(const Duration(seconds: 3)));
+    expect(File('${item.file}.part').existsSync(), isFalse);
+  });
+
+  test('downloads not started go to a new download folder; started ones stay', () async {
+    final from = Directory('${folder.path}/old')..createSync();
+    final to = '${folder.path}${Platform.pathSeparator}new';
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..setSettings(folder: from.path)
+      ..setNetwork(false);
+    addTearDown(d.dispose);
+    await start(d, '$base/film.mkv', 'file');
+    await d.add(slug: 'show', title: 'Show', stream: stream('$base/film.mkv?1', 'file'), ep: '1:1');
+    final [queued, episode] = d.items;
+    // One that has begun keeps its place.
+    final begun = await start(d, '$base/film.mkv?2', 'file', slug: 'begun');
+    File('${begun.file}.part').writeAsStringSync('x');
+    d.setSettings(folder: to);
+    for (var i = 0; i < 50 && !queued.file.startsWith(to); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    String inside(Download x, String root) =>
+        x.file.substring(root.length + 1).split(Platform.pathSeparator).join('/');
+    expect(inside(queued, to), 'A Film film (1940).mkv');
+    expect(inside(episode, to), 'Show/Show S01E01.mkv');
+    expect(begun.file, startsWith(from.path));
+    expect(Directory('${from.path}/Show').existsSync(), isFalse, reason: 'left empty');
+  });
+
+  test('a host without parts counts a restarted film from nothing', () async {
+    final list = File('${folder.path}/list.json');
+    final file = '${folder.path}${Platform.pathSeparator}Whole.mkv';
+    File('$file.part').writeAsBytesSync(film.sublist(0, 3000));
+    list.writeAsStringSync(
+      jsonEncode({
+        'items': [
+          {
+            'id': '1',
+            'slug': 'whole',
+            'title': 'Whole',
+            'url': '$base/whole.mkv',
+            'kind': 'file',
+            'file': file,
+            'headers': {'x-needed': 'yes'},
+            'received': 5000,
+            'total': 0,
+            'ranges': false,
+            'parts': [
+              [0, -1, 3000],
+            ],
+          },
+        ],
+        'settings': {'folder': folder.path, 'mobileData': 'free'},
+      }),
+    );
+    final d = Downloads(list);
+    addTearDown(d.dispose);
+    final item = await settle(d.items.single);
+    expect(item.state, DownloadState.done, reason: item.error);
+    expect(item.total, film.length);
+    expect(item.received, film.length);
+    expect(await File(item.file).readAsBytes(), film);
+  });
+
+  test('a finished film never replaces a file that came under its name meanwhile', () async {
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..setSettings(folder: folder.path)
+      ..setNetwork(false);
+    addTearDown(d.dispose);
+    final item = await start(d, '$base/film.mkv', 'file');
+    final named = item.file;
+    File(named).writeAsStringSync('someone else’s');
+    d.setNetwork(true);
+    await settle(item);
+    expect(item.state, DownloadState.done, reason: item.error);
+    expect(item.file, endsWith('A Film film (1940) (2).mkv'));
+    expect(File(named).readAsStringSync(), 'someone else’s');
+    expect(await File(item.file).readAsBytes(), film);
+  });
+
+  test('a list that can’t be read isn’t saved over, and is read again', () async {
+    final list = File('${folder.path}/list.json')
+      ..writeAsStringSync(
+        jsonEncode({
+          'items': [
+            {
+              'id': '1',
+              'slug': 'kept',
+              'title': 'Kept',
+              'url': 'http://x/a.mkv',
+              'file': 'a.mkv',
+              'state': 'paused',
+            },
+          ],
+        }),
+      );
+    final before = list.readAsStringSync();
+    final reading = Downloads.readList;
+    addTearDown(() => Downloads.readList = reading);
+    var locked = true;
+    Downloads.readList = (file) =>
+        locked ? throw FileSystemException('Held by another program', file.path) : reading(file);
+    final d = Downloads(list)
+      ..setSettings(folder: folder.path)
+      ..setNetwork(false);
+    addTearDown(d.dispose);
+    expect(d.items, isEmpty);
+    await start(d, '$base/film.mkv', 'file');
+    expect(list.readAsStringSync(), before, reason: 'nothing written over what couldn’t be read');
+    d.readAgain();
+    expect(d.items, hasLength(1), reason: 'still held');
+    locked = false;
+    d.readAgain();
+    expect(d.items.map((x) => x.slug), ['kept', 'film']);
+    final saved = (jsonDecode(list.readAsStringSync()) as Map)['items'] as List;
+    expect(saved.map((x) => (x as Map)['slug']), ['kept', 'film']);
+    // One that reads but is damaged is kept beside it.
+    final damaged = File('${folder.path}/damaged.json')..writeAsStringSync('{"items": [');
+    addTearDown(Downloads(damaged).dispose);
+    expect(File('${damaged.path}.bad').readAsStringSync(), '{"items": [');
+  });
+
+  test('pieces are found where they were put, after the film moves to another name', () {
+    final d = Download(
+      id: '7',
+      slug: 'film',
+      title: 'Film',
+      label: '',
+      url: 'http://x/a.m3u8',
+      kind: 'hls',
+      file: '/films/Film.mp4',
+    )..piecesAt = '/films/Film.7.pieces';
+    d.file = '/films/Film (2).mp4';
+    expect(d.piecesFolder, '/films/Film.7.pieces');
+    expect(Download.fromJson(jsonDecode(jsonEncode(d.toJson()))).piecesFolder, d.piecesFolder);
+  });
+
+  test('a failed episode added again is gone, files and all, before its place is taken', () async {
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..setSettings(folder: folder.path)
+      ..setNetwork(false);
+    addTearDown(d.dispose);
+    final like = stream('$base/film.mkv', 'file');
+    await d.addEpisodes(slug: 'show', title: 'Show', like: like, eps: ['1:1']);
+    final old = d.items.single..state = DownloadState.failed;
+    File('${old.file}.part')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('old');
+    expect(await d.addEpisodes(slug: 'show', title: 'Show', like: like, eps: ['1:1']), 1);
+    final now = d.items.single;
+    expect(now, isNot(same(old)));
+    expect(now.file, old.file, reason: 'the same name, as nothing of the old one is left');
+    expect(File('${old.file}.part').existsSync(), isFalse);
+  });
+
+  test('names are cut short before they’re too long for a disk', () async {
+    final long = 'A very long title ' * 20;
+    expect(safeName(long).length, lessThanOrEqualTo(120));
+    expect(utf8.encode(safeName('字' * 200)).length, lessThanOrEqualTo(180));
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..setSettings(folder: folder.path)
+      ..setNetwork(false);
+    addTearDown(d.dispose);
+    await d.add(slug: 'long', title: long, stream: stream('$base/film.mkv', 'file'), year: 1999);
+    final name = d.items.single.file.split(Platform.pathSeparator).last;
+    expect(name, endsWith(' (1999).mkv'), reason: 'the year stays');
+    expect(name.length, lessThan(120));
   });
 }

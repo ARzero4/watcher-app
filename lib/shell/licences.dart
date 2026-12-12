@@ -32,8 +32,6 @@ const licenceFiles = <String, String>{
   'rust-crates.txt': 'watcher-torrent',
   // The picture enhancement's shaders (assets/shaders/anime4k).
   'anime4k.txt': 'Anime4K',
-  // The controller layouts inside the gamepads package (lib/input/controller.dart).
-  'sdl-gamecontrollerdb.txt': 'SDL_GameControllerDB',
 };
 
 // rust-crates.txt holds one licence per crate group, between lines of 78 "=" signs

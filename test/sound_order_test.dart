@@ -11,7 +11,7 @@ import 'package:watcher/player/streams.dart';
 Stream stream(String name) => Stream({'url': 'https://x/$name', 'name': name, 'addon': 'Add-on'});
 
 List<String> order(List<String> names, Viewing v) => [
-  for (final s in sortStreams([for (final n in names) stream(n)], viewing: v)) s.name,
+  for (final s in playOrder([for (final n in names) stream(n)], null, null, viewing: v)) s.name,
 ];
 
 void main() {

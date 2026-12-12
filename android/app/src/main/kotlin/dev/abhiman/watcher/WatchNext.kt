@@ -6,6 +6,8 @@ import android.content.Intent
 import android.media.tv.TvContract
 import android.media.tv.TvContract.WatchNextPrograms
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import java.util.concurrent.Executors
 
 // Android TV's "Continue watching" row on the TV's home screen (its Watch Next row): the films
@@ -21,11 +23,14 @@ object WatchNext {
     // title's page instead (MainActivity), so nothing streams without the viewer choosing it.
     const val SEAL = "seal"
 
+    // Made once, by whichever asks first (the screen's thread, or the row's worker): one at a
+    // time, and written before it's handed out, so no tap ever carries a seal that lost.
+    @Synchronized
     fun seal(context: Context): String {
         val prefs = context.getSharedPreferences("watcher", Context.MODE_PRIVATE)
         prefs.getString("placeSeal", null)?.let { return it }
         val made = java.util.UUID.randomUUID().toString()
-        prefs.edit().putString("placeSeal", made).apply()
+        prefs.edit().putString("placeSeal", made).commit()
         return made
     }
 
@@ -41,12 +46,53 @@ object WatchNext {
     // One change at a time, in the order sent, so two can't both add the same title.
     private val worker = Executors.newSingleThreadExecutor()
 
+    // Watcher's old "My list" row on the TV's home screen (a channel of its own with its
+    // programmes, gone since 1.0.22), deleted so the stale row, with the posters of whoever was
+    // signed in then, doesn't stay. Noted as done only once the TV's list has said yes: one not
+    // ready yet as the TV starts is asked again a minute later, at the next start, and with each
+    // change of the Continue watching row (signing out included). An app sees and deletes only
+    // its own channels and programmes; the Continue watching row is neither. (Before this, a
+    // failed delete was noted as done too, under "myListRowGone": that note no longer counts.)
+    private const val ROW_GONE = "tvChannelsGone"
+    private var dropTries = 0
+
+    fun dropOldRow(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val app = context.applicationContext
+        worker.execute {
+            if (!dropOld(app) && dropTries++ < 5) {
+                Handler(Looper.getMainLooper()).postDelayed({ dropOldRow(app) }, 60_000L)
+            }
+        }
+    }
+
+    // On the worker. True once nothing of the old row is left.
+    private fun dropOld(app: Context): Boolean {
+        val prefs = app.getSharedPreferences("watcher", Context.MODE_PRIVATE)
+        if (prefs.getBoolean(ROW_GONE, false)) return true
+        val resolver = app.contentResolver
+        return try {
+            // A device with no TV list at all never had the row.
+            val tv = resolver.acquireContentProviderClient(TvContract.AUTHORITY)
+            if (tv != null) {
+                tv.close()
+                resolver.delete(TvContract.PreviewPrograms.CONTENT_URI, null, null)
+                resolver.delete(TvContract.Channels.CONTENT_URI, null, null)
+            }
+            prefs.edit().putBoolean(ROW_GONE, true).remove("myListRowGone").commit()
+        } catch (e: Exception) {
+            // The TV's list isn't ready, or refused: asked again later.
+            false
+        }
+    }
+
     // The whole row as it should be now. Done away from the screen's thread, as Android's TV
     // list is another app's. Anywhere without it (a phone), it does nothing.
     fun publish(context: Context, entries: List<Map<String, Any?>>) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val app = context.applicationContext
         worker.execute {
+            dropOld(app)
             try {
                 sync(app, entries)
             } catch (e: Exception) {

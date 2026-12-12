@@ -1,9 +1,9 @@
-// A title page's More info: what a title's details carry beyond the page's own short facts
-// (language, running time, certificate, year, genres), where the catalogue has it (original
-// title, spoken languages, companies, release date, India's first, budget and box office,
-// keywords) and the crew and full cast from the people table (composer, cinematographer,
-// editor, producers, the top 20 billed with their parts). Closed until asked for; anything
-// missing is left out, and a title with none of it has no More info at all.
+// A title page's More info, at the foot of the page's own short facts (language, certificate;
+// the year, length and genres are in the hero's line): what a title's details carry beyond them,
+// where the catalogue has it (original title, spoken languages, companies, release date, India's
+// first, budget and box office, keywords) and the crew and full cast from the people table
+// (composer, cinematographer, editor, producers, the top 20 billed with their parts). Closed until
+// asked for; anything missing is left out, and a title with none of it has no More info at all.
 import 'package:material_ui/material_ui.dart';
 
 import '../browse/person_page.dart' show PersonButton, creditLinks, labelled;
@@ -176,13 +176,14 @@ class _MoreInfoState extends State<MoreInfo> {
     if (facts.isEmpty && keywords.isEmpty && crew.isEmpty && cast.length <= 10) {
       return const SizedBox.shrink();
     }
-    final phone = phoneLayout(MediaQuery.sizeOf(context));
     final quiet = textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4);
     Widget line(String label, Widget value) => Padding(
       padding: const EdgeInsets.only(bottom: Space.s3),
       child: labelled(
-        phone: phone,
-        labelWidth: 160,
+        // Each label over its value: the facts' column has no room for a second column of
+        // labels, which wouldn't line up with the facts' own.
+        phone: true,
+        labelWidth: 0,
         label: Text(label, style: quiet),
         value: value,
       ),

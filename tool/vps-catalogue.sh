@@ -23,9 +23,11 @@
 #
 # The patch is made from the catalogue the service is serving (its watcher.db.gz), whoever put it
 # there, so a catalogue sent from the PC in between never leaves a wrong patch. The swap is
-# the PC's: each file in by a rename, the note naming them last, the one replaced kept as
-# .previous; and it takes publish.lock, as update-catalogue.ps1's swap does, so two never
-# overlap. Anything failing before a swap leaves that catalogue as it was.
+# publish-catalogue.sh's, as every publish's: the version's files in a folder of their own
+# (v/<version>/, for apps that name the version they read), each of the folder's own files in by
+# a rename, the note naming them last, the set replaced kept as .previous; and it takes
+# publish.lock, as a deploy's and update-catalogue.ps1's swaps do, so two never overlap. Anything
+# failing before a swap leaves that catalogue as it was.
 #   ALLOW_SMALLER=1    publish even when the new catalogue fails the size check against the
 #                      one served (far fewer titles, details, episodes, shelf rows or credits,
 #                      or a much smaller file). FORCE=1 no longer does this: it only makes
@@ -41,6 +43,8 @@ app=$root/WatcherApp
 site=$root/Watcher
 node_flags=--disable-warning=ExperimentalWarning
 mkdir -p "$app/work"
+# The swap itself (publish_catalogue), shared with the other publishes.
+. "$(dirname "${BASH_SOURCE[0]}")/publish-catalogue.sh"
 json() { node -e 'try { const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))[process.argv[2]]; console.log(v ?? "") } catch { console.log("") }' "$1" "$2"; }
 # The publish guard: the new catalogue against the one devices have. Titles, details and episodes
 # must keep 95% of their rows, the shelves' rows (home pages and genre shelves) and the credits
@@ -174,23 +178,10 @@ for format in $formats; do
   echo "New catalogue $version, format $format ($(($(stat -c %s "$work/watcher.db.gz") / 1048576)) MB gzipped$zst), replacing ${served:-none} in $dest"
 
   echo "--- publish (format $format)"
-  cp -p "$dest/watcher.db.gz" "$dest/watcher.db.gz.previous" 2>/dev/null || true
-  cp -p "$dest/watcher.db.json" "$dest/watcher.db.json.previous" 2>/dev/null || true
-  # The patch and the .zst, then the .gz, and the note naming them last.
-  for file in watcher.db.patch.gz watcher.db.patch.zst watcher.db.zst; do
-    [ -f "$work/$file" ] || continue
-    case $file in *.gz) gzip -t "$work/$file" ;; esac
-    install -m 644 "$work/$file" "$dest/$file.next"
-    mv -f "$dest/$file.next" "$dest/$file"
-  done
-  install -m 644 "$work/watcher.db.gz" "$dest/watcher.db.gz.next"
-  install -m 644 "$work/watcher.db.json" "$dest/watcher.db.json.next"
-  mv -f "$dest/watcher.db.gz.next" "$dest/watcher.db.gz"
-  mv -f "$dest/watcher.db.json.next" "$dest/watcher.db.json"
-  # What this build didn't make goes: no patch this time, or a format 2 build after a .zst.
-  for file in watcher.db.patch.gz watcher.db.patch.zst watcher.db.zst; do
-    [ -f "$work/$file" ] || rm -f "$dest/$file"
-  done
+  # The version's files in v/<version>/, the folder's own replaced by renames, the note last; the
+  # set replaced kept as .previous; what this build didn't make (no patch this time, or a format 2
+  # build after a .zst) gone (publish-catalogue.sh).
+  publish_catalogue "$work" "$dest"
   # What devices have from now on, for the next patch (in this format's own work folder, also
   # at the cut-over, when the patch came from format3/'s).
   cp -f "$work/watcher.db" "$work/published.db.next"

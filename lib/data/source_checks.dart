@@ -7,7 +7,8 @@
 // shelf, search or list would have offered ([hiddenNear]), a few at a time, so one that has
 // gained a source comes back. Slugs are collected for [gather] and sent at most [most] at once,
 // never more often than one ask each [gap] nor more than [perWindow] in [window]; a 429 waits
-// out its Retry-After (or [busyWait]). A service from before this (404) isn't asked again.
+// out its Retry-After (or [busyWait]). A service from before this (404) isn't asked again for
+// [goneFor], however often the app comes back to the front.
 //
 // Only titles whose result is unknown or old: the service says when each was checked, kept here
 // (sources.json beside the catalogue), and a title isn't asked about again until its result is
@@ -43,6 +44,8 @@ class SourceChecks {
   static const hiddenEach = 10;
   // How long a title counts as on screen once it came into view ([onScreen]).
   static const onScreenFor = Duration(minutes: 10);
+  // How long a service that answered 404 is left alone.
+  static const goneFor = Duration(hours: 6);
   static const _kept = 20000;
   // A title's slug as the service takes it: not a franchise folder's.
   static final _slug = RegExp(r'^[a-z0-9][a-z0-9-]{0,150}$');
@@ -50,7 +53,15 @@ class SourceChecks {
   final DateTime Function() _clock;
   File? _file;
   SourceAsk? _ask;
-  bool _gone = false;
+  // Until when the service is left alone, after a 404.
+  DateTime? _goneUntil;
+  bool get _gone {
+    final until = _goneUntil;
+    if (until == null) return false;
+    if (_clock().isBefore(until)) return true;
+    _goneUntil = null;
+    return false;
+  }
 
   // What the service said of each title: [ok (1, 0, or 2: not one to check), when, in seconds].
   final _known = <String, List<int>>{};
@@ -85,10 +96,10 @@ class SourceChecks {
     }
   }
 
-  // Once signed in: what came into view before is asked about now.
+  // Once signed in, and again on each return to the app: what came into view before is asked
+  // about now.
   void begin(SourceAsk ask) {
     _ask = ask;
-    _gone = false;
     if (_shown.isNotEmpty || _hidden.isNotEmpty) _soon();
   }
 
@@ -106,7 +117,10 @@ class SourceChecks {
     final last = _seenAt[slug];
     // Built again and again while it's in view: taken once a minute at most.
     if (last != null && now.difference(last) < const Duration(minutes: 1)) return;
-    _seenAt[slug] = now;
+    // Moved to the newest end, so the oldest seen is the one let go.
+    _seenAt
+      ..remove(slug)
+      ..[slug] = now;
     if (_seenAt.length > 2000) _seenAt.remove(_seenAt.keys.first);
     if (!due(slug)) return;
     // Scrolled past faster than it's asked: the newest go first, the oldest are let go.
@@ -199,7 +213,7 @@ class SourceChecks {
       }
       final answer = await ask(slugs);
       if (answer.http == 404) {
-        _gone = true;
+        _goneUntil = _clock().add(goneFor);
       } else if (answer.http == 429) {
         _notBefore = _clock().add(busyWait);
       } else if (answer.ok) {
@@ -273,7 +287,7 @@ class SourceChecks {
     _saving = null;
     _ask = null;
     _file = null;
-    _gone = false;
+    _goneUntil = null;
     _sending = false;
     _known.clear();
     _waiting.clear();

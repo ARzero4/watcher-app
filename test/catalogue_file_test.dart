@@ -183,4 +183,145 @@ void main() {
     expect(await file.dropIfBroken(), isFalse);
     expect(file.present, isTrue);
   });
+
+  // An app closed while a patch went in leaves SQLite's journal beside the waiting copy. Read-only,
+  // SQLite refuses a file with one (it would have to roll it back), so every later download was
+  // refused as "held" and unpacked again at every try.
+  test('a journal left by a patch cut short is cleared, and the next download goes in', () async {
+    final path = '${folder.path}/watcher.db';
+    for (final end in ['-journal', '-wal', '-shm']) {
+      await File('$path.next$end').writeAsBytes(List.filled(2048, 7));
+    }
+    final file = CatalogueFile(api, path);
+    expect(await file.update(), isNull);
+    expect(await File(path).readAsBytes(), contents);
+    for (final end in ['-journal', '-wal', '-shm']) {
+      expect(await File('$path.next$end').exists(), isFalse);
+    }
+  });
+
+  test('a new file SQLite reads but that isn’t a catalogue is damage, not held', () async {
+    // A database, but with none of the catalogue's tables: "no such table" is no busy file.
+    final made = '${folder.path}/empty.db';
+    sqlite3.open(made)
+      ..execute('CREATE TABLE other (x)')
+      ..close();
+    packed = gzip.encode(await File(made).readAsBytes());
+    final path = '${folder.path}/watcher.db';
+    final file = CatalogueFile(api, path);
+    expect(await file.update(), 'The download was damaged. Try again.');
+    expect(await File('$path.gz.part').exists(), isFalse, reason: 'fetched afresh next time');
+    expect(() => checkCatalogue(made, version: 'v2'), throwsFormatException);
+    // The file in use, though, is only dropped for real damage.
+    expect(() => checkCatalogue(made, whole: false), throwsA(isA<SqliteException>()));
+  });
+
+  group('a catalogue published mid-download', () {
+    late HttpServer service;
+    late Api own;
+    // What the note says, the version the files are of, and the one both move to once the note
+    // has been read (a publish landing in between).
+    late String noted, serving;
+    String? moveTo;
+    final files = <String, List<int>>{};
+    final patches = <String, List<int>>{};
+    final asked = <String>[];
+
+    setUp(() async {
+      asked.clear();
+      moveTo = null;
+      files
+        ..clear()
+        ..['v2'] = gzip.encode(smallCatalogue(folder.path, version: 'v2'))
+        ..['v3'] = gzip.encode(smallCatalogue(folder.path, version: 'v3'));
+      patches.clear();
+      service = await HttpServer.bind('127.0.0.1', 0);
+      service.listen((request) async {
+        final r = request.response;
+        final path = request.uri.path, v = request.uri.queryParameters['v'];
+        asked.add('$path ${v ?? '-'} ${request.headers.value('range') ?? ''}'.trim());
+        if (path == '/v1/catalogue') {
+          r.headers.contentType = ContentType.json;
+          r.write(
+            jsonEncode({
+              'version': noted,
+              'bytes': files[noted]!.length,
+              if (patches[noted] case final p?) 'patch': {'from': 'v1', 'bytes': p.length},
+            }),
+          );
+          if (moveTo case final next?) {
+            serving = noted = next;
+            moveTo = null;
+          }
+        } else if (v != null && v != serving) {
+          r.statusCode = 409;
+        } else if (path == '/v1/catalogue/file') {
+          final bytes = files[serving]!;
+          final range = request.headers.value('range');
+          final from = range == null ? 0 : int.parse(range.substring(6, range.length - 1));
+          if (from > 0) r.statusCode = 206;
+          r.add(bytes.sublist(from));
+        } else if (path == '/v1/catalogue/patch') {
+          r.add(patches[serving]!);
+        } else {
+          r.statusCode = 404;
+        }
+        await r.close();
+      });
+      own = Api(_Vault(), null, address: 'http://127.0.0.1:${service.port}');
+    });
+
+    tearDown(() => service.close(force: true));
+
+    test('names its version; a 409 reads the note again and starts over for the new one', () async {
+      final path = '${folder.path}/watcher.db';
+      // Half of v2 from before, which must not be carried on into v3.
+      await File('$path.gz.part').writeAsBytes(files['v2']!.sublist(0, 40));
+      await File('$path.gz.part.version').writeAsString('v2');
+      noted = 'v2';
+      serving = 'v2';
+      moveTo = 'v3';
+      final file = CatalogueFile(own, path);
+      expect(await file.update(), isNull);
+      expect(await file.version, 'v3');
+      expect(asked, [
+        '/v1/catalogue -',
+        '/v1/catalogue/file v2 bytes=40-',
+        '/v1/catalogue -',
+        '/v1/catalogue/file v3',
+      ]);
+      expect(await File('$path.gz.part').exists(), isFalse);
+      expect(await File('$path.gz.part.version').exists(), isFalse);
+    });
+
+    test('a patch answered 409 starts over too, and nothing of it is left', () async {
+      final path = '${folder.path}/watcher.db';
+      await File(path).writeAsBytes(smallCatalogue(folder.path, version: 'v1'));
+      noted = 'v2';
+      serving = 'v2';
+      moveTo = 'v3';
+      patches['v2'] = [1, 2, 3];
+      final file = CatalogueFile(own, path);
+      expect(await file.update(), isNull);
+      expect(asked.take(3), ['/v1/catalogue -', '/v1/catalogue/patch v2', '/v1/catalogue -']);
+      // v3 has no patch from v1: the whole file.
+      expect(asked.last, '/v1/catalogue/file v3');
+      expect(await File('$path.patch.gz').exists(), isFalse);
+      expect(file.ready, isTrue);
+      expect(file.adoptUpdateSync(), isTrue);
+      expect(await file.version, 'v3');
+    });
+
+    test('a service that keeps moving gives up after a few tries with a message', () async {
+      final path = '${folder.path}/moving.db';
+      noted = 'v2';
+      serving = 'v9';
+      files['v9'] = files['v2']!;
+      final file = CatalogueFile(own, path);
+      // Every note says v2 and every file is v9.
+      expect(await file.update(), 'The catalogue is being updated. Try again in a minute.');
+      expect(asked.where((a) => a.startsWith('/v1/catalogue -')), hasLength(3));
+      expect(file.present, isFalse);
+    });
+  });
 }

@@ -1,5 +1,5 @@
 // Notifications on an Android phone or tablet (a TV doesn't show Watcher's), asked for only right
-// after something that needs them: the bell on a series, following a person, or a download. Never
+// after something that needs them: Notify on a series, or a download. Never
 // at the start or in the background. Watcher first says why in a short sheet: Allow brings
 // Android's own question, Not now leaves it. Asked once on this device whatever the answer; after
 // that, Settings shows a line while they're off, which opens Android's page for them. Following
@@ -14,11 +14,10 @@ import '../design/tap.dart';
 import '../design/tokens.dart';
 import 'host.dart';
 
-enum NotifyWhy { series, person, download }
+enum NotifyWhy { series, download }
 
 String notifyReason(NotifyWhy why) => switch (why) {
   NotifyWhy.series => 'Allow notifications so Watcher can tell you when a new episode is out.',
-  NotifyWhy.person => 'Allow notifications so Watcher can tell you when they have a new title.',
   NotifyWhy.download =>
     'Allow notifications so Watcher can tell you when a download finishes, and so it can keep '
         'going in the background.',

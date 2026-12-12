@@ -121,15 +121,20 @@ class StreamsAhead {
   // the tests share its line: what they find is only "at least this fast", and the copy playing
   // and others on its debrid account are left alone (best_copies.dart's testBeforePlay).
   //
-  // A player opening while they run (Play pressed meanwhile) stops them: they'd share its line,
-  // and its debrid account, whose few connections the film needs. The copy isn't got ready
-  // either: Play has chosen.
+  // The copy Play would start on is got ready as soon as its own test has passed (and every copy
+  // before it is known), not once every test is done; on a debrid account, before the tests
+  // still to run there. Play pressed after that keeps it: Play then opens it in a moment.
+  //
+  // A player opening while they run (Play pressed meanwhile) stops the tests: they'd share its
+  // line, and its debrid account, whose few connections the film needs. A copy not yet being got
+  // ready isn't then: Play has chosen.
   static Future<void> _test(data.Title movie, String? ep, List<Stream> copies) async {
     if (app.offline.value) return;
     final weighing = Weighing.here(movie.slug, ep);
     final playing = Lane.shared.playingUrl;
     final open = app.playersOpen.value;
     bool still() => _stillBeside(open, playing);
+    Future<void>? warming;
     await testBeforePlay(
       copies,
       tester: app.tester,
@@ -138,8 +143,9 @@ class StreamsAhead {
       alongside: playing != null || open > 0,
       playing: playing,
       still: still,
+      startFound: (start) => !still() ? null : warming = _warmCopy(movie, ep, start, weighing),
     );
-    if (!still()) return;
+    if (warming != null || !still()) return;
     await _warmStart(movie, ep, copies, weighing);
   }
 
@@ -211,9 +217,19 @@ class StreamsAhead {
     ]);
     unawaited(_peekStart(movie, ep, ranked, weighing));
     final start = weighing.startOn(ranked);
+    if (start != null) await _warmCopy(movie, ep, start, weighing);
+  }
+
+  // [start] got ready in the fast lane (see [_warmStart]).
+  static Future<void> _warmCopy(
+    data.Title movie,
+    String? ep,
+    Stream start,
+    Weighing weighing,
+  ) async {
+    if (meteredNow() || Platform.environment.containsKey('FLUTTER_TEST')) return;
     const kinds = {'file', 'hls', 'dash'};
-    if (start == null || !kinds.contains(start.kind) || !start.url.startsWith('http')) return;
-    if (start.live) return;
+    if (!kinds.contains(start.kind) || !start.url.startsWith('http') || start.live) return;
     final saved = app.store.resumeOf(ep == null ? movie.slug : '${movie.slug}/$ep');
     final time = (saved?['time'] as num?)?.toDouble() ?? 0;
     final length = (saved?['duration'] as num?)?.toDouble() ?? 0;
@@ -226,6 +242,8 @@ class StreamsAhead {
           start.headers,
           fraction: length > 0 ? time / length : 0,
           bytesPerSecond: bytes != null && minutes > 0 ? bytes ~/ (minutes * 60) : 1024 * 1024,
+          // Its size from its test a moment ago: the host isn't asked again first.
+          known: laneKnows(app.tester.of(start.url)?.answer),
         );
       } else {
         final speed = weighing.viewing.speed;

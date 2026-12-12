@@ -32,8 +32,23 @@ try {
     Write-Host 'Made the Watcher tunnel key'
   }
   Copy-Item "$TunnelKey.pub" "$Work\tunnel.pub"
-  tar -czf "$Work\service.tgz" -C $Server --exclude=node_modules --exclude=test --exclude=data --exclude=api.env .
+  # hand-names.json here is what the tests leave; the service's own is in data/ on the VPS.
+  tar -czf "$Work\service.tgz" -C $Server --exclude=node_modules --exclude=test --exclude=data --exclude=api.env --exclude=hand-names.json --exclude=.env .
   $Send = @("$Work\service.tgz", "$Work\tunnel.pub")
+
+  # What's being deployed, for the image's tag and the version the service reports: the app's
+  # release (pubspec.yaml) and this commit, marked dirty when server\ has changes not committed.
+  $Release = ''
+  $Match = Select-String -LiteralPath (Join-Path $App 'pubspec.yaml') -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)' | Select-Object -First 1
+  if ($Match) { $Release = $Match.Matches[0].Groups[1].Value }
+  $Commit = (& git -C $App rev-parse --short HEAD 2>$null | Out-String).Trim()
+  $Dirty = (& git -C $App status --porcelain -- server 2>$null | Out-String).Trim()
+  if ($Commit -notmatch '^[0-9a-f]{4,40}$') { $Commit = '' }
+  $Tag = if ($Commit) { $Commit + $(if ($Dirty) { '-dirty' } else { '' }) } else { 'latest' }
+  $Build = (@($Release, $(if ($Commit) { $Commit + $(if ($Dirty) { '.dirty' } else { '' }) })) | Where-Object { $_ }) -join '+'
+  if (-not $Build) { $Build = 'unknown' }
+  if ($Tag -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$' -or $Build -notmatch '^[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}$') { throw "Unexpected build name: $Build ($Tag)" }
+  Write-Host "Deploying $Build (image watcher-api:$Tag)."
 
   # The site's posters (about 95 MB) and the catalogue (about 55 MB) go only when they differ
   # from what the service has, so a code-only deploy uploads well under 1 MB. The posters are
@@ -74,8 +89,9 @@ try {
     Write-Host 'Catalogue not sent: there is none in dist.'
   } elseif ($Split[1].Trim() -ne (Get-Content -Raw "$App\dist\watcher.db.json").Trim()) {
     $SentCatalogue = $true
-    Copy-Item "$App\dist\watcher.db.gz", "$App\dist\watcher.db.json" $Work
-    $Send += @("$Work\watcher.db.gz", "$Work\watcher.db.json")
+    Copy-Item "$App\dist\watcher.db.gz", "$App\dist\watcher.db.json", "$App\tool\publish-catalogue.sh" $Work
+    # publish-catalogue.sh: the swap every publish makes (deploy.sh runs it).
+    $Send += @("$Work\watcher.db.gz", "$Work\watcher.db.json", "$Work\publish-catalogue.sh")
     # Format 3 (tool/build-db.mjs) has a .zst beside the .gz, which format 3 apps download; and
     # the change from the catalogue before goes as .patch.gz, or .patch.zst for format 3, when
     # watcher.db.json names one (tool/build-patch.mjs). Only those this catalogue's note goes with
@@ -105,7 +121,7 @@ try {
   & scp @Ssh @Send "${Host_}:/root/watcher-upload/"
   if ($LASTEXITCODE) { throw 'Upload failed' }
 
-  & ssh @Ssh $Host_ "tar -xzOf /root/watcher-upload/service.tgz ./deploy/deploy.sh | tr -d '\r' | bash -s"
+  & ssh @Ssh $Host_ "tar -xzOf /root/watcher-upload/service.tgz ./deploy/deploy.sh | tr -d '\r' | WATCHER_IMAGE_TAG='$Tag' WATCHER_BUILD='$Build' bash -s"
   if ($LASTEXITCODE) { throw 'Deployment stopped. Everything printed above did happen; nothing after the last line ran.' }
   # The catalogue devices have from now on, for tool/update-catalogue.ps1's next patch.
   if ($SentCatalogue) {

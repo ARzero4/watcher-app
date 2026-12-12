@@ -583,17 +583,6 @@ class Engine {
   // The film is playing: a jump to a time is exact again.
   Future<void> resumed() => set('hr-seek', 'default');
 
-  Future<void> stepFrame(int by) async {
-    if (disposed) return;
-    await player.pause();
-    await native.command([by > 0 ? 'frame-step' : 'frame-back-step']);
-  }
-
-  Future<void> loop(Duration? a, Duration? b) async {
-    await set('ab-loop-a', a == null ? 'no' : '${a.inMilliseconds / 1000}');
-    await set('ab-loop-b', b == null ? 'no' : '${b.inMilliseconds / 1000}');
-  }
-
   Future<void> dispose() {
     disposed = true;
     // The device's volume stops being followed now (on Linux a pactl left running).
@@ -642,7 +631,28 @@ class OutsidePlayer {
 
   final String name, program;
 
-  Future<void> open(String url) => Process.start(program, [url], mode: ProcessStartMode.detached);
+  // Only a web address, a file: address or a file's full path is handed over: anything else
+  // (an add-on's address starting with "-") could be read by the player as an option.
+  static bool takes(String url) {
+    if (url.isEmpty || url.startsWith('-') || url.contains('\n') || url.contains('\r')) {
+      return false;
+    }
+    final u = Uri.tryParse(url);
+    if (u != null && (u.isScheme('http') || u.isScheme('https'))) return u.host.isNotEmpty;
+    if (u != null && u.isScheme('file')) return true;
+    return File(url).isAbsolute;
+  }
+
+  // Whether the player started.
+  Future<bool> open(String url) async {
+    if (!takes(url)) return false;
+    try {
+      await Process.start(program, [url], mode: ProcessStartMode.detached);
+      return true;
+    } on ProcessException {
+      return false;
+    }
+  }
 }
 
 const _windows = [

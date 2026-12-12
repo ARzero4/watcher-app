@@ -394,6 +394,46 @@ void main() {
       expect(caps, everyElement(6 * mb ~/ 10));
     });
 
+    test('the copy Play would start on is told as soon as its own test passes', () async {
+      final order = <String>[];
+      final gate = Completer<void>();
+      final tester = Tester(
+        clock: () => _at,
+        run: (o) async {
+          order.add('test ${o.url}');
+          // The others' tests take a while.
+          if (!o.url.contains('a.real')) await gate.future;
+          return Verdict(at: _at, alive: true, speed: 4e6, read: o.cap);
+        },
+      );
+      Stream? told;
+      final warm = Completer<void>();
+      final testing = testBeforePlay(
+        [
+          copy('https://a.real-debrid.com/d/1', '1080p Hindi', bytes: 4 * _gb),
+          copy('https://b.real-debrid.com/d/2', '1080p Hindi', bytes: 4 * _gb),
+          copy('https://c.example/3', '1080p Hindi', bytes: 4 * _gb),
+        ],
+        tester: tester,
+        weighing: Weighing(viewing: const Viewing(speed: 4e7, minutes: 100), verdictOf: tester.of),
+        startFound: (s) {
+          told = s;
+          order.add('warm ${s.url}');
+          return warm.future;
+        },
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      // Told while the others are still being tested.
+      expect(told?.url, 'https://a.real-debrid.com/d/1');
+      // The next test on its debrid account waits for it to be got ready; another host's doesn't.
+      expect(order, isNot(contains('test https://b.real-debrid.com/d/2')));
+      expect(order, contains('test https://c.example/3'));
+      warm.complete();
+      gate.complete();
+      await testing;
+      expect(order.indexOf('test https://b.real-debrid.com/d/2'), greaterThan(1));
+    });
+
     test(
       'beside a film: every speed a floor, and the copy playing and its account left alone',
       () async {

@@ -5,7 +5,7 @@
 // right now". The list comes without waiting for the next daily catalogue: fetched at the start
 // (once signed in), when the live stream says it changed (player/together.dart), on coming back
 // to the app, and every 6 hours. The last one is kept on this device (hidden.json, beside the
-// catalogue, where Android's SearchProvider.kt reads it too), so it holds offline.
+// catalogue), so it holds offline.
 //
 // A title newly hidden while it's on screen (it came into view in the last few minutes,
 // data/source_checks.dart) isn't taken out from under the person: it's [held] until the page's
@@ -44,6 +44,10 @@ class HiddenTitles extends ChangeNotifier {
   String? version;
   // Goes up with each change, so what's worked out from the list is worked out again.
   int generation = 0;
+  // The titles whose say changed with the last change, so what's offered is picked again for
+  // those alone (Library.refilter); null when any title's may have (the first list, or the check
+  // starting or stopping counting).
+  Set<String>? changedSlugs;
 
   File? _file;
   HiddenFetch? _fetch;
@@ -92,6 +96,14 @@ class HiddenTitles extends ChangeNotifier {
     };
     final next = all.difference(hold);
     final changed = !setEquals(next, slugs) || !setEquals(nowShown, shown) || nowChecked != checked;
+    changedSlugs = version == null || nowChecked != checked
+        ? null
+        : {
+            ...next.difference(slugs),
+            ...slugs.difference(next),
+            ...nowShown.difference(shown),
+            ...shown.difference(nowShown),
+          };
     slugs = next;
     held = hold;
     shown = nowShown;
@@ -126,6 +138,7 @@ class HiddenTitles extends ChangeNotifier {
   // they were on screen are hidden now.
   void settle() {
     if (held.isEmpty) return;
+    changedSlugs = held;
     slugs = {...slugs, ...held};
     held = const {};
     generation++;
@@ -183,6 +196,7 @@ class HiddenTitles extends ChangeNotifier {
     shown = const {};
     checked = false;
     version = null;
+    changedSlugs = null;
     onScreen = SourceChecks.shared.onScreen;
     generation++;
   }

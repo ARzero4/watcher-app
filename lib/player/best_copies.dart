@@ -294,8 +294,14 @@ int? minutesOf(String slug, String? ep) {
 // all at once (two at a time on one host), each reading its share of 24 MB, from 512 KB to 2 MB.
 // On a phone away from Wi-Fi, a share of 6 MB, from 256 KB to 1 MB. Nothing on screen waits on
 // it. [alongside]: a film plays meanwhile ([playing] is its copy), so each speed found is only
-// "at least this fast" (Tester.ahead). [still]: whether to go on, asked before each test starts. An HLS or DASH copy is judged by the picture the lane would
-// choose for this screen and speed, and the line's speed says which copies were truly slow.
+// "at least this fast" (Tester.ahead). [still]: whether to go on, asked before each test
+// starts. An HLS or DASH copy is judged by the picture the lane would choose for this screen and
+// speed, and the line's speed says which copies were truly slow.
+//
+// [startFound]: told of the copy Play would start on (Weighing.startOn) as soon as its own test
+// has passed and every copy ranked before it has been heard of, rather than once every test is
+// done, so it's got ready at once. The wait it gives (getting the copy ready) comes before the
+// tests still to run on the same debrid account, whose few connections that takes first.
 Future<int> testBeforePlay(
   List<Stream> copies, {
   required Tester tester,
@@ -304,7 +310,8 @@ Future<int> testBeforePlay(
   bool alongside = false,
   String? playing,
   bool Function()? still,
-}) {
+  Future<void>? Function(Stream start)? startFound,
+}) async {
   final w = weighing ?? Weighing(verdictOf: tester.of);
   final ranked = w.sorted([
     for (final s in copies)
@@ -314,7 +321,19 @@ Future<int> testBeforePlay(
   final budget = metered ? 6 * mb : 24 * mb;
   final testable = ranked.where(Tester.testable).length;
   final each = testable == 0 ? budget : budget ~/ testable;
-  return tester.ahead(
+  Stream? found;
+  Future<void>? ready;
+  void look() {
+    if (found != null || startFound == null) return;
+    final start = w.startOn(ranked);
+    if (start == null) return;
+    final before = ranked.take(ranked.indexOf(start));
+    if (before.any((s) => Tester.testable(s) && w.verdict(s) == null)) return;
+    found = start;
+    ready = startFound(start);
+  }
+
+  final spent = await tester.ahead(
     ranked,
     count: ranked.length,
     cap: metered ? each.clamp(mb ~/ 4, mb) : each.clamp(mb ~/ 2, 2 * mb),
@@ -325,8 +344,29 @@ Future<int> testBeforePlay(
     alongside: alongside,
     playing: playing,
     still: still,
+    metered: metered,
+    tested: (_, _) => look(),
+    before: (s) {
+      final start = found;
+      if (start == null) return null;
+      final account = debridOf(start.url);
+      return account != null && debridOf(s.url) == account ? ready : null;
+    },
   );
+  look();
+  return spent;
 }
+
+// How long the first of the copies raced at Play ([first], the best ranked) is waited for
+// before [other], which answered well sooner, plays instead: a moment, and only when the first is
+// clearly the better copy (its score a fair way ahead, as a better picture or the language
+// wanted is). Otherwise whichever answers well first plays.
+Duration raceLead(Weighing w, Stream first, Stream other) =>
+    w.score(other) - w.score(first) >= _clearlyBetter
+    ? const Duration(milliseconds: 300)
+    : Duration.zero;
+
+const _clearlyBetter = 40;
 
 // --- The short list ---
 

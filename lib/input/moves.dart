@@ -1,14 +1,12 @@
 // Moving the focus with arrows, from a keyboard, a remote or a controller, anywhere in the app:
-// Flutter's own move, told to the controller (a tick, or a bump at an edge), with two additions.
+// Flutter's own move, with two additions.
 // From the pages as a whole (nothing on them chosen yet) the first press goes to the first thing
 // on them, rather than somewhere in the middle. And Up or Down with nothing that way scrolls the
-// page instead, so a page with little or nothing to choose (the year in review) still reads to
-// its end with a remote.
+// page instead, so a page with little or nothing to choose still reads to its end with a remote.
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 
 import '../design/tokens.dart' show Space;
-import 'controller.dart';
 
 // Around the whole app, under its navigator: the arrows' moves (FocusMoves), and a controller's
 // B as Escape, so a dialog, a sheet or a poster's options close with it. The pages take B as Back
@@ -36,12 +34,11 @@ class FocusMoves extends Action<DirectionalFocusIntent> {
   void invoke(DirectionalFocusIntent intent) {
     final node = FocusManager.instance.primaryFocus;
     if (node == null) return;
-    var moved = holdsChoices(node) ? _first(node) : node.focusInDirection(intent.direction);
+    final moved = holdsChoices(node) ? _first(node) : node.focusInDirection(intent.direction);
     final way = intent.direction;
     if (!moved && (way == TraversalDirection.up || way == TraversalDirection.down)) {
-      moved = scrollInstead?.call(way) ?? false;
+      scrollInstead?.call(way);
     }
-    Controllers.shared.moved(moved);
   }
 }
 

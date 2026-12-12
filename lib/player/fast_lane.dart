@@ -15,6 +15,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path_provider/path_provider.dart';
 import 'package:pointycastle/export.dart'
     show AESEngine, CBCBlockCipher, KeyParameter, ParametersWithIV;
@@ -354,13 +355,9 @@ class FastLane {
   // fetched ahead for a switch isn't counted until the player opens it: its parts come beside
   // the film's, and would make the film seem to arrive faster than it does.
   int received = 0;
-  // Bytes brought in since the player last closed: what this film has cost in data, a switch's
-  // too.
-  int used = 0;
 
   void _count(int bytes, {bool speed = true}) {
     if (speed) received += bytes;
-    used += bytes;
   }
 
   // Connections are kept open per host (its scheme, name and port), for every film and between
@@ -450,16 +447,6 @@ class FastLane {
     }
   }
 
-  // The address the player should open: this server's, or the host's own when it can't help.
-  // As [open], without what the host said.
-  Future<String> wrap(
-    String url,
-    Map<String, String> headers, {
-    List<({String url, Map<String, String> headers})> mirrors = const [],
-    ({int total, String? type})? known,
-    double? resume,
-  }) async => (await open(url, headers, mirrors: mirrors, known: known, resume: resume)).address;
-
   // Opens a web file through the lane. Its first request asks for the film's first part on a
   // connection kept for the host, and its answer is the copy's check: whether the host is there,
   // whether it gives parts, and the size. The part keeps coming on that same connection, so the
@@ -504,18 +491,55 @@ class FastLane {
     final clock = Stopwatch()..start();
     LaneRequest? request;
     final LaneResponse response;
+    final began = DateTime.now();
+    // On a debrid account whose connections are all in use (a film still playing from it, a
+    // warmed copy), it waits for room as a check does (check), up to its first answer's wait.
+    // The films' fetches ahead hold back for it meanwhile (roomFor), as it's what the player
+    // waits on. With no room in time, or stopped by the race, it plays directly with nothing
+    // said of the host.
+    final account = host.account;
+    if (account != null && (_Host._accounts[account] ?? 0) >= _Host.debridMost) {
+      _Host._opening[account] = (_Host._opening[account] ?? 0) + 1;
+      try {
+        while ((_Host._accounts[account] ?? 0) >= _Host.debridMost) {
+          final stopped = _stopped[url];
+          if ((stopped != null && !stopped.isBefore(began)) ||
+              clock.elapsed + _roomEvery > const Duration(seconds: 10)) {
+            return (address: url, heard: const HostAnswer(), landed: null);
+          }
+          await Future<void>.delayed(_roomEvery);
+        }
+      } finally {
+        final n = (_Host._opening[account] ?? 1) - 1;
+        if (n > 0) {
+          _Host._opening[account] = n;
+        } else {
+          _Host._opening.remove(account);
+        }
+      }
+    }
     // Counted for its debrid account while it waits for the host's answer (up to 10 s), so
     // checks meanwhile don't take the account past its most. Once answered, the film's first
     // fetch carries it on (counted again there, with nothing in between).
     host.running++;
     try {
       request = await _laneGet(host.http, uri, limit: const Duration(seconds: 10));
+      // A race at Play went to another copy meanwhile ([stopOpening]).
+      final stopped = _stopped[url];
+      if (stopped != null && !stopped.isBefore(began)) throw const HttpException('Not wanted');
+      (_asked[url] ??= {}).add(request);
       _send(request, headers, 'bytes=0-${part - 1}');
       response = await _laneAnswer(request, const Duration(seconds: 10));
     } on TimeoutException {
       request?.abort();
       return (address: url, heard: const HostAnswer(timedOut: true), landed: null);
     } on IOException {
+      // Stopped by the race, not the host's doing: nothing is said of the host or the copy.
+      final stopped = _stopped[url];
+      if (stopped != null && !stopped.isBefore(began)) {
+        request?.abort();
+        return (address: url, heard: const HostAnswer(), landed: null);
+      }
       return (
         address: url,
         heard: HostAnswer(unreachable: true, waited: clock.elapsed),
@@ -526,6 +550,11 @@ class FastLane {
       return (address: url, heard: const HostAnswer(), landed: null);
     } finally {
       host.running--;
+      final asked = _asked[url];
+      if (asked != null && request != null) {
+        asked.remove(request);
+        if (asked.isEmpty) _asked.remove(url);
+      }
     }
     final status = response.statusCode;
     final range = response.header(HttpHeaders.contentRangeHeader) ?? '';
@@ -543,7 +572,7 @@ class FastLane {
     );
     host
       ..follow(response)
-      ..answered(clock.elapsed);
+      ..answered(clock.elapsed, moved: response.movedTo != null);
     final landed = host.at;
     if (!heard.parts || heard.html || total == null || total <= part) {
       // Played directly, as before: a host that sends the whole film for any request, a page,
@@ -572,6 +601,37 @@ class FastLane {
     final address = await _address(id, source, uri, mirrors);
     return (address: address ?? url, heard: heard, landed: landed);
   }
+
+  // The first requests of opens under way, by the address opened, and when opens of each were
+  // last stopped ([stopOpening]).
+  final _asked = <String, Set<LaneRequest>>{};
+  final _stopped = <String, DateTime>{};
+
+  // The race at Play went to another copy: opens of these that are still waiting for their
+  // host's first answer stop now, rather than holding the host's connections (and a debrid
+  // account's few) until it comes. Each such open plays directly, as one that got no answer.
+  void stopOpening(Iterable<String> urls) {
+    final now = DateTime.now();
+    _stopped.removeWhere((_, at) => now.difference(at) > const Duration(minutes: 1));
+    for (final url in urls) {
+      _stopped[url] = now;
+      for (final r in _asked.remove(url) ?? const <LaneRequest>{}) {
+        r.abort(const HttpException('Not wanted'));
+      }
+    }
+  }
+
+  // The player's first picture of the film at [address] is up: from now on a host refusing every
+  // connection rests as long as it says, and nothing more is logged of its opening.
+  void pictured(String address) {
+    final film = _sources[_idOf(address)];
+    if (film is _Source) film.pictured = true;
+  }
+
+  // What goes wrong while a film opens (a host refusing, resting), logged as a watcher-lane line
+  // beside the player's watcher-start one, which says how long the first picture took. Tests
+  // choose their own.
+  static void Function(String line) say = (line) => debugPrint('watcher-lane $line');
 
   // The lane's address for a film it has parts of, once the server is up; null if it can't start.
   Future<String?> _address(String id, _Source source, Uri uri, List<_Mirror> mirrors) async {
@@ -706,8 +766,8 @@ class FastLane {
     _sources[id]?.claims = 0;
   }
 
-  // An address from [wrap] the player didn't go on with: its parts are let go, unless another
-  // wrap or the film playing is using them.
+  // An address from [open] the player didn't go on with: its parts are let go, unless another
+  // open or the film playing is using them.
   void discard(String address) {
     final id = _idOf(address);
     final source = id == null ? null : _sources[id];
@@ -754,10 +814,14 @@ class FastLane {
     required int bytesPerSecond,
     int seconds = 20,
     Duration limit = const Duration(seconds: 25),
+    ({int total, String? type})? known,
   }) async {
     final uri = Uri.tryParse(url);
     if (uri == null || !uri.isScheme('http') && !uri.isScheme('https')) return false;
-    final probe = await _probe(uri, headers);
+    // Its size and type known from a test a moment ago, the host isn't asked for them again.
+    final probe = known != null && known.total > part
+        ? (total: known.total, type: known.type, waited: null)
+        : await _probe(uri, headers);
     if (probe == null) return false;
     try {
       await _ready();
@@ -768,6 +832,11 @@ class FastLane {
     final source =
         (_sources[id] ??= _Source(uri, headers, probe.total, probe.type, forSwitch: true))
             as _Source;
+    // The host has answered: its parts needn't wait for a first answer (_Source._unproven).
+    final waited = probe.waited;
+    final host = source.hosts.first;
+    if (waited != null && !host.heard) host.answered(waited);
+    if (waited != null) host.took = max(host.took, 1);
     final total = probe.total;
     final at = (fraction.clamp(0.0, 1.0) * total).floor().clamp(0, total - 1) ~/ part;
     final more = (bytesPerSecond * seconds / part).ceil().clamp(1, ahead);
@@ -811,17 +880,13 @@ class FastLane {
       }
       _sources.clear();
       _kept = null;
-      used = 0;
       return;
     }
     for (final address in addresses) {
       final id = _idOf(address);
       final film = id == null ? null : _sources[id];
       if (film == null) continue;
-      if (id == _kept) {
-        _kept = null;
-        used = 0;
-      }
+      if (id == _kept) _kept = null;
       if (film.claims > 0) continue;
       _sources.remove(id)!.close();
     }
@@ -848,18 +913,23 @@ class FastLane {
   Future<HttpServer> _start() async {
     if (breakServer) throw const SocketException('No port');
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    server.listen((request) => unawaited(_serve(request)));
+    // A player that hangs up early makes the answer's close fail: nothing more to do then.
+    server.listen((request) => unawaited(_serve(request).catchError((Object _) {})));
     _server = server;
     return server;
   }
 
   // The file's size and type, if the host gives parts of it; null if it doesn't. On a connection
   // kept for the host, which the parts then use too.
-  static Future<({int total, String? type})?> _probe(Uri uri, Map<String, String> headers) async {
+  // How long its answer took comes too.
+  static Future<({int total, String? type, Duration? waited})?> _probe(
+    Uri uri,
+    Map<String, String> headers,
+  ) async {
     final a = await _askHost(uri, headers, limit: const Duration(seconds: 8));
     final total = a.total;
     if (!a.parts || a.html || total == null || total <= part) return null;
-    return (total: total, type: a.type);
+    return (total: total, type: a.type, waited: a.waited);
   }
 
   // A first-byte check before Play (watch_page.dart's checkAll), on the lane's connections and
@@ -1071,6 +1141,7 @@ class FastLane {
         if (left.isCompleted) break;
         final end = min(piece.filled, to - piece.from + 1);
         _addBytes(socket, piece.data, offset, end);
+        if (!still) source.handed(end - offset);
         // Waits while the player isn't reading, so nothing runs far ahead of it in memory.
         await socket.flush();
         at = piece.from + end;
@@ -1410,6 +1481,9 @@ class _Host {
     wide = known.wide;
     capsEach = known.capsEach;
     wait = known.wait;
+    limit = known.limit;
+    took = known.took;
+    heard = wait != null || took > 0;
     // How fast it was, and whether adding more was still worth trying, only from lately: an
     // older reading (from before a restart, kept on this device) starts finding those again.
     if (age > _keepLearned && !open) return;
@@ -1437,6 +1511,8 @@ class _Host {
           DateTime? growAgain,
           bool? capsEach,
           Duration? wait,
+          int? limit,
+          int took,
           DateTime when,
         })
       >{};
@@ -1462,6 +1538,8 @@ class _Host {
       growAgain: _growAgain,
       capsEach: capsEach,
       wait: wait,
+      limit: limit,
+      took: took,
       when: DateTime.now(),
     );
     _HostMemory.soon();
@@ -1500,13 +1578,18 @@ class _Host {
   String? get account => _account;
   bool get debrid => _account != null;
   static final _accounts = <String, int>{};
+  // Opens waiting for room on each debrid account (FastLane.open).
+  static final _opening = <String, int>{};
 
   // Requests under way for this host's debrid account, or to this host itself when it has none.
   int get busy => account == null ? running : _accounts[account] ?? 0;
   // Whether a fetch may start on it beside those under way, past what it's allowed for reading
   // ahead: always, but on a debrid account only up to one past its most (the one kept free for
   // the part the player waits on), counting [freed] about to stop.
-  bool roomFor({int freed = 0}) => !debrid || busy - freed <= ceiling;
+  // An open waiting for room on the account (FastLane.open) comes first: fetches start only
+  // while that leaves room for it below the account's most, so it isn't starved by them.
+  bool roomFor({int freed = 0}) =>
+      !debrid || busy - freed + 2 * (_opening[account] ?? 0) <= ceiling;
   // Finding how many connections the host is worth: bytes so far, the speed at the last step,
   // and whether adding one still helps; tried again a minute after it stopped helping, or after
   // the host refused.
@@ -1574,13 +1657,20 @@ class _Host {
     return true;
   }
 
-  bool get free => !gone && running < allowed && busy < ceiling;
+  bool get free => !gone && running < cap() && busy < ceiling;
 
-  // A request was answered [took] after it was sent.
-  void answered(Duration took) {
+  // A request was answered [took] after it was sent. One sent on through a redirect ([moved])
+  // says only that the host answers: not how soon the address it ended at does, where the next
+  // requests go (see [follow]).
+  void answered(Duration took, {bool moved = false}) {
+    heard = true;
+    if (moved) return;
     final was = wait;
     wait = was == null ? took : was * 0.6 + took * 0.4;
   }
+
+  // It has answered a request, in this film or one before.
+  bool heard = false;
 
   // An answer came through redirects: the next parts go straight to where it ended. One that
   // ended on a debrid host makes this host that service's from now on, with its few connections.
@@ -1614,22 +1704,94 @@ class _Host {
     remember();
   }
 
-  // Too many at once (429 or 503): fewer from now on, and more tried again after a minute. Every
-  // connection refused in the same moment is one refusal, not one each. A host that says how
-  // long to wait ([wait], its Retry-After) is left alone that long, a minute at most; one that
-  // doesn't, [leastRest].
-  void refused([Duration? wait]) {
+  // Too many at once (429 or 503). While [working] other connections to it (or to its debrid
+  // account) still work, that is what it takes at once: [allowed] comes down to them, it becomes
+  // its [limit], and it isn't left alone (the part refused goes on the next connection free),
+  // unless the film already plays and it said how long to wait. When none works it's rested:
+  // for what it said ([wait], its Retry-After, a minute at most) or [leastRest], but no more
+  // than [cap] when that's given (the film opening, with nothing to show yet), and never under a
+  // second. Every connection refused in the same moment
+  // is one refusal, not one each. Adding connections is tried again only after a minute, or
+  // after its Retry-After when that's longer. True when it rests.
+  bool refused({Duration? wait, int working = 0, Duration? cap}) {
     final now = DateTime.now();
     final last = _refusedAt;
+    _refusedAt = now;
+    growing = false;
+    final again = wait != null && wait > const Duration(minutes: 1)
+        ? wait
+        : const Duration(minutes: 1);
+    _growAgain = now.add(again);
+    if (working > 0) {
+      allowed = max(1, min(allowed, working));
+      limit = allowed;
+      // Once the film plays, a wait it said is kept to for what's asked of it next (the
+      // connections working go on); while it opens, only for adding more.
+      if (wait != null && cap == null && wait > Duration.zero) {
+        pause(wait < _calmFor ? _calmFor : wait);
+        remember();
+        return true;
+      }
+      remember();
+      return false;
+    }
     if (last == null || now.difference(last) > const Duration(seconds: 2)) {
       allowed = max(1, allowed - 1);
     }
-    _refusedAt = now;
-    growing = false;
-    _growAgain = now.add(const Duration(minutes: 1));
-    pause(wait != null && wait > leastRest ? wait : leastRest);
+    var rest = wait != null && wait > leastRest ? wait : leastRest;
+    // While the film opens, a host that said nothing of how long rests only briefly; one that
+    // said longer (Retry-After) is taken at its word, rather than asked again every second.
+    if (cap != null && rest > cap && !(wait != null && wait > cap)) rest = cap;
+    pause(rest < _calmFor ? _calmFor : rest);
+    remember();
+    return true;
+  }
+
+  // The most connections at once it was seen to take: those still working when it refused one
+  // more. Null until it has refused. Kept for the next film from it, whose opening parts then
+  // keep to it too.
+  int? limit;
+
+  // It refused within the last second: nothing past what it allows is asked of it meanwhile (no
+  // stretch of a part, no part waited on beside those running), so a host that says too many
+  // hears at most one request too many a second.
+  bool get calm => _refusedAt != null && DateTime.now().difference(_refusedAt!) < _calmFor;
+  static const _calmFor = Duration(seconds: 1);
+
+  // The most it was seen to answer at once, while its [limit] isn't known: while the film opens
+  // ([ramp]), a host that hasn't shown how many it takes is asked for at most two more than that
+  // at a time, not many at once, so one that takes only a couple refuses a request, not a burst
+  // of them. Once the film plays, more are added a second at a time (tune), which is gentle
+  // enough. (Not a debrid host: its account keeps to its own few, debridMost.)
+  int took = 0;
+  bool ramp = true;
+
+  // [n] of its requests have answered and are under way together.
+  void tookAtOnce(int n) {
+    if (n <= took) return;
+    took = n;
     remember();
   }
+
+  // How many may be under way at once on it: [allowed], or one past that for a part a reader
+  // waits on ([waited]) unless it said too many lately or its [limit] is known. Parts fetched
+  // ahead and stretches of a part ([waited] false, or [ahead]) on a host that hasn't shown its
+  // limit: no more than two past what it was seen to take.
+  int cap({bool waited = false, bool ahead = false}) {
+    var most = waited && limit == null && !calm ? allowed + 1 : allowed;
+    if (limit != null) most = min(most, limit!);
+    if (ramp && limit == null && !debrid && (!waited || ahead)) most = min(most, took + 2);
+    return most;
+  }
+
+  // Whether a part a reader waits on may start on it now beside those under way (see [cap]).
+  bool get takesMore => !gone && running < cap(waited: true);
+
+  // Stretches of a part (_Source._split) went wrong on it while its other connections worked:
+  // none are split off to it for a while, and its parts come whole.
+  DateTime? _splitAgain;
+  bool get splits => _splitAgain == null || DateTime.now().isAfter(_splitAgain!);
+  void unsplit() => _splitAgain = DateTime.now().add(const Duration(seconds: 30));
 
   // Every second while every connection is busy: one more if the last one raised the speed by
   // a tenth or more, and no more once it didn't, so the host's own limit is found and kept to.
@@ -1655,6 +1817,8 @@ class _Host {
     final full = before > 0 && rate >= before * (1 + _added / max(1, allowed - _added) * 0.8);
     before = rate;
     if (allowed >= ceiling) return false;
+    // Past what it was seen to take: tried again only now, a minute or more after it refused.
+    if (limit != null && allowed >= limit!) limit = null;
     _added = min(full ? 2 : 1, ceiling - allowed);
     allowed += _added;
     return true;
@@ -1746,9 +1910,45 @@ class _Source extends _Film {
   // The least a connection of its own is asked for: any less and its wait for a first byte
   // would cost more than it saves.
   static const _leastSpan = 256 * 1024;
+  // The part where the film resumes, when it was opened to resume.
+  int? _resumeAt;
+  // Bytes handed to the player so far, and when the first were. Until the player has something
+  // to show (see [_showing]), a host that refuses every connection rests only [_openingRest].
+  int _handed = 0;
+  DateTime? _handedFirst;
+  // The player said its first picture is up (FastLane.pictured).
+  bool pictured = false;
+  static const _openingRest = Duration(seconds: 1);
+  static const _showsAfter = Duration(seconds: 2);
 
   @override
   bool get busy => _readers.isNotEmpty || _parts.values.any((p) => p.pinned);
+
+  // [n] bytes went to the player.
+  void handed(int n) {
+    _handed += n;
+    _handedFirst ??= DateTime.now();
+  }
+
+  // Whether the player has something to show: it said its picture is up, or it has had a part's
+  // worth, or its first bytes came a few seconds ago (a player that doesn't say). Until then the
+  // film is opening: what goes wrong is logged (FastLane.say), and a host refusing every
+  // connection isn't rested long.
+  bool get _showing =>
+      pictured ||
+      _handed >= FastLane.part ||
+      (_handedFirst != null && DateTime.now().difference(_handedFirst!) >= _showsAfter);
+
+  // No host has answered a request yet, nor is anything known of one from before (a debrid
+  // account's few are known: debridMost): only the
+  // film's first part is asked for until one does (see [_pump]), so a host that takes only a
+  // few connections isn't sent many at once before anything is known of it. A few seconds at
+  // most, and not once the first part is here (from this device's store, say).
+  bool get _unproven =>
+      hosts.every((h) => !h.heard && h.limit == null && !h.debrid) &&
+      !(_parts[0]?.done ?? false) &&
+      DateTime.now().difference(_born) < const Duration(seconds: 5);
+  final _born = DateTime.now();
 
   @override
   ({int hosts, int connections, int fetching, int ahead}) get summary {
@@ -1802,10 +2002,12 @@ class _Source extends _Film {
     final head = _parts.putIfAbsent(0, () => _newPart(0))..early = true;
     if (first != null) _start([(0, head)], hosts.first, first: first, asked: asked);
     final at = resume == null ? null : (resume.clamp(0.0, 1.0) * total).floor() ~/ FastLane.part;
+    _resumeAt = at;
+    // Where it resumes before the part after the start: the player reads that first.
     _early({
       0,
-      if (_last > 0) 1,
       if (at != null && at > 1 && at < _last) ...[at, at + 1],
+      if (_last > 0) 1,
     });
     try {
       await head.beyond(min(64 * 1024, head.length) - 1).timeout(const Duration(seconds: 15));
@@ -1822,13 +2024,18 @@ class _Source extends _Film {
 
   // Parts the player will read as the film opens start at once, past the connections allowed
   // for reading ahead (up to one more than a host's most, so a debrid host isn't asked for more;
-  // there, counted over the whole account).
+  // there, counted over the whole account), but never past what a host was seen to take (its
+  // limit). From a host nothing is known of yet, only the first part, until it has answered.
   List<_Part> _early(Set<int> indices) {
     final parts = [for (final k in indices) _parts.putIfAbsent(k, () => _newPart(k))..early = true];
     for (final (i, p) in parts.indexed) {
+      final k = indices.elementAt(i);
+      if (k != 0 && _unproven) continue;
       final host = _pick(urgent: true);
-      if (p.started || _closed || host == null || host.busy > host.ceiling) continue;
-      _start([(indices.elementAt(i), p)], host);
+      if (p.started || _closed || host == null || host.busy >= host.ceiling) continue;
+      // Not past what a host that hasn't shown its limit was seen to take (_Host.cap).
+      if (host.running >= host.cap(waited: true, ahead: true)) continue;
+      _start([(k, p)], host);
     }
     _pump();
     return parts;
@@ -1845,11 +2052,19 @@ class _Source extends _Film {
   Future<void> addMirrors(List<_Mirror> mirrors) async {
     if (_mirrored) return;
     _mirrored = true;
+    // Not while the film opens (its first part arriving, or a reader waiting for its first
+    // bytes): their samples would take connections the film's start needs, and a host that
+    // takes only a few would refuse the film's own.
+    bool opening() => !_showing && (_urgent != null || !(_parts[0]?.done ?? true));
+    for (var waited = 0; opening() && !_closed && waited < 60; waited++) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    if (_closed) return;
     final first = hosts.first;
     final samples = [0, total ~/ 2];
     Future<List<int>?> sample(_Host h, int at) async {
       // A debrid account's connections are counted for these too, and they wait for room
-      // (the film's own fetches come first), giving up after a while: the next wrap looks again.
+      // (the film's own fetches come first), giving up after a while: the next open looks again.
       for (var waited = 0; h.debrid && h.busy >= h.ceiling; waited++) {
         if (waited >= 60 || _closed) return null;
         await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -1901,7 +2116,7 @@ class _Source extends _Film {
           _pump();
         }(),
     ]);
-    // The first host didn't answer: the next wrap (a reconnect) may look again.
+    // The first host didn't answer: the next open (a reconnect) may look again.
     if ((await mine).contains(null)) _mirrored = false;
   }
 
@@ -2061,11 +2276,21 @@ class _Source extends _Film {
       _urgentAt = offset;
       _waitedOn = here;
       narrowed++;
+    } else if (fresh && !here.done && here.started) {
+      // Its first bytes are here already (a part fetched as the film opened, where it resumes):
+      // its rest may still come over more connections, when that's quicker (_split).
+      _waitedOn = here;
     }
     // The part a reader is waiting on starts now, even with every connection busy fetching
     // ahead: after a seek, or when the player looks at the end of the file for its index. It
     // goes to the fastest host, over the connection kept free for it.
-    if (!here.started && !_closed) _start([(index, here)], _pick(urgent: true));
+    if (!here.started && !_closed) {
+      final host = _pick(urgent: true);
+      _start([(index, here)], host);
+      // Every host is at what it takes, with parts read ahead: one of those makes way.
+      final open = hosts.where((h) => !h.gone).toList();
+      if (host == null && open.isNotEmpty) _cutAhead(_fastest(open), null);
+    }
     // Its rest comes over the connections free for it, each a stretch of its own.
     if (identical(_waitedOn, here)) _split(index, here);
     _pump();
@@ -2193,9 +2418,10 @@ class _Source extends _Film {
     });
   }
 
-  // The host for a part a reader waits on: the fastest still answering, whatever its load.
+  // The host for a part a reader waits on: the fastest still answering, past its load unless it
+  // said too many lately or its limit is known (_Host.takesMore).
   _Host? _pick({bool urgent = false}) {
-    final open = hosts.where((h) => urgent ? !h.gone : h.free).toList();
+    final open = hosts.where((h) => urgent ? h.takesMore : h.free).toList();
     if (open.isEmpty) return null;
     return _fastest(open);
   }
@@ -2221,6 +2447,11 @@ class _Source extends _Film {
 
   void _pump() {
     if (_closed) return;
+    if (_showing) {
+      for (final h in hosts) {
+        h.ramp = false;
+      }
+    }
     // Parts kept on this device need no host: all those wanted in memory start at once.
     for (final k in _parts.keys.toList()) {
       final piece = _parts[k]!;
@@ -2248,7 +2479,10 @@ class _Source extends _Film {
     while (!_closed) {
       final open = hosts.where((h) => h.free && !passed.contains(h)).toList();
       if (open.isEmpty) return;
-      final waiting = _parts.keys.where((k) => !_parts[k]!.started && _wanted(k)).toList();
+      final unproven = _unproven;
+      final waiting = _parts.keys
+          .where((k) => !_parts[k]!.started && _wanted(k) && (!unproven || k == 0))
+          .toList();
       if (waiting.isEmpty) return;
       final host = _fastest(open);
       // A mirror not measured yet takes one part at a time until it is.
@@ -2256,15 +2490,30 @@ class _Source extends _Film {
         passed.add(host);
         continue;
       }
-      // The part the nearest reader needs soonest goes first; a slow host takes the first one
-      // far enough out for it.
+      // A part a reader is at goes first, then those kept for the film's start (where it resumes
+      // before the rest: the first picture is made of it), then the part the nearest reader
+      // needs soonest; a slow host takes the first one far enough out for it.
       final reach = _reach(host);
       final fits = reach == 0 ? waiting : waiting.where((k) => _soon(k) >= reach).toList();
       if (fits.isEmpty) {
         passed.add(host);
         continue;
       }
-      final k = fits.reduce((a, b) => _soon(a) <= _soon(b) ? a : b);
+      final resume = _resumeAt;
+      final at = _readers.values.toSet();
+      int rank(int k) {
+        final p = _parts[k]!;
+        final tier = at.contains(k)
+            ? 0
+            : resume != null && (k == resume || k == resume + 1) && p.kept
+            ? 1
+            : p.kept
+            ? 2
+            : 3;
+        return (tier << 20) + min<int>(_soon(k), (1 << 20) - 1);
+      }
+
+      final k = fits.reduce((a, b) => rank(a) <= rank(b) ? a : b);
       final run = [(k, _parts[k]!)];
       // A fast host gets the part after it in the same request, when there are more parts
       // waiting than connections free for them (otherwise each part has a connection of its own),
@@ -2464,6 +2713,92 @@ class _Source extends _Film {
     _pump();
   }
 
+  // [pull]'s request was answered with what it asked for: its wait for a first byte is over,
+  // and [host] took that many at once.
+  void _answered(_Host host, _Pull pull) {
+    pull.heard();
+    final good = _pulls.where((p) => identical(p.host, host) && !p.stopped && p.answered != null);
+    host.tookAtOnce(good.length);
+    // One more may go now (see _Host.cap).
+    if (host.limit == null && host.took >= host.running) Timer.run(_pump);
+  }
+
+  // Host [host] said too many at once ([status], 429 or 503) to [pull]. It's one refusal, weighed
+  // against the connections to it (or its debrid account) still working besides: with some, it
+  // takes that many and nothing rests (_Host.refused); with none, it rests, briefly while the
+  // film opens. The parts [pull] was bringing go back for the next connection free. One a reader
+  // waits on gets the next one: a fetch reading ahead on that host is cut to make it.
+  void _refusal(_Host host, int status, LaneResponse response, _Pull pull) {
+    final working = host.debrid
+        ? max(0, host.busy - 1)
+        : _pulls.where((p) => !identical(p, pull) && !p.stopped && identical(p.host, host)).length;
+    final said = _retryAfter(response.header(HttpHeaders.retryAfterHeader));
+    final opening = !_showing;
+    final rests = host.refused(wait: said, working: working, cap: opening ? _openingRest : null);
+    if (opening) {
+      final after = said == null ? '' : ' (it said ${said.inSeconds} s)';
+      FastLane.say(
+        rests
+            ? '${host.uri.host} answered $status with nothing else working: '
+                  'rests ${host.resting.inMilliseconds} ms$after'
+            : '${host.uri.host} answered $status with $working working: '
+                  '${host.allowed} at once from now on$after',
+      );
+    }
+    if (rests) return _afterRest(host);
+    if (pull is _Span) return;
+    final waited = pull.parts.any(
+      (p) =>
+          !p.done &&
+          (identical(p, _urgent) ||
+              identical(p, _waitedOn) ||
+              _readers.values.contains(p.from ~/ FastLane.part)),
+    );
+    if (waited) _cutAhead(host, pull);
+  }
+
+  // A fetch on [host] reading ahead (no reader at its part, nor kept for a switch) is stopped,
+  // so a part a reader waits on gets its connection: one only reading ahead first, then one kept
+  // for the film's start, then the rest of the film's first part when it resumes elsewhere, and
+  // last where it resumes (what the first picture is made of); the one furthest ahead first
+  // among alike. Its part keeps what came and is asked for again later from there.
+  void _cutAhead(_Host host, _Pull? besides) {
+    _Pull? furthest;
+    var far = -1;
+    for (final p in _pulls) {
+      if (identical(p, besides) || p is _Span || p.stopped || !identical(p.host, host)) continue;
+      final next = p.parts.where((x) => !x.done && identical(x.owner, p.token)).firstOrNull;
+      if (next == null || next.pinned || identical(next, _urgent)) continue;
+      final k = next.from ~/ FastLane.part;
+      if (_readers.values.contains(k)) continue;
+      final rank = !next.kept
+          ? 3
+          : k == _resumeAt
+          ? 0
+          : k == 0
+          ? (_resumeAt != null ? 1 : 0)
+          : 2;
+      final soon = (rank << 30) + min<int>(_soon(k), (1 << 30) - 1);
+      if (soon > far) {
+        far = soon;
+        furthest = p;
+      }
+    }
+    if (furthest != null) _stop(furthest);
+  }
+
+  // A stretch of a part on [host] went wrong (an answer that wasn't the stretch, or a connection
+  // that kept dropping) besides [span]. With its other connections working, only its stretches
+  // stop for a while; with none, it rests a moment.
+  void _faltered(_Host host, _Span span) {
+    final working = _pulls.any(
+      (p) => !identical(p, span) && !p.stopped && identical(p.host, host) && p.answered != null,
+    );
+    if (working) return host.unsplit();
+    host.pause();
+    _afterRest(host);
+  }
+
   // Host [host] was told to rest (it refused, or failed again and again): once the rest ends,
   // the parts left for it are asked for again. The ticks do that too, but they stop while
   // nothing is being fetched, as when every host rests at once, and a reader waiting on a part
@@ -2520,11 +2855,13 @@ class _Source extends _Film {
   // only add waits for a first byte.
   // Fetches already cut (as after a seek) count as gone, as their connections are closing,
   // except on a debrid host, which may still count them.
+  // Nor on a host that said too many lately or whose stretches went wrong lately, past what it
+  // was seen to take, or before it has answered anything (see [_unproven]).
   int _room(_Host h) {
-    if (h.gone || h.capsEach == false) return 0;
-    if (h.debrid) return max(0, h.ceiling - h.busy);
+    if (h.gone || h.capsEach == false || !h.splits || !h.heard) return 0;
+    if (h.debrid) return max(0, min(h.ceiling, h.limit ?? h.ceiling) - h.busy);
     final going = _pulls.where((p) => p.stopped && identical(p.host, h)).length;
-    return max(0, h.allowed + 1 - (h.running - going));
+    return max(0, h.cap(waited: true, ahead: true) - (h.running - going));
   }
 
   // Part [k], which a reader waits on, comes over the connections free for it, as a download
@@ -2557,7 +2894,9 @@ class _Source extends _Film {
     // as the lane narrows to these two: the reader reaches it as soon as this one is here.
     var open = free();
     final next = _parts[k + 1];
-    if (_narrow && next != null && !next.started && open.isNotEmpty && _wanted(k + 1)) {
+    // Not the film's first part's when it resumes elsewhere: the player goes there next.
+    final jumps = k == 0 && _resumeAt != null;
+    if (_narrow && !jumps && next != null && !next.started && open.isNotEmpty && _wanted(k + 1)) {
       _start([(k + 1, next)], open.first);
       open = free();
     }
@@ -2578,6 +2917,15 @@ class _Source extends _Film {
     // what's left of its own wait.
     final host = open.first;
     final wait = host.wait ?? Duration.zero;
+    // Its bytes are coming already: a new connection would start its own wait for a first byte
+    // only now, which on a host slow to send one (a proxy, a far server) is longer than the open
+    // stream takes to bring the rest. Split only when it would be slower than that wait, and not
+    // until its pace shows.
+    if (pull.answered != null) {
+      final pace = pull.pace;
+      if (pace == null || pace <= 0) return;
+      if ((end - at) / pace <= wait.inMicroseconds / 1e6) return;
+    }
     final asked = pull.asked;
     final waited = asked == null ? Duration.zero : DateTime.now().difference(asked);
     final ahead = waited < wait ? waited : wait;
@@ -2635,7 +2983,7 @@ class _Source extends _Film {
           final response = await _laneAnswer(request, const Duration(seconds: 15));
           host
             ..follow(response)
-            ..answered(clock.elapsed);
+            ..answered(clock.elapsed, moved: response.movedTo != null);
           final status = response.statusCode;
           final range = response.header(HttpHeaders.contentRangeHeader) ?? '';
           if (status != 206 || !range.startsWith('bytes $from-')) {
@@ -2644,28 +2992,27 @@ class _Source extends _Film {
               _refusedBy(host, status);
               break;
             }
-            if (host.at != host.uri && status >= 400 && status < 500) {
+            if (host.at != host.uri && status >= 400 && status < 500 && status != 429) {
               // A signed link that expired: the host's own address sends a fresh one, asked at
-              // once.
+              // once. Not a 429: that's too many at once, below, and the link still good.
               host.at = host.uri;
-              if (status != 429) {
-                tries++;
-                continue;
-              }
+              tries++;
+              continue;
             }
             // Too many at once for this host (not a 403: that's a link that expired or a file
-            // refused): fewer from now on. Any other answer that isn't the stretch (a host in
-            // trouble, one that sent the whole film) rests it a moment too. Either way the
-            // stretch is left, and nothing is split off for the host until its rest ends:
-            // split again at once, it would hear the same, many times a second.
+            // refused): fewer from now on (_refusal). Any other answer that isn't the stretch (a
+            // host in trouble, one that sent the whole film) stops stretches from it for a
+            // while, or rests it a moment when nothing else of it works. Either way the stretch
+            // is left to the fetch before it: split again at once, it would hear the same, many
+            // times a second.
             if (status == 429 || status == 503) {
-              host.refused(_retryAfter(response.header(HttpHeaders.retryAfterHeader)));
+              _refusal(host, status, response, span);
             } else {
-              host.pause();
+              _faltered(host, span);
             }
-            _afterRest(host);
             break;
           }
+          _answered(host, span);
           var cut = false;
           await for (final chunk in response.timeout(const Duration(seconds: 20))) {
             if (!_spanWanted(span)) {
@@ -2711,10 +3058,7 @@ class _Source extends _Film {
       }
       // Given up on after failing twice with nothing coming (a host that drops every
       // connection): left a moment, rather than split off again at once.
-      if (tries >= 2 && _spanWanted(span)) {
-        host.pause();
-        _afterRest(host);
-      }
+      if (tries >= 2 && _spanWanted(span)) _faltered(host, span);
     } finally {
       span.stopped = true;
       host.running--;
@@ -2733,8 +3077,9 @@ class _Source extends _Film {
             ..started = false
             ..owner = null
             ..by = null;
+          // On the same host while it takes another; otherwise the next connection free.
           if (!_closed && identical(_parts[k], p)) {
-            _start([(k, p)], host.gone ? _pick(urgent: true) : host);
+            _start([(k, p)], host.takesMore ? host : _pick(urgent: true));
           }
         }
       }
@@ -2799,6 +3144,7 @@ class _Source extends _Film {
     var answer = first;
     // A redirected address that stopped working is left for the host's own once a run.
     var backHome = false;
+    var unproven = false;
     try {
       while (true) {
         if (_closed) throw const HttpException('Stopped');
@@ -2912,31 +3258,42 @@ class _Source extends _Film {
             pull.sent();
             FastLane._send(request, host.headers, 'bytes=$from-$to');
             response = await _laneAnswer(request, const Duration(seconds: 15));
+            unproven = _unproven;
             host
               ..follow(response)
-              ..answered(clock.elapsed);
+              ..answered(clock.elapsed, moved: response.movedTo != null);
           }
           final status = response.statusCode;
           final range = response.header(HttpHeaders.contentRangeHeader) ?? '';
           final good = status == 206 && range.startsWith('bytes $from-');
           if (!good) FastLane._discard(response);
+          if (good) _answered(host, pull);
+          // The first answer from a host nothing was known of: the parts held back for it go now.
+          if (good && unproven && !_unproven) Timer.run(_pump);
           if (!good && requested == host.uri && _finalAnswer(status)) {
             _refusedBy(host, status);
             throw HttpException('Host answered $status');
           }
-          if (!good && host.at != host.uri && !backHome && status >= 400 && status < 500) {
+          if (!good &&
+              host.at != host.uri &&
+              !backHome &&
+              status >= 400 &&
+              status < 500 &&
+              status != 429) {
             // The address the host sent the last part to has stopped working (a signed link
-            // that expired): back to the host's own, which sends a fresh one.
+            // that expired): back to the host's own, which sends a fresh one. Not a 429: too
+            // many at once, below, says nothing of the link.
             host.at = host.uri;
             backHome = true;
             continue;
           }
           if (status == 429 || status == 503) {
-            // Too many at once for this host: fewer from now on. Not a 403: that's a link that
-            // expired or a file refused, which fewer connections wouldn't change.
-            host.refused(_retryAfter(response.header(HttpHeaders.retryAfterHeader)));
-            _afterRest(host);
-            throw HttpException('Host answered $status');
+            // Too many at once for this host (not a 403: that's a link that expired or a file
+            // refused, which fewer connections wouldn't change). The parts are given back below
+            // for the next connection free (_refusal), not failed: a reader waiting on one goes
+            // on waiting on it.
+            _refusal(host, status, response, pull);
+            break;
           }
           if (!good) throw HttpException('Host answered $status for bytes $from-$to');
           var at = 0;
@@ -3289,7 +3646,10 @@ class _HostMemory {
   static String? _network;
   // What's kept for each network, as written: by host, its learned values.
   static final _saved = <String, Map<String, Map<String, Object?>>>{};
+  // The file read for its landings only ([landingsOnly]), and read whole ([network]): a write
+  // before the whole of it was read would drop the other networks' values.
   static Future<void>? _loading;
+  static Future<void>? _hostsLoading;
   static Timer? _saving;
 
   static Future<File?> _file() async {
@@ -3298,7 +3658,7 @@ class _HostMemory {
   }
 
   static Future<void> network(String key) async {
-    await (_loading ??= _read(hosts: true));
+    await (_hostsLoading ??= _loading = _read(hosts: true));
     if (key == _network) return;
     final was = _network;
     if (was != null) _keep(was);
@@ -3327,6 +3687,8 @@ class _HostMemory {
         'g': e.value.growing,
         'c': e.value.capsEach,
         't': e.value.wait?.inMilliseconds,
+        'l': e.value.limit,
+        'k': e.value.took,
         'at': e.value.when.millisecondsSinceEpoch,
       };
     }
@@ -3341,6 +3703,8 @@ class _HostMemory {
     DateTime? growAgain,
     bool? capsEach,
     Duration? wait,
+    int? limit,
+    int took,
     DateTime when,
   })?
   _decode(Map<String, Object?> m) {
@@ -3358,6 +3722,8 @@ class _HostMemory {
       growAgain: null,
       capsEach: m['c'] as bool?,
       wait: wait is int ? Duration(milliseconds: wait) : null,
+      limit: m['l'] is int ? m['l'] as int : null,
+      took: m['k'] is int ? m['k'] as int : 0,
       when: when,
     );
   }
@@ -3445,6 +3811,7 @@ class _HostMemory {
     _saved.clear();
     _network = null;
     _loading = null;
+    _hostsLoading = null;
   }
 }
 

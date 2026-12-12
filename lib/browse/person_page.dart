@@ -1,34 +1,30 @@
 // A person's page (/person/<folded name>): everything of theirs in Watcher, as director, creator,
 // writer or cast, with their roles and Movies or Series to narrow it, the usual sorts, how many
-// have been watched, Play for the next one not seen, and a bell to follow them. Also the small
-// pieces that lead here: the names on a title page, "More from", the People row in search, the
-// People box in the filter panel, Coming soon's new titles from people followed, and Home's
-// "From directors you like". All of it hides when the catalogue has no people table.
+// have been watched, and Play for the next one not seen. Also the small pieces that lead here: the
+// names on a title page, "More from", the People row in search and the People box in the filter
+// panel. All of it hides when the catalogue has no people table.
 import 'dart:async';
 
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:material_ui/material_ui.dart';
 
-import '../android/notify_ask.dart';
 import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../data/coming.dart' show releaseOf;
 import '../data/filters.dart' show Option;
 import '../data/hidden.dart' show HiddenTitles;
 import '../data/people.dart';
-import '../data/people_follow.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/widgets.dart' show CardShelf, PosterCard, ShelfHeading, shelfHeadGap;
-import '../player/streams.dart' show watchHref;
-import '../shell/note.dart';
+import '../home/poster_options.dart' show playHrefOf;
 import '../shell/router.dart';
 import 'browse_page.dart';
 import 'dropdown.dart';
+import '../design/chip_row.dart';
+import 'list_toolbar.dart' show viewTool;
 
 String personHref(String fold) => '/person/${Uri.encodeComponent(fold)}';
-
-FollowedPeople get followedPeople => FollowedPeople.at(app.store.file.parent);
 
 // Seen: finished, or marked as watched.
 bool _seen(String slug) => app.store.watched(slug) || app.store.finished(slug);
@@ -54,6 +50,8 @@ class _PersonPageState extends State<PersonPage> {
   String role = '';
   String type = '';
   String sort = 'newest';
+  // The catalogue couldn't be read: the page says so, with Try again, as Browse does.
+  bool failed = false;
 
   @override
   void initState() {
@@ -61,15 +59,22 @@ class _PersonPageState extends State<PersonPage> {
     app.library.addListener(redraw);
     // A title watched or marked changes "N watched" and what Play offers.
     app.store.addListener(redraw);
-    followedPeople.addListener(redraw);
-    if (app.library.rows == null) unawaited(app.library.load(app.store.region));
+    if (app.library.rows == null) load();
+  }
+
+  void load() {
+    if (failed) setState(() => failed = false);
+    unawaited(
+      app.library.load(app.store.region).catchError((Object _) {
+        if (mounted) setState(() => failed = true);
+      }),
+    );
   }
 
   @override
   void dispose() {
     app.library.removeListener(redraw);
     app.store.removeListener(redraw);
-    followedPeople.removeListener(redraw);
     super.dispose();
   }
 
@@ -153,7 +158,6 @@ class _PersonPageState extends State<PersonPage> {
     final seen = all.where((m) => _seen(m.slug)).length;
     // Play: the first not seen that's out (one announced for next year can't be played).
     final next = list.where((m) => !_seen(m.slug) && outNow(m)).firstOrNull;
-    final follows = followedPeople.follows(widget.fold);
     final kinds = {for (final m in all) m.series};
     return SliverMainAxisGroup(
       slivers: [
@@ -162,89 +166,57 @@ class _PersonPageState extends State<PersonPage> {
             title: name,
             phoneTitle: true,
             bottom: Space.s6,
-            intro: Intro(
-              rows.isEmpty
-                  ? '$offered title${offered == 1 ? '' : 's'} in Watcher.'
-                  : '$offered title${offered == 1 ? '' : 's'} in Watcher, $seen watched.',
-            ),
-            action: PersonButton(
-              icon: follows ? Icons.notifications_active : Icons.notifications_none,
-              label: follows ? 'Following' : 'Follow',
-              onTap: () {
-                if (follows) {
-                  followedPeople.unfollow(widget.fold);
-                } else {
-                  followedPeople.follow(widget.fold, name, rolesOf.keys.toSet());
-                  showNote(context, 'You’ll see new titles of $name in Coming soon.');
-                  unawaited(NotifyAsk.shared.after(context, NotifyWhy.person));
-                }
-              },
-            ),
+            intro: rows.isEmpty && failed
+                ? Intro(
+                    '$offered title${offered == 1 ? '' : 's'}. The catalogue couldn’t load.',
+                    action: 'Try again',
+                    onAction: load,
+                  )
+                : Intro(
+                    [
+                      '$offered title${offered == 1 ? '' : 's'}',
+                      if (rows.isNotEmpty) '$seen watched',
+                    ].join(' · '),
+                  ),
+            // A film plays; a series plays where it was left, or, not started, opens on its
+            // episodes, and says so.
+            beside: next == null
+                ? null
+                : switch (playHrefOf(next)) {
+                    final href? => RoundPlay(
+                      label: 'Play ${next.title}',
+                      onTap: () => widget.router.go(href),
+                    ),
+                    null => RoundPlay(
+                      label: 'Choose an episode of ${next.title}',
+                      onTap: () => widget.router.go(data.hrefOf(next)),
+                    ),
+                  },
           ),
         ),
-        // One line for each: Play, the roles (a row that scrolls), Movies or Series, the sort.
         box(
-          PageColumn(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (next != null)
-                  _Line(
-                    child: PersonButton(
-                      icon: Icons.play_arrow,
-                      label: 'Play ${next.title}',
-                      primary: true,
-                      onTap: () => widget.router.go(
-                        next.series ? data.hrefOf(next) : watchHref(next.slug, null),
-                      ),
-                    ),
-                  ),
-                if (present.length > 1)
-                  _Line(
-                    child: ScrollingChips(
-                      children: [
-                        for (final r in ['', ...present])
-                          PersonButton(
-                            label: r.isEmpty ? 'All roles' : roleLabels[r]!,
-                            chosen: role == r,
-                            onTap: () => setState(() => role = r),
-                          ),
-                      ],
-                    ),
-                  ),
-                if (kinds.length > 1)
-                  _Line(
-                    child: SegmentedChoice(
-                      chosen: type,
-                      options: const [('', 'Both'), ('movie', 'Movies'), ('series', 'Series')],
-                      onChoose: (t) => setState(() => type = t),
-                    ),
-                  ),
-                SizedBox(
-                  width: dropdownWidth(context, 200),
-                  child: Dropdown(
-                    label: 'Sort by',
-                    single: true,
-                    // Over the page, so the lines above don't move as it opens.
-                    floating: true,
-                    options: [for (final e in _sorts.entries) Option(e.key, e.value, -1)],
-                    chosen: [sort],
-                    onToggle: (v) => setState(() => sort = v),
-                  ),
-                ),
-              ],
-            ),
+          PersonToolbar(
+            roles: present,
+            role: role,
+            onRole: (r) => setState(() => role = r),
+            both: kinds.length > 1,
+            type: type,
+            onType: (t) => setState(() => type = t),
+            sort: sort,
+            onSort: (s) => setState(() => sort = s),
+            view: viewTool(context),
           ),
         ),
         box(const SizedBox(height: Space.s6)),
         if (rows.isEmpty)
-          const PlaceholderRows()
+          failed ? box(const SizedBox.shrink()) : const PlaceholderRows()
         else
           IndexSliver(
             movies: list,
             empty: 'Nothing of theirs with these choices.',
             router: widget.router,
-            place: 'person',
+            // On the row of choices above.
+            switchable: false,
           ),
         box(const SizedBox(height: Space.s24)),
       ],
@@ -252,111 +224,126 @@ class _PersonPageState extends State<PersonPage> {
   }
 }
 
-class _Line extends StatelessWidget {
-  const _Line({required this.child});
+// Play beside a person's name: round and filled, what it plays read out, and shown on a
+// computer when pointed at (a TV and touch have nothing that hovers).
+class RoundPlay extends StatelessWidget {
+  const RoundPlay({super.key, required this.label, required this.onTap});
 
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(bottom: Space.s3),
-    child: child,
-  );
-}
-
-// Chips in one line that scrolls sideways when they don't fit, fading out at the end, with room
-// after the last so it can be seen whole. A chip reached with the keyboard or a remote slides
-// into view.
-class ScrollingChips extends StatelessWidget {
-  const ScrollingChips({super.key, required this.children});
-
-  final List<Widget> children;
-
-  static const _fade = Space.s8;
+  final String label;
+  final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, box) => ShaderMask(
-      blendMode: BlendMode.dstIn,
-      shaderCallback: (r) => LinearGradient(
-        colors: const [Color(0xFF000000), Color(0xFF000000), Color(0x00000000)],
-        stops: [0, 1 - _fade / r.width.clamp(_fade, double.infinity), 1],
-      ).createShader(r),
-      child: ScrollConfiguration(
-        behavior: ScrollConfiguration.of(context)
-            .copyWith(dragDevices: PointerDeviceKind.values.toSet()),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          // The focus ring and the fade's width after the last chip.
-          padding: const EdgeInsets.fromLTRB(2, 2, _fade, 2),
-          child: Row(
-            children: [
-              for (final (i, c) in children.indexed) ...[
-                if (i > 0) const SizedBox(width: Space.s2),
-                c,
-              ],
-            ],
-          ),
-        ),
+  Widget build(BuildContext context) {
+    // Its own stop for a screen reader, not merged into the heading beside it.
+    final button = Tap(
+      onTap: onTap,
+      label: label,
+      builder: (_, hover) => Container(
+        width: controlHeight,
+        height: controlHeight,
+        decoration: BoxDecoration(shape: BoxShape.circle, color: hover ? Tone.logoEye : Tone.print),
+        child: Icon(Icons.play_arrow, size: onTv ? 28 : 24, color: Tone.onSelected),
       ),
-    ),
-  );
+    );
+    if (onTv || touchOf(context)) return Semantics(container: true, child: button);
+    return Semantics(
+      container: true,
+      child: Tooltip(
+        message: label,
+        excludeFromSemantics: true,
+        waitDuration: const Duration(milliseconds: 400),
+        child: button,
+      ),
+    );
+  }
 }
 
-// One of a few, as one pill: List | Posters' look (results_view.dart's ViewSwitch). Each side says
-// its name and whether it's chosen to a screen reader.
-class SegmentedChoice extends StatelessWidget {
-  const SegmentedChoice({
+// A person's one row of choices, as a list's toolbar (list_toolbar.dart): their roles | All,
+// Movies or Series, as chips, then Sort and List or Posters at the right, all as high as each
+// other. Roles show only when they have two or more, the kinds only when they have both. On a
+// phone the chips scroll, the page's margin inside the row, and Sort and the view are icons, kept
+// at the right.
+class PersonToolbar extends StatelessWidget {
+  const PersonToolbar({
     super.key,
-    required this.options,
-    required this.chosen,
-    required this.onChoose,
+    required this.roles,
+    required this.role,
+    required this.onRole,
+    required this.both,
+    required this.type,
+    required this.onType,
+    required this.sort,
+    required this.onSort,
+    this.view,
   });
 
-  final List<(String value, String label)> options;
-  final String chosen;
-  final ValueChanged<String> onChoose;
+  // List or Posters, after Sort.
+  final Widget? view;
+  // The roles of theirs there are titles for, in people.dart's order.
+  final List<String> roles;
+  // Both movies and series.
+  final bool both;
+  final String role, type, sort;
+  final ValueChanged<String> onRole, onType, onSort;
+
+  static const _kinds = [('', 'All'), ('movie', 'Movies'), ('series', 'Series')];
+  // Room above and below the chips for the focus ring, which the row would cut.
+  static const ring = 3.0;
 
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(2),
-    decoration: BoxDecoration(
-      border: Border.all(color: Tone.controlEdge),
-      borderRadius: BorderRadius.circular(controlHeight / 2),
-    ),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        for (final (value, label) in options)
-          Tap(
-            onTap: () => onChoose(value),
-            label: label,
-            toggled: value == chosen,
-            builder: (_, hover) {
-              final on = value == chosen;
-              return Container(
-                height: controlHeight - 6,
-                alignment: Alignment.center,
-                padding: const EdgeInsets.symmetric(horizontal: Space.s4),
-                decoration: BoxDecoration(
-                  color: on ? Tone.print : (hover ? Tone.controlHover : null),
-                  borderRadius: BorderRadius.circular((controlHeight - 6) / 2),
-                ),
-                child: Text(
-                  label,
-                  style: textStyle(
-                    size: TypeSize.fs15,
-                    weight: 600,
-                    height: 1.2,
-                    color: on ? Tone.screen : Tone.print,
-                  ),
-                ),
-              );
-            },
+  Widget build(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final phone = phoneLayout(size);
+    final g = gutter(size.width);
+    final byRole = roles.length > 1;
+    final chips = [
+      if (byRole)
+        for (final r in ['', ...roles])
+          ListChip(
+            label: r.isEmpty ? 'All roles' : roleLabels[r] ?? r,
+            on: role == r,
+            onTap: () => onRole(r),
           ),
-      ],
-    ),
-  );
+      if (byRole && both) const ChipDivider(),
+      if (both)
+        for (final (value, label) in _kinds)
+          ListChip(label: label, on: type == value, onTap: () => onType(value)),
+    ];
+    final sortBox = Dropdown(
+      label: 'Sort by',
+      // Over the page, so nothing under it moves as it opens.
+      floating: true,
+      icon: phone ? Icons.sort : null,
+      panelWidth: dropdownWidth(context, 230),
+      options: [for (final e in _sorts.entries) Option(e.key, e.value, -1)],
+      chosen: [sort],
+      onToggle: onSort,
+    );
+    return SizedBox(
+      height: controlHeight + 2 * ring,
+      child: Row(
+        children: [
+          if (!phone) SizedBox(width: g),
+          Expanded(
+            child: chips.isEmpty
+                ? const SizedBox.shrink()
+                // One group, so the keyboard goes through every chip, those scrolled out of
+                // sight past Sort too, before Sort.
+                : FocusTraversalGroup(
+                    child: ChipRow(
+                      padding: EdgeInsets.fromLTRB(phone ? g : 0, ring, phone ? Space.s2 : 0, ring),
+                      children: chips,
+                    ),
+                  ),
+          ),
+          SizedBox(width: phone ? Space.s2 : Space.s4),
+          if (phone) sortBox else SizedBox(width: dropdownWidth(context, 200), child: sortBox),
+          if (view case final view?) ...[SizedBox(width: phone ? Space.s2 : Space.s3), view],
+          SizedBox(width: g),
+        ],
+      ),
+    );
+  }
 }
 
 // A small round-ended button: a choice (lit when [chosen]), or an action ([primary] filled).
@@ -368,19 +355,23 @@ class PersonButton extends StatelessWidget {
     this.icon,
     this.primary = false,
     this.chosen = false,
+    this.spoken,
   });
 
   final String label;
   final IconData? icon;
   final VoidCallback? onTap;
   final bool primary, chosen;
+  // What a screen reader hears, when the label alone doesn't say what a press does ("Remove
+  // Christopher Nolan" for a chosen person's chip).
+  final String? spoken;
 
   @override
   Widget build(BuildContext context) {
     final lit = primary || chosen;
     return Tap(
       onTap: onTap,
-      label: label,
+      label: spoken ?? label,
       builder: (_, hover) => Container(
         height: controlHeight,
         padding: const EdgeInsets.symmetric(horizontal: Space.s4),
@@ -422,10 +413,13 @@ class PersonLink extends StatelessWidget {
     this.part,
     this.except,
     this.style,
+    this.after,
   });
 
   final String name, fold;
   final String? part;
+  // Plain text after it, in the same run of text (a list's comma), so a long credit wraps as one.
+  final String? after;
   // The title the name is shown on, which doesn't count as something of theirs to offer.
   final String? except;
   // The name's style; a small one by default.
@@ -434,6 +428,7 @@ class PersonLink extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final base = style ?? textStyle(size: TypeSize.fs15, weight: 500, height: 1.4);
+    final plain = base.copyWith(fontWeight: FontWeight.w400);
     TextSpan? partOf() => part != null && part!.isNotEmpty
         ? TextSpan(
             text: ' as $part',
@@ -446,6 +441,7 @@ class PersonLink extends StatelessWidget {
           children: [
             TextSpan(text: name, style: base),
             ?partOf(),
+            if (after case final after?) TextSpan(text: after, style: plain),
           ],
         ),
       );
@@ -464,6 +460,7 @@ class PersonLink extends StatelessWidget {
               ),
             ),
             ?partOf(),
+            if (after case final after?) TextSpan(text: after, style: plain),
           ],
         ),
       ),
@@ -496,10 +493,38 @@ bool personHasTitles(String fold, {String? except}) {
 final _linkable = <String, bool>{};
 Object? _linkableFor;
 
+// Tells personHasTitles about every name on [slug]'s page at once, from one read of a few of
+// each one's other titles; a name whose few are all without a source is left to be asked alone.
+void knowLinksOf(String slug) {
+  final p = people;
+  if (p == null) return;
+  final key = (p.db, HiddenTitles.shared.generation);
+  if (key != _linkableFor) {
+    _linkable.clear();
+    _linkableFor = key;
+  }
+  try {
+    final catalogue = app.catalogue;
+    final credits = p.creditsOf(slug);
+    if (credits.every((c) => _linkable.containsKey('${c.fold}|$slug'))) return;
+    final others = p.othersOf(slug);
+    for (final c in credits) {
+      final theirs = others[c.fold] ?? const <String>[];
+      final has = theirs.any((s) => !catalogue.noSource(s));
+      // Fewer than asked for: that's all of them, so none at all is a no too.
+      if (has || theirs.length < 8) _linkable['${c.fold}|$slug'] = has;
+    }
+  } on Object {
+    // Asked a name at a time.
+  }
+}
+
 // Whether a title page shows its people as links (and so not as plain text in its facts).
 bool hasCredits(String slug) {
   try {
-    return people?.creditsOf(slug).isNotEmpty ?? false;
+    final has = people?.creditsOf(slug).isNotEmpty ?? false;
+    if (has) knowLinksOf(slug);
+    return has;
   } on Object {
     return false;
   }
@@ -549,18 +574,19 @@ Widget labelled({
       );
 
 // People's names, each a link to their page where it has something to offer (PersonLink), with
-// the parts they play, a comma between them.
+// the parts they play, a comma between them. Each credit is one run of text, its comma in it, so
+// a long "Name as Character" wraps onto a second line inside the column rather than running out.
 Widget creditLinks(List<Credit> list, {String? except}) => Wrap(
   spacing: Space.s1,
   runSpacing: Space.s1,
   children: [
     for (final (i, c) in list.indexed)
-      Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          PersonLink(name: c.name, fold: c.fold, part: c.part, except: except),
-          if (i < list.length - 1) Text(', ', style: textStyle(size: TypeSize.fs15, height: 1.4)),
-        ],
+      PersonLink(
+        name: c.name,
+        fold: c.fold,
+        part: c.part,
+        except: except,
+        after: i < list.length - 1 ? ',' : null,
       ),
   ],
 );
@@ -574,29 +600,43 @@ class MoreFrom extends StatelessWidget {
   final AppRouter router;
   final double gap;
 
+  // The last title's answer, kept while the catalogue, its order and the titles with no source
+  // stay the same: the page builds this again as the store changes.
+  static (Object, String, int, int)? _for;
+  static (String, List<data.Title>)? _found;
+
+  (String, List<data.Title>)? find(People p) {
+    final key = (p.db, movie.slug, app.library.version, HiddenTitles.shared.generation);
+    if (key == _for) return _found;
+    final List<Credit> credits;
+    try {
+      credits = p.creditsOf(movie.slug);
+    } on Object {
+      return null;
+    }
+    _for = key;
+    final who =
+        credits.where((c) => c.role == 'director').firstOrNull ??
+        credits.where((c) => c.role == 'creator').firstOrNull ??
+        (movie.series ? credits.where((c) => c.role == 'cast').firstOrNull : null);
+    if (who == null) return _found = null;
+    final theirs = [
+      for (final slug in p.slugsOf(who.fold))
+        if (slug != movie.slug) ?app.library.shownBySlug(slug),
+    ]..sort((a, b) => a.rank.compareTo(b.rank));
+    if (theirs.length < 3) return _found = null;
+    return _found = (who.name, theirs.take(20).toList());
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = people;
     final rows = app.library.bySlug;
     if (p == null || rows.isEmpty) return const SizedBox.shrink();
-    final List<Credit> credits;
-    try {
-      credits = p.creditsOf(movie.slug);
-    } on Object {
-      return const SizedBox.shrink();
-    }
-    final who =
-        credits.where((c) => c.role == 'director').firstOrNull ??
-        credits.where((c) => c.role == 'creator').firstOrNull ??
-        (movie.series ? credits.where((c) => c.role == 'cast').firstOrNull : null);
-    if (who == null) return const SizedBox.shrink();
-    final theirs = [
-      for (final slug in p.slugsOf(who.fold))
-        if (slug != movie.slug) ?app.library.shownBySlug(slug),
-    ]..sort((a, b) => a.rank.compareTo(b.rank));
-    if (theirs.length < 3) return const SizedBox.shrink();
-    final title = 'More from ${who.name}';
-    final movies = theirs.take(20).toList();
+    final found = find(p);
+    if (found == null) return const SizedBox.shrink();
+    final (name, movies) = found;
+    final title = 'More from $name';
     void open(data.Title t) => router.go(data.hrefOf(t));
     return Padding(
       padding: EdgeInsets.only(bottom: gap),
@@ -727,24 +767,27 @@ class _SevenAcrossState extends State<SevenAcross> {
 // Search's People row: the people whose names answer what's typed, with how many titles each
 // has, before the titles found.
 class PeopleRow extends StatefulWidget {
-  const PeopleRow({super.key, required this.words, required this.router});
+  const PeopleRow({super.key, required this.words, required this.router, this.found});
 
   final String words;
   final AppRouter router;
+  // The people to show, in place of looking (tests).
+  @visibleForTesting
+  final List<PersonHit>? found;
 
   @override
   State<PeopleRow> createState() => _PeopleRowState();
 }
 
 class _PeopleRowState extends State<PeopleRow> {
-  List<PersonHit> hits = const [];
+  late List<PersonHit> hits = widget.found ?? const [];
   String? asked;
   Timer? soon;
 
   @override
   void initState() {
     super.initState();
-    look();
+    if (widget.found == null) look();
   }
 
   @override
@@ -785,18 +828,22 @@ class _PeopleRowState extends State<PeopleRow> {
     if (hits.isEmpty) return const SizedBox.shrink();
     final g = gutter(MediaQuery.sizeOf(context).width);
     return Padding(
-      padding: EdgeInsets.fromLTRB(g, 0, g, Space.s6),
+      padding: const EdgeInsets.only(bottom: Space.s6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            'People',
-            style: textStyle(size: TypeSize.fs15, weight: 600, color: Tone.silver),
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: g),
+            child: Text(
+              'People',
+              style: textStyle(size: TypeSize.fs15, weight: 600, color: Tone.silver),
+            ),
           ),
           const SizedBox(height: Space.s3),
-          Wrap(
-            spacing: Space.s3,
-            runSpacing: Space.s3,
+          // One line that scrolls sideways, the page's margin inside it, so the titles stay in
+          // sight under it however many people match.
+          ChipRow(
+            padding: EdgeInsets.symmetric(horizontal: g, vertical: 3),
             children: [
               for (final h in hits)
                 PersonButton(
@@ -830,6 +877,10 @@ class _PeopleBoxState extends State<PeopleBox> {
   List<PersonHit> hits = const [];
   Timer? soon;
 
+  // What was looked for last: a move of the cursor, or a selection, tells the box's listeners
+  // too, and mustn't start the look again.
+  String looked = '';
+
   @override
   void initState() {
     super.initState();
@@ -844,8 +895,10 @@ class _PeopleBoxState extends State<PeopleBox> {
   }
 
   void look() {
-    soon?.cancel();
     final typed = words.text;
+    if (typed == looked) return;
+    looked = typed;
+    soon?.cancel();
     if (foldName(typed).replaceAll(' ', '').length < 3) {
       if (hits.isNotEmpty) setState(() => hits = const []);
       return;
@@ -923,6 +976,7 @@ class _PeopleBoxState extends State<PeopleBox> {
                   icon: Icons.close,
                   chosen: true,
                   label: p?.nameOf(f) ?? f,
+                  spoken: 'Remove ${p?.nameOf(f) ?? f}',
                   onTap: () => widget.onChange([...widget.chosen.where((x) => x != f)], widget.any),
                 ),
             ],
@@ -950,109 +1004,3 @@ class _PeopleBoxState extends State<PeopleBox> {
     );
   }
 }
-
-// Coming soon's "New from people you follow": titles of theirs that came since it was last
-// opened. Opening it counts as having seen them.
-class FromPeopleYouFollow extends StatefulWidget {
-  const FromPeopleYouFollow({super.key, required this.router});
-
-  final AppRouter router;
-
-  @override
-  State<FromPeopleYouFollow> createState() => _FromPeopleYouFollowState();
-}
-
-class _FromPeopleYouFollowState extends State<FromPeopleYouFollow> {
-  List<NewFromPerson> fresh = const [];
-
-  @override
-  void initState() {
-    super.initState();
-    final p = people;
-    if (p == null || !followedPeople.any) return;
-    try {
-      fresh = followedPeople.fresh(p);
-    } on Object {
-      return;
-    }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) followedPeople.looked(p);
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (fresh.isEmpty) return const SizedBox.shrink();
-    data.Title? titleOf(String slug) {
-      try {
-        return app.library.bySlug[slug] ?? app.catalogue.title(slug);
-      } on Object {
-        return null;
-      }
-    }
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: Space.s10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Semantics(
-            header: true,
-            child: Text(
-              'New from people you follow',
-              style: textStyle(size: 22, weight: 600, height: 1.2),
-            ),
-          ),
-          const SizedBox(height: Space.s4),
-          Container(height: 1, color: Tone.rule),
-          for (final f in fresh)
-            for (final slug in f.slugs)
-              if (titleOf(slug) case final m? when !m.noSource)
-                Tap(
-                  onTap: () => widget.router.go(data.hrefOf(m)),
-                  label: m.title,
-                  builder: (_, hover) => Container(
-                    color: hover ? Tone.controlHover : null,
-                    padding: const EdgeInsets.symmetric(vertical: Space.s3),
-                    decoration: const BoxDecoration(
-                      border: Border(bottom: BorderSide(color: Tone.rule)),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            m.year == null ? m.title : '${m.title} (${m.year})',
-                            style: textStyle(weight: 600, height: 1.3),
-                          ),
-                        ),
-                        Text(
-                          f.name,
-                          style: textStyle(size: TypeSize.fs15, color: Tone.silver),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-        ],
-      ),
-    );
-  }
-}
-
-// Home's "From directors you like" (people.dart), worked out again only when the titles, the
-// store or the catalogue change. Empty without the catalogue's people.
-List<data.Title> directorsYouLike() {
-  final p = people;
-  if (p == null || app.library.bySlug.isEmpty) return const [];
-  final key = (app.library.version, app.store.shape, p.db);
-  if (key == _likedFor) return _liked;
-  _likedFor = key;
-  try {
-    return _liked = fromDirectorsYouLike(app.store, app.library.bySlug, p);
-  } on Object {
-    return _liked = const [];
-  }
-}
-
-(int, int, Object?)? _likedFor;
-List<data.Title> _liked = const [];

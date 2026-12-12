@@ -16,7 +16,6 @@ import 'android/host.dart';
 import 'app.dart';
 import 'browse/addons_page.dart';
 import 'browse/browse_page.dart';
-import 'browse/coming_page.dart';
 import 'browse/filter_sheet.dart';
 import 'browse/my_list_page.dart';
 import 'browse/person_page.dart';
@@ -45,7 +44,7 @@ import 'shell/header.dart';
 import 'shell/note.dart';
 import 'shell/portrait.dart';
 import 'shell/quit_guard.dart';
-import 'shell/requests_page.dart';
+import 'shell/requests.dart';
 import 'shell/router.dart';
 import 'shell/window_bar.dart';
 import 'title/title_page.dart';
@@ -59,13 +58,15 @@ import 'home/widgets.dart' show cardsOpened, refocusCard;
 import 'shell/settings_page.dart';
 import 'shell/licences.dart';
 import 'shell/update_check.dart';
-import 'shell/year_page.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
-  // Run by the uninstaller, with no window: the app's films and data go with it.
+  // Run by the uninstaller, with no window: the app's data goes with it, and its films when the
+  // viewer said so. An older uninstaller's plain --uninstall does nothing (windows\runner\main.cpp).
   if (Platform.isWindows && args.contains('--uninstall')) {
-    await App.removeEverything();
+    if (args.contains('--remove-data')) {
+      await App.removeEverything(films: args.contains('--delete-films'));
+    }
     exit(0);
   }
   // The engine's, the fonts' and the torrent helper's licences, beside the Dart packages'.
@@ -88,8 +89,8 @@ Future<void> main(List<String> args) async {
   // What a phone's chip decodes, so copies tested before the first Play are ones it plays well.
   unawaited(Decoders.load());
   app = started;
-  // Game controllers: read here on a computer and turned into the keys the app answers; on
-  // Android, Android does that, and this hears them for vibration (input/controller.dart).
+  // Game controllers: Android turns them into the keys the app answers; this hears that one was
+  // used, and its right stick (input/controller.dart).
   Controllers.shared.start(memory: app.memory);
   // How big everything is drawn: the recommended size for this screen, or the one chosen in
   // Settings, kept beside the app's other files on this device.
@@ -106,7 +107,6 @@ Future<void> main(List<String> args) async {
     await AndroidHost.watchNetwork(app.downloads.setNetwork);
     AndroidHost.watchDownloads(app.downloads);
   }
-  app.smartDownloads.watch();
   // Closing the window first sends any list or progress change the account hasn't got yet, and
   // so does quitting to update itself.
   beforeQuit = _closingSave;
@@ -305,6 +305,8 @@ class _GateState extends State<Gate> {
     final answer = app.api.refusal.value;
     if (!mounted || answer == null || stage == Stage.signIn) return;
     renewal?.cancel();
+    // Nothing more is sent, or tried again, without a session.
+    app.stopSync();
     app.offline.value = false;
     setState(() {
       notice = answer.http == 401 ? 'Please sign in again.' : answer.message;
@@ -358,15 +360,16 @@ class _GateState extends State<Gate> {
     if (!mounted || stage != Stage.ready) return;
     if (answer.ok) {
       app.offline.value = false;
-      app.store.belongTo(app.api.username);
+      app.belongTo(app.api.username);
       scheduleRenewal();
       unawaited(app.pullSync());
-      unawaited(app.updateCatalogue());
+      unawaited(app.lookForCatalogue());
       return;
     }
     // Still not reachable: the renewal timer keeps trying, as for any offline start.
     if (answer.passing) return;
     renewal?.cancel();
+    app.stopSync();
     app.offline.value = false;
     setState(() {
       notice = answer.http == 401 ? 'Please sign in again.' : answer.message;
@@ -397,15 +400,17 @@ class _GateState extends State<Gate> {
     notice = null;
     // Signed in means Watcher answered: not offline, whatever the last start found.
     app.offline.value = false;
-    // A list and progress left by another person's account on this device don't carry over.
-    app.store.belongTo(app.api.username);
+    // A list and progress left by another person's account on this device don't carry over, nor
+    // do their searches, follows and choices (account_files.dart).
+    app.belongTo(app.api.username);
     lookForUpdate();
     scheduleRenewal();
     unawaited(app.pullSync());
     if (app.file.present) {
       setState(() => stage = Stage.ready);
-      // Any newer catalogue arrives quietly and takes over once it's here.
-      unawaited(app.updateCatalogue());
+      // Any newer catalogue arrives quietly and takes over once it's here, where Watcher may
+      // fetch by itself (not on a phone's mobile data, nor under Data Saver).
+      unawaited(app.lookForCatalogue());
       unawaited(NetPicture.warm());
       return;
     }
@@ -437,9 +442,10 @@ class _GateState extends State<Gate> {
       if (answer.ok && app.offline.value) {
         app.offline.value = false;
         unawaited(app.pullSync());
-        unawaited(app.updateCatalogue());
+        unawaited(app.lookForCatalogue());
       }
       if (answer.ok || answer.passing) return scheduleRenewal();
+      app.stopSync();
       app.offline.value = false;
       setState(() {
         notice = answer.http == 401 ? 'Please sign in again.' : answer.message;
@@ -568,8 +574,19 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   // Flutter's own memory of the offset would hand one page's to the next; `left` does the job.
   // A wheel's notches glide (smooth_wheel.dart).
   final scroll = SmoothWheelController(keepScrollOffset: false);
-  // Where each address was left, so going back lands in the same place.
+  // Where each address was left, so going back lands in the same place: the last 100, as every
+  // search typed is an address of its own.
   final left = <Uri, double>{};
+
+  void leave(Uri place, double offset) {
+    left
+      ..remove(place)
+      ..[place] = offset;
+    while (left.length > 100) {
+      left.remove(left.keys.first);
+    }
+  }
+
   late Uri at = router.here;
   // The address of the page the scroll view is showing now.
   Uri? built;
@@ -583,23 +600,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   // Whether a phone's keyboard is up, which hides the bar along the bottom.
   bool keyboard = false;
 
-  void onCatalogue() {
-    if (mounted) setState(() {});
-    checkFollowing();
-  }
-
-  // Whether a followed series has a new episode, for the badge by My list. Looked at again as
-  // pages open, so a day turning over is noticed too.
-  void checkFollowing({bool start = false}) {
-    try {
-      start
-          ? app.following.watch(app.store, () => app.catalogue)
-          : app.following.check(app.store, app.catalogue);
-    } on Object {
-      // No catalogue to read (a preview build): no badge.
-    }
-  }
-
   // A film went into the mini player, or out of it.
   void onDock() {
     if (mounted) setState(() {});
@@ -608,7 +608,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   void onRoute() {
     // Two moves before a frame (a page that tidies its own address) would otherwise save the
     // page still on screen as the one just left.
-    if (scroll.hasClients && built == at) left[at] = scroll.offset;
+    if (scroll.hasClients && built == at) leave(at, scroll.offset);
     if (built == at) keepPlace(at);
     if (router.path == '/' || sections.contains(router.path)) {
       app.memory
@@ -640,7 +640,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // A new page, not a search being typed: a newer catalogue, downloaded, can take over now.
     // Not while the box still has the cursor, which would empty the results under the words.
     if (!typingSearch) app.takeCatalogueIfFree();
-    checkFollowing();
     // Opened straight into a film, the catalogue is read once the player is left.
     if (!watching && early?.isActive != true) unawaited(app.library.load(app.store.region));
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -662,14 +661,8 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     _keepPlace = keepPlace;
     WidgetsBinding.instance.addPostFrameCallback((_) => openLastPlace());
     inPlayer.value = watching;
-    // Signed in: the person's other devices can find and steer this one, and rooms reach it
-    // (player/together.dart).
-    Live.shared.begin(router);
-    // A newer catalogue taking over redraws the page from it.
-    app.catalogueChanged.addListener(onCatalogue);
-    // So does a change to the titles with no source (data/hidden.dart), without starting the page
-    // afresh: what it offers is worked out again.
-    HiddenTitles.shared.addListener(onCatalogue);
+    // Signed in: rooms and the titles with no source reach this device (player/together.dart).
+    Live.shared.begin();
     // Directors and cast (data/people.dart) and Hindi dub names come from the catalogue in use.
     catalogueSource = () => app.catalogue;
     peopleSource = () {
@@ -721,18 +714,15 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // Up or Down with nothing that way scrolls the page; the right stick scrolls it too.
     scrollInstead = stepPage;
     Controllers.shared.rightStick.addListener(onStick);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) checkFollowing(start: true);
-    });
     // The whole catalogue is read a moment after Home is up, on a thread of its own, so Filter
     // and search have it ready when they're opened rather than loading then. Not in the player,
     // which wants the device to itself as it starts.
     early = Timer(const Duration(seconds: 3), () {
       if (mounted && !watching) unawaited(app.library.load(app.store.region));
     });
-    // Titles the person asked for that are in Watcher now, said once (requests_page.dart).
+    // Titles the person asked for that are in Watcher now, said once (requests.dart).
     Timer(const Duration(seconds: 6), () {
-      if (mounted && !watching) unawaited(tellAddedRequests(context));
+      if (mounted && !watching) unawaited(tellAddedRequests(context, router: router));
     });
   }
 
@@ -910,7 +900,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       if (BackSteps.back(router, leave: handheld || onTv ? leaveApp : null)) {
         return KeyEventResult.handled;
       }
-      Controllers.shared.moved(false);
       return KeyEventResult.ignored;
     }
     if (handheld || onTv || typingInBox()) return KeyEventResult.ignored;
@@ -952,8 +941,6 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     MiniPlayer.shared
       ..removeListener(onDock)
       ..close();
-    app.catalogueChanged.removeListener(onCatalogue);
-    HiddenTitles.shared.removeListener(onCatalogue);
     router.dispose();
     scroll.dispose();
     // Back to the sign-in page mid-film (the session ran out): the player left the window as it
@@ -1016,20 +1003,17 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       return box(SettingsSectionPage(key: ValueKey(router.path), section: section, router: router));
     }
     if (parts.length == 3 && parts[1] == 'title') {
-      return box(TitlePage(key: ValueKey(router.path), slug: parts[2], router: router, top: top));
+      return TitlePage(key: ValueKey(router.path), slug: parts[2], router: router, top: top);
     }
     return switch (router.path) {
-      '/' => box(HomePage(router: router, top: top)),
+      '/' => HomePage(router: router, top: top),
       '/list' => MyListPage(router: router),
       '/continue' => box(ContinuePage(router: router)),
-      '/coming' => box(ComingPage(router: router)),
-      '/year' => box(YearPage(top: top)),
       '/franchises' => FranchisesPage(router: router),
       '/addons' => box(const AddonsPage()),
       '/downloads' => box(DownloadsPage(router: router)),
       '/settings' => box(SettingsPage(router: router)),
       '/controls' => box(const ControlsPage()),
-      '/requests' => box(const RequestsPage()),
       _ => box(NotFoundPage(router: router)),
     };
   }
@@ -1137,10 +1121,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   // player (watch_page.dart's onMiniKey).
   bool padKey(LogicalKeyboardKey key) {
     if (key == LogicalKeyboardKey.gameButtonLeft1 || key == LogicalKeyboardKey.gameButtonRight1) {
-      Controllers.shared.moved(stepSection(key == LogicalKeyboardKey.gameButtonRight1 ? 1 : -1));
+      stepSection(key == LogicalKeyboardKey.gameButtonRight1 ? 1 : -1);
     } else if (key == LogicalKeyboardKey.gameButtonLeft2 ||
         key == LogicalKeyboardKey.gameButtonRight2) {
-      Controllers.shared.moved(screenful(key == LogicalKeyboardKey.gameButtonRight2 ? 1 : -1));
+      screenful(key == LogicalKeyboardKey.gameButtonRight2 ? 1 : -1);
     } else if (key == LogicalKeyboardKey.gameButtonStart) {
       if (!browsePaths.contains(router.path)) return false;
       openFiltersFor(context, router);
@@ -1350,19 +1334,23 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           clipBehavior: onTv ? Clip.none : Clip.hardEdge,
           children: [
             const Positioned.fill(child: ColoredBox(color: Tone.screen)),
-            CustomScrollView(
-              key: ValueKey('${router.path}#${app.catalogueChanged.value}'),
-              controller: scroll,
-              clipBehavior: onTv ? Clip.none : Clip.hardEdge,
-              // Scrolling a phone's results puts the keyboard away.
-              keyboardDismissBehavior: phone
-                  ? ScrollViewKeyboardDismissBehavior.onDrag
-                  : ScrollViewKeyboardDismissBehavior.manual,
-              slivers: [
-                SliverPadding(padding: EdgeInsets.only(top: top)),
-                page(top),
-                SliverPadding(padding: EdgeInsets.only(bottom: bottom)),
-              ],
+            // A newer catalogue taking over builds the page afresh from it.
+            ValueListenableBuilder<int>(
+              valueListenable: app.catalogueChanged,
+              builder: (_, changed, _) => CustomScrollView(
+                key: ValueKey('${router.path}#$changed'),
+                controller: scroll,
+                clipBehavior: onTv ? Clip.none : Clip.hardEdge,
+                // Scrolling a phone's results puts the keyboard away.
+                keyboardDismissBehavior: phone
+                    ? ScrollViewKeyboardDismissBehavior.onDrag
+                    : ScrollViewKeyboardDismissBehavior.manual,
+                slivers: [
+                  SliverPadding(padding: EdgeInsets.only(top: top)),
+                  page(top),
+                  SliverPadding(padding: EdgeInsets.only(bottom: bottom)),
+                ],
+              ),
             ),
             // Pinned on every screen but a phone held sideways, whose little height it would
             // take: there it scrolls away with the page, and comes back at the top.
@@ -1386,7 +1374,11 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                     setState(() => headerHeights[layout] = height);
                   }
                 },
-                child: barText(Header(router: router, raised: raised, pointer: widget.pointer)),
+                // Its own layer: the logo's eyes, a link lit, never draw the page again, nor the
+                // page the header.
+                child: RepaintBoundary(
+                  child: barText(Header(router: router, raised: raised, pointer: widget.pointer)),
+                ),
               ),
             ),
             if (nav)

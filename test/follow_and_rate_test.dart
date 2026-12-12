@@ -1,5 +1,4 @@
-// Thumbs up and down, finished episodes, the episodes of followed series (out lately, to come,
-// and new since the last look), and the year in review.
+// Not for me, finished episodes, and the episodes of followed series out lately.
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,7 +7,6 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:watcher/data/catalogue.dart';
 import 'package:watcher/data/coming.dart';
 import 'package:watcher/data/store.dart';
-import 'package:watcher/data/year_review.dart';
 import 'package:watcher/home/for_you.dart';
 
 Title title(String slug, {List<String> genres = const ['Drama'], String type = 'movie'}) => Title(
@@ -54,19 +52,27 @@ void main() {
   tearDown(() => folder.deleteSync(recursive: true));
   Store store() => Store(File('${folder.path}/watcher.json'));
 
-  test('a thumb is kept and synced, and the same one again takes it off', () {
-    final s = store()..setRating('heat', 1);
-    expect(s.rating('heat'), 1);
-    expect(s.ratings, {'heat': 1});
-    expect(s.unsent, isTrue);
-    s.setRating('heat', -1);
+  test('Not for me is kept and synced, and taken back; an older copy\'s thumbs up is nothing', () {
+    final s = store()..setRating('heat', -1);
     expect(s.rating('heat'), -1);
+    expect(s.ratings, {'heat': -1});
+    expect(s.unsent, isTrue);
     s.setRating('heat', 0);
     expect(s.ratings, isEmpty);
     // Not a place to resume from, and not a title watched.
     expect(s.continueWatching, isEmpty);
     final again = Store(File('${folder.path}/watcher.json'))..merge({'progress': s.progress});
     expect(again.rating('heat'), 0);
+    // A thumbs up an older copy set (time 1) counts for nothing.
+    final old = store()
+      ..merge({
+        'progress': {
+          '#rate/up': {'time': 1, 'duration': 1, 'updated': 1},
+          '#rate/down': {'time': 2, 'duration': 1, 'updated': 1},
+        },
+      });
+    expect(old.rating('up'), 0);
+    expect(old.ratings, {'down': -1});
   });
 
   test('a finished episode is told apart from one taken out of Continue watching', () {
@@ -78,7 +84,7 @@ void main() {
     expect(s.finished('show/1:2'), isFalse);
   });
 
-  test('a thumbs down never starts "Because you watched", and pushes alike titles back', () async {
+  test('Not for me never starts "Because you watched", and pushes alike titles back', () async {
     final rows = [
       title('seed', genres: ['Crime', 'Thriller']),
       title('a', genres: ['Crime', 'Thriller']),
@@ -102,7 +108,7 @@ void main() {
     expect(like.indexOf('a'), lessThan(like.indexOf('b')), reason: 'b is like the one disliked');
   });
 
-  test('episodes out lately and to come, for followed series only', () {
+  test('episodes out lately, for followed series only', () {
     final now = DateTime(2026, 12, 7, 15);
     final catalogue = catalogueWith(folder.path, {
       'followed': [
@@ -131,63 +137,11 @@ void main() {
     expect(newEpisodesFor(s, catalogue, DateTime(2026, 12, 1), now: tomorrow).map((e) => e.name), [
       'Today',
     ], reason: 'one already watched isn\'t new');
-    expect(upcomingFor(s, catalogue, now: now).map((e) => e.name), ['Today', 'Next week']);
-    expect(upcomingFor(s, catalogue, now: now).last.out, DateTime(2026, 12, 15));
-    // Read once and handed to each.
+    // Read once and handed over.
     final seasons = followedSeasons(s, catalogue);
-    expect(episodeCounts(s, catalogue, seasons: seasons), {'followed': 5});
-    expect(upcomingFor(s, catalogue, now: now, seasons: seasons), hasLength(2));
-    expect(episodeCounts(s, catalogue), {'followed': 5});
-  });
-
-  test('a series with more episodes than at the last look has something new', () {
-    final s = store()..toggleList('show');
-    final before = catalogueWith(folder.path, {
-      'show': [
-        [1, 'One', 2026, 0, 0],
-      ],
-    });
-    addTearDown(before.close);
-    final following = Following(File('${folder.path}/coming.json'));
-    addTearDown(following.dispose);
-    following.check(s, before);
-    expect(following.any, isFalse, reason: 'the first look only notes what\'s there');
-    final after = catalogueWith(folder.path, {
-      'show': [
-        [1, 'One', 2026, 0, 0],
-        [2, 'Two', 2026, 0, 0],
-      ],
-    });
-    addTearDown(after.close);
-    following.check(s, after);
-    expect(following.fresh, {'show'});
-    following.looked(s, after);
-    expect(following.any, isFalse);
-    // Kept on the device: a new start knows what was seen.
-    final again = Following(File('${folder.path}/coming.json'));
-    addTearDown(again.dispose);
-    again.check(s, after);
-    expect(again.any, isFalse);
-  });
-
-  test('the year in review counts time, titles, genres and the longest binge', () {
-    final s = store()
-      ..saveProgress('film', 5990, 6000)
-      ..saveProgress('show/1:1', 2390, 2400)
-      ..saveProgress('show/1:2', 2390, 2400)
-      ..saveProgress('show/1:3', 1200, 2400);
-    final titles = {
-      'film': title('film', genres: ['Action']),
-      'show': title('show', genres: ['Drama'], type: 'series'),
-    };
-    final r = yearInReview(s, DateTime.now().year, (slug) => titles[slug]);
-    expect(r.films, 1);
-    expect(r.series, 1);
-    expect(r.episodes, 3);
-    expect(r.hours, closeTo((5990 + 2390 * 2 + 1200) / 3600, 0.01));
-    expect(r.genres, ['Action', 'Drama']);
-    expect(r.binge?.slug, 'show');
-    expect(r.binge?.episodes, 3);
-    expect(yearInReview(s, DateTime.now().year - 1, (slug) => titles[slug]).empty, isTrue);
+    expect(
+      newEpisodesFor(s, catalogue, DateTime(2026, 12, 1), now: tomorrow, seasons: seasons),
+      hasLength(1),
+    );
   });
 }

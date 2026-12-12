@@ -763,10 +763,11 @@ void main() {
     }, timeout: const Timeout(Duration(seconds: 60)));
   });
 
-  test('the lane on its own thread carries HLS too, and counts the data used', () async {
+  test('the lane on its own thread carries HLS too, and counts what it brought in', () async {
     final host = await HlsHost.start(perConnection: 64 * 1024 * 1024);
     addTearDown(host.close);
     addTearDown(Lane.shared.release);
+    final before = Lane.shared.received;
     final lane = await Lane.shared.wrapHls(host.url, referer);
     expect(lane, isNot(host.url));
     Lane.shared.keepOnly(lane);
@@ -774,10 +775,9 @@ void main() {
     for (final s in addresses(high).take(3)) {
       await readAll(s);
     }
-    for (var i = 0; i < 20 && Lane.shared.used < 3 * segment; i++) {
+    for (var i = 0; i < 20 && Lane.shared.received - before < 3 * segment; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
-    expect(Lane.shared.used, greaterThanOrEqualTo(3 * segment));
-    expect(dataUsed(Lane.shared.used), endsWith('MB used'));
+    expect(Lane.shared.received - before, greaterThanOrEqualTo(3 * segment));
   }, timeout: const Timeout(Duration(seconds: 30)));
 }

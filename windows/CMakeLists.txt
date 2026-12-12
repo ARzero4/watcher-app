@@ -57,16 +57,6 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
-# The gamepads plugin reads game controllers through GameInput.dll, which Windows 10 and 11 have.
-# It's loaded when first used, and a PC without it gets no controllers rather than no Watcher
-# (runner/gameinput_guard.cpp).
-if(TARGET gamepads_windows_plugin)
-  target_sources(gamepads_windows_plugin PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/runner/gameinput_guard.cpp")
-  target_link_options(gamepads_windows_plugin PRIVATE "/DELAYLOAD:GameInput.dll")
-  target_link_libraries(gamepads_windows_plugin PRIVATE delayimp)
-endif()
-
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can
@@ -97,11 +87,13 @@ install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
 # runtime. They stay out, and copies left by older builds are removed. So does its 2022 copy of
 # d3dcompiler_47.dll (4.9 MB): ANGLE (media_kit's, and the one inside flutter_windows.dll) takes
 # a copy already loaded or loads it by name, Windows 10 and 11 have it in System32, and Flutter
-# itself ships none.
+# itself ships none. The gamepads package's plugin, from builds before it was dropped, goes too
+# (the SDL controller list it read went with the assets folder, which is copied afresh below).
 list(FILTER PLUGIN_BUNDLED_LIBRARIES EXCLUDE REGEX "/(vulkan-1|vk_swiftshader|zlib|d3dcompiler_47)\\.dll$")
 install(CODE "
   file(REMOVE \"${INSTALL_BUNDLE_LIB_DIR}/vulkan-1.dll\" \"${INSTALL_BUNDLE_LIB_DIR}/vk_swiftshader.dll\"
-    \"${INSTALL_BUNDLE_LIB_DIR}/zlib.dll\" \"${INSTALL_BUNDLE_LIB_DIR}/d3dcompiler_47.dll\")
+    \"${INSTALL_BUNDLE_LIB_DIR}/zlib.dll\" \"${INSTALL_BUNDLE_LIB_DIR}/d3dcompiler_47.dll\"
+    \"${INSTALL_BUNDLE_LIB_DIR}/gamepads_windows_plugin.dll\")
   " COMPONENT Runtime)
 
 if(PLUGIN_BUNDLED_LIBRARIES)

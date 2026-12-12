@@ -9,12 +9,23 @@ import 'safe_write.dart';
 
 class RecentSearches extends ChangeNotifier {
   RecentSearches([this.file]) {
+    _read();
+  }
+
+  void _read() {
     try {
       final saved = file == null ? null : jsonDecode(file!.readAsStringSync());
       if (saved is List) _words.addAll(saved.whereType<String>().take(most));
     } on Object {
       // None yet.
     }
+  }
+
+  // The file again, after another account's searches were put aside (account_files.dart).
+  void reload() {
+    _words.clear();
+    _read();
+    notifyListeners();
   }
 
   final File? file;

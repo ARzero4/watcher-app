@@ -1,4 +1,6 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:watcher/access/invite_link.dart' show InviteLinks;
 import 'package:material_ui/material_ui.dart';
 import 'package:watcher/android/watch_next.dart' show placeFrom;
 import 'package:watcher/player/room_link.dart';
@@ -16,6 +18,25 @@ Room room(String code, {String slug = 'dark', String? ep = '1:2', String? host =
 );
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('an open Watcher handed an invite link takes its code too, not only a room\'s', () async {
+    await RoomLinks.start(const []);
+    Future<void> hand(String link) =>
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.handlePlatformMessage(
+          'watcher/link',
+          const StandardMethodCodec().encodeMethodCall(MethodCall('open', link)),
+          (_) {},
+        );
+    await hand('watcher://invite/K7QM2HXP9RTAW4NC');
+    expect(InviteLinks.waiting.value, 'K7QM2HXP9RTAW4NC');
+    expect(RoomLinks.waiting.value, isNull);
+    await hand('watcher://join/ABC234');
+    expect(RoomLinks.waiting.value, 'ABC234');
+    InviteLinks.waiting.value = null;
+    RoomLinks.waiting.value = null;
+  });
+
   group('room links', () {
     test('take the code from each form a link comes in', () {
       expect(roomCodeFrom('watcher://join/ABC234'), 'ABC234');

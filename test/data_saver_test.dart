@@ -1,16 +1,11 @@
 // Android's Data Saver (net_speed.dart's network, from MainActivity's networkInfo), a video file
 // another app opens Watcher with (opened_file.dart), and HDR screens (best_copies_test.dart has
 // the ranking). Nothing here reaches a phone or the internet: Android's answers are written out.
-import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/access/access_client.dart' show Api;
 import 'package:watcher/data/catalogue.dart' as data;
-import 'package:watcher/data/store.dart';
-import 'package:watcher/downloads/downloads.dart';
-import 'package:watcher/downloads/smart_downloads.dart';
 import 'package:watcher/player/engine.dart';
 import 'package:watcher/player/hosts.dart';
 import 'package:watcher/player/net_speed.dart';
@@ -101,64 +96,6 @@ void main() {
         Engine.storeOnDisk(lane: false, live: false, bytes: gb ~/ 4, dataSaver: true),
         isFalse,
       );
-    });
-
-    test('no smart download starts by itself while it’s on', () async {
-      final list = File('${folder.path}/downloads.json')
-        ..writeAsStringSync(
-          jsonEncode({
-            'items': [
-              {
-                'id': 'a',
-                'slug': 'dark',
-                'title': 'Dark',
-                'label': '1080p',
-                'url': 'http://127.0.0.1:1/a.mkv',
-                'kind': 'file',
-                'file': '${folder.path}/a.mkv',
-                'ep': '1:1',
-                'state': 'done',
-                'total': 1,
-                'received': 1,
-              },
-            ],
-          }),
-        );
-      final downloads = Downloads(list)
-        ..smart = true
-        ..wifiOnly = false
-        ..folder = folder.path;
-      addTearDown(downloads.dispose);
-      final store = Store(File('${folder.path}/w.json'));
-      store.progress = {
-        'dark/1:1': {'time': 300, 'duration': 3000, 'updated': 1},
-      };
-      final saver = ValueNotifier(true);
-      final smart = SmartDownloads(
-        downloads: downloads,
-        store: store,
-        titleOf: (slug) => data.Title(
-          slug: slug,
-          title: 'Dark',
-          year: 2017,
-          type: 'series',
-          genres: const [],
-          runtime: 50,
-          episodes: 10,
-          director: const [],
-          cast: const [],
-          poster: null,
-        ),
-        seasonsOf: (_) => [
-          data.Season(1, [for (var n = 1; n <= 3; n++) data.Episode(n, null, null, null, null)]),
-        ],
-        saver: saver,
-      );
-      await smart.run();
-      expect(downloads.items, hasLength(1), reason: 'nothing queued under Data Saver');
-      saver.value = false;
-      await smart.run();
-      expect(downloads.items.length, greaterThan(1));
     });
   });
 

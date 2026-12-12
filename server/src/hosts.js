@@ -163,7 +163,7 @@ export function isLocalHost(hostname) {
   return LOCAL_NAMES.test(host) || !host.includes('.')
 }
 
-// The ports the service fetches add-ons on: https's own (443, written or not) and 80. Anything
-// else could reach a service on the VPS that its firewall keeps from the internet but not from a
-// container.
-export const FETCH_PORTS = new Set(['', '443', '80'])
+// The ports the service fetches add-ons on, as URL gives them: https's own ('', whether 443 was
+// written or not: URL drops a scheme's default port) and 80. Anything else could reach a service
+// on the VPS that its firewall keeps from the internet but not from a container.
+export const FETCH_PORTS = new Set(['', '80'])

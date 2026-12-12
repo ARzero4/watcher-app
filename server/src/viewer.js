@@ -5,7 +5,8 @@ import { promises as fs } from 'node:fs'
 import { join, normalize, sep } from 'node:path'
 import { Readable } from 'node:stream'
 
-import { AccountError, SESSION_MS, usernameOf } from './accounts.js'
+import { AccountError, usernameOf } from './accounts.js'
+import { keysFrom } from './keys.js'
 import { fetchPicture, keptAt, PACK, PACKED, PICTURE_TYPES } from './pictures.js'
 import { ASK_LIMIT } from './requests.js'
 import { checkReport, REPORT_LIMIT, segmentFinder, segmentReports, SHOW } from './segments.js'
@@ -75,6 +76,8 @@ const SEGMENTS_LIMIT = { count: 300, seconds: 60 * 60 }
 const PACKAGE =
   /^Watcher-[0-9A-Za-z.+-]{1,40}-(android(?:-arm64|-arm|-x64)?\.apk|windows-setup\.exe|windows-portable\.zip|linux-x86_64\.AppImage|macos\.dmg)$/
 const SHA256 = /^[0-9a-f]{64}$/
+// A catalogue version as a folder name (tool/build-db.mjs makes a hash).
+const VERSION_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
 // Watch together: at most 30 wrong room codes an hour from one person, so rooms can't be found by
 // trying codes.
 const ROOM_MISSES = { count: 30, seconds: 60 * 60 }
@@ -166,13 +169,13 @@ const inMinutes = (seconds) => (seconds < 90 ? `${Math.max(1, Math.ceil(seconds)
 const lastModified = (stat) => new Date(stat.mtimeMs).toUTCString()
 
 // The one part of a file a request asks for: a single range of bytes ("bytes=a-" or "bytes=a-b"),
-// and only while the file is the one the download started on (If-Range), so a resume never joins
-// two versions of a file. Null means the whole file; anything else, several ranges included, is
-// read as asking for the whole file.
-function rangeOf(request, stat) {
+// and only while the file is the one the download started on (If-Range, its date or its tag), so
+// a resume never joins two versions of a file. Null means the whole file; anything else, several
+// ranges included, is read as asking for the whole file.
+function rangeOf(request, stat, tag = null) {
   const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.get('range') ?? '')
   const since = request.headers.get('if-range')
-  if (!range || (since !== null && since !== lastModified(stat))) return null
+  if (!range || (since !== null && since !== lastModified(stat) && since !== tag)) return null
   const start = Number(range[1])
   const end = range[2] ? Math.min(Number(range[2]), stat.size - 1) : stat.size - 1
   return { start, end }
@@ -201,7 +204,7 @@ async function sendFile(path, type, request, cache, more = {}, known = null) {
 }
 
 function answerFor(file, stat, type, request, cache, more) {
-  const range = rangeOf(request, stat)
+  const range = rangeOf(request, stat, more.ETag ?? null)
   const start = range?.start ?? 0
   const end = range?.end ?? stat.size - 1
   // A range past the end, or any range of an empty file, can't be sent. An empty file asked for
@@ -306,6 +309,8 @@ export function limitKey(address) {
 }
 
 export function viewerApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests, live = liveHub({ clock }), hidden = null, sources = null }) {
+  // A key of its own for each thing signed (keys.js).
+  const keys = config.keys ?? keysFrom(config.secret, { db, clock })
   // 0 while under a limit; past it, the seconds until its count starts again (at least 1).
   const over = async (name, limit) => {
     if ((await store.hit(name, limit.seconds)) <= limit.count) return 0
@@ -403,8 +408,35 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     return { folder: newer ? own : config.catalogue, zstd: asked >= 3 }
   }
 
+  // A catalogue file, or its patch. An app that sends ?v=<version>, the version it read in
+  // watcher.db.json, gets that version's files or a 409 (CATALOGUE_CHANGED, with the version
+  // served now) once the note names another: it reads the note again, rather than download a
+  // file of another version or join two in a resume. The publish (tool/vps-catalogue.sh,
+  // deploy/deploy.sh) keeps each version's files in v/<version>/ of the folder too, the one
+  // served and the one before, so the files for a version stay put while the note changes. Older
+  // apps send no ?v and get the folder's own files, as before.
   async function catalogueFile(request, name) {
     const { folder, zstd } = await editionOf(request)
+    const wanted = new URL(request.url).searchParams.get('v')
+    if (wanted !== null) {
+      const text = await fs.readFile(join(folder, 'watcher.db.json'), 'utf8').catch(() => null)
+      let served = null
+      try {
+        served = JSON.parse(text ?? 'null')?.version ?? null
+      } catch {
+        served = null
+      }
+      if (!served || wanted !== String(served))
+        return json({ error: { code: 'CATALOGUE_CHANGED', message: 'The catalogue changed meanwhile. Read watcher.db.json again.' }, version: served }, 409)
+      if (VERSION_NAME.test(wanted)) {
+        const own = join(folder, 'v', wanted)
+        for (const ext of zstd ? ['zst', 'gz'] : ['gz']) {
+          const answer = await sendFile(join(own, `${name}.${ext}`), ext === 'zst' ? 'application/zstd' : 'application/gzip', request, 'private, no-store', { ETag: `"${wanted}.${ext}"` })
+          if (answer.status !== 404) return answer
+        }
+      }
+      // Published before versions had folders of their own: the folder's own files, as before.
+    }
     if (zstd) {
       const answer = await sendFile(join(folder, `${name}.zst`), 'application/zstd', request, 'private, no-store')
       if (answer.status !== 404) return answer
@@ -428,7 +460,10 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     'POST /v1/signup': async (request) => {
       const body = await readBody(request)
       await hold(`signup-ip:${addressOf(request)}`, SIGN_UP_LIMIT)
-      const made = await accounts.signUp(body, appOf(request))
+      // Sent again after its answer was lost, it signs in, counted as a sign-in (attempt).
+      const made = await accounts.signUp(body, appOf(request), {
+        retry: (username, work) => attempt(request, 'signin', username, work),
+      })
       // Where an account was made counts as one it was signed in from (attempt).
       await store.write(knownKey(made.username, addressOf(request)), true, BACKOFF.knownDays * 24 * 60 * 60)
       return json(made, 201)
@@ -470,17 +505,13 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
         await attempt(request, 'signin', me.user.username, () => accounts.changePassword(me, body))
       )
     },
-    // Play on another of my devices, and watch together (together.js): the live stream each app
-    // keeps open, and what goes down it.
-    'GET /v1/live': async (request, me) => {
-      const device = db.prepare('SELECT label, platform FROM devices WHERE id = ?').get(me.deviceId)
-      const asked = new URL(request.url).searchParams.get('kind')
-      // A TV signs in as an Android device; it says it's a TV, so a phone can offer it.
-      const kind = device?.platform === 'android' ? (asked === 'tv' ? 'tv' : 'phone') : 'pc'
+    // Watch together, and news for the apps (together.js): the live stream each app keeps open,
+    // and what goes down it. Older apps add ?kind=tv, which is ignored.
+    'GET /v1/live': async (_, me) => {
       live.tidyRooms()
       // Hidden titles' version, so an app that missed a change (or was off) fetches the list.
       const greet = hidden ? [['hidden', { version: hidden.version() }]] : []
-      return live.open(me, { label: device?.label ?? '', kind, greet })
+      return live.open(me, { greet })
     },
     // Titles the apps leave out for having no source (hidden.js): the source check's latest,
     // and the admin's. Its version is its tag, so an app that has it is answered 304.
@@ -506,9 +537,6 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       if (!sources) return json({ titles: {} })
       return json(await sources.check(slugs))
     },
-    'POST /v1/live/command': async (request, me) => json(live.command(me, await readBody(request))),
-    'POST /v1/live/status': async (request, me) => json(live.status(me, await readBody(request))),
-    'GET /v1/rooms/mine': async (_, me) => json(live.room(me)),
     'POST /v1/rooms': async (request, me) => json(live.create(me, await readBody(request)), 201),
     // Only wrong codes count, before the room is looked for, so a guesser is stopped while a
     // friend with the right code never is.
@@ -527,9 +555,6 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     },
     'POST /v1/rooms/leave': async (request, me) => json(live.leave(me, await readBody(request))),
     'POST /v1/rooms/state': async (request, me) => json(live.state(me, await readBody(request))),
-    'POST /v1/rooms/react': async (request, me) => json(live.react(me, await readBody(request))),
-    'GET /v1/me': async (_, me) =>
-      json({ username: me.user.username, sessionMinutes: SESSION_MS / 60000 }),
     // The account's copy carries a tag (ETag) that the app sends back (If-Match) when it saves,
     // so a copy changed by the other device meanwhile is answered 412 rather than overwritten.
     'GET /v1/sync': async (_, me) => {
@@ -609,7 +634,7 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
     // The subtitle add-ons' answers alone, asked the way /v1/streams is.
     'GET /v1/subtitles': (request, me, deps) => lookFor(request, deps, gatherSubtitles),
     'GET /v1/subtitle': async (request, me, deps) => {
-      const address = readSubtitleHref(new URL(request.url).searchParams, deps.secret)
+      const address = readSubtitleHref(new URL(request.url).searchParams, keys.accepted(keys.subtitle))
       if (!address) return fail(403, 'FORBIDDEN', 'Forbidden.')
       // A subtitle site that's down, slow or refusing is its own fault, not this service's: a 502.
       let bytes
@@ -693,15 +718,18 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
 
   // The mark a counted download carries, so carrying it on later isn't counted again. It names the
   // link, the file and when the download started, signed so it can't be made up or moved.
-  const resumeMark = (link, file, started, address) =>
-    createHmac('sha256', config.secret).update(`share-resume:${link.id}:${started}:${file.name}:${address}`).digest('base64url')
+  const resumeMark = (link, file, started, address, key = keys.shareResume) =>
+    createHmac('sha256', key).update(`share-resume:${link.id}:${started}:${file.name}:${address}`).digest('base64url')
   const resumeAge = (given, link, file, address) => {
     const [time, mark] = given.split('.')
     const started = parseInt(time, 36)
     if (!/^[0-9a-z]{1,12}$/.test(time ?? '') || !mark || !Number.isSafeInteger(started)) return null
-    const expected = Buffer.from(resumeMark(link, file, started, address))
     const sent = Buffer.from(mark)
-    if (sent.length !== expected.length || !timingSafeEqual(sent, expected)) return null
+    const signedBy = (key) => {
+      const expected = Buffer.from(resumeMark(link, file, started, address, key))
+      return sent.length === expected.length && timingSafeEqual(sent, expected)
+    }
+    if (!keys.accepted(keys.shareResume).some(signedBy)) return null
     const age = clock() - started
     return age >= 0 && age < RESUME.ms ? age : null
   }
@@ -875,7 +903,8 @@ export function viewerApi({ db, accounts, store, config, net, clock = Date.now, 
       await hold(`api:${me.user.id}`, API_LIMIT)
       return await signedIn[route](request, me, {
         store,
-        secret: config.secret,
+        // Subtitle links are signed with their own key.
+        secret: keys.subtitle,
         list: ownList(me.user.id),
         user: me.user.id,
         net,

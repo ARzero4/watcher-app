@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/player/lane_worker.dart';
 
+import 'fake_hosts.dart';
 import 'fast_lane_test.dart' show fetch, slowHost;
 
 void main() {

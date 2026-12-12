@@ -13,7 +13,7 @@
 //   /open?src=<.torrent or magnet>[&file=<n>][&keep=1][&minutes=<n>][&at=<n>]  the address to
 //                                                       read the film from
 //   /film/<torrent>/<file>[?background=1]               the film, as it downloads
-//   /stop?id=<torrent>&file=<n>                         the player is done with the film
+//   /stop?id=<torrent>&file=<n>[&open=<n>]              the player is done with the film
 //   /pause?id=<torrent>&file=<n>                        a kept film's download is paused
 //   /close?id=<torrent>&file=<n>                        a kept film is no longer wanted
 //   /health?id=<torrent>&file=<n>[&minutes=<n>]         its peers and speed, and whether it can
@@ -31,9 +31,12 @@
 // says so): it never takes the pieces a player waits on. A warm peek also fetches the film's ends
 // and where it starts, and keeps its peers, for a Play soon after.
 //
-// /open answers 403 for a source not approved, 404 for a torrent with no film in it and 410 for
-// a .torrent its site says is gone, which won't change; 504 when it took too long and 502 for
-// anything else, which may pass.
+// /open answers 403 for a source not approved (or a torrent with a file name that could reach
+// outside its folder), 404 for a torrent with no film in it and 410 for a .torrent its site says
+// is gone, which won't change; 504 when it took too long and 502 for anything else, which may
+// pass. The address it gives a player carries the open's own number (open=), which /stop is
+// given back: a /stop sent late for an open before (a player closing, as the same film opens
+// again) leaves the film playing.
 //
 // It ends by itself after IDLE_TIME with nothing asked of it, no film open, no torrent peeked at
 // and no download kept (as a program it exits; in the app its threads end), and the app starts it
@@ -148,8 +151,9 @@ fn default_trackers() -> HashSet<reqwest::Url> {
 }
 
 // A film's bitrate in bytes a second, from its size and length.
+// A length too long to be one (its seconds past a u64) gives none.
 fn bitrate(len: u64, minutes: Option<usize>) -> Option<u64> {
-    let seconds = minutes.filter(|m| *m > 0)? as u64 * 60;
+    let seconds = u64::try_from(minutes.filter(|m| *m > 0)?).ok()?.checked_mul(60)?;
     Some(len / seconds).filter(|b| *b > 0)
 }
 
@@ -359,12 +363,101 @@ fn magnet_ok(rest: &str) -> bool {
         && parts.all(|p| (p.starts_with("tr=") || p.starts_with("dn=")) && p.len() < 400)
 }
 
+// A magnet with only the trackers out on the internet: one on this device or the local network
+// (by its address, or a name only a local network gives) is dropped, so a link can't have the
+// helper knock on the router or a service here. Anything else is left as it is.
+fn magnet_trackers_out(src: &str) -> String {
+    let Some(rest) = src.strip_prefix("magnet:?xt=urn:btih:") else {
+        return src.to_string();
+    };
+    let kept: Vec<&str> =
+        rest.split('&').filter(|p| p.strip_prefix("tr=").is_none_or(|t| tracker_out(&decode(t)))).collect();
+    format!("magnet:?xt=urn:btih:{}", kept.join("&"))
+}
+
+// Whether a tracker is out on the internet: udp, http or https, to a name or address that isn't
+// this device's, the local network's, or one kept for no one.
+fn tracker_out(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "udp" | "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return address_out(ip);
+    }
+    const LOCAL: [&str; 6] = ["localhost", "local", "lan", "home", "internal", "home.arpa"];
+    !host.is_empty()
+        && host.contains('.')
+        && !LOCAL.iter().any(|l| host == *l || host.ends_with(&format!(".{l}")))
+}
+
+fn address_out(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || a >= 240
+                // Shared by a provider's customers (carrier-grade NAT).
+                || (a == 100 && (64..128).contains(&b)))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return address_out(v4.into());
+            }
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local (fc00::/7) and link-local (fe80::/10).
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+// Every file of a torrent has a name that stays inside its folder wherever the helper runs: on
+// Windows a drive (C:) or a stream (name:x) reaches past it, a name the system keeps for a device
+// (CON, NUL, COM1...) opens that device, and trailing dots and spaces are dropped, so ".. " is
+// "..". librqbit itself refuses only "..", "/" and "\" (Watcher's librqbit checks again before
+// it writes, with the same check).
+fn names_ok(list: &librqbit::ListOnlyResponse) -> bool {
+    list.info.iter_file_details().all(|d| name_ok(&d.filename.to_vec()))
+}
+
+// A file name, as its parts, that stays inside the torrent's folder (see names_ok).
+fn name_ok(parts: &[String]) -> bool {
+    let mut path = PathBuf::new();
+    for part in parts {
+        // A part that's a path of its own (a drive, a root) would replace what came before.
+        if part.is_empty() || std::path::Path::new(part).components().count() != 1 {
+            return false;
+        }
+        path.push(part);
+    }
+    librqbit::storage::filesystem::name_stays_inside(&path)
+}
+
 // Why a torrent wouldn't open, when trying again won't help: it has no film in it, or the site
 // says its .torrent is gone.
 #[derive(Debug)]
 enum Lasting {
     NoFilm,
     Gone,
+    // A file name that could reach outside the torrent's folder (see names_ok).
+    BadName,
 }
 
 impl std::fmt::Display for Lasting {
@@ -372,6 +465,7 @@ impl std::fmt::Display for Lasting {
         f.write_str(match self {
             Lasting::NoFilm => "This torrent has no film in it",
             Lasting::Gone => "The site says this torrent is gone",
+            Lasting::BadName => "This torrent names a file outside its folder",
         })
     }
 }
@@ -397,6 +491,7 @@ fn open_failure(e: &anyhow::Error) -> (&'static str, &'static str) {
         return match lasting {
             Lasting::NoFilm => ("404 Not Found", "This torrent has no film in it"),
             Lasting::Gone => ("410 Gone", "This torrent is gone"),
+            Lasting::BadName => ("403 Forbidden", "This torrent names a file outside its folder"),
         };
     }
     if e.downcast_ref::<TooSlow>().is_some() {
@@ -534,6 +629,8 @@ struct Film {
     from: u64,
     // Its speed, read at each /health.
     speeds: Speeds,
+    // The number of the /open that last had it play: a /stop for an earlier one leaves it be.
+    opened: u64,
 }
 
 impl Film {
@@ -579,8 +676,11 @@ struct Open {
     reads: Arc<Semaphore>,
     background_reads: Arc<Semaphore>,
     // Held while films are added, closed or deleted, so two changes at once can't delete a
-    // torrent the other has just taken on.
-    changing: tokio::sync::Mutex<()>,
+    // torrent the other has just taken on. Shared, so a change carries on (settle) when the
+    // request that made it is given up on.
+    changing: Arc<tokio::sync::Mutex<()>>,
+    // The number of the last /open (see Film::opened).
+    opens: std::sync::atomic::AtomicU64,
     // Requests being answered now (a film being read is one), and when the last one came or
     // ended: what tells whether the helper is idle.
     asking: AtomicUsize,
@@ -663,7 +763,8 @@ impl Open {
             peeking: Mutex::new(HashMap::new()),
             reads: Arc::new(Semaphore::new(FILM_READS_MOST)),
             background_reads: Arc::new(Semaphore::new(BACKGROUND_READS_MOST)),
-            changing: tokio::sync::Mutex::new(()),
+            changing: Arc::new(tokio::sync::Mutex::new(())),
+            opens: std::sync::atomic::AtomicU64::new(0),
             asking: AtomicUsize::new(0),
             last_asked: Mutex::new(Instant::now()),
         })
@@ -675,9 +776,9 @@ impl Open {
         let last = *self.last_asked.lock().unwrap_or_else(|e| e.into_inner());
         self.asking.load(Ordering::SeqCst) == 0
             && now.saturating_duration_since(last) >= IDLE_TIME
-            && self.films.lock().unwrap().is_empty()
-            && self.peeked.lock().unwrap().is_empty()
-            && self.peeking.lock().unwrap().values().all(|end| *end <= now)
+            && self.films.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.peeked.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && self.peeking.lock().unwrap_or_else(|e| e.into_inner()).values().all(|end| *end <= now)
             && self.session.with_torrents(|all| all.count()) == 0
     }
 
@@ -710,7 +811,7 @@ impl Open {
 
     async fn describe(&self, src: &str) -> anyhow::Result<librqbit::ListOnlyResponse> {
         let key = known_key(src);
-        let remembered = self.known.lock().unwrap().recall(&key, Instant::now());
+        let remembered = self.known.lock().unwrap_or_else(|e| e.into_inner()).recall(&key, Instant::now());
         let source = match remembered {
             Some(bytes) => AddTorrent::from_bytes(bytes),
             None if src.starts_with("https://") => AddTorrent::from_bytes(fetch(self.client()?, src).await?),
@@ -730,14 +831,14 @@ impl Open {
         let AddTorrentResponse::ListOnly(list) = listed else {
             anyhow::bail!("Unexpected answer");
         };
-        self.known.lock().unwrap().remember(key, list.torrent_bytes.clone(), Instant::now());
+        self.known.lock().unwrap_or_else(|e| e.into_inner()).remember(key, list.torrent_bytes.clone(), Instant::now());
         Ok(list)
     }
 
     // A torrent nothing plays or keeps is deleted, with what it downloaded.
     async fn forget_unused(&self, id: usize) {
         let _changing = self.changing.lock().await;
-        let used = self.films.lock().unwrap().keys().any(|(torrent, _)| *torrent == id);
+        let used = self.films.lock().unwrap_or_else(|e| e.into_inner()).keys().any(|(torrent, _)| *torrent == id);
         if !used {
             let _ = self.session.delete(id.into(), true).await;
         }
@@ -754,6 +855,9 @@ impl Open {
     // its peers kept rather than let go once counted, for a Play soon after.
     async fn peek(self: &Arc<Self>, src: &str, wait: Duration, warm: Option<Warm>) -> anyhow::Result<String> {
         let list = self.list(src).await?;
+        if !names_ok(&list) {
+            return Err(Lasting::BadName.into());
+        }
         let names = file_names(&list);
         let added = self
             .session
@@ -778,7 +882,7 @@ impl Open {
             // Checked first (a moment, with nothing of it here yet); one a film opened meanwhile
             // is left to it.
             let started = tokio::time::timeout(wait, handle.wait_until_initialized()).await;
-            let in_use = self.films.lock().unwrap().keys().any(|(torrent, _)| *torrent == id);
+            let in_use = self.films.lock().unwrap_or_else(|e| e.into_inner()).keys().any(|(torrent, _)| *torrent == id);
             if matches!(started, Ok(Ok(()))) && !in_use {
                 warm_film(&handle, &names, warm);
             }
@@ -786,20 +890,20 @@ impl Open {
         if new {
             let until = Instant::now() + wait;
             {
-                let mut peeking = self.peeking.lock().unwrap();
+                let mut peeking = self.peeking.lock().unwrap_or_else(|e| e.into_inner());
                 peeking.retain(|_, end| *end > Instant::now());
                 peeking.insert(id, until);
             }
             tokio::join!(tokio::time::sleep(wait), warm_up);
         } else {
-            let until = self.peeking.lock().unwrap().get(&id).copied();
+            let until = self.peeking.lock().unwrap_or_else(|e| e.into_inner()).get(&id).copied();
             if let Some(until) = until {
                 tokio::time::sleep_until(until.into()).await;
             }
             warm_up.await;
         }
         let json = reading(&handle, true).json(None);
-        let again = !new && self.peeked.lock().unwrap().iter().any(|p| p.id == id);
+        let again = !new && self.peeked.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p.id == id);
         if let Some(unclaimed) = unclaimed {
             unclaimed.claim();
         }
@@ -814,7 +918,7 @@ impl Open {
     async fn keep_peeked(self: &Arc<Self>, id: usize, key: String) {
         let now = Instant::now();
         let over: Vec<usize> = {
-            let mut peeked = self.peeked.lock().unwrap();
+            let mut peeked = self.peeked.lock().unwrap_or_else(|e| e.into_inner());
             peeked.retain(|p| p.id != id);
             peeked.push_back(Peeked { id, at: now, key });
             let extra = peeked.len().saturating_sub(PEEKED_MOST);
@@ -834,7 +938,7 @@ impl Open {
     // after it) or a film opened it.
     async fn expire_peeked(&self, id: usize, when: Instant) {
         let due = {
-            let mut peeked = self.peeked.lock().unwrap();
+            let mut peeked = self.peeked.lock().unwrap_or_else(|e| e.into_inner());
             let at = peeked.iter().position(|p| p.id == id && p.at == when);
             at.and_then(|at| peeked.remove(at)).is_some()
         };
@@ -845,7 +949,7 @@ impl Open {
 
     // A torrent kept after a peek is taken by a film being opened: true if it was one.
     fn take_peeked(&self, id: usize) -> bool {
-        let mut peeked = self.peeked.lock().unwrap();
+        let mut peeked = self.peeked.lock().unwrap_or_else(|e| e.into_inner());
         let before = peeked.len();
         peeked.retain(|p| p.id != id);
         peeked.len() != before
@@ -856,7 +960,7 @@ impl Open {
     async fn unpeek(&self, src: &str) {
         let key = known_key(src);
         let gone: Vec<usize> = {
-            let mut peeked = self.peeked.lock().unwrap();
+            let mut peeked = self.peeked.lock().unwrap_or_else(|e| e.into_inner());
             let gone = peeked.iter().filter(|p| p.key == key).map(|p| p.id).collect();
             peeked.retain(|p| p.key != key);
             gone
@@ -875,6 +979,9 @@ impl Open {
         at: Option<f64>,
     ) -> anyhow::Result<String> {
         let list = self.list(src).await?;
+        if !names_ok(&list) {
+            return Err(Lasting::BadName.into());
+        }
         let mut names = file_names(&list);
         let file = pick(&names, wanted).ok_or(Lasting::NoFilm)?;
         let (name, len) = names.swap_remove(file);
@@ -924,7 +1031,7 @@ impl Open {
             let _ = handle.stream_span_first(file, from, bytes);
             let _ = handle.set_stream_read_ahead(read_ahead(rate));
         }
-        let _changing = self.changing.lock().await;
+        let changing = self.changing.clone().lock_owned().await;
         // Deleted while it was starting, by an open that no longer wanted it.
         if self.session.get(id.into()).is_none() {
             anyhow::bail!("The torrent was closed meanwhile");
@@ -932,8 +1039,9 @@ impl Open {
         // One film plays at a time: whatever was playing before stops, and is deleted unless a
         // download keeps it, so a long evening doesn't keep every film fetching and filling the
         // disk. A download is kept until it's closed, whatever plays meanwhile.
+        let number = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
         let touched: HashSet<usize> = {
-            let mut films = self.films.lock().unwrap();
+            let mut films = self.films.lock().unwrap_or_else(|e| e.into_inner());
             let mut touched: HashSet<usize> = HashSet::from([id]);
             if !keep {
                 for ((torrent, _), other) in films.iter_mut() {
@@ -954,6 +1062,7 @@ impl Open {
                 resume: None,
                 from: 0,
                 speeds: Speeds::default(),
+                opened: 0,
             });
             if rate.is_some() {
                 film.bitrate = rate;
@@ -964,6 +1073,7 @@ impl Open {
                 film.paused = false;
             } else {
                 film.playing = true;
+                film.opened = number;
                 film.resume = resume;
                 film.from = point.unwrap_or(0);
                 // The speed it starts by is measured from now.
@@ -977,24 +1087,36 @@ impl Open {
         if let Some(unclaimed) = unclaimed {
             unclaimed.claim();
         }
-        self.settle(touched).await;
+        // In a task of its own, still holding `changing`: an app that stops waiting now (which
+        // drops this request) must not leave the film before fetching, or its torrent running.
+        let open = self.clone();
+        let settled = tokio::spawn(async move {
+            open.settle(touched).await;
+            drop(changing);
+        });
+        let _ = settled.await;
         // A download reads its film in the background, never taking the pieces a player waits on.
+        // A player's address carries this open's number, for its /stop.
         Ok(format!(
             "http://127.0.0.1:{}/film/{id}/{file}?token={}{}",
             self.port,
             self.token,
-            if keep { "&background=1" } else { "" }
+            if keep { "&background=1".to_string() } else { format!("&open={number}") }
         ))
     }
 
     // The player is done with a film (it closed, or moved to another kind of copy): it stops,
     // and is deleted with what it downloaded unless a download keeps it. One that isn't playing
-    // (another has opened since) is left as it is.
-    async fn stop(&self, id: usize, file: usize) {
+    // (another has opened since) is left as it is, as is one opened again since the /open
+    // numbered [open] (the player that closed sent this late).
+    async fn stop(&self, id: usize, file: usize, open: Option<u64>) {
         let _changing = self.changing.lock().await;
         {
-            let mut films = self.films.lock().unwrap();
+            let mut films = self.films.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(film) = films.get_mut(&(id, file)) {
+                if open.is_some_and(|n| n != film.opened) {
+                    return;
+                }
                 film.playing = false;
             }
             films.retain(|_, f| f.playing || f.kept);
@@ -1007,7 +1129,7 @@ impl Open {
     // again.
     async fn pause(&self, id: usize, file: usize) {
         let _changing = self.changing.lock().await;
-        if let Some(film) = self.films.lock().unwrap().get_mut(&(id, file)) {
+        if let Some(film) = self.films.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&(id, file)) {
             film.paused = film.kept;
         }
         self.settle(HashSet::from([id])).await;
@@ -1017,7 +1139,7 @@ impl Open {
     async fn close(&self, id: usize, file: usize) {
         let _changing = self.changing.lock().await;
         {
-            let mut films = self.films.lock().unwrap();
+            let mut films = self.films.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(film) = films.get_mut(&(id, file)) {
                 film.kept = false;
             }
@@ -1032,7 +1154,7 @@ impl Open {
     async fn settle(&self, torrents: HashSet<usize>) {
         for id in torrents {
             let (handle, wanted) = {
-                let films = self.films.lock().unwrap();
+                let films = self.films.lock().unwrap_or_else(|e| e.into_inner());
                 let mine = films.iter().filter(|((torrent, _), _)| *torrent == id);
                 let wanted: HashSet<usize> =
                     mine.clone().filter(|(_, f)| f.wanted()).map(|((_, file), _)| *file).collect();
@@ -1070,7 +1192,7 @@ impl Open {
     // open.
     fn health(&self, id: usize, file: usize, minutes: Option<usize>) -> Option<String> {
         let (handle, len, rate, resume, from, speed) = {
-            let mut films = self.films.lock().unwrap();
+            let mut films = self.films.lock().unwrap_or_else(|e| e.into_inner());
             let film = films.get_mut(&(id, file))?;
             if let Some(rate) = bitrate(film.len, minutes) {
                 if film.bitrate != Some(rate) {
@@ -1225,8 +1347,11 @@ fn film_have(handle: &ManagedTorrent, file: usize) -> u64 {
 
 // A torrent's peers and speed now, as /health and /peek give them: peers sending to us now (and
 // how many of them have the whole thing), peers still being reached, every peer heard of, the
-// speed in bytes a second, and the bytes here of the bytes wanted (for /health, of the film).
+// speed in bytes a second, and the bytes here of the bytes wanted (for /health, of the film); and
+// whether the torrent is running at all ("live"): a paused download's has no peers or speed to
+// read, which says nothing of whether anyone shares it.
 struct Reading {
+    running: bool,
     live: u32,
     seeders: u32,
     connecting: u32,
@@ -1260,16 +1385,25 @@ fn reading(handle: &ManagedTorrent, idle_seeders: bool) -> Reading {
         }
         None => (0, 0, 0, 0, 0),
     };
-    Reading { live, seeders, connecting, seen, speed, have: stats.progress_bytes, total: stats.total_bytes }
+    Reading {
+        running: stats.live.is_some(),
+        live,
+        seeders,
+        connecting,
+        seen,
+        speed,
+        have: stats.progress_bytes,
+        total: stats.total_bytes,
+    }
 }
 
 impl Reading {
     // As JSON; with a gate, also "head" and "tail" (the film's first and last bytes are here),
     // "bitrate" (bytes a second, 0 when not known) and "ready" (it can start: see can_start).
     fn json(&self, gate: Option<&Gate>) -> String {
-        let Reading { live, seeders, connecting, seen, speed, have, total } = self;
+        let Reading { running, live, seeders, connecting, seen, speed, have, total } = self;
         let mut out = format!(
-            "{{\"peers\":{live},\"seeders\":{seeders},\"connecting\":{connecting},\"seen\":{seen},\"speed\":{speed},\"have\":{have},\"total\":{total}"
+            "{{\"peers\":{live},\"seeders\":{seeders},\"connecting\":{connecting},\"seen\":{seen},\"speed\":{speed},\"have\":{have},\"total\":{total},\"live\":{running}"
         );
         if let Some(g) = gate {
             let ready = can_start(g.head, g.tail, g.ahead, g.steady, g.bitrate, *have, *total);
@@ -1394,7 +1528,8 @@ async fn handle(open: Arc<Open>, mut socket: TcpStream) -> anyhow::Result<()> {
         if !approved(src, &open.sites()) {
             return reply(&mut socket, "403 Forbidden", "text/plain", "Not an approved source").await;
         }
-        let work = open.add(src, number("file"), flag("keep"), number("minutes"), at);
+        let src = magnet_trackers_out(src);
+        let work = open.add(&src, number("file"), flag("keep"), number("minutes"), at);
         return match unless_gone(&mut socket, work).await {
             Some(Ok(url)) => reply(&mut socket, "200 OK", "text/plain", &url).await,
             Some(Err(e)) => {
@@ -1410,7 +1545,8 @@ async fn handle(open: Arc<Open>, mut socket: TcpStream) -> anyhow::Result<()> {
             return reply(&mut socket, "403 Forbidden", "text/plain", "Not an approved source").await;
         }
         let warm = flag("warm").then(|| Warm { file: number("file"), minutes: number("minutes"), at });
-        let work = open.peek(src, peek_wait(number("wait")), warm);
+        let src = magnet_trackers_out(src);
+        let work = open.peek(&src, peek_wait(number("wait")), warm);
         return match unless_gone(&mut socket, work).await {
             Some(Ok(json)) => reply(&mut socket, "200 OK", "application/json", &json).await,
             Some(Err(_)) => reply(&mut socket, "502 Bad Gateway", "text/plain", "It wouldn't open").await,
@@ -1433,7 +1569,7 @@ async fn handle(open: Arc<Open>, mut socket: TcpStream) -> anyhow::Result<()> {
             return reply(&mut socket, "400 Bad Request", "text/plain", "Which film?").await;
         };
         match asks {
-            "/stop?" => open.stop(id, file).await,
+            "/stop?" => open.stop(id, file, asked.get("open").and_then(|n| n.parse().ok())).await,
             "/pause?" => open.pause(id, file).await,
             _ => open.close(id, file).await,
         }
@@ -1454,16 +1590,46 @@ async fn handle(open: Arc<Open>, mut socket: TcpStream) -> anyhow::Result<()> {
     }
 }
 
-// The sites to take .torrent files from: the list given ("a.org,b.org"), else the ones Watcher
-// starts with. Only plain host names are kept.
+// The sites to take .torrent files from: the list given ("a.org,b.org"; one given empty, or ",",
+// is none at all), else, with no list given, the ones Watcher starts with. Only plain host names
+// are kept.
 pub fn site_list(list: Option<&str>) -> Vec<String> {
-    match list.filter(|l| !l.trim().is_empty()) {
+    match list {
         Some(list) => list
             .split(',')
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
             .collect(),
         None => STARTING_SITES.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+// Peers come from trackers (the torrent's own and the built-in ones, TRACKERS) and the DHT.
+// Unless OPEN_TO_NETWORK, the helper only ever connects out to peers: with no local discovery or
+// listening port, nothing waits for them to connect in. Nothing is kept between runs, and nothing
+// is shared: the helper never tells a peer it has a piece, and answers no request for one.
+// [ipv4_only]: the DHT, and peers, on IPv4 alone.
+fn session_options(ipv4_only: bool) -> SessionOptions {
+    SessionOptions {
+        dht: USE_DHT.then(|| DhtSessionConfig { persistence: None, ..Default::default() }),
+        listen: OPEN_TO_NETWORK.then(|| ListenerOptions {
+            enable_upnp_port_forwarding: true,
+            ..Default::default()
+        }),
+        disable_local_service_discovery: !OPEN_TO_NETWORK,
+        disable_upload: true,
+        ipv4_only,
+        trackers: default_trackers(),
+        persistence: None,
+        fastresume: false,
+        client_name_and_version: Some(format!("Watcher {}", env!("CARGO_PKG_VERSION"))),
+        // Reads of the disk at once (see DISK_READS_MOST).
+        runtime_worker_threads: Some(DISK_READS_MOST),
+        // Trackers over HTTPS are checked against the certificates Android trusts: the system's
+        // own checker isn't set up for the helper, and would stop it.
+        #[cfg(target_os = "android")]
+        tls_certs_only: Some(android::trusted()),
+        ..Default::default()
     }
 }
 
@@ -1488,25 +1654,13 @@ pub async fn run(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
     }
-    // Peers come from trackers (the torrent's own and the built-in ones, TRACKERS) and the DHT.
-    // Unless OPEN_TO_NETWORK, the helper only ever connects out to peers: with no local discovery
-    // or listening port, nothing waits for them to connect in. Nothing is kept between runs.
-    let options = SessionOptions {
-        dht: USE_DHT.then(|| DhtSessionConfig { persistence: None, ..Default::default() }),
-        listen: OPEN_TO_NETWORK.then(|| ListenerOptions {
-            enable_upnp_port_forwarding: true,
-            ..Default::default()
-        }),
-        disable_local_service_discovery: !OPEN_TO_NETWORK,
-        trackers: default_trackers(),
-        persistence: None,
-        fastresume: false,
-        client_name_and_version: Some(format!("Watcher {}", env!("CARGO_PKG_VERSION"))),
-        // Reads of the disk at once (see DISK_READS_MOST).
-        runtime_worker_threads: Some(DISK_READS_MOST),
-        ..Default::default()
+    let session = match Session::new_with_opts(folder.clone(), session_options(false)).await {
+        Ok(session) => session,
+        // A device with IPv6 switched off (a kernel started without it): the DHT can't take
+        // [::], so it's started on IPv4 alone.
+        Err(_) if USE_DHT => Session::new_with_opts(folder.clone(), session_options(true)).await?,
+        Err(e) => return Err(e),
     };
-    let session = Session::new_with_opts(folder.clone(), options).await?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let open = Open::new(session, sites, token, port);
@@ -1560,7 +1714,7 @@ pub async fn run(
 // runs (from a new Flutter engine, say, after the app was closed with Back and opened again), it
 // gives the port, token and generation it already has, not the token given. Once it has ended, it
 // starts a new one with the token given, first waiting for the last one to finish ending or one
-// still starting to finish starting. [sites] may be empty (the starting ones).
+// still starting to finish starting. [sites] may be empty (the starting ones), or "," for none.
 //
 // The torrent library reads no home folder: nothing of it is kept (persistence is off), so no
 // environment variable is set for it while the app's other threads run.
@@ -1589,7 +1743,8 @@ pub unsafe extern "C" fn watcher_torrent_start(
     if token_out.is_null() || generation_out.is_null() {
         return 0;
     }
-    let sites = site_list(text(sites).as_deref());
+    // Empty is the starting sites; "," none at all.
+    let sites = site_list(text(sites).filter(|s| !s.is_empty()).as_deref());
     // Nothing may unwind into the app: a panic here is a helper that didn't start.
     let started = std::panic::catch_unwind(move || IN_APP.start(PathBuf::from(folder), token, sites));
     let Ok(Some(Started { port, token, generation })) = started else {
@@ -1903,7 +2058,7 @@ mod tests {
     fn in_app_runs_change_only_their_own_state() {
         let app = InAppState::new();
         let running = |g: u64| InApp::Running { generation: g, port: 9, token: "t".into() };
-        *app.state.lock().unwrap() = InApp::Starting(2);
+        *app.state.lock().unwrap_or_else(|e| e.into_inner()) = InApp::Starting(2);
         app.ready(1, 8, "old".into());
         assert_eq!(*app.lock(), InApp::Starting(2), "an older run listening late");
         app.ready(2, 9, "t".into());
@@ -1921,7 +2076,7 @@ mod tests {
 
         // A start while one is starting waits for it, and gives it once it listens.
         let app: &'static InAppState = Box::leak(Box::new(InAppState::new()));
-        *app.state.lock().unwrap() = InApp::Starting(7);
+        *app.state.lock().unwrap_or_else(|e| e.into_inner()) = InApp::Starting(7);
         let later = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(200));
             app.ready(7, 9, "t".into());
@@ -1947,11 +2102,109 @@ mod tests {
         drop(asking);
         assert!(open.idle(later()));
         assert!(!open.idle(Instant::now()), "asked just now");
-        open.peeked.lock().unwrap().push_back(Peeked { id: 0, at: Instant::now(), key: String::new() });
+        open.peeked.lock().unwrap_or_else(|e| e.into_inner()).push_back(Peeked { id: 0, at: Instant::now(), key: String::new() });
         assert!(!open.idle(later()), "a torrent peeked at");
         session.stop().await;
         let _ = std::fs::remove_dir_all(&base);
         Ok(())
+    }
+
+    // A magnet's trackers on this device or the local network are dropped; the rest are kept.
+    #[test]
+    fn magnets_keep_only_trackers_out_on_the_internet() {
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let out = "tr=udp%3A%2F%2Ftracker.example.org%3A1337%2Fannounce";
+        let dn = "dn=Big+Buck+Bunny";
+        for local in [
+            "tr=http%3A%2F%2F192.168.1.1%2Fannounce",
+            "tr=udp%3A%2F%2F127.0.0.1%3A6969",
+            "tr=http%3A%2F%2Flocalhost%3A8080%2Fannounce",
+            "tr=http%3A%2F%2F10.0.0.5%2Fa",
+            "tr=http%3A%2F%2F172.16.3.4%2Fa",
+            "tr=http%3A%2F%2F169.254.169.254%2Flatest",
+            "tr=http%3A%2F%2F100.64.0.1%2Fa",
+            "tr=http%3A%2F%2F%5B%3A%3A1%5D%3A80%2Fa",
+            "tr=http%3A%2F%2F%5Bfe80%3A%3A1%5D%2Fa",
+            "tr=http%3A%2F%2F%5Bfd00%3A%3A1%5D%2Fa",
+            "tr=http%3A%2F%2F%5B%3A%3Affff%3A192.168.0.1%5D%2Fa",
+            "tr=http%3A%2F%2F0.0.0.0%2Fa",
+            "tr=http%3A%2F%2Frouter.lan%2Fa",
+            "tr=http%3A%2F%2Fnas.local%2Fa",
+            "tr=http%3A%2F%2Fintranet%2Fa",
+            "tr=ws%3A%2F%2Ftracker.example.org%2Fa",
+            "tr=not+a+url",
+        ] {
+            let magnet = format!("magnet:?xt=urn:btih:{hash}&{local}&{out}&{dn}");
+            assert!(approved(&magnet, &[]), "{magnet}");
+            assert_eq!(magnet_trackers_out(&magnet), format!("magnet:?xt=urn:btih:{hash}&{out}&{dn}"), "{local}");
+        }
+        let fine = format!("magnet:?xt=urn:btih:{hash}&{out}&tr=https%3A%2F%2F8.8.8.8%2Fannounce");
+        assert_eq!(magnet_trackers_out(&fine), fine);
+        let site = "https://archive.org/download/film/film_archive.torrent";
+        assert_eq!(magnet_trackers_out(site), site);
+    }
+
+    // File names that would reach outside the torrent's folder on Windows are refused.
+    #[test]
+    fn file_names_stay_inside_the_folder() {
+        let name = |parts: &[&str]| name_ok(&parts.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        for ok in [&["film.mkv"][..], &["Season 1", "e01.mkv"], &["a.b.c"], &["CONSOLE.txt"], &["COM10"], &["nul_x"], &["LPT"]] {
+            assert!(name(ok), "{ok:?}");
+        }
+        for bad in [
+            &["C:"][..],
+            &["C:x"],
+            &["film", "C:"],
+            &["film.mkv:hidden"],
+            &["CON"],
+            &["film", "con.txt"],
+            &["NUL "],
+            &["Aux."],
+            &["LPT1.mkv"],
+            &["com9"],
+            &["COM\u{b9}"],
+            &[".. "],
+            &["..."],
+            &[".."],
+            &[""],
+            &[],
+            &["a\u{7}b"],
+            &["/etc"],
+        ] {
+            assert!(!name(bad), "{bad:?}");
+        }
+    }
+
+    // A length too long to be one gives no bitrate, rather than dividing by nothing.
+    #[test]
+    fn huge_lengths_give_no_bitrate() {
+        assert_eq!(bitrate(3_600_000_000, Some(usize::MAX)), None);
+        assert_eq!(bitrate(3_600_000_000, Some(usize::MAX / 60 + 1)), None);
+        assert_eq!(read_ahead(bitrate(1, Some(usize::MAX))), UNKNOWN_AHEAD);
+    }
+
+    // No list given: the sites Watcher starts with; a list given empty: none at all.
+    #[test]
+    fn an_empty_site_list_is_none() {
+        assert_eq!(site_list(None).len(), STARTING_SITES.len());
+        assert!(site_list(Some("")).is_empty());
+        assert!(site_list(Some(",")).is_empty());
+        assert_eq!(site_list(Some(" Example.org ,x y")), vec!["example.org".to_string()]);
+        assert!(!approved("https://archive.org/download/a/a.torrent", &site_list(Some(""))));
+    }
+
+    // The session shares nothing and opens nothing to the network, on IPv4 alone when asked.
+    #[test]
+    fn the_session_shares_nothing() {
+        for ipv4_only in [false, true] {
+            let options = session_options(ipv4_only);
+            assert!(options.disable_upload);
+            assert!(options.listen.is_none());
+            assert!(options.disable_local_service_discovery);
+            assert!(options.persistence.is_none());
+            assert_eq!(options.ipv4_only, ipv4_only);
+            assert!(options.dht.as_ref().is_some_and(|d| d.persistence.is_none()));
+        }
     }
 
     #[test]
@@ -1964,23 +2217,25 @@ mod tests {
 
     #[test]
     fn health_is_plain_json() {
-        let r = Reading { live: 3, seeders: 1, connecting: 7, seen: 40, speed: 2_500_000, have: 10, total: 900 };
+        let r = Reading { running: true, live: 3, seeders: 1, connecting: 7, seen: 40, speed: 2_500_000, have: 10, total: 900 };
         assert_eq!(
             r.json(None),
-            r#"{"peers":3,"seeders":1,"connecting":7,"seen":40,"speed":2500000,"have":10,"total":900}"#
+            r#"{"peers":3,"seeders":1,"connecting":7,"seen":40,"speed":2500000,"have":10,"total":900,"live":true}"#
         );
+        let paused = Reading { running: false, live: 0, seeders: 0, connecting: 0, seen: 0, speed: 0, have: 10, total: 900 };
+        assert!(paused.json(None).ends_with(r#""total":900,"live":false}"#));
         let gate = Gate { head: true, tail: false, ahead: true, bitrate: Some(1_000_000), steady: Some(2_000_000) };
         assert_eq!(
             r.json(Some(&gate)),
-            r#"{"peers":3,"seeders":1,"connecting":7,"seen":40,"speed":2500000,"have":10,"total":900,"head":true,"tail":false,"bitrate":1000000,"ready":false}"#
+            r#"{"peers":3,"seeders":1,"connecting":7,"seen":40,"speed":2500000,"have":10,"total":900,"live":true,"head":true,"tail":false,"bitrate":1000000,"ready":false}"#
         );
     }
 
     #[test]
     fn peers_come_from_trackers_and_the_dht_with_nothing_listening() {
         // The DHT asks for peers; no listening port, router port or local discovery.
-        assert!(USE_DHT);
-        assert!(!OPEN_TO_NETWORK);
+        const { assert!(USE_DHT) };
+        const { assert!(!OPEN_TO_NETWORK) };
         let trackers = default_trackers();
         assert!(trackers.len() >= 10, "{}", trackers.len());
         assert!(trackers.iter().all(|t| matches!(t.scheme(), "udp" | "http" | "https")));
@@ -2368,15 +2623,15 @@ mod tests {
         open.keep_peeked(id, "b".into()).await;
         open.keep_peeked(others[1], "c".into()).await;
         assert!(session.get(others[0].into()).is_none(), "the oldest went");
-        let kept: Vec<usize> = open.peeked.lock().unwrap().iter().map(|p| p.id).collect();
+        let kept: Vec<usize> = open.peeked.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| p.id).collect();
         assert_eq!(kept, vec![id, others[1]]);
         // Peeked at again: the wait from the first peek no longer ends it; the latest does.
-        let first = open.peeked.lock().unwrap()[1].at;
+        let first = open.peeked.lock().unwrap_or_else(|e| e.into_inner())[1].at;
         tokio::time::sleep(Duration::from_millis(5)).await;
         open.keep_peeked(others[1], "c".into()).await;
         open.expire_peeked(others[1], first).await;
         assert!(session.get(others[1].into()).is_some());
-        let latest = open.peeked.lock().unwrap().iter().find(|p| p.id == others[1]).unwrap().at;
+        let latest = open.peeked.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.id == others[1]).unwrap().at;
         open.expire_peeked(others[1], latest).await;
         assert!(session.get(others[1].into()).is_none());
         // Let go of by its address (the page that peeked closed): it goes at once.
@@ -2386,15 +2641,15 @@ mod tests {
         open.keep_peeked(third, known_key("https://archive.org/c.torrent")).await;
         open.unpeek("https://archive.org/c.torrent").await;
         assert!(session.get(third.into()).is_none());
-        assert_eq!(open.peeked.lock().unwrap().len(), 1);
+        assert_eq!(open.peeked.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
 
         // Play: the film opens from the torrent kept, resuming half way.
         let src = format!("magnet:?xt=urn:btih:{hash}");
-        open.known.lock().unwrap().remember(known_key(&src), bytes.clone(), Instant::now());
+        open.known.lock().unwrap_or_else(|e| e.into_inner()).remember(known_key(&src), bytes.clone(), Instant::now());
         let url = open.add(&src, None, false, Some(1), Some(0.5)).await?;
         assert!(url.contains(&format!("/film/{id}/0?")), "{url}");
-        assert!(open.peeked.lock().unwrap().is_empty(), "no longer waiting to go");
-        let resume = open.films.lock().unwrap()[&(id, 0)].resume;
+        assert!(open.peeked.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "no longer waiting to go");
+        let resume = open.films.lock().unwrap_or_else(|e| e.into_inner())[&(id, 0)].resume;
         assert_eq!(resume, Some((6 * MIB, 6 * MIB)));
         // Its seeders come back and the film arrives; it can start.
         let arrives = async {
@@ -2505,7 +2760,7 @@ mod tests {
         };
         let added = open.session.add_torrent(AddTorrent::from_bytes(bytes.clone()), Some(options)).await?;
         let src = format!("magnet:?xt=urn:btih:{hash}");
-        open.known.lock().unwrap().remember(known_key(&src), bytes.clone(), Instant::now());
+        open.known.lock().unwrap_or_else(|e| e.into_inner()).remember(known_key(&src), bytes.clone(), Instant::now());
         Ok((src, added.into_handle().unwrap()))
     }
 
@@ -2568,14 +2823,34 @@ mod tests {
         }
         assert!(base.join("get").join(&hash).is_dir(), "a folder of its own");
 
+        // A player closing sends its /stop late, after the same film opened again: the film plays
+        // on. The new open's own /stop stops it.
+        let number = |address: &str| query(address)["open"].parse::<u64>().unwrap();
+        let first = number(&played);
+        let again = open.add(&src, None, false, None, None).await?;
+        assert_ne!(number(&again), first);
+        let ask = |path: String| async move {
+            let mut socket = TcpStream::connect(("127.0.0.1", port)).await?;
+            socket.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await?;
+            let mut answer = String::new();
+            socket.read_to_string(&mut answer).await?;
+            anyhow::Ok(answer)
+        };
+        let late = ask(format!("/stop?id={id}&file={file}&open={first}&token={token}")).await?;
+        assert!(late.starts_with("HTTP/1.1 200"), "{late}");
+        assert!(open.films.lock().unwrap_or_else(|e| e.into_inner())[&(id, file)].playing, "a late stop");
         // The player done: the download keeps it.
-        open.stop(id, file).await;
+        open.stop(id, file, Some(number(&again))).await;
         assert!(session.get(id.into()).is_some());
-        assert!(!open.films.lock().unwrap()[&(id, file)].playing);
-        // Paused: it stops, keeping what it has; opened again, it carries on.
+        assert!(!open.films.lock().unwrap_or_else(|e| e.into_inner())[&(id, file)].playing);
+        assert!(open.health(id, file, None).unwrap().contains("\"live\":true"));
+        // Paused: it stops, keeping what it has, and says it isn't running (rather than that no
+        // one shares it); opened again, it carries on.
         open.pause(id, file).await;
         assert!(torrent.is_paused());
         assert!(torrent.file_range_ready(file, 0, film.len() as u64)?);
+        let paused = open.health(id, file, None).unwrap();
+        assert!(paused.contains("\"live\":false"), "{paused}");
         open.add(&src, None, true, None, None).await?;
         assert!(!torrent.is_paused());
         // Closed: it goes.

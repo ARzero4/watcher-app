@@ -8,6 +8,32 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:watcher/player/fast_lane.dart';
+import 'package:watcher/player/lane_worker.dart';
+
+// The address to play for a copy, as the tests ask for it: the lane's own when it takes the
+// copy, the copy's when it can't help (FastLane.open's, without what the host said).
+extension LaneAddress on FastLane {
+  Future<String> wrap(
+    String url,
+    Map<String, String> headers, {
+    List<({String url, Map<String, String> headers})> mirrors = const [],
+    ({int total, String? type})? known,
+    double? resume,
+  }) async => (await open(url, headers, mirrors: mirrors, known: known, resume: resume)).address;
+}
+
+// As [LaneAddress], through the lane's own thread (Lane.open).
+extension ThreadAddress on Lane {
+  Future<String> wrap(
+    String url,
+    Map<String, String> headers, {
+    List<({String url, Map<String, String> headers})> mirrors = const [],
+    ({int total, String? type})? known,
+    double? resume,
+  }) async => (await open(url, headers, mirrors: mirrors, known: known, resume: resume)).address;
+}
+
 // The byte at [i] of a made-up film, so a long one needn't be held in memory.
 int filmByte(int i) => (i * 31 + 7) % 251;
 
@@ -76,8 +102,10 @@ class FakeHost {
   // The first answer that reaches this byte goes quiet there for [stallFor].
   int? stallAt;
   Duration stallFor = const Duration(seconds: 20);
-  // More answers at once than this are refused with 503.
+  // More answers at once than this are refused with [limitStatus] (503, or 429 as some hosts
+  // say it), with [retryAfter] when that's set.
   int? limit;
+  int limitStatus = 503;
   // The next this many ranges asked for are answered 429 (too many), saying to wait
   // [retryAfter] seconds when that's set.
   int tooManyNext = 0;
@@ -145,7 +173,8 @@ class FakeHost {
     }
     if (limit != null && open >= limit!) {
       refused++;
-      response.statusCode = 503;
+      response.statusCode = limitStatus;
+      if (retryAfter != null) response.headers.set('retry-after', '$retryAfter');
       await response.close();
       return;
     }

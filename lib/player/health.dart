@@ -113,3 +113,92 @@ class PlayHealth {
     return Light.amber;
   }
 }
+
+// Whether a film that's meant to be playing is held up, waiting for more of it: what shows the
+// loading circle once it plays (watch_page.dart's checkStall).
+//
+// Neither of mpv's usual words can say it alone. media_kit's "buffering" follows mpv's
+// core-idle, which is on while a track or a copy starts, after a seek and in moments the picture
+// goes on. And the film's time (time-pos) moves only as each new picture shows: a picture held on
+// screen while the sound plays on (a film with a variable frame rate, a still scene, a slow
+// decode) leaves it standing, and a check made while the app's thread was busy comes before the
+// times waiting to be heard. Either way the circle sat over a film that was playing.
+//
+// So the film is held when its time hasn't moved for [after] and mpv, asked then ([ask]), says
+// it's waiting to fill its store (paused-for-cache), or says the sound hasn't moved either since
+// it was asked a moment before. What's waiting to be heard is heard first, so a time that came
+// while the app's thread was busy counts. Any move of the time ([moved]) shows it isn't held, at
+// once.
+class StallWatch {
+  StallWatch({required this.ask, DateTime Function()? clock}) : now = clock ?? DateTime.now {
+    _moved = now();
+  }
+
+  // mpv's own word, asked only once the time has stood [after]: whether it's paused to fill its
+  // store, and where the sound is (seconds; null when it doesn't say).
+  final Future<({bool cachePaused, double? sound})> Function() ask;
+  final DateTime Function() now;
+
+  static const after = Duration(milliseconds: 600);
+  // How often [check] is meant to come.
+  static const every = Duration(milliseconds: 200);
+
+  late DateTime _moved;
+  double? _sound;
+  bool _asking = false;
+  // Counts the checks made while not playing: an answer that comes after one is let go.
+  int _stops = 0;
+  bool held = false;
+
+  // The film's time moved: a new picture showed. True when it was held until now.
+  bool moved() {
+    _moved = now();
+    _sound = null;
+    final was = held;
+    held = false;
+    return was;
+  }
+
+  // Going on from a pause, or a copy starting: the time is given [after] to move before it counts
+  // as standing.
+  void restart() => moved();
+
+  // About every [every]: whether the film is held now. [playing]: it's meant to be moving (under
+  // way, not paused by the viewer, not at its end).
+  Future<bool> check({required bool playing}) async {
+    if (!playing) {
+      _sound = null;
+      _stops++;
+      return held = false;
+    }
+    final stops = _stops;
+    if (now().difference(_moved) < after || _asking) return held;
+    _asking = true;
+    final ({bool cachePaused, double? sound}) said;
+    try {
+      // Times that came while the app's thread was busy are heard first.
+      await Future<void>.delayed(Duration.zero);
+      if (now().difference(_moved) < after) return held;
+      said = await ask();
+    } on Object {
+      return held;
+    } finally {
+      _asking = false;
+    }
+    // Paused (or ended) while mpv was asked: its answer is of a film no longer meant to move.
+    if (stops != _stops) return held;
+    // The time moved while mpv was asked.
+    if (now().difference(_moved) < after) return held;
+    if (said.cachePaused) return held = true;
+    final sound = said.sound, before = _sound;
+    // A copy with no sound: a picture held on screen can't be told from a film held, and mpv
+    // isn't waiting for its store, so it isn't taken as held.
+    if (sound == null) return held = false;
+    _sound = sound;
+    // The first reading of the sound: told apart from the next.
+    if (before == null) return held;
+    // The sound plays on under a picture held on screen: not held.
+    if ((sound - before).abs() > 0.01) return held = false;
+    return held = true;
+  }
+}

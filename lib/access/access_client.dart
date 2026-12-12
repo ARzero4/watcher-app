@@ -152,13 +152,24 @@ class Answer {
   // The service itself saying this device is signed out, or its account disabled: its own JSON
   // answer, not a proxy's page or a 404 while it's being deployed.
   bool get refused => (http == 401 && code == 'SIGNED_OUT') || (http == 403 && code == 'DISABLED');
-  Map<String, dynamic> get _error => (data['error'] as Map<String, dynamic>?) ?? const {};
+  // The service's error, {code, message}; anything else in its place (a proxy's {"error": "…"})
+  // says nothing more than the status.
+  Map<String, dynamic> get _error => switch (data['error']) {
+    final Map<String, dynamic> e => e,
+    _ => const {},
+  };
   // The device holding the account's place, when the service names it (DEVICE_LIMIT).
   String? get device => _error['device'] is String ? _error['device'] as String : null;
-  String? get code => _error['code'] as String?;
+  String? get code => switch (_error['code']) {
+    final String c => c,
+    _ => null,
+  };
   String get message => http == 0
       ? 'Can’t reach Watcher. Check your connection and try again.'
-      : (_error['message'] as String?) ?? 'Something went wrong. Try again.';
+      : switch (_error['message']) {
+          final String m => m,
+          _ => 'Something went wrong. Try again.',
+        };
 }
 
 // A Retry-After header's wait: seconds, or a date (measured from the answer's own Date). Null

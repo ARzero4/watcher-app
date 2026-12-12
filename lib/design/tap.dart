@@ -10,7 +10,7 @@ import 'package:flutter/services.dart'
 import 'package:flutter/widgets.dart';
 
 import '../android/host.dart';
-import '../input/controller.dart' show Buzz, Controllers;
+
 import 'display_size.dart';
 import 'tokens.dart';
 
@@ -182,10 +182,7 @@ class _TapState extends State<Tap> {
   // controller's Y is the second thing at once (a poster's options).
   KeyEventResult onKey(FocusNode _, KeyEvent e) {
     if (e.logicalKey == LogicalKeyboardKey.gameButtonY) {
-      if (e is KeyDownEvent) {
-        Controllers.shared.buzz(Buzz.hold);
-        widget.onHold?.call();
-      }
+      if (e is KeyDownEvent) widget.onHold?.call();
       return KeyEventResult.handled;
     }
     if (!okKeys.contains(e.logicalKey)) return KeyEventResult.ignored;
@@ -194,7 +191,6 @@ class _TapState extends State<Tap> {
       holding?.cancel();
       holding = Timer(_hold, () {
         held = true;
-        Controllers.shared.buzz(Buzz.hold);
         widget.onHold?.call();
       });
     } else if (e is KeyUpEvent) {

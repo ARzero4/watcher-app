@@ -1,4 +1,5 @@
 // The site's design values (src/styles/tokens.css), kept under the same names.
+import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:flutter/widgets.dart';
@@ -89,6 +90,14 @@ const phoneWidth = 720.0;
 bool onTv = false;
 // A phone or a tablet, not a TV.
 bool handheld = false;
+
+// Whether Watcher tells of new episodes here: only on an Android phone or tablet, where its daily
+// job runs (android/host.dart), never on a TV or a computer. Notify on a series and Settings' New
+// episodes show only then.
+bool get notifies => notifiesHere ?? (Platform.isAndroid && !onTv);
+// Stands in for the device (tests).
+@visibleForTesting
+bool? notifiesHere;
 
 // Whether a screen this size gets the phone's pages: a narrow window, or a phone or small tablet
 // turned sideways, whose short side is still a phone's. Never a TV, whose short side is small in

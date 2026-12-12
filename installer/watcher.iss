@@ -70,6 +70,9 @@ Type: files; Name: "{app}\vk_swiftshader.dll"
 Type: files; Name: "{app}\zlib.dll"
 ; Windows 10 and 11 have their own (System32), which Flutter's ANGLE already uses.
 Type: files; Name: "{app}\d3dcompiler_47.dll"
+; The gamepads package's plugin, gone with it. (The SDL controller list it read went with the
+; flutter_assets and licences folders above.)
+Type: files; Name: "{app}\gamepads_windows_plugin.dll"
 
 [Files]
 ; Everything in the package, the licences folder and the Visual C++ runtime included. The runtime
@@ -94,12 +97,57 @@ Filename: "{app}\watcher.exe"; Description: "{cm:LaunchProgram,Watcher}"; Flags:
 ; Watcher updating itself runs this installer silently: it opens again once the update is in.
 Filename: "{app}\watcher.exe"; Flags: nowait; Check: WizardSilent
 
-[UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM watcher-torrent.exe"; Flags: runhidden; RunOnceId: "StopTorrentHelper"
-; Downloaded films and Watcher's own data go with the app, as they do on a phone.
-Filename: "{app}\watcher.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveFilmsAndData"
-
 [Code]
+const
+  CopiesKey = 'Software\dev.abhiman\watcher\Copies';
+
+// Every Watcher that has run on this PC notes its path under CopiesKey (windows\runner\main.cpp):
+// the installed one, a portable one, a development build. They all keep their data in the same
+// folder, so it stays while another of them is still there.
+function OtherCopy(): Boolean;
+var
+  Names: TArrayOfString;
+  I: Integer;
+  Own: String;
+begin
+  Result := False;
+  Own := ExpandConstant('{app}\watcher.exe');
+  if RegGetValueNames(HKCU, CopiesKey, Names) then
+    for I := 0 to GetArrayLength(Names) - 1 do
+      if (CompareText(Names[I], Own) <> 0) and FileExists(Names[I]) then
+        Result := True;
+end;
+
+// Watcher's own data goes with it (watcher.exe --uninstall --remove-data, run before its files
+// are removed), and the films it downloaded only if the viewer says so, kept by default and in a
+// silent uninstall. Films in a folder the viewer chose always stay. (Uninstall logs of older
+// versions also run a plain "watcher.exe --uninstall", which does nothing now.)
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Params, Ask: String;
+  ResultCode: Integer;
+begin
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM watcher-torrent.exe', '', SW_HIDE,
+    ewWaitUntilTerminated, ResultCode);
+  if OtherCopy() then
+  begin
+    RegDeleteValue(HKCU, CopiesKey, ExpandConstant('{app}\watcher.exe'));
+    Exit;
+  end;
+  Params := '--uninstall --remove-data';
+  Ask := 'Also delete the films Watcher downloaded?' + #13#10 + #13#10 + 'Only films in ' +
+    'Watcher''s own folder (Downloads\Watcher) are deleted. Films in a folder you chose always stay.';
+  if not UninstallSilent and
+      (SuppressibleMsgBox(Ask, mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES) then
+    Params := Params + ' --delete-films';
+  Exec(ExpandConstant('{app}\watcher.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  RegDeleteKeyIncludingSubkeys(HKCU, CopiesKey);
+  RegDeleteKeyIfEmpty(HKCU, 'Software\dev.abhiman\watcher');
+  RegDeleteKeyIfEmpty(HKCU, 'Software\dev.abhiman');
+end;
+
 // Uninstalling while Watcher is open would leave behind the files it holds. It waits until
 // Watcher is closed (the mutex windows\runner\main.cpp holds while it runs), or stops if asked
 // to. Setup itself doesn't ask: Watcher updating itself starts it just as it closes, and the

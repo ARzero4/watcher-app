@@ -1,8 +1,8 @@
 // New episodes of the series someone follows, told in a notification on an Android phone or
 // tablet (coming.dart's newEpisodesFor finds them). Looked at only while Watcher is away from the
 // screen: when a newer catalogue takes over, and when Android's daily job (EpisodeJob.kt) wakes
-// Watcher still running in the background. On screen, Coming soon's badge says it. Each episode
-// is told once; what was told, and since when, is kept on this device.
+// Watcher still running in the background. Each episode is told once; what was told, and since
+// when, is kept on this device.
 import 'dart:convert';
 import 'dart:io';
 
@@ -86,8 +86,8 @@ class NewEpisodeAlerts {
   static EpisodeNote noteFor(List<FollowedEpisode> fresh, String Function(String slug) name) {
     final series = {for (final e in fresh) e.slug};
     // One series opens its oldest new episode in the player (fresh is oldest first); several
-    // open Coming soon, where they're all listed.
-    final place = series.length == 1 ? watchHref(fresh.first.slug, fresh.first.ep) : '/coming';
+    // open My list.
+    final place = series.length == 1 ? watchHref(fresh.first.slug, fresh.first.ep) : '/list';
     if (fresh.length == 1) {
       final e = fresh.single;
       final named = e.name == null || e.name!.isEmpty ? '' : ': ${e.name}';

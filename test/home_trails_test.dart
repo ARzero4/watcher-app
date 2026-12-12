@@ -71,7 +71,6 @@ List<data.Shelf> home() => homeShelves(
   seed: film(999),
   like: films(0),
   fresh: films(30),
-  directors: films(60),
   home: data.HomePageData([shelf('popular', 100)], [shelf('drama', 130), shelf('comedy', 160)]),
 );
 
@@ -121,13 +120,11 @@ Widget continueRow(List<data.Title> movies) => Trailed(
 Widget page(List<data.Shelf> shelves, {List<data.Title>? watching}) => MaterialApp(
   home: CustomScrollView(
     slivers: [
-      SliverToBoxAdapter(
-        child: MovingShelves(
-          head: const SizedBox(height: 40),
-          router: AppRouter(),
-          shelves: shelves,
-          between: [if (watching != null) continueRow(watching)],
-        ),
+      MovingShelves(
+        head: const SizedBox(height: 40),
+        router: AppRouter(),
+        shelves: shelves,
+        between: [if (watching != null) continueRow(watching)],
       ),
     ],
   ),
@@ -145,9 +142,8 @@ Future<void> frames(WidgetTester tester, [int n = 6]) async {
   }
 }
 
-// Each trail's band, where it's laid under the page.
-Rect bandOf(WidgetTester tester, Trail trail) =>
-    tester.getRect(find.byWidgetPredicate((w) => w is TrailView && identical(w.trail, trail)));
+// Each trail's band, where the shelves' list last laid it under the page.
+Rect bandOf(WidgetTester tester, Trail trail) => trail.laid!;
 
 // A trail drawn from its posters, laid over [part]: from 0.8 of its height above it to 1.8 below.
 void drawnAt(WidgetTester tester, Trail trail, Finder part, String what) {
@@ -183,7 +179,7 @@ void main() {
       final shelves = home();
       await tester.pumpWidget(page(shelves, watching: films(500, 5)));
       await frames(tester);
-      // Your own shelves too, first: Because you watched, New on Watcher, directors you like.
+      // Your own shelves too, first: Because you watched, New on Watcher.
       final moving = tester.widgetList<Conveyor>(find.byType(Conveyor)).toList();
       expect([for (final c in moving) c.shelf.title], [for (final s in shelves) s.title]);
       expect(moving.first.shelf.title, 'Because you watched Film 999');

@@ -5,16 +5,17 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 
-import 'package:flutter/foundation.dart' show ValueNotifier, debugPrint;
+import 'package:flutter/foundation.dart' show ValueNotifier, debugPrint, visibleForTesting;
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'access/access_client.dart';
 import 'android/host.dart';
+import 'data/account_files.dart';
 import 'data/catalogue.dart';
 import 'data/catalogue_file.dart';
-import 'data/coming.dart';
+import 'data/series_alerts.dart';
 import 'data/hidden.dart';
 import 'data/source_checks.dart';
 import 'data/library.dart';
@@ -25,7 +26,6 @@ import 'data/ui_memory.dart';
 import 'data/view_choice.dart';
 import 'downloads/downloads.dart';
 import 'downloads/save_best.dart' show findCopyLike;
-import 'downloads/smart_downloads.dart';
 import 'player/streams.dart' show fetchSubtitle, findStreams;
 import 'player/subtitles_apart.dart' show findSubtitles;
 import 'player/hosts.dart';
@@ -49,6 +49,10 @@ bool fetchAloneAllowed({
 class App {
   App._(this.api, this.store, this.imageCache, this.databasePath, this.file);
 
+  // An app over these, for tests of what it does with them.
+  @visibleForTesting
+  App.over(this.api, this.store, this.imageCache, this.databasePath, this.file);
+
   final Api api;
   final Store store;
   final Directory imageCache;
@@ -69,12 +73,16 @@ class App {
 
   // What Watcher fetches by itself (its updates, newer catalogues): on a phone only on Wi-Fi,
   // or on mobile data when Settings' Mobile data says "Use freely", and never under Data Saver.
-  bool get mayFetchAlone => fetchAloneAllowed(
-    android: Platform.isAndroid,
-    onWifi: downloads.onWifi,
-    mobileData: downloads.mobileData,
-    dataSaver: network.value.dataSaver,
-  );
+  bool get mayFetchAlone =>
+      fetchAloneForTests?.call() ??
+      fetchAloneAllowed(
+        android: Platform.isAndroid,
+        onWifi: downloads.onWifi,
+        mobileData: downloads.mobileData,
+        dataSaver: network.value.dataSaver,
+      );
+  @visibleForTesting
+  bool Function()? fetchAloneForTests;
 
   // Open only once the device is signed in: that's when the file is available to it.
   Catalogue get catalogue => _catalogue ??= Catalogue(databasePath);
@@ -109,9 +117,6 @@ class App {
 
   // Counts newer catalogues taken over while the app is open, so pages read them again.
   final catalogueChanged = ValueNotifier<int>(0);
-  // What the last look for a newer catalogue in Settings came to. Kept here, as taking one over
-  // rebuilds the page and with it the row that asked.
-  final catalogueNote = ValueNotifier<String?>(null);
 
   // Puts a downloaded catalogue in place now rather than at the next start. False if the file
   // couldn't be swapped (another program holding it); then it's tried again a few minutes on,
@@ -191,16 +196,6 @@ class App {
     if (playerPrefs.get<bool>('mobileFull') != free) playerPrefs.set({'mobileFull': free});
   }
 
-  // The next episodes of a series being watched, downloaded by themselves when that's turned on.
-  late final SmartDownloads smartDownloads = SmartDownloads(
-    downloads: downloads,
-    store: store,
-    titleOf: (slug) => catalogue.title(slug),
-    seasonsOf: (slug) => catalogue.seasons(slug),
-    saver: dataSaverOn,
-  );
-  // Whether a followed series has a new episode, for the badge by My list (coming.dart).
-  late final Following following = Following(File('${store.file.parent.path}/coming.json'));
   // How the pages were left, and what the top of Home shows (ui_memory.dart).
   late final UiMemory memory = UiMemory(File('${store.file.parent.path}/ui.json'));
   late final ViewChoice views = ViewChoice(File('${store.file.parent.path}/views.json'));
@@ -246,12 +241,16 @@ class App {
     }
     store
       ..removeListener(_pushSoon)
-      ..addListener(_pushSoon);
+      ..addListener(_pushSoon)
+      // The country changed (here, or by the other device in any merge): the lists are ranked
+      // for it at once.
+      ..removeListener(_rankForRegion)
+      ..addListener(_rankForRegion);
     // A playing film's place, saved again, is told apart from the store's other changes.
     store.progressTicks
       ..removeListener(_pushSoon)
       ..addListener(_pushSoon);
-    // A TV's own Continue watching row follows this one, and Watcher's My list row there.
+    // A TV's own Continue watching row follows this one.
     AndroidHost.watchContinue(
       store,
       _titleOf,
@@ -271,8 +270,8 @@ class App {
     // coming back to the app, which pulls again), when the live stream says it changed, and
     // every 6 hours. A change takes those titles out of (or back into) everything offered.
     HiddenTitles.shared
-      ..removeListener(library.refilter)
-      ..addListener(library.refilter)
+      ..removeListener(_refilter)
+      ..addListener(_refilter)
       ..begin((headers) => api.send('GET', '/v1/hidden', headers: headers));
     // Titles about to be shown are checked for a source by the service (data/source_checks.dart).
     SourceChecks.shared.begin(
@@ -298,21 +297,25 @@ class App {
     _pushSoon();
   }
 
-  // A newer catalogue is looked for every 30 minutes while the app is open, and on coming back
-  // to it. Asking is one small request; a new catalogue downloads quietly (usually as a patch)
-  // and takes over by itself, so nobody needs the Catalogue button in Settings.
+  // A newer catalogue is looked for once signed in, every 30 minutes while the app is open, on
+  // coming back to it and on reaching Watcher again. Asking is one small request; a new catalogue
+  // downloads quietly (usually as a patch) and takes over by itself. Every look Watcher makes by
+  // itself comes through here; only the first copy, which the start screen waits for, doesn't.
   Timer? _catalogueTimer;
   DateTime _lookedForCatalogue = DateTime.fromMillisecondsSinceEpoch(0);
 
-  void lookForCatalogue() {
-    // Not before the first copy (the start screen fetches that), not twice for one waiting
-    // to take over, not while Watcher can't be reached, not on a phone's mobile data or under
-    // Data Saver (mayFetchAlone), and not more than every 5 minutes.
-    if (!file.present || file.ready || offline.value || !mayFetchAlone) return;
+  // Not before the first copy (the start screen fetches that), not twice for one waiting to take
+  // over, not while Watcher can't be reached, and not on a phone's mobile data or under Data
+  // Saver (mayFetchAlone).
+  bool get _mayLookForCatalogue => file.present && !file.ready && !offline.value && mayFetchAlone;
+
+  // And not more than every 5 minutes. Done once the look (and any download) is.
+  Future<void> lookForCatalogue() async {
+    if (!_mayLookForCatalogue) return;
     final now = DateTime.now();
     if (now.difference(_lookedForCatalogue) < const Duration(minutes: 5)) return;
     _lookedForCatalogue = now;
-    unawaited(updateCatalogue());
+    await file.update();
   }
 
   // A newer catalogue downloads quietly and takes over soon after, with no restart: at the next
@@ -328,22 +331,39 @@ class App {
   Future<void> signOut() async {
     // Waited for, a few seconds at most: sent after the sign-in has gone, it would be refused.
     await flushSync().timeout(const Duration(seconds: 5), onTimeout: () {});
-    // A send still under way belongs to this account: from here it stops at its next step
-    // rather than take this account's copy into the next one's (_send).
-    _signIns++;
+    stopSync();
     await api.signOut();
-    // Nothing is tried again for an account that's gone from here, nor sent later.
+    signOuts.value++;
+  }
+
+  // The account is gone from here (signed out, or the service refused this device): a send
+  // still under way stops at its next step rather than take this account's copy into the next
+  // one's (_send), and nothing is tried again or sent later without a session.
+  void stopSync() {
+    _signIns++;
     _retry?.cancel();
     _pending?.cancel();
     _failures = 0;
-    signOuts.value++;
   }
 
   // Counts sign-outs, so a send begun for one account never carries on into the next.
   int _signIns = 0;
 
-  Future<void> updateCatalogue() async {
-    await file.update();
+  // Signed in as [username]: the list and progress become theirs (Store.belongTo), and so do the
+  // files each person keeps on this device (account_files.dart), read again from there.
+  void belongTo(String? username) {
+    final from = store.owner;
+    store.belongTo(username);
+    if (username == null || from == null || from == username) return;
+    try {
+      parkAccountFiles(store.file.parent.path, from: from, to: username, prefs: playerPrefs);
+    } on Object {
+      // A folder that can't be made: the files stay as they are, tried at the next switch.
+    }
+    searches.reload();
+    memory.reload();
+    views.reload();
+    SeriesAlerts.shared.reload();
   }
 
   // Not at every page opened after a swap that couldn't happen: a few minutes on.
@@ -356,8 +376,20 @@ class App {
   // For Android's daily look for new episodes: a newer catalogue, put in place if it can be,
   // fetched only where Watcher may fetch by itself (mayFetchAlone).
   Future<void> _freshen() async {
-    if (file.present && !file.ready && !offline.value && mayFetchAlone) await updateCatalogue();
+    if (_mayLookForCatalogue) await file.update();
     takeCatalogueIfFree();
+  }
+
+  // Not before the catalogue has come (a new device's first start signs in, and so begins here,
+  // before it has one): the library would open a file that isn't there yet.
+  void _refilter() {
+    if (file.present) library.refilter();
+  }
+
+  // Not on a new device's first start, before the catalogue has come. Nothing when the country
+  // is the one ranked for already (Library.rank).
+  void _rankForRegion() {
+    if (file.present) library.rank(store.region);
   }
 
   // Takes in the account's copy. False when it couldn't be read.
@@ -366,8 +398,7 @@ class App {
     _heard(answer);
     if (!answer.ok) return false;
     store.merge(answer.data);
-    // Not on a new device's first start, before the catalogue has come.
-    if (file.present) library.rank(store.region);
+    _rankForRegion();
     // Films downloaded while the service couldn't be reached get their subtitles now.
     unawaited(downloads.saveMissingSubtitles());
     return true;
@@ -441,7 +472,12 @@ class App {
   // never overwrite each other. The save names the copy it was made from, and one the other
   // device changed meanwhile is refused (412): it's read and taken in again, and sent once more.
   // A change made while sending is sent next, or, when it's only progress, when its wait ends.
-  Future<void> _push() => _pushing = _send();
+  // A send asked for while one is under way (a wait ending mid-send) is that one: a flush or
+  // sign-out waiting on it then waits for the send still going, not one that returned at once.
+  Future<void> _push() => _sending ? (_pushing ?? Future.value()) : (_pushing = _send());
+
+  @visibleForTesting
+  Future<void> pushNow() => _push();
 
   Future<void> _send() async {
     if (_sending) return;
@@ -565,7 +601,12 @@ class App {
         freed.addAll(
           await tidyTitles(
             catalogue: databasePath,
-            kept: titlesKept(store.list, store.progress, store.parked),
+            kept: titlesKept(
+              store.list,
+              store.progress,
+              store.parked,
+              downloaded: [for (final d in downloads.items) d.slug],
+            ),
             prefs: playerPrefs,
             skips: skipStore,
           ),
@@ -577,22 +618,21 @@ class App {
     return freed;
   }
 
-  // The Windows uninstaller runs `watcher.exe --uninstall`, so downloaded films and everything
-  // else Watcher kept go with the app, as they do on a phone. Only files Watcher saved itself
-  // are deleted, never a folder someone chose for downloads.
-  static Future<void> removeEverything() async {
+  // The Windows uninstaller runs `watcher.exe --uninstall --remove-data`, so everything Watcher
+  // kept goes with the app. Downloaded films go only when the viewer said so there ([films]),
+  // and only from Watcher's own folder, never a folder someone chose for downloads
+  // (Downloads.removeOnUninstall).
+  static Future<void> removeEverything({bool films = false}) async {
     final support = await getApplicationSupportDirectory();
     final cache = await getApplicationCacheDirectory();
-    try {
-      final saved = jsonDecode(await File('${support.path}/downloads.json').readAsString());
-      for (final j in ((saved as Map<String, dynamic>)['items'] as List? ?? const [])) {
-        await Downloads.deleteFiles(Download.fromJson(j as Map<String, dynamic>));
-      }
-      final films = (await getDownloadsDirectory())?.path;
-      if (films != null) await _deleteIfEmpty(Directory('$films${Platform.pathSeparator}Watcher'));
-    } on Object {
-      // Nothing was downloaded, or the list can't be read: the films stay where they are.
-    }
+    final downloaded = (await getDownloadsDirectory())?.path;
+    final own = downloaded == null ? null : '$downloaded${Platform.pathSeparator}Watcher';
+    await Downloads.removeOnUninstall(
+      File('${support.path}/downloads.json'),
+      own: own,
+      films: films,
+    );
+    if (own != null) await _deleteIfEmpty(Directory(own));
     for (final dir in [
       support,
       cache,
@@ -657,6 +697,8 @@ class App {
     await file.adoptUpdate();
     await file.dropIfBroken();
     final saved = Platform.environment['WATCHER_STORE'] ?? '${support.path}/watcher.json';
+    // Which series' new episodes are told (data/series_alerts.dart).
+    SeriesAlerts.shared.open(File('${File(saved).parent.path}/series-alerts.json'));
     return App._(api, Store(File(saved)), cache, path, file);
   }
 }

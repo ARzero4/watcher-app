@@ -3,6 +3,26 @@ What's new in Watcher
 Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
 
 
+1.0.22  (12 December)
+
+- Films start much sooner, most of all from busy hosts and debrid accounts.
+- The loading circle no longer shows while a film is playing.
+- Esc (or a controller's B) pauses first; press it again to leave the player.
+- My list is one list: a bar on each poster shows how much you've watched.
+- Home's big film is chosen in Settings: one film (Interstellar to start), a new pick each day,
+  or a random one.
+- Settings is narrower and easier to read, and each section opens on its own page.
+- Home and search open faster, and long shelves scroll more smoothly.
+- Watcher asks to send notifications only when you turn on something that needs them.
+- Phones: the rotate button is gone, the touch lock can be undone, Start over sits at the bottom
+  middle, and pasting an invite code works.
+- Simpler: Year in review, the Coming soon page, follow bells, the phone remote, smart downloads
+  and controllers on computers are gone.
+- Torrents only download: Watcher no longer shares pieces with others.
+- Many smaller fixes: downloads wait and retry when a host is busy, a stuck catalogue update
+  recovers by itself, and the catalogue waits for Wi-Fi on mobile data.
+
+
 1.0.21  (9 December)
 
 - Home: every shelf moves except Continue watching, and every shelf has its glowing trail.

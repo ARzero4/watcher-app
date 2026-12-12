@@ -1,5 +1,5 @@
 // Films saved to this device: a queue that downloads a few at a time, each in several parts at
-// once, with a speed limit, and picks up where it stopped after a restart.
+// once, and picks up where it stopped after a restart.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -151,8 +151,11 @@ class Download {
       : 0;
   bool get inPieces => kind == 'hls' || kind == 'dash';
   // Where an HLS or DASH download keeps its pieces until they're joined: its own, by its ID, as
-  // two downloads can share a name once one's ending changes.
-  String get piecesFolder => '${file.replaceFirst(RegExp(r'\.[a-z0-9]+$'), '')}.$id.pieces';
+  // two downloads can share a name once one's ending changes. Noted once it's made ([piecesAt]),
+  // so a film that then moves to another name ("Film (2)") still finds its pieces.
+  String? piecesAt;
+  String get piecesFolder =>
+      piecesAt ?? '${file.replaceFirst(RegExp(r'\.[a-z0-9]+$'), '')}.$id.pieces';
   Duration? get left =>
       speed > 0 && total > 0 ? Duration(seconds: ((total - received) / speed).round()) : null;
   String get saveAs => ep == null ? slug : '$slug/$ep';
@@ -175,6 +178,7 @@ class Download {
     if (subtitles.isNotEmpty) 'subtitles': [for (final x in subtitles) x.toJson()],
     if (subtitlesAsked) 'subtitlesAsked': true,
     'language': language,
+    'piecesAt': ?piecesAt,
     'pieces': pieces,
     'piecesDone': piecesDone,
     'ep': ep,
@@ -219,6 +223,7 @@ class Download {
         ]
         ..subtitlesAsked = j['subtitlesAsked'] == true
         ..language = j['language'] as String?
+        ..piecesAt = j['piecesAt'] as String?
         ..pieces = j['pieces'] as int? ?? 0
         ..piecesDone = j['piecesDone'] as int? ?? 0
         ..total = j['total'] as int? ?? 0
@@ -238,33 +243,6 @@ class Download {
         ];
 }
 
-// Shares a speed limit between every connection. Zero means no limit, and then nothing is waited
-// for at all (see [on]).
-class _Limiter {
-  int perSecond = 0;
-  double _tokens = 0;
-  DateTime _last = DateTime.now();
-
-  bool get on => perSecond > 0;
-
-  Future<void> take(int n) async {
-    while (perSecond > 0) {
-      final now = DateTime.now();
-      _tokens = min(
-        perSecond.toDouble(),
-        _tokens + now.difference(_last).inMicroseconds / 1e6 * perSecond,
-      );
-      _last = now;
-      if (_tokens >= n || _tokens >= perSecond) {
-        _tokens -= n;
-        return;
-      }
-      final wait = ((n - _tokens) / perSecond * 1000).ceil().clamp(5, 1000);
-      await Future<void>.delayed(Duration(milliseconds: wait));
-    }
-  }
-}
-
 // Why a download couldn't be added, said to the viewer.
 class DownloadProblem implements Exception {
   const DownloadProblem(this.message);
@@ -282,12 +260,24 @@ String _cantWrite(Object e) => e is FileSystemException && diskFull(e)
 
 // A file or folder name every system takes: no marks they refuse, no dots or spaces at the end
 // (Windows drops them, and ".." means the folder above), and none of the names Windows keeps
-// for devices, such as CON or COM1, even before an ending.
-String safeName(String text) {
-  final name = text
-      .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '')
-      .trim()
-      .replaceFirst(RegExp(r'[. ]+$'), '');
+// for devices, such as CON or COM1, even before an ending. At most [most] characters, and never
+// more than half again as many bytes, so with its endings (" (2).sound.mp4.part", a pieces
+// folder's ID) it stays inside the 255 bytes a name may have.
+String safeName(String text, {int most = 120}) {
+  var name = text.replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '').trim();
+  final bytes = most * 3 ~/ 2;
+  if (name.length > most || utf8.encode(name).length > bytes) {
+    final kept = StringBuffer();
+    var length = 0;
+    for (final c in name.runes) {
+      final char = String.fromCharCode(c);
+      length += utf8.encode(char).length;
+      if (kept.length + char.length > most || length > bytes) break;
+      kept.write(char);
+    }
+    name = kept.toString().trim();
+  }
+  name = name.replaceFirst(RegExp(r'[. ]+$'), '');
   if (name.isEmpty) return 'Untitled';
   final device = RegExp(r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])$', caseSensitive: false);
   return device.hasMatch(name.split('.').first.trim()) ? '_$name' : name;
@@ -360,6 +350,9 @@ class _Job {
   // DASH tracks that are one whole file, being fetched in parts, with the note of what each has.
   final tracks = <(_Span, _Saved)>[];
   bool stopped = false;
+  // Past waiting for a change of download folder ([Downloads._repointing]): where it saves is
+  // settled.
+  bool begun = false;
   // Done once the job has let go of every file it had open.
   final settled = Completer<void>();
 
@@ -840,9 +833,87 @@ const mobileDataLines = {
 
 class Downloads extends ChangeNotifier {
   Downloads(this.file) {
+    _read();
+    // Failed downloads that were waiting to be tried again carry on waiting for what's left of
+    // their wait, or are tried at once when it ran out while the app was closed.
+    for (final d in items) {
+      if (d.state == DownloadState.failed && d.retryAt != null) _armRetry(d);
+    }
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+    scheduleMicrotask(pump);
+  }
+
+  // How the saved list is read: a test has it fail.
+  @visibleForTesting
+  static String Function(File file) readList = (file) => file.readAsStringSync();
+
+  // The saved list couldn't be read (a virus scanner holding it a moment, say). It isn't taken
+  // for an empty one, which the next save would write over: nothing is saved until it's read,
+  // which is tried again every few seconds. What was added meanwhile stays, after what it holds.
+  bool _unread = false;
+  Timer? _rereading;
+  // The settings were changed since the app started, so a list read late doesn't undo that.
+  bool _settingsChanged = false;
+
+  void _read() {
+    final String text;
     try {
-      final saved = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
-      // One at a time: a damaged item is skipped, and the rest kept.
+      text = readList(file);
+    } on PathNotFoundException {
+      // Nothing saved yet.
+      return;
+    } on FileSystemException {
+      _unread = true;
+      _rereading ??= Timer.periodic(const Duration(seconds: 3), (_) => _readAgain());
+      return;
+    }
+    _take(text);
+  }
+
+  void _readAgain() {
+    var text = '';
+    try {
+      text = readList(file);
+    } on PathNotFoundException {
+      // Gone meanwhile: there's nothing to keep.
+    } on FileSystemException {
+      return;
+    }
+    _rereading?.cancel();
+    _rereading = null;
+    _unread = false;
+    final added = items;
+    items = [];
+    if (text.isNotEmpty) _take(text, settings: !_settingsChanged);
+    items.addAll(added.where((d) => !items.any((i) => i.id == d.id)));
+    for (final d in items) {
+      if (d.state == DownloadState.failed && d.retryAt != null && !_retries.containsKey(d.id)) {
+        _armRetry(d);
+      }
+    }
+    save();
+    pump();
+  }
+
+  @visibleForTesting
+  void readAgain() => _readAgain();
+
+  // The saved list's items and settings. A list that isn't one (damaged) is kept beside it as
+  // .bad, so nothing in it is lost for good, and the downloads start again from an empty one.
+  void _take(String text, {bool settings = true}) {
+    final Map<String, dynamic> saved;
+    try {
+      saved = jsonDecode(text) as Map<String, dynamic>;
+    } on Object {
+      try {
+        File('${file.path}.bad').writeAsStringSync(text, flush: true);
+      } on FileSystemException {
+        // Nowhere to keep it.
+      }
+      return;
+    }
+    // One at a time: a damaged item is skipped, and the rest kept.
+    try {
       for (final j in (saved['items'] as List? ?? const [])) {
         try {
           items.add(Download.fromJson(j as Map<String, dynamic>));
@@ -850,10 +921,15 @@ class Downloads extends ChangeNotifier {
           // Left out.
         }
       }
+    } on Object {
+      // No list of items in it.
+    }
+    if (!settings) return;
+    try {
       final settings = (saved['settings'] as Map? ?? const {}).cast<String, Object?>();
-      // Boost and "Downloads at once" are no longer choices: older lists' values are dropped,
-      // and the defaults (4 parts, 3 at once) used.
-      if (settings['limit'] case final int n) limit = n;
+      // Boost, "Downloads at once", the speed limit and smart downloads are no longer choices:
+      // older lists' values are dropped as the list is next saved, and the defaults (4 parts, 3
+      // at once, no limit) used. Episodes smart downloads saved stay as any download does.
       if (settings['folder'] case final String f) folder = f;
       // One "Mobile data" choice; an older list's "Only on Wi-Fi" maps onto it.
       if (MobileData.values.asNameMap()[settings['mobileData']] case final m?) {
@@ -862,26 +938,16 @@ class Downloads extends ChangeNotifier {
       } else if (settings['wifiOnly'] case final bool w) {
         mobileData = w ? MobileData.wifi : MobileData.save;
       }
-      if (settings['smart'] case final bool w) smart = w;
       if (saved['held'] case final String h) held = h;
     } on Object {
-      // Nothing saved yet, or a damaged list: start again rather than refuse to open.
+      // Damaged settings: the defaults.
     }
-    // Failed downloads that were waiting to be tried again carry on waiting for what's left of
-    // their wait, or are tried at once when it ran out while the app was closed.
-    for (final d in items) {
-      if (d.state == DownloadState.failed && d.retryAt != null) _armRetry(d);
-    }
-    _limiter.perSecond = limit;
-    _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
-    scheduleMicrotask(pump);
   }
 
   final File file;
   List<Download> items = [];
   int boost = 4;
   int atOnce = 3;
-  int limit = 0;
   String folder = '';
   // Phones: what Watcher may do on mobile data (MobileData). Downloads wait for Wi-Fi with
   // MobileData.wifi. The phone reports the connection through setNetwork; anywhere else it's
@@ -893,16 +959,12 @@ class Downloads extends ChangeNotifier {
   bool mobileDataChosen = false;
   bool get wifiOnly => mobileData == MobileData.wifi;
   set wifiOnly(bool on) => mobileData = on ? MobileData.wifi : MobileData.save;
-  // Smart downloads (smart_downloads.dart): the next episodes of a series being watched come by
-  // themselves, and watched ones go a week after.
-  bool smart = false;
   bool onWifi = !Platform.isAndroid;
   final _jobs = <String, _Job>{};
   // Downloads whose job hasn't finished winding down, stopped or not.
   final _unsettled = <String, _Job>{};
   // Copies being added (see _keyOf), so a second tap doesn't add the same one twice.
   final _adding = <String>{};
-  final _limiter = _Limiter();
   int _lastId = 0;
   // Torrent downloads' addresses at the helper, which keeps each film until it's let go.
   final _kept = <String, String>{};
@@ -1014,8 +1076,10 @@ class Downloads extends ChangeNotifier {
     }
   }
 
-  Future<String> get place async {
-    if (folder.isNotEmpty) return folder;
+  Future<String> get place async => folder.isNotEmpty ? folder : await _ownPlace();
+
+  // Watcher's own downloads folder, where films go until another is chosen.
+  static Future<String> _ownPlace() async {
     // A phone keeps films in the app's own storage, which needs no permission and goes with
     // the app if it's removed.
     final base = Platform.isAndroid
@@ -1056,40 +1120,83 @@ class Downloads extends ChangeNotifier {
   static const _droppedWithin = Duration(minutes: 1);
 
   // A full disk or a locked file leaves the list in memory: downloads carry on regardless.
-  void save() => _saved.now(_listText());
+  void save() {
+    if (!_unread) _saved.now(_listText());
+  }
 
   late final _saved = _Saved(file);
 
   String _listText() => jsonEncode({
     'items': items.map((d) => d.toJson()).toList(),
-    'settings': {'limit': limit, 'folder': folder, 'mobileData': mobileData.name, 'smart': smart},
+    'settings': {'folder': folder, 'mobileData': mobileData.name},
     'held': held,
   });
 
-  void setSettings({
-    int? boost,
-    int? atOnce,
-    int? limit,
-    String? folder,
-    bool? wifiOnly,
-    MobileData? mobileData,
-    bool? smart,
-  }) {
-    this.smart = smart ?? this.smart;
-    this.boost = boost ?? this.boost;
-    this.atOnce = atOnce ?? this.atOnce;
-    this.limit = limit ?? this.limit;
-    this.folder = folder ?? this.folder;
-    if (wifiOnly != null) this.wifiOnly = wifiOnly;
+  void setSettings({String? folder, MobileData? mobileData}) {
+    if (folder != null && folder != this.folder) {
+      final was = this.folder;
+      this.folder = folder;
+      _repointing = _repoint(was);
+    }
     if (mobileData != null) {
       this.mobileData = mobileData;
       mobileDataChosen = true;
     }
-    _limiter.perSecond = this.limit;
+    _settingsChanged = true;
     _hold();
     save();
     notifyListeners();
     pump();
+  }
+
+  // Downloads that haven't started have nothing on disk yet: when the download folder changes,
+  // they go to the new one (in the same show and season folders) rather than fill the old drive.
+  // A job about to start waits for this before it looks at where it saves ([_run]).
+  Future<void> _repointing = Future<void>.value();
+
+  Future<void> _repoint(String was) async {
+    await _repointing;
+    final String from, to;
+    try {
+      from = was.isNotEmpty ? was : await _ownPlace();
+      to = await place;
+    } on Object {
+      return;
+    }
+    final sep = Platform.pathSeparator;
+    final root = from.endsWith(sep) ? from : '$from$sep';
+    if (from == to || to.startsWith(root)) return;
+    var moved = false;
+    for (final d in items.toList()) {
+      if (d.state == DownloadState.done || !nothingSaved(d) || !d.file.startsWith(root)) continue;
+      if (_unsettled[d.id]?.begun ?? false) continue;
+      if (File('${d.file}.part').existsSync() || Directory(d.piecesFolder).existsSync()) continue;
+      final rest = d.file.substring(root.length);
+      final ending = RegExp(r'\.[a-z0-9]+$').firstMatch(rest)?[0] ?? '';
+      final base = '$to$sep${rest.substring(0, rest.length - ending.length)}';
+      var path = '$base$ending';
+      for (var n = 2; _taken(path, d); n++) {
+        path = '$base ($n)$ending';
+      }
+      final left = File(d.file).parent;
+      d.file = path;
+      moved = true;
+      // The show and season folders made for it when it was added, when that leaves them empty.
+      if (d.ep == null) continue;
+      var folder = left;
+      for (var up = 0; up < 2 && folder.path.startsWith(root); up++) {
+        try {
+          await folder.delete();
+        } on FileSystemException {
+          break;
+        }
+        folder = folder.parent;
+      }
+    }
+    if (moved) {
+      save();
+      notifyListeners();
+    }
   }
 
   // The phone's connection changed. Off Wi-Fi, what's downloading goes back to waiting.
@@ -1199,8 +1306,9 @@ class Downloads extends ChangeNotifier {
     }
     if (taken()) return false;
     const clean = safeName;
+    // A long title is cut short before its episode or year, which stay.
     final name = [
-      title,
+      clean(title, most: 100),
       if (ep != null)
         () {
           final [season, episode] = ep.split(':');
@@ -1299,13 +1407,24 @@ class Downloads extends ChangeNotifier {
     for (final (i, ep) in eps.indexed) {
       final saveAs = '$slug/$ep';
       if (_adding.contains(saveAs) || entryFor(saveAs) != null) continue;
-      for (final old in items.where((d) => d.saveAs == saveAs).toList()) {
-        unawaited(remove(old));
+      // A failed one goes first, files and all, so its deleting can't catch the new one's.
+      final old = items.where((d) => d.saveAs == saveAs).toList();
+      if (old.isNotEmpty) {
+        _adding.add(saveAs);
+        try {
+          for (final d in old) {
+            await remove(d);
+          }
+        } finally {
+          _adding.remove(saveAs);
+        }
+        if ((_removals[slug] ?? 0) != removedBefore) break;
+        if (entryFor(saveAs) != null) continue;
       }
       final own = i == 0 ? first : null;
       var into = '$root$sep${safeName(title)}';
       if ((seasons ?? 1) > 1) into = '$into${sep}Season ${ep.split(':').first}';
-      final base = safeName('$title ${_episodeTag(ep)}');
+      final base = safeName('${safeName(title, most: 100)} ${_episodeTag(ep)}');
       final type = _typeOf(own ?? like);
       var path = '$into$sep$base.$type';
       for (var n = 2; _taken(path); n++) {
@@ -1368,11 +1487,11 @@ class Downloads extends ChangeNotifier {
   // each, and none of them looked up or started after. [deleteFile] says, for each, whether its
   // files go (all by default).
   Future<void> removeAll(List<Download> going, {bool Function(Download d)? deleteFile}) async {
-    final running = <_Job>[];
+    final running = <Download, _Job>{};
     for (final d in going) {
       _jobs.remove(d.id)?.stop();
       _noRetry(d);
-      if (_unsettled[d.id] case final job?) running.add(job..stop());
+      if (_unsettled[d.id] case final job?) running[d] = job..stop();
       _letGo(d);
       items.remove(d);
       if (d.ep != null) _removals[d.slug] = (_removals[d.slug] ?? 0) + 1;
@@ -1381,13 +1500,34 @@ class Downloads extends ChangeNotifier {
     notifyListeners();
     pump();
     await Future.wait([
-      for (final job in running)
-        job.settled.future.timeout(const Duration(seconds: 10), onTimeout: () {}),
+      for (final d in going)
+        if (deleteFile?.call(d) ?? true) _deleteOnceLetGo(d, running[d]),
     ]);
-    for (final d in going) {
-      if (deleteFile?.call(d) ?? true) await deleteFiles(d);
-    }
   }
+
+  // Windows won't delete a file that's still open, so a running job lets go of its files first.
+  // One stuck (a host that won't let go) is given a few seconds, then its files are tried anyway,
+  // and again as soon as it lets go, so a part of many gigabytes is never left behind. A file or
+  // folder a download in the list uses now (one added again under the same name) stays.
+  Future<void> _deleteOnceLetGo(Download d, _Job? running) async {
+    if (running == null) return deleteFiles(d, keep: _inUse);
+    final settled = running.settled.future;
+    final let = await settled
+        .then((_) => true)
+        .timeout(const Duration(seconds: 10), onTimeout: () => false);
+    await deleteFiles(d, keep: _inUse);
+    if (!let) unawaited(settled.then((_) => deleteFiles(d, keep: _inUse)));
+  }
+
+  // A file or folder a download in the list writes or keeps.
+  bool _inUse(String path) => items.any(
+    (x) =>
+        x.file == path ||
+        '${x.file}.part' == path ||
+        x.audio == path ||
+        x.piecesFolder == path ||
+        x.subtitles.any((t) => t.path == path),
+  );
 
   // Puts a finished film in place under its name, with its sound beside it when that's apart.
   // A name can be held by a file Watcher can't see, so it looked free: one Watcher saved in a
@@ -1404,11 +1544,16 @@ class Downloads extends ChangeNotifier {
     FileSystemException? first;
     for (var n = 1; n <= 20; n++) {
       final to = n == 1 ? base : '$plain ($n)';
-      if (n > 1 &&
-          (to == base ||
-              _taken('$to$filmEnd', d) ||
-              soundEnd != null && _taken('$to$soundEnd', d))) {
+      if (n > 1 && to == base) continue;
+      // Never over a file that's there (one that came since the download was added, under its
+      // own name too: a rename would replace it without a word).
+      if (at.path != '$to$filmEnd' && _taken('$to$filmEnd', d) ||
+          soundEnd != null && _taken('$to$soundEnd', d)) {
         continue;
+      }
+      // Without a name of its own for the sound, there's nothing else to try.
+      if (sound != null && soundEnd == null && _taken(audio!, d)) {
+        throw FileSystemException('The sound’s name is taken', audio);
       }
       try {
         if (at.path != '$to$filmEnd') at = await at.rename('$to$filmEnd');
@@ -1489,7 +1634,7 @@ class Downloads extends ChangeNotifier {
   // Everything stops, with the reason shown, until the viewer resumes it: Android ended the
   // downloads' time in the background (six hours a day from Android 15), so carrying on unseen
   // would only be stopped by Android a little later. A failed download waiting to be tried again
-  // is paused too, so nothing starts again by itself; nor do smart downloads while it holds.
+  // is paused too, so nothing starts again by itself.
   void holdFor(String reason) {
     for (final d in items) {
       final retrying = d.state == DownloadState.failed && d.retryAt != null;
@@ -1545,10 +1690,7 @@ class Downloads extends ChangeNotifier {
     notifyListeners();
     pump();
     if (!deleteFile) return;
-    // Windows won't delete a file that's still open, so the job lets go of its parts first. One
-    // stuck waiting on a host is given a few seconds, then the files are tried anyway.
-    await running?.settled.future.timeout(const Duration(seconds: 10), onTimeout: () {});
-    await deleteFiles(d);
+    await _deleteOnceLetGo(d, running);
   }
 
   // Nothing of it is here yet: removing it loses nothing, so it's asked about by Undo, not first.
@@ -1673,20 +1815,62 @@ class Downloads extends ChangeNotifier {
     if (at != null) unawaited(Torrents.shared.then((t) => t?.close(at)));
   }
 
-  // Everything one download put on disk: the film, its sound and any unfinished parts.
-  static Future<void> deleteFiles(Download d) async {
+  // Everything one download put on disk: the film, its sound and any unfinished parts, but what
+  // [keep] says to leave. A file held a moment (a virus scanner looking at it as it closed) is
+  // tried a few times.
+  static Future<void> deleteFiles(Download d, {bool Function(String path)? keep}) async {
     for (final path in [d.file, '${d.file}.part', ?d.audio, for (final x in d.subtitles) x.path]) {
-      try {
-        await File(path).delete();
-      } on FileSystemException {
-        // Already gone, or the player still has it open.
-      }
+      if (!(keep?.call(path) ?? false)) await _deleteHeld(File(path));
     }
+    if (!(keep?.call(d.piecesFolder) ?? false)) await _deleteHeld(Directory(d.piecesFolder));
+    await _leaveShow(d);
+  }
+
+  // Uninstalling (Windows): what the downloads in the list at [list] left. Unfinished parts go,
+  // as nothing can finish them now. Finished films, with their sound and subtitles, go only when
+  // the viewer said so ([films]), and only from Watcher's own folder ([own]): a folder the viewer
+  // chose is never touched.
+  static Future<void> removeOnUninstall(File list, {String? own, required bool films}) async {
+    final List<Object?> saved;
     try {
-      await Directory(d.piecesFolder).delete(recursive: true);
-    } on FileSystemException {
-      // Never had pieces.
+      saved = (jsonDecode(await list.readAsString()) as Map)['items'] as List? ?? const [];
+    } on Object {
+      // Nothing was downloaded, or the list can't be read: everything stays where it is.
+      return;
     }
+    final sep = Platform.pathSeparator;
+    final root = own == null ? null : (own.endsWith(sep) ? own : '$own$sep').toLowerCase();
+    bool ours(String path) => root != null && path.toLowerCase().startsWith(root);
+    for (final j in saved) {
+      final Download d;
+      try {
+        d = Download.fromJson(j as Map<String, dynamic>);
+      } on Object {
+        continue;
+      }
+      if (films && ours(d.file)) {
+        await deleteFiles(d);
+        continue;
+      }
+      await _deleteHeld(File('${d.file}.part'));
+      if (d.state != DownloadState.done) await _deleteHeld(Directory(d.piecesFolder));
+    }
+  }
+
+  static Future<void> _deleteHeld(FileSystemEntity e) async {
+    for (var tries = 1; ; tries++) {
+      try {
+        await (e is Directory ? e.delete(recursive: true) : e.delete());
+        return;
+      } on FileSystemException {
+        // Gone already, or held: a held one is tried again a few times.
+        if (tries >= 5 || !await e.exists()) return;
+      }
+      await Future<void>.delayed(Duration(milliseconds: 200 * tries));
+    }
+  }
+
+  static Future<void> _leaveShow(Download d) async {
     // An episode's season and show folders go with their last episode. Only empty ones are
     // removed, so nothing else in them is ever touched.
     if (d.ep != null) {
@@ -1736,7 +1920,7 @@ class Downloads extends ChangeNotifier {
     }
     // The progress, every few seconds, away from the screen's thread and only when it changed.
     if (++_ticks % 5 == 0) {
-      _saved.soon(_listText());
+      if (!_unread) _saved.soon(_listText());
       for (final job in _jobs.values) {
         for (final (span, note) in job.tracks) {
           note.soon(jsonEncode(span.toJson()));
@@ -1769,6 +1953,10 @@ class Downloads extends ChangeNotifier {
     _unsettled[d.id] = job;
     final had = d.received;
     try {
+      // The download folder changed a moment ago: this may save to the new one.
+      await _repointing;
+      job.begun = true;
+      if (job.stopped) throw _Stopped();
       // An episode queued with its season or series: its copy is looked up now.
       if (d.url.isEmpty) {
         final finder = copyFinder, like = d.like;
@@ -1834,8 +2022,17 @@ class Downloads extends ChangeNotifier {
         unflushed: d._unflushed,
       );
       // Only what the parts say is written counts: anything that arrived after the list was
-      // last saved (the app closed mid-write) is fetched again.
-      if (d.ranges) d._seen = d.received = d.parts.fold(0, (n, p) => n + p[2]);
+      // last saved (the app closed mid-write) is fetched again. A host that sends no parts sends
+      // the film again from its start, so nothing of it counts yet.
+      if (d.ranges) {
+        d._seen = d.received = d.parts.fold(0, (n, p) => n + p[2]);
+      } else {
+        d._unflushed.clear();
+        for (final p in d.parts) {
+          p[2] = 0;
+        }
+        d._seen = d.received = 0;
+      }
       await _fetchAll(job, address, part, span);
       if (job.stopped) return;
       if (!d.ranges) d.total = span.total;
@@ -2428,6 +2625,9 @@ class Downloads extends ChangeNotifier {
       // Each connection keeps the film open from one part to the next: opening and closing a
       // large file for every part is slow where a virus scanner looks at each close.
       final writer = _Writer(together);
+      // Counted out of [live] as it gives up, before it waits on anything, so of two failing
+      // together the second sees it's the last and fails the download with its reason.
+      var counted = true;
       var waits = 0;
       // Whether the host has taken this connection before: one turned away after that was only
       // unlucky in its moment, unlike one the host never took.
@@ -2461,7 +2661,9 @@ class Downloads extends ChangeNotifier {
             if (!alone) waits++;
             rest = _busyRest(busy, soon: alone || served, waits: waits);
           } on Object catch (e) {
-            if (_lasting(e) || live <= 1) queue.failed(e);
+            live--;
+            counted = false;
+            if (_lasting(e) || live <= 0) queue.failed(e);
             await writer.sync(span, queue);
             return;
           } finally {
@@ -2472,7 +2674,7 @@ class Downloads extends ChangeNotifier {
           if (rest != null) await _rest(job, rest, until: () => !queue.open);
         }
       } finally {
-        live--;
+        if (counted) live--;
         try {
           await writer.sync(span, queue);
           await writer.file?.close();
@@ -2543,7 +2745,6 @@ class Downloads extends ChangeNotifier {
         reading = true;
         await for (var chunk in body.timeout(_idle)) {
           if (job.stopped || queue.error != null) throw _Stopped();
-          if (_limiter.on) await _limiter.take(chunk.length);
           // Nothing past the part's end, which is the next part's. The end can come closer
           // while this runs, when another connection takes the back half.
           if (span.ranges && chunk.length > queue.left(p)) {
@@ -2586,7 +2787,7 @@ class Downloads extends ChangeNotifier {
         if (keepsWaiting(d.kind, e)) attempt = 0;
         if (attempt >= _tries) rethrow;
         await _flush(d, raf, gathered, p, span);
-        await Future<void>.delayed(retryUnit * (2 << attempt));
+        await _rest(job, retryUnit * (2 << attempt));
       } finally {
         // What arrived is kept, also when stopped or cut off. A film that comes whole is made
         // sure of on disk at once; one in parts with its connection's next flush.
@@ -2621,7 +2822,24 @@ class Downloads extends ChangeNotifier {
   // time, then joined in order into one file each.
   Future<void> _runPieces(_Job job, String address) async {
     final d = job.item;
-    Future<Fetched> fetch(String url) => fetchText(url, d.headers, client: _http(job));
+    // A list the host turns away for now (busy, or failing) is asked again a few times, longer
+    // apart each time, or as long as a busy host asks; a stop cuts the wait short. Still turned
+    // away, the download fails as one the host was busy for, and is tried again later.
+    Future<Fetched> fetch(String url) async {
+      for (var attempt = 1; ; attempt++) {
+        try {
+          return await fetchText(url, d.headers, client: _http(job));
+        } on PlaylistUnavailable catch (e) {
+          if (job.stopped) throw _Stopped();
+          final busy = e.status == 429 || e.status == 503;
+          final asked = busy ? _retryAfter(e.retryAfter) : null;
+          if (attempt >= _tries) throw busy ? _Busy(asked) : HttpException('${e.status}');
+          await _rest(job, asked ?? retryUnit * (2 << attempt));
+          if (job.stopped) throw _Stopped();
+        }
+      }
+    }
+
     // The sound chosen the first time is the one a resumed download carries on with.
     final speaks = d.language ??= soundFor(d.slug);
     // The sharpest picture this device decodes smoothly, not simply the sharpest.
@@ -2651,6 +2869,11 @@ class Downloads extends ChangeNotifier {
       save();
     } else {
       d.audio = plan.audio == null ? null : '$base.sound.${plan.audio!.type}';
+    }
+    // Where its pieces go is noted with it: the film may yet move to another name.
+    if (d.piecesAt == null) {
+      d.piecesAt = d.piecesFolder;
+      save();
     }
     final folder = Directory(d.piecesFolder);
     final tracks = [('v', plan.video), if (plan.audio != null) ('a', plan.audio!)];
@@ -2959,7 +3182,7 @@ class Downloads extends ChangeNotifier {
         if (_lasting(e)) rethrow;
         if (job.stopped) throw _Stopped();
         if (attempt >= _tries) rethrow;
-        await Future<void>.delayed(retryUnit * (2 << attempt));
+        await _rest(job, retryUnit * (2 << attempt));
         d.error = '';
       }
     }
@@ -3023,7 +3246,6 @@ class Downloads extends ChangeNotifier {
         reading = true;
         await for (final chunk in body.timeout(_idle)) {
           if (job.stopped) throw _Stopped();
-          if (_limiter.on) await _limiter.take(chunk.length);
           gathered.add(chunk);
           if (gathered.length >= _gather) await _write(raf, gathered);
           got += chunk.length;
@@ -3050,7 +3272,7 @@ class Downloads extends ChangeNotifier {
         if (_lasting(e)) rethrow;
         if (job.stopped) throw _Stopped();
         if (attempt >= _tries) rethrow;
-        await Future<void>.delayed(retryUnit * (2 << attempt));
+        await _rest(job, retryUnit * (2 << attempt));
       } finally {
         await _flush(d, raf, gathered, null);
         await raf?.close();
@@ -3087,7 +3309,6 @@ class Downloads extends ChangeNotifier {
       reading = true;
       await for (final chunk in body.timeout(_idle)) {
         if (job.stopped) throw _Stopped();
-        if (_limiter.on) await _limiter.take(chunk.length);
         buffer.add(chunk);
         if (count) d.received += chunk.length;
       }
@@ -3104,6 +3325,7 @@ class Downloads extends ChangeNotifier {
   @override
   void dispose() {
     _ticker.cancel();
+    _rereading?.cancel();
     for (final t in _retries.values) {
       t.cancel();
     }

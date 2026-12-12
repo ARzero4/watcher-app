@@ -4,11 +4,12 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/data/catalogue.dart' as data;
 import 'package:watcher/player/audio.dart' show Surround;
+import 'package:watcher/player/engine.dart' show OutsidePlayer;
 import 'package:watcher/player/net_speed.dart';
 import 'package:watcher/player/prefs.dart';
 import 'package:watcher/player/stream_info.dart';
 import 'package:watcher/player/streams.dart';
-import 'package:watcher/player/watch_page.dart' show WatchPageState;
+import 'package:watcher/player/watch_page.dart' show WatchPageState, nextCopyAfter, swipeChanges;
 
 Stream stream(
   String url, {
@@ -167,6 +168,29 @@ void main() {
     expect(PlayerPrefs(file).get<int>('subSize'), 130);
   });
 
+  test('a damaged settings file: values of the wrong kind and bad ratios are left out', () {
+    final dir = Directory.systemTemp.createTempSync('watcher-prefs');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final file = File('${dir.path}/player.json')
+      ..writeAsStringSync('{"speed": "fast", "muted": 1, "aspect": "16:0", "subSize": 120}');
+    final prefs = PlayerPrefs(file);
+    expect(prefs.number('speed'), 1.0);
+    expect(prefs.get<bool>('muted'), isFalse);
+    expect(prefs.get<String>('aspect'), '');
+    expect(prefs.get<int>('subSize'), 120);
+    file.writeAsStringSync('{"aspect": "x:y"}');
+    expect(PlayerPrefs(file).get<String>('aspect'), '');
+    file.writeAsStringSync('{"aspect": "21:9"}');
+    expect(PlayerPrefs(file).get<String>('aspect'), '21:9');
+    // A ratio that doesn't read is the film's own, never an error or a division by zero.
+    expect(pictureScale(zoom: 1, aspect: '4:0', width: 1920, height: 1080), (1.0, 1.0));
+    expect(pictureScale(zoom: 1, aspect: 'wide', width: 1920, height: 1080), (1.0, 1.0));
+    expect(
+      bestFit(aspect: '1:', width: 1920, height: 1080, screenWidth: 1920, screenHeight: 1080),
+      'cover',
+    );
+  });
+
   test('settings no longer offered are dropped, and the sound and intro ones mapped', () {
     final dir = Directory.systemTemp.createTempSync('watcher-prefs');
     addTearDown(() => dir.deleteSync(recursive: true));
@@ -199,7 +223,7 @@ void main() {
     expect(old.number('brightness'), 1.3);
     expect(old.soundStyle, 'music');
     expect(old.intros, 'auto');
-    expect(old.get<bool>('loadPaused'), isTrue, reason: 'read only as its default now');
+    expect(old.values.containsKey('loadPaused'), isFalse, reason: 'no longer read at all');
     // Night mode wins, then Clearer voices, then a preset's bands; custom bands are Normal.
     expect(open({'nightMode': true, 'voiceBoost': true}).soundStyle, 'night');
     expect(
@@ -296,12 +320,6 @@ void main() {
     expect(episodeLabel('2:5'), 'Season 2, episode 5');
     expect(leftOut({'torrent': 2, 'insecure': 1}), '2 torrents and 1 on an insecure link');
     expect(languageName('hin'), 'Hindi');
-    expect(parseTime('1:02:03'), 3723);
-    expect(parseTime('90'), 90);
-    expect(parseTime('1:x'), isNull);
-    // Far too long to be a time: no overflow, just no time.
-    expect(parseTime('9' * 25), isNull);
-    expect(parseTime('1:${'9' * 20}'), isNull);
   });
 
   test('the next episode runs on into the next season, past specials', () {
@@ -339,6 +357,46 @@ void main() {
     expect(groups.last.name, 'Your files');
     expect(groups.first.items.first.id, '2');
     expect(groups.first.matched, isTrue);
+  });
+
+  test('another player is handed only a web address or a file, never what reads as an option', () {
+    expect(OutsidePlayer.takes('https://cdn.example/film.mkv'), isTrue);
+    expect(OutsidePlayer.takes('http://127.0.0.1:4000/film/1/0'), isTrue);
+    expect(OutsidePlayer.takes('file:///home/a/film.mkv'), isTrue);
+    expect(OutsidePlayer.takes(Platform.isWindows ? r'C:\films\a.mkv' : '/films/a.mkv'), isTrue);
+    for (final bad in [
+      '',
+      '--lua=evil.lua',
+      '-I dummy',
+      '--http-proxy=x https://a',
+      'magnet:?xt=urn:btih:abc',
+      'relative/film.mkv',
+      'https://',
+      'https://a.example/x\n--y',
+    ]) {
+      expect(OutsidePlayer.takes(bad), isFalse, reason: bad);
+    }
+  });
+
+  test('a copy switched to mid-film that won\'t play goes back to the one that played', () {
+    const order = ['a', 'b', 'c', 'd'];
+    // Playing a, the last copy chosen: back to a, not past the end (which closed the film).
+    expect(nextCopyAfter(order, at: 3, failed: 'd', played: 'a', broken: {'d'}), 0);
+    // Playing c, a copy before it chosen: back to c, not on to those that failed already.
+    expect(nextCopyAfter(order, at: 0, failed: 'a', played: 'c', broken: {'a', 'b'}), 2);
+    // The copy that was playing is the one that failed: on down the list, past broken ones.
+    expect(nextCopyAfter(order, at: 0, failed: 'a', played: 'a', broken: {'a', 'b'}), 2);
+    // Nothing played yet: the next one not broken; none left is past the end.
+    expect(nextCopyAfter(order, at: 1, failed: 'b', broken: {'b', 'c'}), 3);
+    expect(nextCopyAfter(order, at: 2, failed: 'c', broken: {'c', 'd'}), 4);
+    // The copy played failed before too: not gone back to.
+    expect(nextCopyAfter(order, at: 3, failed: 'd', played: 'a', broken: {'a', 'd'}), 4);
+  });
+
+  test('brightness swipes only where brightness can be set', () {
+    expect(swipeChanges(100, 1000, android: true), 'light');
+    expect(swipeChanges(900, 1000, android: true), 'volume');
+    expect(swipeChanges(100, 1000, android: false), 'volume');
   });
 
   test('picture and sound settings', () {

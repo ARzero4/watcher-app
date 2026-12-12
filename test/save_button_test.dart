@@ -1,4 +1,4 @@
-// The Download button says "Already in Downloads" once everything it saves is there, downloading
+// The Download button says "In Downloads" once everything it saves is there, downloading
 // or done, and then opens Downloads instead of looking for another copy.
 import 'dart:convert';
 import 'dart:io';

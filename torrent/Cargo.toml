@@ -11,7 +11,9 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 anyhow = "1"
-librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+# disable-upload: nothing is shared with peers (no pieces offered, none sent), so nothing is
+# left seeding, even while a film downloads.
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
 # Only the parts used: both kinds of runtime, the macros, sockets, locks, timers and reading and
 # writing (with the program's own input, src/main.rs).
 tokio = { version = "1", features = [

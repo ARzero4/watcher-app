@@ -2,13 +2,20 @@
 // actions under Play and what a screen reader hears of it, the overview beside the facts, the
 // episodes' heading with the season choice beside it and rows that keep a name with its year and
 // length; and the bugs around it: "More from" past seven on a wide window, the filter panel's
-// People box, and poster captions' surnames.
+// People box, a person's heading and toolbar, and poster captions' surnames.
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:watcher/browse/browse_page.dart' show Intro, PageHeading;
+import 'package:watcher/browse/dropdown.dart' show Dropdown;
+import 'package:watcher/design/chip_row.dart';
 import 'package:watcher/browse/person_page.dart';
+import 'package:watcher/browse/results_view.dart' show ViewSwitch;
+import 'package:watcher/data/people.dart' show Credit;
+import 'package:watcher/data/view_choice.dart';
 import 'package:watcher/data/catalogue.dart' as data;
 import 'package:watcher/data/catalogue.dart' show surnameOf;
 import 'package:watcher/design/tap.dart';
@@ -16,6 +23,7 @@ import 'package:watcher/design/tokens.dart';
 import 'package:watcher/home/home_page.dart' show heroHeight;
 import 'package:watcher/home/widgets.dart';
 import 'package:watcher/main.dart' show tvOverscan;
+import 'package:watcher/shell/router.dart';
 import 'package:watcher/title/episodes.dart';
 import 'package:watcher/title/title_hero.dart';
 import 'package:watcher/title/title_menu.dart';
@@ -34,7 +42,7 @@ data.Title film(int i, {List<String> director = const ['Someone Else']}) => data
   poster: null,
 );
 
-// Every action, as a film out with a trailer, another device on and everything off.
+// Every action, as a film out with a trailer and everything off.
 List<TitleAction> everyAction({bool series = false}) => [
   for (final what in TitleDo.values)
     if (describe(what, on: what == TitleDo.myList, series: series) case final d)
@@ -132,18 +140,11 @@ void main() {
       bool saved,
       bool inList,
       bool watched,
-      bool favourite,
-      int rating,
+      bool onHome,
       bool followed,
-      bool otherDevice,
+      bool notifies,
     })
-    now({
-      bool out = true,
-      bool series = false,
-      bool noSource = false,
-      bool otherDevice = false,
-      int rating = 0,
-    }) => (
+    now({bool out = true, bool series = false, bool noSource = false, bool notifies = true}) => (
       out: out,
       series: series,
       noSource: noSource,
@@ -152,10 +153,9 @@ void main() {
       saved: false,
       inList: true,
       watched: false,
-      favourite: false,
-      rating: rating,
+      onHome: false,
       followed: false,
-      otherDevice: otherDevice,
+      notifies: notifies,
     );
     List<TitleDo> kinds(List<(TitleDo, bool)> l) => [for (final (k, _) in l) k];
 
@@ -166,11 +166,8 @@ void main() {
         TitleDo.trailer,
         TitleDo.watched,
         TitleDo.onHome,
-        TitleDo.like,
-        TitleDo.notForMe,
       ]);
       expect(titleDos(now()).first, (TitleDo.myList, true));
-      expect(kinds(titleDos(now(otherDevice: true))).last, TitleDo.otherDevice);
     });
 
     test('a series is marked in its episodes, and is told of new ones', () {
@@ -179,24 +176,67 @@ void main() {
       expect(l, contains(TitleDo.notify));
     });
 
-    test('one not out yet: nothing to download, watch or play elsewhere; Notify', () {
-      final l = kinds(titleDos(now(out: false, otherDevice: true)));
+    test('a film not out yet: nothing to download or watch, and no Notify', () {
+      final l = kinds(titleDos(now(out: false)));
       expect(l, isNot(contains(TitleDo.download)));
       expect(l, isNot(contains(TitleDo.watched)));
-      expect(l, isNot(contains(TitleDo.otherDevice)));
-      expect(l, contains(TitleDo.notify));
+      expect(l, isNot(contains(TitleDo.notify)));
+      expect(kinds(titleDos(now(out: false, series: true))), contains(TitleDo.notify));
+    });
+
+    test('no Notify where nothing notifies: a TV, a computer', () {
+      expect(kinds(titleDos(now(series: true, notifies: false))), isNot(contains(TitleDo.notify)));
+      expect(
+        kinds(titleDos(now(out: false, series: true, notifies: false))),
+        isNot(contains(TitleDo.notify)),
+      );
+    });
+
+    testWidgets('Download turns while it looks for a copy, and a second press does nothing', (
+      tester,
+    ) async {
+      setScreen(tester, const Size(1366, 768), 1);
+      final looking = Completer<void>();
+      var presses = 0;
+      final d = describe(TitleDo.download, on: false);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: TitleActionRow(
+              actions: [
+                TitleAction(
+                  what: TitleDo.download,
+                  label: d.label,
+                  tip: d.tip,
+                  icon: d.icon,
+                  act: () {
+                    presses++;
+                    return looking.future;
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.bySemanticsLabel('Download'));
+      await tester.pump();
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      await tester.tap(find.bySemanticsLabel('Download'));
+      await tester.pump();
+      expect(presses, 1);
+      looking.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.byIcon(Icons.download_outlined), findsOneWidget);
+    });
+
+    test('Download in Downloads says so, as the episode list and notes do', () {
+      expect(describe(TitleDo.download, on: true).label, 'In Downloads');
     });
 
     test('no source: nothing to download', () {
       expect(kinds(titleDos(now(noSource: true))), isNot(contains(TitleDo.download)));
-    });
-
-    test('I like this and Not for me light as rated', () {
-      expect(
-        titleDos(now(rating: 1)),
-        containsAll([(TitleDo.like, true), (TitleDo.notForMe, false)]),
-      );
-      expect(titleDos(now(rating: -1)), contains((TitleDo.notForMe, true)));
     });
 
     testWidgets('a screen reader hears each one\'s name and whether it\'s on', (tester) async {
@@ -211,14 +251,14 @@ void main() {
         tester.getSemantics(find.bySemanticsLabel('My list')),
         isSemantics(label: 'My list', isButton: true, hasToggledState: true, isToggled: true),
       );
+      // On Home can't be turned off, only another title put there: a button saying what it does.
       expect(
-        tester.getSemantics(find.bySemanticsLabel('On Home')),
-        isSemantics(label: 'On Home', isButton: true, hasToggledState: true, isToggled: false),
+        tester.getSemantics(find.bySemanticsLabel('Show on my Home')),
+        isSemantics(label: 'Show on my Home', isButton: true, hasToggledState: false),
       );
       // A button says what it does.
       expect(find.bySemanticsLabel('Download'), findsOneWidget);
       expect(find.bySemanticsLabel('Watch trailer'), findsOneWidget);
-      expect(find.bySemanticsLabel('Play on another device'), findsOneWidget);
       // The label under each isn't read twice.
       expect(find.bySemanticsLabel('Trailer'), findsNothing);
       handle.dispose();
@@ -300,16 +340,15 @@ void main() {
         ),
       );
       final row = [
-        for (final l in ['My list', 'Download', 'Watch trailer', 'On Home', 'More'])
+        for (final l in ['My list', 'Download', 'Watch trailer', 'Show on my Home', 'More actions'])
           tester.getRect(find.bySemanticsLabel(l)),
       ];
       expect(row.map((r) => r.top).toSet(), hasLength(1), reason: 'one row');
-      expect(find.text('Not for me'), findsNothing);
-      await tester.tap(find.bySemanticsLabel('More'));
+      expect(find.text('Mark as watched'), findsNothing);
+      await tester.tap(find.bySemanticsLabel('More actions'));
       await tester.pumpAndSettle();
-      expect(find.text('Not for me'), findsOneWidget);
       expect(find.text('Mark as watched'), findsOneWidget);
-      expect(find.text('Play on another device'), findsOneWidget);
+      expect(find.text('Notify me of new episodes'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });
@@ -594,26 +633,43 @@ void main() {
   });
 
   group('a person\'s page', () {
-    testWidgets('roles scroll on one line on a phone, kinds are one pill', (tester) async {
-      setScreen(tester, const Size(412, 915), 2.6);
-      String chosen = '';
+    // The heading and the toolbar as the page has them: a round Play beside the name, then one
+    // row of roles | kinds, and Sort.
+    Future<void> person(
+      WidgetTester tester, {
+      List<String> roles = const ['director', 'writer', 'cast'],
+      bool both = true,
+      String name = 'Yash',
+      ValueChanged<String>? onType,
+    }) async {
+      var type = '';
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
+            backgroundColor: Tone.screen,
             body: StatefulBuilder(
-              builder: (_, set) => Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              builder: (_, set) => ListView(
                 children: [
-                  ScrollingChips(
-                    children: [
-                      for (final r in ['All roles', 'Director', 'Writer', 'Cast', 'Producer'])
-                        PersonButton(label: r, onTap: () {}),
-                    ],
+                  PageHeading(
+                    title: name,
+                    phoneTitle: true,
+                    bottom: Space.s6,
+                    intro: const Intro('16 titles · 0 watched'),
+                    beside: RoundPlay(label: 'Play SI Yugandhar', onTap: () {}),
                   ),
-                  SegmentedChoice(
-                    options: const [('', 'Both'), ('movie', 'Movies'), ('series', 'Series')],
-                    chosen: chosen,
-                    onChoose: (v) => set(() => chosen = v),
+                  PersonToolbar(
+                    roles: roles,
+                    role: '',
+                    onRole: (_) {},
+                    both: both,
+                    type: type,
+                    onType: (t) => set(() {
+                      type = t;
+                      onType?.call(t);
+                    }),
+                    sort: 'newest',
+                    onSort: (_) {},
+                    view: ViewSwitch(compact: true, choice: ViewChoice()),
                   ),
                 ],
               ),
@@ -621,15 +677,267 @@ void main() {
           ),
         ),
       );
+      await tester.pumpAndSettle();
+    }
+
+    String? focused() {
+      final at = FocusManager.instance.primaryFocus?.context;
+      return at?.findAncestorWidgetOfExactType<Tap>()?.label ??
+          at?.findAncestorWidgetOfExactType<Dropdown>()?.label;
+    }
+
+    const chipLabels = ['All roles', 'Director', 'Writer', 'Cast', 'All', 'Movies', 'Series'];
+    for (final (name, size, dpr, scale, tv) in [
+      ('phone 360', const Size(360, 780), 3.0, 1.0, false),
+      ('phone 360, text 1.6', const Size(360, 780), 3.0, 1.6, false),
+      ('phone 412', const Size(412, 915), 2.6, 1.0, false),
+      ('laptop 1366', const Size(1366, 768), 1.0, 1.0, false),
+      ('desktop 1920', const Size(1920, 1080), 1.0, 1.0, false),
+      ('wide 2560', const Size(2560, 1440), 1.0, 1.0, false),
+      ('TV', const Size(960, 540), 2.0, 1.0, true),
+    ]) {
+      testWidgets('one calm toolbar row under the heading: $name', (tester) async {
+        setScreen(tester, size, dpr);
+        onTv = tv;
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final semantics = tester.ensureSemantics();
+        await person(tester, name: scale > 1 ? 'Apichatpong Weerasethakul' : 'Yash');
+        expect(tester.takeException(), isNull);
+        final phone = phoneLayout(size);
+        final g = gutter(size.width);
+
+        // Play is a round button beside the name, the count under it.
+        final play = tester.getRect(find.byType(RoundPlay));
+        expect(play.width, moreOrLessEquals(controlHeight));
+        expect(play.height, moreOrLessEquals(controlHeight));
+        final title = tester.getRect(find.text(scale > 1 ? 'Apichatpong Weerasethakul' : 'Yash'));
+        expect(play.left, greaterThan(title.right));
+        expect(play.center.dy, moreOrLessEquals(title.center.dy, epsilon: 1));
+        expect(
+          tester.getRect(find.textContaining('16 titles · 0 watched')).top,
+          greaterThan(title.bottom),
+        );
+        expect(find.bySemanticsLabel('Play SI Yugandhar'), findsOneWidget);
+        // Named when pointed at on a computer; a TV has nothing that hovers.
+        expect(find.byType(Tooltip), tv ? findsNothing : findsOneWidget);
+        expect(find.text('Play SI Yugandhar'), findsNothing);
+
+        // Every chip and Sort on one row, all one height, under the heading.
+        final sort = tester.getRect(find.byType(Dropdown));
+        expect(sort.height, moreOrLessEquals(controlHeight));
+        expect(
+          sort.top,
+          greaterThan(tester.getRect(find.textContaining('16 titles · 0 watched')).bottom),
+        );
+        for (final c in find.byType(ListChip).evaluate()) {
+          final r = tester.getRect(find.byWidget(c.widget));
+          expect(r.height, moreOrLessEquals(controlHeight), reason: (c.widget as ListChip).label);
+          expect(r.top, moreOrLessEquals(sort.top), reason: (c.widget as ListChip).label);
+        }
+        expect(find.byType(ChipDivider), findsOneWidget);
+        expect(find.text('Both'), findsNothing);
+        // Sort, then List or Posters at the right, on the page's margin, on the same row.
+        final view = tester.getRect(find.byType(ViewSwitch));
+        expect(view.right, moreOrLessEquals(size.width - g));
+        expect(view.center.dy, moreOrLessEquals(sort.center.dy, epsilon: 1));
+        expect(sort.right, lessThan(view.left));
+        final scroll = tester.state<ScrollableState>(
+          find.descendant(of: find.byType(ChipRow), matching: find.byType(Scrollable)),
+        );
+        final first = tester.getRect(find.text('All roles'));
+        if (phone) {
+          // An icon that opens the sheet, and the chips scroll with the margin inside the row.
+          expect(sort.width, moreOrLessEquals(controlHeight));
+          expect(find.text('Newest first'), findsNothing);
+          expect(find.bySemanticsLabel('Sort by, Newest first'), findsOneWidget);
+          expect(scroll.position.maxScrollExtent, greaterThan(0));
+          expect(first.left, greaterThan(g));
+          expect(first.left, lessThan(g + Space.s5));
+          scroll.position.jumpTo(scroll.position.maxScrollExtent);
+          await tester.pumpAndSettle();
+          final last = tester.getRect(find.text('Series'));
+          expect(last.right, lessThan(sort.left));
+          await tester.tap(find.byType(Dropdown));
+          await tester.pumpAndSettle();
+          expect(find.text('Highest rated'), findsOneWidget, reason: 'the sheet');
+          await tester.tapAt(const Offset(10, 10));
+          await tester.pumpAndSettle();
+          // Back to the start, as the page opens.
+          scroll.position.jumpTo(0);
+          await tester.pumpAndSettle();
+        } else {
+          // Everything fits on a computer's row; a TV's 960 scrolls its chips, Sort kept whole.
+          expect(find.text('Newest first'), findsOneWidget);
+          if (!tv) expect(scroll.position.maxScrollExtent, 0);
+          scroll.position.jumpTo(scroll.position.maxScrollExtent);
+          await tester.pumpAndSettle();
+          expect(tester.getRect(find.text('Series')).right, lessThan(sort.left));
+          scroll.position.jumpTo(0);
+          await tester.pumpAndSettle();
+        }
+        expect(tester.takeException(), isNull);
+
+        // Focus goes Play, then along the row to Sort.
+        FocusManager.instance.primaryFocus?.unfocus();
+        final order = <String?>[];
+        for (var i = 0; i < 12; i++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pumpAndSettle();
+          final now = focused();
+          if (order.isNotEmpty && now == order.first) break;
+          if (order.isEmpty || order.last != now) order.add(now);
+        }
+        expect(order.take(chipLabels.length + 4).toList(), [
+          'Play SI Yugandhar',
+          ...chipLabels,
+          phone ? 'Sort by, Newest first' : 'Sort by',
+          'List',
+          'Posters, chosen',
+        ]);
+        // A remote along the row: each chip whole on screen as it's reached, then Sort.
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        for (var i = 0; i < 20 && focused() != 'All roles'; i++) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+          await tester.pumpAndSettle();
+        }
+        expect(focused(), 'All roles');
+        for (final label in [...chipLabels.skip(1), 'Sort by']) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+          await tester.pumpAndSettle();
+          expect(focused(), startsWith(label));
+          if (label != 'Sort by') {
+            final r = tester.getRect(find.text(label));
+            expect(r.left, greaterThanOrEqualTo(0), reason: label);
+            expect(r.right, lessThanOrEqualTo(sort.left), reason: label);
+          }
+        }
+        expect(tester.takeException(), isNull);
+        semantics.dispose();
+      });
+    }
+
+    testWidgets('only the choices there are: no roles for one, no kinds for one kind', (
+      tester,
+    ) async {
+      setScreen(tester, const Size(412, 915), 2.6);
+      await person(tester, roles: const ['cast']);
+      expect(find.text('All roles'), findsNothing);
+      expect(find.text('Cast'), findsNothing);
+      expect(find.byType(ChipDivider), findsNothing);
+      expect(find.text('Movies'), findsOneWidget);
+
+      await person(tester, roles: const ['director', 'writer'], both: false);
+      expect(find.text('All roles'), findsOneWidget);
+      expect(find.text('Movies'), findsNothing);
+      expect(find.byType(ChipDivider), findsNothing);
+
+      // Nothing to choose but the order: Sort alone at the right.
+      await person(tester, roles: const ['cast'], both: false);
+      expect(find.byType(ListChip), findsNothing);
+      expect(tester.getRect(find.byType(ViewSwitch)).right, moreOrLessEquals(412 - gutter(412)));
+      expect(tester.getRect(find.byType(Dropdown)).right, lessThan(412 - gutter(412) - 60));
       expect(tester.takeException(), isNull);
-      final tops = {
-        for (final r in ['All roles', 'Director', 'Writer']) tester.getRect(find.text(r)).top,
-      };
-      expect(tops, hasLength(1));
-      expect(find.text('All'), findsNothing, reason: 'one "All", not two');
+    });
+
+    for (final (name, size, dpr, scale, tv) in [
+      ('phone 360', const Size(360, 780), 3.0, 1.0, false),
+      ('phone 360, text 1.6', const Size(360, 780), 3.0, 1.6, false),
+      ('TV', const Size(960, 540), 2.0, 1.0, true),
+    ]) {
+      testWidgets('long cast credits wrap inside their column: $name', (tester) async {
+        setScreen(tester, size, dpr);
+        onTv = tv;
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        Credit credit(int i, String name, String part) =>
+            Credit(fold: 'p$i', name: name, role: 'cast', ord: i, slug: 'dark', part: part);
+        final credits = [
+          credit(0, 'Andreas Pietschmann', 'The Stranger / Jonas Kahnwald (adult)'),
+          credit(1, 'Daan Lennard Liebrenz', 'Mikkel Nielsen / Michael Kahnwald (young)'),
+          credit(2, 'Ryan Polly', 'Matt Black'),
+          credit(3, 'Dietrich Hollinderbäumer', 'Adam'),
+        ];
+        final phone = phoneLayout(size);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              backgroundColor: Tone.screen,
+              body: SingleChildScrollView(
+                padding: EdgeInsets.symmetric(horizontal: gutter(size.width)),
+                child: labelled(
+                  phone: phone,
+                  labelWidth: 136,
+                  label: const Text('Starring'),
+                  value: creditLinks(credits),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+        final right = size.width - gutter(size.width);
+        for (final e in find.byType(PersonLink).evaluate()) {
+          final r = tester.getRect(find.byWidget(e.widget));
+          expect(r.right, lessThanOrEqualTo(right + 0.5), reason: (e.widget as PersonLink).name);
+        }
+        // Each name, its part and its comma one run of text.
+        expect(find.textContaining('Ryan Polly'), findsOneWidget);
+        expect(find.text(', '), findsNothing);
+      });
+    }
+
+    for (final (name, size, dpr) in [
+      ('phone 360', const Size(360, 780), 3.0),
+      ('laptop 1366', const Size(1366, 768), 1.0),
+    ]) {
+      testWidgets('search\'s people on one sideways line, titles in sight under it: $name', (
+        tester,
+      ) async {
+        setScreen(tester, size, dpr);
+        final hits = [
+          for (var i = 0; i < 7; i++) (fold: 'p$i', name: 'Person Number $i', titles: 3 + i),
+        ];
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              backgroundColor: Tone.screen,
+              body: RouterScope(
+                router: AppRouter(),
+                child: ListView(
+                  children: [
+                    PeopleRow(words: 'person', router: AppRouter(), found: hits),
+                    const Text('The titles'),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(tester.takeException(), isNull);
+        final tops = {
+          for (final e in find.byType(PersonButton).evaluate())
+            tester.getRect(find.byWidget(e.widget)).top,
+        };
+        expect(tops, hasLength(1), reason: 'one line');
+        final first = tester.getRect(find.byType(PersonButton).first);
+        expect(first.left, moreOrLessEquals(gutter(size.width)));
+        expect(find.byType(ChipRow), findsOneWidget);
+        // The rest scroll into view; the titles start right under the line.
+        expect(tester.getRect(find.text('The titles')).top - first.bottom, lessThan(Space.s8 + 4));
+      });
+    }
+
+    testWidgets('a kind chip narrows to it', (tester) async {
+      setScreen(tester, const Size(1366, 768), 1);
+      String? chosen;
+      await person(tester, onType: (t) => chosen = t);
       await tester.tap(find.text('Series'));
       await tester.pump();
       expect(chosen, 'series');
+      final lit = tester.widget<ListChip>(find.widgetWithText(ListChip, 'Series'));
+      expect(lit.on, isTrue);
+      expect(tester.widget<ListChip>(find.widgetWithText(ListChip, 'All')).on, isFalse);
     });
   });
 }

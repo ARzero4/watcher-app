@@ -5,7 +5,7 @@
 // while a film plays in the mini player or Watcher is out of sight, and for good when the system
 // asks for less motion. Dragging, swiping, or a sideways wheel moves it by hand, back through
 // earlier titles too, and it carries on after a moment. A card reached with the keyboard or a
-// remote slides into view. Titles given a thumbs down, or that leave the shelf's list (no source
+// remote slides into view. Titles marked Not for me, or that leave the shelf's list (no source
 // any more), go from it at once; titles that come back join it as it moves. Its colour trail is
 // the posters smeared behind their way of travel, blurred: drawn once as the cards change, and
 // slid along with them in between, so a moving shelf draws next to nothing.
@@ -15,6 +15,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show SliverMultiBoxAdaptorParentData;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -23,7 +24,7 @@ import '../data/catalogue.dart' as data;
 import '../design/picture.dart';
 import '../player/mini_player.dart' show MiniPlayer;
 import '../design/tokens.dart';
-import 'poster_options.dart' show posterOptionsOpen;
+import 'poster_options.dart' show posterOptionsOpen, releaseCaption;
 import 'widgets.dart';
 
 const _speed = 26.0; // px per second
@@ -47,20 +48,36 @@ const _settle = 0.5; // seconds
 // How many titles that slid out of view are kept to scroll back to.
 const _pastKept = 200;
 
-double cardWidth(double window) => (window * 0.115).clamp(128, 184);
+// A card about 11.5% of the window across (128 to 184). Off a phone, a little more or less, so a
+// whole number of cards fills the window between its edge margins: at rest a shelf's cards meet
+// both margins, never a card cut at one side only.
+double cardWidth(double window) {
+  final w = (window * 0.115).clamp(128.0, 184.0);
+  if (window <= phoneWidth) return w;
+  final room = window - 2 * edge(window) + _gap;
+  return room / max(1, (room / (w + _gap)).round()) - _gap;
+}
 
-// Where a moving shelf's fade ends at each end, as a share of its width: on the page's edge, where
-// its heading starts, so a card there shows whole. It fades in over the margin, at most 160
-// points of it on a very wide window, where the cards go out of sight before the window's edge.
-double shelfFade(Size window) => gutter(window.width) / window.width;
-double shelfFadeFrom(Size window) => max(0.0, gutter(window.width) - 160) / window.width;
+// Where a shelf's heading and its cards at rest start: the page's margin, or with [bleed] (Home's
+// shelves, which run the window's whole width) the window's own edge margin, never more than 64,
+// however wide the window.
+double shelfMargin(double width, {bool bleed = false}) => bleed ? edge(width) : gutter(width);
+
+// Where a moving shelf's fade ends at each end, as a share of its width: on its margin, where its
+// heading starts, so a card there shows whole. It fades in over the margin, from the window's
+// very edge; on a page's shelves on a very wide window over at most 160 points of it, where the
+// cards go out of sight before the window's edge.
+double shelfFade(Size window, {bool bleed = false}) =>
+    shelfMargin(window.width, bleed: bleed) / window.width;
+double shelfFadeFrom(Size window, {bool bleed = false}) =>
+    bleed ? 0 : max(0.0, gutter(window.width) - 160) / window.width;
 
 // Where a shelf's cards start, at rest, along its way of moving from the end it starts at: a
 // card on the headings' left edge whichever way the shelf moves. One moving left starts there;
 // one moving right starts from the window's right side, a part of a card's step in from it, so
 // that one of its cards still lands on that edge.
-double shelfLead(double width, int direction) {
-  final g = gutter(width);
+double shelfLead(double width, int direction, {bool bleed = false}) {
+  final g = shelfMargin(width, bleed: bleed);
   if (direction > 0) return g;
   final w = cardWidth(width);
   return (width - w - g) % (w + _gap);
@@ -112,6 +129,8 @@ class Trail extends ChangeNotifier {
   int inked = 0;
   // Put away with its shelf: nothing is drawn into it or moved any more.
   bool gone = false;
+  // Where it was last laid on the window, by the shelves' list (tests).
+  Rect? laid;
 
   void slide(double dx) {
     if (!gone) shift.value = dx;
@@ -214,6 +233,8 @@ class Trail extends ChangeNotifier {
   }
 }
 
+// A trail shown on its own, outside the shelves' list (a search's row of posters): its picture on
+// a layer of its own, slid along by its shift.
 class TrailView extends StatelessWidget {
   const TrailView({super.key, required this.trail});
 
@@ -235,7 +256,7 @@ class TrailView extends StatelessWidget {
               width: box.maxWidth + 2 * trail.pad,
               height: box.maxHeight,
               fit: BoxFit.fill,
-              filterQuality: FilterQuality.medium,
+              filterQuality: FilterQuality.low,
             ),
           ),
           builder: (_, dx, child) => Transform.translate(
@@ -311,10 +332,16 @@ class Conveyor extends StatefulWidget {
     required this.onOpen,
     required this.onHead,
     this.hide,
+    this.bleed = false,
+    this.onShown,
   });
 
   final data.Shelf shelf;
-  // Titles kept off the shelf (a thumbs down), never taken.
+  // Across the window's whole width, its heading on the window's edge margin (shelfMargin).
+  final bool bleed;
+  // Told whether it has anything to show, as that changes: a shelf with nothing takes no place.
+  final ValueChanged<bool>? onShown;
+  // Titles kept off the shelf (marked Not for me), never taken.
   final bool Function(String slug)? hide;
   final Set<String> seen;
   final int direction;
@@ -327,11 +354,13 @@ class Conveyor extends StatefulWidget {
 }
 
 // Where a shelf was when its page went, kept while Watcher runs, so Back finds it as it was
-// left: the same cards, at the same place.
+// left: the same cards, at the same place. Its titles stay its own in the shelves' [seen] until
+// it's back, or until it can't be (another day, another list), when they're let go.
 class _Kept {
   _Kept(_ConveyorState s)
     : day = _today,
-      rows = s.widget.shelf.rows.length,
+      rows = _listOf(s.widget.shelf.rows),
+      seen = s.widget.seen,
       next = s.next,
       again = s.again,
       cards = s.cards,
@@ -341,11 +370,20 @@ class _Kept {
       past = [...s.past],
       ahead = [...s.ahead];
 
+  // The day, and the shelf's list (its titles in order, hashed): its order is the day's, and its
+  // cards from that list.
   final int day, rows, next, again, cards;
+  final Set<String> seen;
   final double offset;
   final List<data.Title> mine;
   final List<_Card> items, past, ahead;
+
+  // The shelf won't come back as it was: its titles are free for the shelves to take again,
+  // itself too, rather than being skipped as already shown.
+  void letGo() => seen.removeAll([for (final m in mine) m.slug]);
 }
+
+int _listOf(List<data.Title> rows) => Object.hashAll([for (final m in rows) m.slug]);
 
 final _kept = <String, _Kept>{};
 
@@ -447,17 +485,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     posters.forget(m.slug);
   }
 
-  void fill(double width, int pixels) {
-    for (var n = (width / 150).ceil() + 3; n > 0; n--) {
-      final card = take();
-      if (card == null) break;
-      items.add(card);
-      watchPoster(card.movie, pixels);
-    }
-  }
-
-  // A window grown wider shows more of the shelf: cards are added until they reach past its
-  // far edge by two, so no empty band shows at the end.
+  // Enough cards to fill the window and two more past its far edge, so no empty band shows at
+  // the end as they move; no more are built. A window grown wider gets more the same way.
   void topUp(double width) {
     final step = cardWidth(width) + _gap;
     while (lead(width) - offset.value + items.length * step < width + 2 * step) {
@@ -468,8 +497,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     }
   }
 
-  String get keptAs =>
-      '${widget.shelf.id ?? widget.shelf.href ?? widget.shelf.title}|${widget.direction}';
+  // Not by its way of moving, which a shelf above it coming or going turns round.
+  String get keptAs => widget.shelf.id ?? widget.shelf.href ?? widget.shelf.title;
 
   @override
   void initState() {
@@ -490,7 +519,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
   bool get paused => MiniPlayer.shared.docked != null || hidden;
 
   // The shelf's list changed (Home's own shelves made again, a title with no source left out or
-  // one back), or a title was kept off it (a thumbs down): the shelf takes it in as it is.
+  // one back), or a title was kept off it (Not for me): the shelf takes it in as it is.
   @override
   void didUpdateWidget(Conveyor old) {
     super.didUpdateWidget(old);
@@ -508,6 +537,13 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
       }
     }
     prune(allowed);
+    // Turned round, so it moves against its neighbours: its trail drawn again the other way.
+    if (old.direction != widget.direction) {
+      aim = 0;
+      fling = 0;
+      stale = true;
+      wake();
+    }
   }
 
   // Takes off the shelf what it may no longer show: kept off ([Conveyor.hide]), or not in
@@ -532,10 +568,15 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     wake();
   }
 
-  // The shelf as it was left, if it's the same shelf on the same day (its order is the day's).
+  // The shelf as it was left, if it's the same shelf on the same day (its order is the day's)
+  // with the same list (not another country's, or a catalogue's since).
   void restore() {
     final kept = _kept.remove(keptAs);
-    if (kept == null || kept.day != _today || kept.rows != widget.shelf.rows.length) return;
+    if (kept == null) return;
+    if (kept.day != _today || kept.rows != _listOf(widget.shelf.rows)) {
+      kept.letGo();
+      return;
+    }
     final was = kept;
     next = was.next;
     again = was.again;
@@ -546,7 +587,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     ahead.addAll(was.ahead);
     offset.value = was.offset;
     widget.seen.addAll([for (final m in mine) m.slug]);
-    // Anything given a thumbs down since stays off.
+    // Anything marked Not for me since stays off.
     prune();
   }
 
@@ -555,7 +596,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     super.didChangeDependencies();
     window = MediaQuery.sizeOf(context).width;
     if (items.isEmpty) {
-      fill(window, _pixels);
+      topUp(window);
       // A shelf with nothing to show asks for no frames at all.
       if (items.isNotEmpty && !ticker.isActive) ticker.start();
     } else {
@@ -587,7 +628,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
 
   int get _pixels => (cardWidth(window) * MediaQuery.devicePixelRatioOf(context)).round();
 
-  double lead(double width) => shelfLead(width, widget.direction);
+  double lead(double width) => shelfLead(width, widget.direction, bleed: widget.bleed);
 
   double xOf(int i, double width, double side) {
     final step = cardWidth(width) + _gap;
@@ -602,6 +643,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     if (box == null || !box.attached) return null;
     for (RenderObject? o = box; o != null; o = o.parent) {
       if (o is RenderBox && !o.hasSize) return null;
+      // A list's part not placed in it yet (just built, or moved among the others).
+      if (o.parentData case SliverMultiBoxAdaptorParentData(layoutOffset: null)) return null;
     }
     // Measured in the app's own space, which a smaller or larger display size scales on screen.
     final root = Overlay.maybeOf(context)?.context.findRenderObject();
@@ -694,7 +737,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     final w = cardWidth(window);
     final step = w + _gap;
     // Clear of the faded ends too.
-    final end = gutter(window);
+    final end = shelfMargin(window, bleed: widget.bleed);
     final room = window - 2 * end >= w + 2 * step ? step : 0.0;
     // Along the way the shelf moves, from its starting end.
     final at = lead(window) + i * step - offset.value;
@@ -821,8 +864,9 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
 
   @override
   void dispose() {
+    _kept.remove(keptAs)?.letGo();
     _kept[keptAs] = _Kept(this);
-    if (_kept.length > 40) _kept.remove(_kept.keys.first);
+    if (_kept.length > 40) _kept.remove(_kept.keys.first)?.letGo();
     page?.removeListener(wake);
     posterOptionsOpen.removeListener(wake);
     MiniPlayer.shared.removeListener(wake);
@@ -834,15 +878,27 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     super.dispose();
   }
 
+  // Whether it last said it had anything to show.
+  bool? told;
+
   @override
   Widget build(BuildContext context) {
+    if (widget.onShown case final onShown? when told != items.isNotEmpty) {
+      told = items.isNotEmpty;
+      final now = told!;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) onShown(now);
+      });
+    }
     if (items.isEmpty) return const SizedBox.shrink();
     final width = MediaQuery.sizeOf(context).width;
-    final g = gutter(width);
+    final g = shelfMargin(width, bleed: widget.bleed);
     final w = cardWidth(width);
     final side = lead(width);
-    final fade = shelfFade(MediaQuery.sizeOf(context));
-    final from = shelfFadeFrom(MediaQuery.sizeOf(context));
+    final fade = shelfFade(MediaQuery.sizeOf(context), bleed: widget.bleed);
+    final from = shelfFadeFrom(MediaQuery.sizeOf(context), bleed: widget.bleed);
+    // The Coming soon shelf's cards say when each comes out, under its name.
+    final soon = widget.shelf.id == 'soon';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -878,57 +934,65 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
                 if (!inside) wake();
               },
               // The band moves at every frame: only it is drawn again, not the page around it.
-              child: RepaintBoundary(
-                child: ShaderMask(
-                  shaderCallback: (r) => LinearGradient(
-                    colors: const [
-                      Color(0x00000000),
-                      Color(0xFF000000),
-                      Color(0xFF000000),
-                      Color(0x00000000),
-                    ],
-                    stops: [from, fade, 1 - fade, 1 - from],
-                  ).createShader(r),
-                  blendMode: BlendMode.dstIn,
-                  child: SizedBox(
-                    height: conveyorHeight(w, textScaleOf(context)),
-                    child: ClipRect(
-                      child: ValueListenableBuilder<double>(
-                        valueListenable: offset,
-                        builder: (_, at, child) => Transform.translate(
-                          offset: Offset(-widget.direction * at, 0),
-                          child: child,
-                        ),
-                        child: Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            for (final (i, card) in items.indexed)
-                              Positioned(
-                                key: ValueKey(card.id),
-                                left: xOf(i, width, side),
-                                top: Space.s2,
-                                width: w,
-                                child: RepaintBoundary(
-                                  child: Focus(
-                                    canRequestFocus: false,
-                                    skipTraversal: true,
-                                    onFocusChange: (on) {
-                                      if (on) reveal(card);
-                                    },
-                                    child: PosterCard(
-                                      movie: card.movie,
-                                      width: w,
-                                      onTap: () => widget.onOpen(card.movie),
-                                      onHover: onCardHover,
+              // Its ends fade into the page: painted over it, the page's black and the trail
+              // under it, rather than masking the moving band out of a layer of its own.
+              child: SizedBox(
+                height: conveyorHeight(w, textScaleOf(context)),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    RepaintBoundary(
+                      child: ClipRect(
+                        child: ValueListenableBuilder<double>(
+                          valueListenable: offset,
+                          builder: (_, at, child) => Transform.translate(
+                            offset: Offset(-widget.direction * at, 0),
+                            child: child,
+                          ),
+                          child: Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              for (final (i, card) in items.indexed)
+                                Positioned(
+                                  key: ValueKey(card.id),
+                                  left: xOf(i, width, side),
+                                  top: Space.s2,
+                                  width: w,
+                                  child: RepaintBoundary(
+                                    child: Focus(
+                                      canRequestFocus: false,
+                                      skipTraversal: true,
+                                      onFocusChange: (on) {
+                                        if (on) reveal(card);
+                                      },
+                                      child: PosterCard(
+                                        movie: card.movie,
+                                        width: w,
+                                        caption: soon ? releaseCaption(card.movie) : null,
+                                        onTap: () => widget.onOpen(card.movie),
+                                        onHover: onCardHover,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
+                    IgnorePointer(
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          painter: EdgeFade(
+                            from: from,
+                            fade: fade,
+                            trail: widget.trail,
+                            shelfHeight: () => context.size?.height ?? 0,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -937,6 +1001,79 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
       ],
     );
   }
+}
+
+// A moving shelf's ends fading into the page: from [from] to [fade] of its width at each end
+// (shelfFade), the page's black laid over the cards, and the trail that lies under them added
+// back in steps, so the cards fade into the page as it is there without a layer of their own.
+// [shelfHeight] is the whole shelf's (heading and cards), which its trail is laid by
+// (shelves.dart); the band it's painted over is the shelf's foot.
+class EdgeFade extends CustomPainter {
+  EdgeFade({required this.from, required this.fade, required this.trail, required this.shelfHeight})
+    : super(repaint: Listenable.merge([trail, trail.shift]));
+
+  final double from, fade;
+  final Trail trail;
+  final double Function() shelfHeight;
+
+  static const _steps = 12;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final a = from * w, b = fade * w;
+    if (b <= 0 || b <= a) return;
+    final image = trail.shown;
+    final h = shelfHeight();
+    // The trail's band in this band's space (the shelf's foot).
+    final band = Rect.fromLTWH(
+      -trail.pad + trail.shift.value,
+      -h * 0.8 - (h - size.height),
+      w + 2 * trail.pad,
+      h * 2.6,
+    );
+    for (final left in [true, false]) {
+      final edge = left
+          ? Rect.fromLTRB(0, 0, b, size.height)
+          : Rect.fromLTRB(w - b, 0, w, size.height);
+      canvas.drawRect(
+        edge,
+        Paint()
+          ..shader = LinearGradient(
+            begin: left ? Alignment.centerLeft : Alignment.centerRight,
+            end: left ? Alignment.centerRight : Alignment.centerLeft,
+            colors: const [Tone.screen, Tone.screen, Color(0x00000000)],
+            stops: [0, a / b, 1],
+          ).createShader(edge),
+      );
+      if (image == null || h <= 0 || band.width <= 0) continue;
+      final ink = Paint()
+        ..blendMode = BlendMode.plus
+        ..filterQuality = FilterQuality.low;
+      final sx = image.width / band.width, sy = image.height / band.height;
+      for (var k = 0; k < _steps; k++) {
+        final x0 = b * k / _steps, x1 = b * (k + 1) / _steps;
+        final mid = (x0 + x1) / 2;
+        final strength = mid <= a ? 1.0 : 1 - (mid - a) / (b - a);
+        if (strength <= 0) continue;
+        final dst = left
+            ? Rect.fromLTRB(x0, 0, x1, size.height)
+            : Rect.fromLTRB(w - x1, 0, w - x0, size.height);
+        final src = Rect.fromLTRB(
+          (dst.left - band.left) * sx,
+          (dst.top - band.top) * sy,
+          (dst.right - band.left) * sx,
+          (dst.bottom - band.top) * sy,
+        );
+        ink.color = Color.fromRGBO(255, 255, 255, strength);
+        canvas.drawImageRect(image, src, dst, ink);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(EdgeFade old) =>
+      old.from != from || old.fade != fade || !identical(old.trail, trail);
 }
 
 // A still row's trail (Continue watching): its cards' posters smeared and blurred as a moving

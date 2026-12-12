@@ -1,7 +1,9 @@
+// Changed for Watcher (see torrent/Cargo.toml): a file name that could reach outside the
+// torrent's folder is refused before it's used as a path (name_stays_inside).
 use std::{
     fs::OpenOptions,
     io::IoSlice,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::Context;
@@ -131,6 +133,10 @@ impl TorrentStorage for FilesystemStorage {
         for file_details in metadata.file_infos.iter() {
             let mut full_path = self.output_folder.clone();
             let relative_path = &file_details.relative_filename;
+            anyhow::ensure!(
+                name_stays_inside(relative_path),
+                "file name outside the torrent's folder: {relative_path:?}"
+            );
             full_path.push(relative_path);
 
             if file_details.attrs.padding {
@@ -166,4 +172,38 @@ impl TorrentStorage for FilesystemStorage {
         self.opened_files = files;
         Ok(())
     }
+}
+
+// Whether a torrent's file name stays inside its folder wherever this runs: only plain names, none
+// with a ':' (a drive, C:, or a stream on Windows), a control character, a name Windows keeps for
+// a device (CON, NUL, COM1...), or only dots and spaces (Windows drops trailing ones: ".. " is
+// "..").
+pub fn name_stays_inside(path: &Path) -> bool {
+    let mut parts = 0;
+    for part in path.components() {
+        let Component::Normal(part) = part else {
+            return false;
+        };
+        let Some(part) = part.to_str() else {
+            return false;
+        };
+        let trimmed = part.trim_end_matches(['.', ' ']);
+        if trimmed.is_empty() || part.contains(':') || part.chars().any(|c| c.is_control()) {
+            return false;
+        }
+        let stem = trimmed.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let numbered = |d: &str| {
+            stem.strip_prefix(d).is_some_and(|n| {
+                matches!(n.as_bytes(), [b'0'..=b'9']) || ["\u{b9}", "\u{b2}", "\u{b3}"].contains(&n)
+            })
+        };
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || numbered("COM")
+            || numbered("LPT")
+        {
+            return false;
+        }
+        parts += 1;
+    }
+    parts > 0
 }

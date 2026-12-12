@@ -12,12 +12,23 @@ enum ResultsView { list, posters }
 
 class ViewChoice extends ChangeNotifier {
   ViewChoice([this.file]) {
+    _read();
+  }
+
+  void _read() {
     try {
       final saved = file == null ? null : jsonDecode(file!.readAsStringSync());
       if (saved is Map) _chosen = _from(saved);
     } on Object {
       // Nothing chosen yet: lists start as posters.
     }
+  }
+
+  // The file again, after another account's choice was put aside (account_files.dart).
+  void reload() {
+    _chosen = null;
+    _read();
+    notifyListeners();
   }
 
   // The file's choice. One from before kept a choice for each place ("results", "mylist",

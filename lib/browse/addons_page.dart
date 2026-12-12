@@ -1,13 +1,15 @@
 // Anyone's own add-ons, as src/pages/MyAddons.jsx. They need only a manifest address, and work
 // for that account alone.
 import 'package:material_ui/material_ui.dart'
-    show InputBorder, InputDecoration, Material, MaterialType, TextField;
+    show Icons, InputBorder, InputDecoration, Material, MaterialType, TextField;
 import 'package:flutter/widgets.dart';
 
 import '../access/access_client.dart';
 import '../app.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
+import '../player/menu_parts.dart' show IconBox, RowMenuItem, showRowMenu;
+import '../shell/settings_page.dart' show SettingSwitch;
 import 'browse_page.dart';
 
 const _offers = {'stream': 'streams', 'subtitles': 'subtitles'};
@@ -83,6 +85,19 @@ class _AddonsPageState extends State<AddonsPage> {
     }),
   );
 
+  // The switch moves at once; the list as the service has it comes back after, and puts it back
+  // if the change didn't take.
+  Future<void> turn(Map<String, dynamic> a) async {
+    final on = a['enabled'] == true;
+    setState(() => a['enabled'] = !on);
+    final res = await post({
+      'action': 'change',
+      'keys': [a['key'] as String],
+      'change': on ? 'off' : 'on',
+    });
+    if (!take(res) && mounted) setState(() => a['enabled'] = on);
+  }
+
   Future<void> check(Map<String, dynamic> a) async {
     final key = a['key'] as String;
     setState(() => checking = key);
@@ -146,21 +161,38 @@ class _AddonsPageState extends State<AddonsPage> {
             rows: [
               for (final a in mine)
                 _Row(
-                  name: '${a['name']}${a['enabled'] == true ? '' : ' (off)'}',
-                  note: (a['warnings'] as List?)?.firstOrNull as String? ?? _offering(a),
+                  name: a['name'] as String? ?? '',
+                  note: checking == a['key']
+                      ? 'Checking…'
+                      : (a['warnings'] as List?)?.firstOrNull as String? ?? _offering(a),
                   narrow: width <= phoneWidth,
-                  actions: [
-                    FilterButton(
-                      label: checking == a['key'] ? 'Checking…' : 'Check',
-                      onTap: checking == a['key'] ? null : () => check(a),
+                  // On or off with a switch at the right, on a phone too; Check and Remove wait
+                  // behind its "⋯".
+                  trailing: [
+                    _Switch(
+                      name: a['name'] as String? ?? 'Add-on',
+                      on: a['enabled'] == true,
+                      onTap: () => turn(a),
                     ),
-                    FilterButton(
-                      label: a['enabled'] == true ? 'Turn off' : 'Turn on',
-                      onTap: () => change(a['key'] as String, a['enabled'] == true ? 'off' : 'on'),
-                    ),
-                    FilterButton(
-                      label: 'Remove',
-                      onTap: () => change(a['key'] as String, 'remove'),
+                    IconBox(
+                      icon: Icons.more_horiz,
+                      label: 'More for ${a['name']}',
+                      onTap: () => showRowMenu(
+                        context,
+                        heading: a['name'] as String? ?? 'Add-on',
+                        items: [
+                          RowMenuItem(
+                            label: 'Check it works',
+                            icon: Icons.task_alt,
+                            onTap: checking == a['key'] ? null : () => check(a),
+                          ),
+                          RowMenuItem(
+                            label: 'Remove',
+                            icon: Icons.delete_outline,
+                            onTap: () => change(a['key'] as String, 'remove'),
+                          ),
+                        ],
+                      ),
                     ),
                   ],
                 ),
@@ -317,17 +349,41 @@ class _Part extends StatelessWidget {
   );
 }
 
+// An add-on's switch: its row's name is what it turns on and off.
+class _Switch extends StatelessWidget {
+  const _Switch({required this.name, required this.on, required this.onTap});
+
+  final String name;
+  final bool on;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Tap(
+    onTap: onTap,
+    label: name,
+    toggled: on,
+    builder: (_, _) => SizedBox(
+      height: controlHeight,
+      child: Center(child: SettingSwitch(on: on)),
+    ),
+  );
+}
+
 class _Row extends StatelessWidget {
   const _Row({
     required this.name,
     required this.note,
     required this.narrow,
     this.actions = const [],
+    this.trailing = const [],
   });
 
   final String name, note;
   final bool narrow;
+  // Buttons with words, which go under the name on a phone.
   final List<Widget> actions;
+  // Small controls kept at the right of the row on every device.
+  final List<Widget> trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -342,23 +398,28 @@ class _Row extends StatelessWidget {
       ],
     );
     final buttons = Wrap(spacing: Space.s2, runSpacing: Space.s2, children: actions);
+    final side = [
+      for (final (i, t) in trailing.indexed) ...[SizedBox(width: i == 0 ? Space.s4 : Space.s3), t],
+    ];
     return Container(
       padding: const EdgeInsets.symmetric(vertical: Space.s3),
       decoration: const BoxDecoration(
         border: Border(bottom: BorderSide(color: Tone.rule)),
       ),
-      child: narrow
+      child: narrow && actions.isNotEmpty
           ? Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 about,
-                if (actions.isNotEmpty) ...[const SizedBox(height: Space.s2), buttons],
+                const SizedBox(height: Space.s2),
+                buttons,
               ],
             )
           : Row(
               children: [
                 Expanded(child: about),
                 if (actions.isNotEmpty) ...[const SizedBox(width: Space.s6), buttons],
+                ...side,
               ],
             ),
     );

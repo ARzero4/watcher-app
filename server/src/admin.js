@@ -34,7 +34,7 @@ function cursorOf(params, first) {
   return cursor
 }
 
-export function adminApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests, hidden }) {
+export function adminApi({ db, accounts, store, config, net, clock = Date.now, torrents, shares, requests, hidden, live = null }) {
   const started = clock()
   const once = idempotency({ db, secret: config.secret, clock })
   const devicesOf = (id) =>
@@ -174,6 +174,8 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
       const user = needPerson(id)
       const { reason } = await readBody(request)
       accounts.setStatus(user, 'disabled', checkText(reason, REASON, 'A reason'))
+      // Its live streams and its room go now, not when the stream next ends.
+      live?.drop(user.id)
       return json(person(needPerson(id)))
     }],
     ['POST', /^\/people\/([\w-]+)\/enable$/, async (_, [id]) => {
@@ -191,6 +193,7 @@ export function adminApi({ db, accounts, store, config, net, clock = Date.now, t
       if (confirm !== user.username)
         throw new AccountError(400, 'CONFIRM_MISMATCH', 'The confirmation doesn’t match the username.')
       accounts.remove(user)
+      live?.drop(user.id)
       return json({ ok: true })
     }],
     ['DELETE', /^\/people\/([\w-]+)\/devices\/([\w-]+)$/, async (_, [id, deviceId]) => {

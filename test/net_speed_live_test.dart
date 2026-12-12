@@ -1,6 +1,6 @@
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/player/fast_lane.dart' show forgetLandings, noteLanding;
 import 'package:watcher/player/net_speed.dart';
@@ -45,6 +45,44 @@ void main() {
     speed.stopTesting(who);
     expect(speed.value!, lessThan(fast / 4), reason: 'seen: $seen');
   }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('Data Saver turned on while a list is open stops the repeated tests', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    final piece = Uint8List(64 * 1024);
+    var requests = 0;
+    server.listen((request) async {
+      requests++;
+      request.response.statusCode = 206;
+      try {
+        for (var i = 0; i < 16; i++) {
+          request.response.add(piece);
+          await request.response.flush();
+        }
+        await request.response.close();
+      } on Object {
+        // The test let go.
+      }
+    });
+    final dir = Directory.systemTemp.createTempSync('watcher-saver');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final on = ValueNotifier(const NetworkNow(key: 'wifi:home', known: true));
+    final speed = NetSpeed(PlayerPrefs(File('${dir.path}/player.json')), null, null, on);
+    final hosts = [
+      Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'}),
+    ];
+    final who = Object();
+    addTearDown(() => speed.stopTesting(who));
+    speed.keepTesting(who, () => hosts);
+    await Future<void>.delayed(const Duration(milliseconds: 4500));
+    expect(requests, greaterThan(0));
+    on.value = const NetworkNow(key: 'wifi:home', known: true, metered: true, dataSaver: true);
+    // A test under way may finish; none starts after it.
+    await Future<void>.delayed(const Duration(seconds: 3));
+    final asked = requests;
+    await Future<void>.delayed(const Duration(seconds: 9));
+    expect(requests, asked);
+  }, timeout: const Timeout(Duration(seconds: 40)));
 
   test('the speed test adds up several connections, as the player uses them', () async {
     final server = await HttpServer.bind('127.0.0.1', 0);

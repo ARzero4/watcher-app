@@ -1,6 +1,9 @@
 // Changed for Watcher (see torrent/Cargo.toml): with no listening port, trackers are told port 0
 // rather than 4240 (make_peer_rx); with rust-tls, HTTPS goes through rustls with ring, installed
-// as the process's provider before any client is made (new_with_opts).
+// as the process's provider before any client is made (new_with_opts); the HTTPS client (trackers)
+// can be given the only certificates it trusts (SessionOptions::tls_certs_only: on Android the
+// system's own checker isn't there for a helper); and a torrent's file names are checked again
+// before any is used as a path (fs.rs).
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -489,6 +492,11 @@ pub struct SessionOptions {
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
+
+    /// The only root certificates the HTTP(S) client (trackers) trusts, instead of the
+    /// platform's verifier (Watcher: Android, where it isn't set up for the helper).
+    #[cfg(feature = "rust-tls")]
+    pub tls_certs_only: Option<Vec<reqwest::Certificate>>,
 }
 
 impl Default for SessionOptions {
@@ -517,6 +525,8 @@ impl Default for SessionOptions {
             disable_local_service_discovery: false,
             ipv4_only: false,
             client_name_and_version: None,
+            #[cfg(feature = "rust-tls")]
+            tls_certs_only: None,
         }
     }
 }
@@ -732,6 +742,11 @@ impl Session {
                     b
                 };
 
+                #[cfg(feature = "rust-tls")]
+                let builder = match opts.tls_certs_only.take() {
+                    Some(certs) => builder.tls_certs_only(certs),
+                    None => builder,
+                };
                 builder
                     .user_agent(&client_name_and_version)
                     .build()

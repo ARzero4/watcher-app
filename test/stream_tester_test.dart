@@ -125,6 +125,23 @@ void main() {
       expect(nextCheck(waiting, {'realdebrid': 0}), 0);
     });
 
+    test('before the first picture, nothing on the opening copy\'s host or account', () {
+      final waiting = [
+        'https://cdn.example/1',
+        'https://a.real-debrid.com/d/2',
+        'https://b.real-debrid.com/d/3',
+        'https://other.example/4',
+      ];
+      // Opening from cdn.example: its other copies wait; so do its debrid account's.
+      expect(nextCheck(waiting, {}, beside: 'https://cdn.example/9'), 1);
+      expect(nextCheck(waiting, {}, beside: 'https://c.real-debrid.com/d/9'), 0);
+      expect(nextCheck(waiting.sublist(1, 3), {}, beside: 'https://c.real-debrid.com/d/9'), isNull);
+      expect(nextCheck(waiting.sublist(1), {}, beside: 'https://c.real-debrid.com/d/9'), 2);
+      expect(sameSource('https://cdn.example/1', 'https://cdn.example/2'), isTrue);
+      expect(sameSource('https://cdn.example/1', 'http://cdn.example/1'), isFalse);
+      expect(checksBeforePicture, inInclusiveRange(1, 2));
+    });
+
     test('a resolver’s links are checked one at a time until it’s known where they land', () {
       addTearDown(forgetLandings);
       forgetLandings();
@@ -470,7 +487,8 @@ void main() {
           clock: () => now,
           run: (o) async {
             caps.add(o.cap);
-            return Verdict(at: now, alive: true, speed: 1e6, read: o.cap ~/ 2);
+            // Seen to land where it was asked (no debrid host): not held to [Tester.perAccount].
+            return Verdict(at: now, alive: true, speed: 1e6, read: o.cap ~/ 2, landed: o.url);
           },
         );
         final list = [for (var i = 0; i < 4; i++) copy('https://same.example/$i.mkv')];
@@ -716,4 +734,113 @@ void main() {
       expect(asked.skip(Tester.peeks), ['magnet:?xt=urn:btih:more4', 'magnet:?xt=urn:btih:more5']);
     },
   );
+
+  group('tests a title page may make', () {
+    final now = DateTime(2026, 12, 11, 20);
+    s.Stream copy(String url, {String name = ''}) =>
+        s.Stream({'url': url, 'kind': 'file', 'name': name});
+
+    test('at most three on a debrid account, and none it says isn\'t on the service', () async {
+      addTearDown(forgetLandings);
+      forgetLandings();
+      final asked = <String>[];
+      final tester = Tester(
+        clock: () => now,
+        run: (o) async {
+          asked.add(o.url);
+          return Verdict(at: now, alive: true, speed: 4e6, read: 1000, landed: o.url);
+        },
+      );
+      final copies = [
+        for (var i = 0; i < 10; i++) copy('https://x$i.download.real-debrid.com/d/$i/film.mkv'),
+        copy('https://a.example/1.mkv'),
+        copy('https://a.example/2.mkv'),
+        copy('https://a.example/3.mkv'),
+        copy('https://a.example/4.mkv'),
+      ];
+      await tester.ahead(copies, count: copies.length, perHost: 2);
+      expect(asked.where((u) => u.contains('real-debrid')), hasLength(Tester.perAccount));
+      expect(asked.where((u) => u.contains('a.example')), hasLength(4), reason: 'not debrid');
+
+      // A resolver's links: the first says where they land, and they count on that account.
+      asked.clear();
+      final resolver = [for (var i = 0; i < 8; i++) copy('https://resolver.example/rd/$i')];
+      final landing = Tester(
+        clock: () => now,
+        run: (o) async {
+          asked.add(o.url);
+          return Verdict(
+            at: now,
+            alive: true,
+            speed: 4e6,
+            read: 1000,
+            landed: 'https://y.download.real-debrid.com/d/film.mkv',
+          );
+        },
+      );
+      await landing.ahead(resolver, count: resolver.length, perHost: 2);
+      expect(asked, hasLength(Tester.perAccount));
+
+      // Marked as not on the service yet: never asked for, so never added to the account.
+      asked.clear();
+      forgetLandings();
+      final marked = [
+        copy('https://torrentio.example/resolve/1', name: '[RD download] Torrentio 1080p'),
+        copy('https://comet.example/play/2', name: '[RD⬇️] Comet 4K'),
+        copy('https://mf.example/p/3', name: 'MediaFusion ⏳ 1080p'),
+        copy('https://torrentio.example/resolve/4', name: '[RD+] Torrentio 1080p'),
+      ];
+      expect(marked.map(Tester.uncached), [true, true, true, false]);
+      await Tester(
+        clock: () => now,
+        run: (o) async {
+          asked.add(o.url);
+          return Verdict(at: now, alive: true, speed: 4e6, read: 1000);
+        },
+      ).ahead(marked, count: marked.length);
+      expect(asked, ['https://torrentio.example/resolve/4']);
+    });
+
+    test('torrents aren\'t peeked at where data costs, or once Play is pressed', () async {
+      final peeked = <String>[];
+      final tester = Tester(
+        clock: () => now,
+        run: (_) async => throw StateError('none'),
+        peek: (url) async {
+          peeked.add(url);
+          return const TorrentHealth(peers: 2);
+        },
+      );
+      final torrents = [
+        s.Stream({'url': 'magnet:?xt=urn:btih:a', 'kind': 'torrent', 'name': 'a'}),
+      ];
+      await tester.ahead(torrents, metered: true);
+      await tester.ahead(torrents, still: () => false);
+      expect(peeked, isEmpty);
+      await tester.ahead(torrents);
+      expect(peeked, ['magnet:?xt=urn:btih:a']);
+    });
+
+    test('a bad address leaves nothing marked as under test; old verdicts are swept', () async {
+      var at = now;
+      final tester = Tester(
+        clock: () => at,
+        run: (o) async => Verdict(at: at, alive: true, speed: 4e6, read: 1000),
+      );
+      // Not an address Uri.parse takes: its host's tests still end, and the copies after it
+      // are tested on another round.
+      final bad = copy('https://[bad/1.mkv');
+      final next = copy('https://[bad/2.mkv');
+      await tester.ahead([bad, next], perHost: 2);
+      await tester.ahead([copy('https://ok.example/1.mkv')]);
+      for (var i = 0; i < 20; i++) {
+        tester.heard('https://h$i.example/f', Verdict(at: at, alive: true));
+      }
+      final before = tester.kept;
+      expect(before, greaterThanOrEqualTo(20));
+      at = at.add(Tester.keep + const Duration(minutes: 1));
+      tester.heard('https://new.example/f', Verdict(at: at, alive: true));
+      expect(tester.kept, 1);
+    });
+  });
 }

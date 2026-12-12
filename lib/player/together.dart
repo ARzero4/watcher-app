@@ -1,134 +1,18 @@
-// Play on another of my devices, and watch together, as the app sees them (the service's side
-// is server/src/together.js). Each signed-in app keeps one stream open to the service
-// (GET /v1/live, Server-Sent Events): through it the app hears which of the person's other
-// devices are on, what one of them asks of it (open a title at a place, play, pause, skip,
-// the next episode, the volume, subtitles), how a device it steers is playing, and what the
-// room it's in does. What it asks or says goes as small POSTs. Nothing reaches another device
-// directly: no address on the home network is ever used.
+// Watch together, as the app sees it (the service's side is server/src/together.js). Each
+// signed-in app keeps one stream open to the service (GET /v1/live, Server-Sent Events): through
+// it the app hears what the room it's in does, and when the titles with no source change. What it
+// asks or says goes as small POSTs. Nothing reaches another device directly.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
-import 'package:window_manager/window_manager.dart';
 
+import '../access/access_client.dart' show Answer;
 import '../app.dart';
 import '../data/hidden.dart';
 import '../design/tokens.dart' show onTv;
-import '../shell/router.dart';
 import 'room_sync.dart';
-import 'streams.dart' show watchHref;
-import 'system_media.dart';
-
-// One of the person's other devices that is on.
-class LiveDevice {
-  const LiveDevice({required this.id, required this.label, required this.kind});
-
-  factory LiveDevice.from(Map<String, dynamic> m) =>
-      LiveDevice(id: '${m['id']}', label: '${m['label'] ?? ''}', kind: '${m['kind'] ?? 'pc'}');
-
-  final String id, label;
-  // 'pc', 'phone' or 'tv'.
-  final String kind;
-
-  String get name => label.isNotEmpty
-      ? label
-      : switch (kind) {
-          'tv' => 'TV',
-          'phone' => 'Phone',
-          _ => 'Computer',
-        };
-}
-
-// How a device being steered says it's playing.
-class DeviceStatus {
-  const DeviceStatus({
-    this.slug,
-    this.ep,
-    this.title = '',
-    this.position = 0,
-    this.duration = 0,
-    this.playing = false,
-    this.volume,
-    this.subtitles,
-    this.hasNext = false,
-    this.at = 0,
-    this.skip = 10,
-    this.skipOffer,
-    this.sounds = const [],
-    this.sound,
-    this.subtitleLangs = const [],
-    this.subtitleLang,
-  });
-
-  static List<({String id, String label})> _choices(Object? list) => [
-    for (final c in (list is List ? list : const []))
-      if (c is Map) (id: '${c['id']}', label: '${c['label']}'),
-  ];
-
-  factory DeviceStatus.from(Map<String, dynamic> m) => DeviceStatus(
-    slug: m['slug'] as String?,
-    ep: m['ep'] as String?,
-    title: '${m['title'] ?? ''}',
-    position: (m['position'] as num?)?.toDouble() ?? 0,
-    duration: (m['duration'] as num?)?.toDouble() ?? 0,
-    playing: m['playing'] == true,
-    volume: (m['volume'] as num?)?.toDouble(),
-    subtitles: m['subtitles'] as bool?,
-    hasNext: m['hasNext'] == true,
-    at: (m['at'] as num?)?.toInt() ?? 0,
-    skip: (m['skip'] as num?)?.toInt() ?? 10,
-    skipOffer: m['skipOffer'] as String?,
-    sounds: _choices(m['sounds']),
-    sound: m['sound'] as String?,
-    subtitleLangs: _choices(m['subtitleLangs']),
-    subtitleLang: m['subtitleLang'] as String?,
-  );
-
-  final String? slug, ep;
-  final String title;
-  final double position, duration;
-  final bool playing, hasNext;
-  final double? volume;
-  final bool? subtitles;
-  // When it was said, by the service's clock.
-  final int at;
-  // Its own "Skip by", in seconds, and the intro or recap it offers to skip now.
-  final int skip;
-  final String? skipOffer;
-  // Its sound tracks and subtitle languages, and those in use (subtitles '' when off).
-  final List<({String id, String label})> sounds, subtitleLangs;
-  final String? sound, subtitleLang;
-
-  Map<String, Object?> toJson() => {
-    'slug': ?slug,
-    'ep': ?ep,
-    'title': title,
-    'position': position,
-    'duration': duration,
-    'playing': playing,
-    'volume': ?volume,
-    'subtitles': ?subtitles,
-    'hasNext': hasNext,
-    'skip': skip,
-    'skipOffer': ?skipOffer,
-    'sounds': [
-      for (final c in sounds) {'id': c.id, 'label': c.label},
-    ],
-    'sound': ?sound,
-    'subtitleLangs': [
-      for (final c in subtitleLangs) {'id': c.id, 'label': c.label},
-    ],
-    'subtitleLang': ?subtitleLang,
-  };
-
-  // Where it is by now, moved on while it plays.
-  double positionAt(int serverNow) {
-    final at = roomPlace(playing: playing, position: position, at: this.at, serverNow: serverNow);
-    return duration > 0 && at > duration ? duration : at;
-  }
-}
 
 // A room of people watching together.
 class Room {
@@ -181,50 +65,32 @@ class Room {
   bool plays(String slug, String? ep) => this.slug == slug && this.ep == ep;
 }
 
-// What the player playing now does for the live stream: answer a device that steers it, and say
-// how it's playing.
-abstract interface class LivePlayer {
-  void onRemote(Map<String, dynamic> command);
-}
-
 class Live {
   Live._();
   static final shared = Live._();
 
-  // The person's other devices that are on, and how each one this device steers is playing.
-  final devices = ValueNotifier<List<LiveDevice>>(const []);
-  final statuses = ValueNotifier<Map<String, DeviceStatus>>(const {});
   // The room this person is in, as the service last said.
   final room = ValueNotifier<Room?>(null);
-  // Reactions in the room as they come.
-  final reactions = StreamController<({String name, String reaction})>.broadcast();
   final clock = ServerClock();
   // This device's id, as the service knows it, and the person's name.
   String? me;
   String? myName;
-  AppRouter? _router;
-  // The newest player open, which a steering device's commands go to.
-  LivePlayer? player;
-  // The device this one last handed a film to (Play on), whose remote can be opened again.
-  String? remoteFor;
-  // Steered by another device lately: the player says how it's playing while this lasts.
-  DateTime steeredUntil = DateTime(2000);
-  bool get steered => DateTime.now().isBefore(steeredUntil);
+  // The newest player open, which follows the room.
+  Object? player;
 
   bool _running = false;
   StreamSubscription<String>? _lines;
   Timer? _quiet;
   // Which run of the loop is the live one: a loop from before end() that wakes from a wait after
   // begin() started another sees it isn't, and stops, so there's never two streams open (each
-  // command would be done twice).
+  // event would be taken twice).
   int _run = 0;
   // The stream being read now, ended at once by end().
   Completer<void>? _reading;
 
   // From the shell, once the app is signed in: keeps the stream open from now on, opening it
   // again when it closes or the connection drops.
-  void begin(AppRouter router) {
-    _router = router;
+  void begin() {
     // Tests have no service to keep a stream open to.
     if (_running || Platform.environment.containsKey('FLUTTER_TEST')) return;
     _running = true;
@@ -243,11 +109,9 @@ class Live {
     _reading = null;
     if (reading != null && !reading.isCompleted) reading.complete();
     room.value = null;
+    _held = null;
     me = null;
     myName = null;
-    remoteFor = null;
-    devices.value = const [];
-    statuses.value = const {};
   }
 
   Future<void> _loop(int run) async {
@@ -334,10 +198,7 @@ class Live {
     return done.future;
   }
 
-  void _gone() {
-    _quiet?.cancel();
-    devices.value = const [];
-  }
+  void _gone() => _quiet?.cancel();
 
   // One event from the service.
   @visibleForTesting
@@ -353,89 +214,15 @@ class Live {
       case 'hello':
         me = m['device'] as String?;
         myName = m['name'] as String?;
-      case 'devices':
-        devices.value = [
-          for (final d in (m['devices'] as List? ?? const []))
-            if (d is Map<String, dynamic>) LiveDevice.from(d),
-        ];
-        // A device gone is no longer steered.
-        final on = {for (final d in devices.value) d.id};
-        statuses.value = {
-          for (final e in statuses.value.entries)
-            if (on.contains(e.key)) e.key: e.value,
-        };
-        for (final d in (m['devices'] as List? ?? const [])) {
-          if (d is Map<String, dynamic> && d['status'] is Map<String, dynamic>) {
-            statuses.value = {
-              ...statuses.value,
-              '${d['id']}': DeviceStatus.from(d['status'] as Map<String, dynamic>),
-            };
-          }
-        }
-      case 'status':
-        if (m['status'] is Map<String, dynamic>) {
-          statuses.value = {
-            ...statuses.value,
-            '${m['from']}': DeviceStatus.from(m['status'] as Map<String, dynamic>),
-          };
-        }
-      case 'command':
-        if (m['command'] is Map<String, dynamic>) _command(m['command'] as Map<String, dynamic>);
       case 'room':
-        take(Room.from(m['room']));
-      case 'reaction':
-        reactions.add((name: '${m['name']}', reaction: '${m['reaction']}'));
+        _fromStream(Room.from(m['room']));
       // The titles with no source changed, or this is the version as the stream opens.
       case 'hidden':
         HiddenTitles.shared.heard(m['version'] as String?);
     }
   }
 
-  // Asked by another of the person's devices.
-  void _command(Map<String, dynamic> c) {
-    steeredUntil = DateTime.now().add(const Duration(minutes: 15));
-    if (c['type'] == 'open') {
-      final slug = c['slug'] as String?;
-      final router = _router;
-      if (slug == null || router == null) return;
-      final at = (c['position'] as num?)?.toDouble() ?? 0;
-      final href = watchHref(slug, c['ep'] as String?, {if (at > 0) 't': at.toStringAsFixed(1)});
-      // Over a film playing here, in its place; otherwise as Play would.
-      router.go(href, replace: router.path.startsWith('/watch/'));
-      unawaited(_comeForward('${c['title'] ?? ''}', href));
-      return;
-    }
-    player?.onRemote(c);
-  }
-
-  // Watcher isn't what's showing (minimised, behind another window, or left on a phone or TV):
-  // a computer's window comes back and to the front, as far as the system lets it (Windows may
-  // only flash it in the taskbar); Android doesn't let an app come forward by itself, so a
-  // notification asks for a tap that opens it at the film.
-  Future<void> _comeForward(String title, String place) async {
-    final showing = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
-    try {
-      if (Platform.isAndroid) {
-        if (!showing) await SystemMedia.shared.askToOpen(title, place);
-      } else if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-        if (await windowManager.isMinimized()) await windowManager.restore();
-        await windowManager.show();
-        await windowManager.focus();
-      }
-    } on Object {
-      // Left where it is; the film is open in it all the same.
-    }
-  }
-
   // ---- Asking the service ----
-
-  // Asks [to] (one of [devices]) to do [command]; false when it couldn't be reached.
-  Future<bool> send(String to, Map<String, Object?> command) async =>
-      (await app.api.send('POST', '/v1/live/command', body: {'to': to, ...command})).ok;
-
-  Future<void> tell(DeviceStatus status) async {
-    await app.api.send('POST', '/v1/live/status', body: status.toJson());
-  }
 
   // A room started for what's playing here; null with what went wrong said.
   Future<({Room? room, String? error})> start({
@@ -479,6 +266,39 @@ class Live {
     room.value = next;
   }
 
+  // Changes made here not yet answered, and the newest state of the room heard meanwhile. The
+  // stream's word of an earlier change made here (or the answer to one) can come after a later
+  // one is made: taken then, it would put the film back where it was, or play it again just after
+  // it was paused here. So while one is out, what's heard of the same room is held, and the
+  // newest of it taken once all are answered (another member's later change still counts).
+  int _out = 0;
+  Room? _held;
+
+  void _fromStream(Room? next) {
+    final now = room.value;
+    if (_out > 0 && next != null && now != null && next.code == now.code) {
+      _hold(next);
+      return;
+    }
+    take(next);
+  }
+
+  void _hold(Room next) {
+    final held = _held;
+    if (held == null || held.code != next.code || next.version >= held.version) _held = next;
+  }
+
+  void _settled() {
+    if (_out > 0) return;
+    final held = _held;
+    _held = null;
+    if (held != null && room.value?.code == held.code) take(held);
+  }
+
+  // How a change is sent: the service, or a test's stand-in.
+  @visibleForTesting
+  Future<Answer> Function(String path, Map<String, dynamic> body)? postFor;
+
   Future<void> leave() async {
     final r = room.value;
     room.value = null;
@@ -495,34 +315,37 @@ class Live {
   }) async {
     final r = room.value;
     if (r == null) return;
-    final a = await app.api.send(
-      'POST',
-      '/v1/rooms/state',
-      body: {
-        'code': r.code,
-        'playing': playing,
-        'position': position,
-        'slug': ?slug,
-        if (slug != null) 'ep': ep,
-        if (slug != null) 'title': ?title,
-      },
-    );
+    final body = <String, dynamic>{
+      'code': r.code,
+      'playing': playing,
+      'position': position,
+      'slug': ?slug,
+      if (slug != null) 'ep': ep,
+      if (slug != null) 'title': ?title,
+    };
+    _out++;
+    final Answer a;
+    try {
+      a =
+          await (postFor?.call('/v1/rooms/state', body) ??
+              app.api.send('POST', '/v1/rooms/state', body: body));
+    } on Object {
+      _out--;
+      return _settled();
+    }
+    _out--;
     if (a.data['now'] case final num now) clock.heard(now.toInt());
     // Left, or moved to another room, while it was said: that's what counts now.
-    if (room.value?.code != r.code) return;
+    if (room.value?.code != r.code) return _settled();
     if (a.ok) {
-      if (Room.from(a.data['room']) case final next?) take(next);
+      if (Room.from(a.data['room']) case final next?) _hold(next);
     }
     // The room went (closed after everyone left, or the service restarted).
-    if (a.http == 404) room.value = null;
-  }
-
-  Future<void> react(String reaction) async {
-    final r = room.value;
-    if (r == null) return;
-    await app.api.send('POST', '/v1/rooms/react', body: {'code': r.code, 'reaction': reaction});
+    if (a.http == 404) {
+      _held = null;
+      room.value = null;
+      return;
+    }
+    _settled();
   }
 }
-
-// The reactions a room offers, as the service lists them.
-const roomReactions = ['👍', '😂', '😮', '😢', '❤️', '🔥'];

@@ -3,9 +3,8 @@
 <plist version="1.0">
 <dict>
 	<!-- No App Sandbox. Watcher is shared outside the App Store, and in the sandbox it could not
-	     start the torrent helper's local server cleanly, hand a video to VLC or IINA (they would
-	     inherit the sandbox), read the hardware id with ioreg, or keep writing to a download
-	     folder chosen in an earlier session. See docs/releases.md. -->
+	     start the torrent helper's local server cleanly, read the hardware id with ioreg, or keep
+	     writing to a download folder chosen in an earlier session. See docs/releases.md. -->
 	<key>com.apple.security.app-sandbox</key>
 	<false/>
 	<!-- The keys below only take effect inside the sandbox. They are listed so the app keeps

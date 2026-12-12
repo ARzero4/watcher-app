@@ -44,8 +44,7 @@ void main() {
   });
 
   test('Highest rated and Recently added', () {
-    Sort sort(String value) =>
-        sortsFor('all', readFilters(const {})).firstWhere((s) => s.value == value);
+    Sort sort(String value) => sortChoices.firstWhere((s) => s.value == value);
     final list = [
       t('few votes', score: 9.5, votes: 3, rank: 0),
       t('good', score: 8.0, votes: 900, rank: 1),

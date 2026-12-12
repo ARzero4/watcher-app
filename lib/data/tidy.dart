@@ -1,7 +1,8 @@
 // Clears what Watcher wrote on this device and no longer needs, so it doesn't sit taking room:
 // leftovers of catalogue updates, app updates already installed, unfinished parts no download
 // owns, temporary files a crash left behind, the fast lane's and the torrent helper's files from
-// an earlier run, and per-title settings of titles long gone. Run once a minute or so after each
+// an earlier run, files of features Watcher no longer has, and per-title settings of titles long
+// gone. Run once a minute or so after each
 // start (App.tidySoon), away from the screen's thread, and not while a film starts or plays.
 // Never touched: the catalogue in use, downloads, My list, history, settings, the picture store
 // (it keeps itself under its limit), and anything outside Watcher's own folders. Each rule waits
@@ -18,7 +19,7 @@ import '../player/prefs.dart';
 import '../player/skip_store.dart';
 import '../shell/update_check.dart' show isNewer;
 import 'catalogue.dart' show hasColumn, unpack;
-import 'catalogue_file.dart' show checkCatalogue;
+import 'catalogue_file.dart' show checkCatalogue, sqliteSidecars;
 
 const _hour = Duration(hours: 1);
 const _day = Duration(days: 1);
@@ -119,6 +120,7 @@ Tidied tidyFiles(TidyPlaces at, {DateTime? now}) {
     _torrentLeftovers,
     _oldPrints,
     _oldPictures,
+    _retiredFiles,
   ]) {
     try {
       rule(at, when, t);
@@ -130,7 +132,7 @@ Tidied tidyFiles(TidyPlaces at, {DateTime? now}) {
 }
 
 // Catalogue updates cut short: a patch file, a waiting copy that never got its version (or is
-// the one in use already), a download part of the version in use or a week untouched. Only once
+// the one in use already) and SQLite's journal beside it, a download part of the version in use or a week untouched. Only once
 // the catalogue in use opens and reads as it should.
 void _catalogueLeftovers(TidyPlaces at, DateTime now, Tidied t) {
   final db = at.catalogue;
@@ -143,11 +145,19 @@ void _catalogueLeftovers(TidyPlaces at, DateTime now, Tidied t) {
   if (_old(patch, _hour, now)) _remove(patch, what, t);
   final next = File('$db.next'), nextVersion = File('$db.next.version');
   final waiting = _read(nextVersion.path);
-  if (_old(next, _hour, now) && (waiting == null || waiting == inUse)) {
+  // Not while a patch an hour new is beside it: that patch is going into it, and a copy keeps
+  // the old file's time on macOS for the moment before it's dated now.
+  if (_old(next, _hour, now) && !patch.existsSync() && (waiting == null || waiting == inUse)) {
     _remove(next, what, t);
     if (nextVersion.existsSync()) _remove(nextVersion, what, t);
   } else if (!next.existsSync() && _old(nextVersion, _hour, now)) {
     _remove(nextVersion, what, t);
+  }
+  // SQLite's journal from a patch cut short: with no waiting copy left it belongs to nothing.
+  if (!next.existsSync()) {
+    for (final f in sqliteSidecars(next.path)) {
+      if (_old(f, _hour, now)) _remove(f, what, t);
+    }
   }
   final part = File('$db.gz.part'), partVersion = File('$db.gz.part.version');
   final of = _read(partVersion.path);
@@ -294,6 +304,18 @@ void _oldPictures(TidyPlaces at, DateTime now, Tidied t) {
   if (Directory(old).existsSync()) _remove(Directory(old), 'old picture folder', t);
 }
 
+// Files kept by features cut on 11 Dec 2026, beside the store's file: the people followed
+// (people-followed.json), Coming soon's marks of what was seen (coming.json) and the filters
+// remembered for Movies, Series and Anime (filters.json). Nothing reads them now.
+const retiredFiles = ['people-followed.json', 'coming.json', 'filters.json'];
+
+void _retiredFiles(TidyPlaces at, DateTime now, Tidied t) {
+  for (final name in retiredFiles) {
+    final f = File(p.join(at.support, name));
+    if (f.existsSync()) _remove(f, 'files no longer used', t);
+  }
+}
+
 List<FileSystemEntity> _list(String dir) {
   try {
     return Directory(dir).listSync(followLinks: false);
@@ -367,13 +389,14 @@ String? titleOfKey(String key) {
   return slug.isEmpty ? null : slug;
 }
 
-// Every title the person has anything of here: My list, history, marks and ratings, and what
-// another account left waiting on this device.
+// Every title the person has anything of here: My list, history, marks and ratings, what
+// another account left waiting on this device, and the titles of [downloaded] films.
 Set<String> titlesKept(
   List<String> list,
   Map<String, dynamic> progress,
-  Map<String, Map<String, dynamic>> parked,
-) {
+  Map<String, Map<String, dynamic>> parked, {
+  Iterable<String> downloaded = const [],
+}) {
   final kept = <String>{};
   void from(Iterable<Object?> keys) {
     for (final k in keys) {
@@ -392,6 +415,7 @@ Set<String> titlesKept(
 
   from(list);
   from(progress.keys);
+  kept.addAll(downloaded);
   for (final away in parked.values) {
     if (away['list'] case final List l) from(l);
     if (away['progress'] case final Map m) from(m.keys);

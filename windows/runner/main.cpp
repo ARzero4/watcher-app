@@ -182,6 +182,62 @@ static void RegisterLinks() {
   set(open, nullptr, command);
 }
 
+// Every Watcher that runs on this PC keeps its data in the same support folder, under
+// %APPDATA%: the installed one, a portable one, a development build. Each notes its path under
+// this key as it starts, so uninstalling one leaves the data, and the films, while another still
+// uses them (installer\watcher.iss looks too). Copies deleted since are dropped from the list.
+constexpr wchar_t kCopies[] = L"Software\\dev.abhiman\\watcher\\Copies";
+
+static std::wstring OwnPath() {
+  wchar_t exe[MAX_PATH];
+  const DWORD length = ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  return length == 0 || length >= MAX_PATH ? std::wstring() : std::wstring(exe);
+}
+
+// The copies noted other than [own] that are still there; with [tidy], the rest are forgotten.
+static std::vector<std::wstring> OtherCopies(const std::wstring& own, bool tidy) {
+  std::vector<std::wstring> found;
+  HKEY key = nullptr;
+  if (::RegOpenKeyExW(HKEY_CURRENT_USER, kCopies, 0, KEY_READ | (tidy ? KEY_SET_VALUE : 0),
+                      &key) != ERROR_SUCCESS) {
+    return found;
+  }
+  std::vector<std::wstring> gone;
+  for (DWORD i = 0;; i++) {
+    wchar_t name[MAX_PATH + 1];
+    DWORD size = MAX_PATH + 1;
+    const LSTATUS status =
+        ::RegEnumValueW(key, i, name, &size, nullptr, nullptr, nullptr, nullptr);
+    if (status == ERROR_NO_MORE_ITEMS) {
+      break;
+    }
+    if (status != ERROR_SUCCESS || _wcsicmp(name, own.c_str()) == 0) {
+      continue;
+    }
+    if (::GetFileAttributesW(name) == INVALID_FILE_ATTRIBUTES) {
+      gone.emplace_back(name);
+    } else {
+      found.emplace_back(name);
+    }
+  }
+  if (tidy) {
+    for (const auto& name : gone) {
+      ::RegDeleteValueW(key, name.c_str());
+    }
+  }
+  ::RegCloseKey(key);
+  return found;
+}
+
+static void NoteCopy() {
+  const std::wstring own = OwnPath();
+  if (own.empty()) {
+    return;
+  }
+  OtherCopies(own, true);
+  ::RegSetKeyValueW(HKEY_CURRENT_USER, kCopies, own.c_str(), REG_SZ, L"", sizeof(wchar_t));
+}
+
 // One Watcher at a time: two would write the same lists and downloads over each other.
 // Opening it again brings the open one forward instead, handing it a room's link it was opened
 // with. The uninstaller's cleanup run and the
@@ -259,13 +315,21 @@ static void WaitForUpdater(const std::vector<std::wstring>& args) {
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
   const std::vector<std::wstring> args = Args();
+  const bool uninstalling = HasArg(args, L"--uninstall");
+  // The uninstaller's own run says --remove-data (installer\watcher.iss). An uninstall log from
+  // an older Watcher also runs a plain --uninstall, which removed the films unasked: that does
+  // nothing now. Nor does anything go while another copy of Watcher uses the same data.
+  if (uninstalling &&
+      (!HasArg(args, L"--remove-data") || !OtherCopies(OwnPath(), false).empty())) {
+    return EXIT_SUCCESS;
+  }
   WaitForUpdater(args);
   if (AlreadyOpen(args)) {
     return EXIT_SUCCESS;
   }
-  if constexpr (kRegisterLinks) {
-    if (!HasArg(args, L"--uninstall") &&
-        ::GetEnvironmentVariableW(L"WATCHER_TOUR", nullptr, 0) == 0) {
+  if (!uninstalling && ::GetEnvironmentVariableW(L"WATCHER_TOUR", nullptr, 0) == 0) {
+    NoteCopy();
+    if constexpr (kRegisterLinks) {
       RegisterLinks();
     }
   }

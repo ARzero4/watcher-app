@@ -32,14 +32,17 @@ final _insets = (_env['WATCHER_INSETS'] ?? '').split(',').map(double.tryParse).t
 final portraitPhone = shots.isNotEmpty && _insets.length == 2;
 final _text = double.tryParse(_env['WATCHER_TEXT'] ?? '') ?? 1;
 
+Timer? _frames;
+
 Widget portraitFrame(BuildContext context, Widget? child) {
   if (shots.isEmpty) return child!;
   // A phone is pictured at its own size unless one is given.
   if (Platform.isAndroid && !_env.containsKey('WATCHER_WIDTH')) {
     return RepaintBoundary(key: _key, child: child);
   }
-  // A minimized window gets no frames of its own.
-  Timer.periodic(const Duration(milliseconds: 33), (_) {
+  // A minimized window gets no frames of its own: one clock asks for them, started once, not at
+  // every build.
+  _frames ??= Timer.periodic(const Duration(milliseconds: 33), (_) {
     SchedulerBinding.instance.scheduleForcedFrame();
   });
   return OverflowBox(

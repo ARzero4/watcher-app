@@ -31,9 +31,13 @@ class Torrents {
     final started = _started;
     if (list == null || started == null) return;
     unawaited(
-      started.then((t) => t?._ask('/sites', {'list': list.join(',')}, const Duration(seconds: 5))),
+      started.then((t) => t?._ask('/sites', {'list': siteList(list)}, const Duration(seconds: 5))),
     );
   }
+
+  // The approved sites as the helper takes them: "a.org,b.org", or "," for none at all (given
+  // nothing, it would keep to the ones it starts with).
+  static String siteList(List<String> list) => list.isEmpty ? ',' : list.join(',');
 
   // One helper at a time for the whole visit, started the first time a torrent plays. Null if
   // it's missing, or if it wouldn't start (no cache folder, the system refused it, no answer in
@@ -64,7 +68,7 @@ class Torrents {
   void _toldSites(_Link link) {
     final list = _sites;
     if (link.generation == 0 || list == null) return;
-    unawaited(_ask('/sites', {'list': list.join(',')}, const Duration(seconds: 5)));
+    unawaited(_ask('/sites', {'list': siteList(list)}, const Duration(seconds: 5)));
   }
 
   static Future<_Link?> _launch() async {
@@ -79,7 +83,7 @@ class Torrents {
     final helper = await Process.start(
       program,
       // "-": the token follows on the helper's input, which other programs can't read.
-      [cache, '-', if (sites != null) sites!.join(',')],
+      [cache, '-', if (sites != null) siteList(sites!)],
     );
     helper.stdin.writeln(token);
     unawaited(helper.stdin.flush().catchError((_) {}));
@@ -121,7 +125,8 @@ class Torrents {
   // generation it has (it keeps the token it was first given); once it has ended, it starts
   // afresh with this one.
   static Future<_Link?> _startInApp(String cache, String token) async {
-    final list = sites?.join(',') ?? '';
+    // Empty: the sites it starts with.
+    final list = sites == null ? '' : siteList(sites!);
     final started = await Isolate.run(() {
       final library = DynamicLibrary.open(_library);
       // A helper built before its start took these arguments: not called with them.
@@ -278,11 +283,27 @@ class Torrents {
 
   // The player is done with a film from [open] (it closed, or moved to another kind of copy): the
   // helper stops fetching and sharing it, and deletes it unless a download keeps it. Nothing
-  // happens if another film has started playing since.
+  // happens if another film has started playing since, or this one was opened again since
+  // [address] was given (each open's address carries its own number, which the helper checks): a
+  // player closing a moment before the same film opens again doesn't stop it under the new one.
   Future<void> stopPlaying(String address) async {
     final at = _film(address);
     if (at == null) return;
-    await _ask('/stop', {'id': at[1], 'file': at[2]}, const Duration(seconds: 15));
+    await _ask('/stop', stopQuery(address)!, const Duration(seconds: 15));
+  }
+
+  // What /stop is asked with for a film address: its torrent, file and the number of the open
+  // that gave it (when it has one). Null for an address that isn't a film's.
+  static Map<String, String>? stopQuery(String address) {
+    final uri = Uri.tryParse(address);
+    final at = uri?.pathSegments ?? const [];
+    if (at.length != 3 || at[0] != 'film') return null;
+    final open = uri!.queryParameters['open'];
+    return {
+      'id': at[1],
+      'file': at[2],
+      if (open != null && int.tryParse(open) != null) 'open': open,
+    };
   }
 
   // A kept film's download is paused (by hand, or waiting for Wi-Fi): the helper stops fetching
@@ -455,7 +476,8 @@ class TorrentOpen {
 // open film, over the last few seconds), and the bytes here of the film's. For an open film, also
 // whether its first and last 2 MB (its header and index) are here, with where it resumes, its
 // bitrate as the helper knows it (0 if not), and whether the helper thinks it can start. A helper
-// too old to say counts both ends as here.
+// too old to say counts both ends as here. [live]: the torrent is running; a paused download's
+// isn't, so it has no peers or speed to read, which says nothing of whether anyone shares it.
 class TorrentHealth {
   const TorrentHealth({
     this.peers = 0,
@@ -469,6 +491,7 @@ class TorrentHealth {
     this.tail = true,
     this.bitrate = 0,
     this.ready,
+    this.live = true,
   });
 
   factory TorrentHealth.fromJson(Map<String, dynamic> j) {
@@ -485,11 +508,12 @@ class TorrentHealth {
       tail: j['tail'] as bool? ?? true,
       bitrate: n('bitrate'),
       ready: j['ready'] as bool?,
+      live: j['live'] as bool? ?? true,
     );
   }
 
   final int peers, seeders, connecting, seen, speed, have, total, bitrate;
-  final bool head, tail;
+  final bool head, tail, live;
   final bool? ready;
 }
 

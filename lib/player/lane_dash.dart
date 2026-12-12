@@ -281,6 +281,11 @@ Future<String?> _dashList(List<_DashTrack> parts) async {
   return '$out';
 }
 
+// The most segments one track may have: over 100 hours of 4-second segments. A list that
+// claims more (a huge repeat count, a tiny segment length over a long film) is a broken one, and
+// making each would take the lane's memory and time.
+const _dashMostSegments = 100000;
+
 // One Representation's start piece and segments, from whichever way the list gives them: a
 // template (numbered or timed, with or without a timeline), a list of segments, or one file
 // indexed by its sidx box (read when the track is wanted). Null for a track that's neither
@@ -339,6 +344,7 @@ _DashTrack? _dashTrack(
         for (final (i, s) in entries.indexed) {
           time = int.tryParse(s.getAttribute('t') ?? '') ?? time;
           final d = int.parse(s.getAttribute('d')!);
+          if (d <= 0) return null;
           var repeat = int.tryParse(s.getAttribute('r') ?? '') ?? 0;
           if (repeat < 0) {
             // Repeats up to the next entry's start, or the Period's end.
@@ -348,6 +354,7 @@ _DashTrack? _dashTrack(
             final end = next ?? offset + (length * scale).round();
             repeat = ((end - time) / d).ceil() - 1;
           }
+          if (repeat >= _dashMostSegments - segs.length) return null;
           for (var j = 0; j <= repeat; j++) {
             segs.add(
               _Seg(
@@ -364,6 +371,7 @@ _DashTrack? _dashTrack(
         final d = number('duration', 0);
         if (d <= 0 || length <= 0) return null;
         final count = (length * scale / d).ceil();
+        if (count > _dashMostSegments) return null;
         for (var i = 0; i < count; i++) {
           final seconds = min(d / scale, length - i * d / scale);
           segs.add(
@@ -382,6 +390,7 @@ _DashTrack? _dashTrack(
         );
       }
       final urls = list.findElements('SegmentURL').toList();
+      if (urls.length > _dashMostSegments) return null;
       for (final s in urls) {
         final seconds = d != null ? d / scale : length / max(1, urls.length);
         final range = _rangeSeg(

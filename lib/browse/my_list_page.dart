@@ -1,8 +1,10 @@
-// My list, as src/pages/MyList.jsx: folders, then titles, with ways to sort and narrow it, rows or
-// posters, and a Select mode to remove, mark as watched or download several at once (with Undo
-// after removing). On a computer: a summary on the heading's line, then one toolbar, kind chips |
-// state chips, then Sort, List | Posters and Select; the list as real columns; Select mode ticks
-// posters (or rows) and keeps its actions in a bar along the bottom of the window.
+// My list, as src/pages/MyList.jsx: folders, then titles, everything saved, with a way to sort it,
+// rows or posters, and a Select mode to remove, mark as watched or download several at once (with
+// Undo after removing). A quiet summary under the heading, then one small row at the right: Sort,
+// List | Posters and Select. How far each was watched is on it: a bar along the poster (or the
+// thumbnail, or a computer's Progress column), empty before it's started, part filled while
+// it's being watched, full with a small tick once it's watched. A computer has the list as real
+// columns; Select mode ticks posters (or rows) and keeps its actions in a bar along the bottom.
 import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
@@ -19,8 +21,8 @@ import '../home/poster_options.dart';
 import '../shell/note.dart';
 import '../shell/router.dart';
 import 'browse_page.dart';
-import 'coming_page.dart' show dayLabel;
-import 'dropdown.dart';
+import '../data/coming.dart' show dayLabel;
+import 'list_toolbar.dart';
 import 'results_view.dart';
 
 enum _Sort { added, title, year, notStarted, recent, director, lead }
@@ -35,34 +37,19 @@ const _sorts = {
   _Sort.lead: 'Lead actor, A to Z',
 };
 
-// What the list holds, one at a time.
-const _kinds = {
-  'all': 'All',
-  'movie': 'Movies',
-  'series': 'Series',
-  'anime': 'Anime',
-  'folders': 'Folders',
-};
-
-// How far each was watched, one at a time or none, alongside the kind.
-const _states = {
-  'new': 'Not started',
-  'going': 'Watching',
-  'done': 'Watched',
-  // Shown at the top of Home, taking turns a day each.
-  'home': 'On Home',
-};
-
 // Where My list gets the computer's toolbar and columns: a window this wide, or a TV.
 const myListWide = 1100.0;
 bool myListWideAt(Size size) => onTv || (!phoneLayout(size) && size.width >= myListWide);
 
-// "23 titles · 6 watching · 4 with new episodes": what's there, leaving out what's none.
-String myListSummary({required int titles, int folders = 0, int watching = 0, int fresh = 0}) => [
+// Where Select mode's actions float along the bottom of the window: a computer's wide one. A TV
+// keeps them under the toolbar, where Down from it reaches them, not past every row.
+bool myListBarAt(Size size) => !onTv && myListWideAt(size);
+
+// "23 titles · 2 folders · 6 watching": what's there, leaving out what's none.
+String myListSummary({required int titles, int folders = 0, int watching = 0}) => [
   '$titles title${titles == 1 ? '' : 's'}',
   if (folders > 0) '$folders folder${folders == 1 ? '' : 's'}',
   if (watching > 0) '$watching watching',
-  if (fresh > 0) '$fresh with new episodes',
 ].join(' · ');
 
 // Filed as a library would: "The Stranger" under S. By the name itself, as the titles in My list
@@ -82,10 +69,6 @@ class MyListPage extends StatefulWidget {
 class _MyListPageState extends State<MyListPage> {
   // Kept on this device, so My list opens as it was left, after a restart too.
   _Sort sort = _Sort.values.asNameMap()[app.memory.get<String>('myListSort')] ?? _Sort.added;
-  // The kind chip that's on, and the state chip (or none). One kept from before the two rows
-  // were apart, a state, comes back as the state.
-  late String kind;
-  String? state;
   bool selecting = false;
   final chosen = <String>{};
   final bar = OverlayPortalController();
@@ -93,14 +76,9 @@ class _MyListPageState extends State<MyListPage> {
   @override
   void initState() {
     super.initState();
-    final shown = app.memory.get<String>('myListShow');
-    final kept = app.memory.get<String>('myListState');
-    kind = _kinds.containsKey(shown) ? shown! : 'all';
-    state = _states.containsKey(kept) ? kept : (_states.containsKey(shown) ? shown : null);
     app.store.addListener(refresh);
     // The whole catalogue's rows carry the scores, read soon after Watcher starts.
     app.library.addListener(refresh);
-    app.following.addListener(refresh);
     app.views.addListener(refresh);
     // The people's directors and leads, read a moment after (people.dart): sorted again by them.
     creditSearches.addListener(refresh);
@@ -110,7 +88,6 @@ class _MyListPageState extends State<MyListPage> {
   void dispose() {
     app.store.removeListener(refresh);
     app.library.removeListener(refresh);
-    app.following.removeListener(refresh);
     app.views.removeListener(refresh);
     creditSearches.removeListener(refresh);
     super.dispose();
@@ -123,49 +100,55 @@ class _MyListPageState extends State<MyListPage> {
   // From one pass over everything saved, for each change to the store rather than for each title
   // or each comparison of a sort: the titles with a place to resume from, and when each title (or
   // any of its episodes) was last played, for Recently watched.
-  ({Set<String> started, Map<String, num> played}) get progressNow {
+  // And how many of each series' episodes were played, for its bar.
+  _Progress get progressNow {
     final store = app.store;
     if (identical(_progressOf, store) && _progressAt == store.shape) return _progress;
     final started = <String>{};
     final played = <String, num>{};
+    final episodes = <String, int>{};
     for (final MapEntry(:key, :value) in store.progress.entries) {
       if (key.startsWith('#')) continue;
       final slug = key.split('/').first;
       if (store.resumeOf(key) != null) started.add(slug);
+      if (key.contains('/') && store.played(key)) episodes[slug] = (episodes[slug] ?? 0) + 1;
       final at = value is Map ? (value['updated'] as num?) ?? 0 : 0;
       if (at > (played[slug] ?? 0)) played[slug] = at;
     }
     _progressOf = store;
     _progressAt = store.shape;
-    return _progress = (started: started, played: played);
+    return _progress = (started: started, played: played, episodes: episodes);
   }
 
-  ({Set<String> started, Map<String, num> played}) _progress = (started: {}, played: {});
+  _Progress _progress = (started: {}, played: {}, episodes: {});
   Object? _progressOf;
   int _progressAt = -1;
 
-  bool fits(data.Title m) {
+  // How far [m] was watched, for its bar: 0 before it's started, 1 once it's watched, and in
+  // between while it's being watched (a film's place in it; a series' share of its episodes
+  // played, never shown as none or all). Null for a folder, which has no watching of its own.
+  double? watchedPart(data.Title m) {
+    if (m.folder) return null;
     final store = app.store;
-    final started = progressNow.started.contains(m.slug);
-    final kindFits = switch (kind) {
-      'movie' || 'series' || 'anime' => m.type == kind,
-      'folders' => false,
-      _ => true,
-    };
-    return kindFits &&
-        switch (state) {
-          'new' => !started && !store.watched(m.slug),
-          'going' => started && !store.watched(m.slug),
-          'done' => store.watched(m.slug),
-          'home' => store.favourite(m.slug),
-          _ => true,
-        };
+    if (store.watched(m.slug)) return 1;
+    final (:started, played: _, :episodes) = progressNow;
+    if (m.series) {
+      final seen = episodes[m.slug] ?? 0;
+      if (seen == 0 && !started.contains(m.slug)) return 0;
+      final all = m.episodes ?? 0;
+      return all > 0 ? (seen / all).clamp(0.05, 0.95).toDouble() : 0.5;
+    }
+    final left = store.resumeOf(m.slug);
+    final duration = (left?['duration'] as num?)?.toDouble() ?? 0;
+    return left == null || duration <= 0
+        ? 0
+        : ((left['time'] as num) / duration).clamp(0.0, 1.0).toDouble();
   }
 
   List<data.Title> ordered(List<data.Title> list) {
     final store = app.store;
     final at = {for (final (i, m) in list.indexed) m.slug: i};
-    final (:started, :played) = progressNow;
+    final (:started, :played, episodes: _) = progressNow;
     final out = [...list];
     switch (sort) {
       case _Sort.added:
@@ -198,12 +181,18 @@ class _MyListPageState extends State<MyListPage> {
   void startSelecting(bool on) => setState(() {
     selecting = on;
     chosen.clear();
-    on && wide ? bar.show() : bar.hide();
+    on && floating ? bar.show() : hideBar();
   });
 
   void done() => startSelecting(false);
 
-  bool get wide => myListWideAt(MediaQuery.sizeOf(context));
+  // The bar of actions put away, if it's up: a narrower window never had it in its overlay, and
+  // hiding it there trips the overlay.
+  void hideBar() {
+    if (bar.isShowing) bar.hide();
+  }
+
+  bool get floating => myListBarAt(MediaQuery.sizeOf(context));
 
   // Each acts on the ones chosen that show under the chip that's on, as the count says.
   void removeChosen(Set<String> picked) {
@@ -332,14 +321,12 @@ class _MyListPageState extends State<MyListPage> {
     );
     final allTitles = savedTitles;
     final nothing = allTitles.isEmpty && allFolders.isEmpty;
-    // Folders have no watching of their own: under a state chip they're left out.
-    final folders = (kind == 'all' || kind == 'folders') && state == null
-        ? allFolders
-        : const <data.Title>[];
-    final titles = ordered(allTitles.where(fits).toList());
+    final folders = allFolders;
+    final titles = ordered(allTitles);
     final size = MediaQuery.sizeOf(context);
     final g = gutter(size.width);
     final wide = myListWideAt(size);
+    final floating = myListBarAt(size);
     final phone = phoneLayout(size);
     final router = widget.router;
     final picked = [
@@ -348,12 +335,12 @@ class _MyListPageState extends State<MyListPage> {
     ];
     final pickedSlugs = {for (final m in picked) m.slug};
     final films = picked.where((m) => !m.folder && !m.series).toList();
-    final posters = app.views.of('mylist') == ResultsView.posters;
+    final posters = app.views.of() == ResultsView.posters;
     // The window made wider or narrower while selecting: the bar goes with the layout.
-    if (selecting && wide != bar.isShowing) {
+    if (selecting && floating != bar.isShowing) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !selecting) return;
-        myListWideAt(MediaQuery.sizeOf(context)) ? bar.show() : bar.hide();
+        myListBarAt(MediaQuery.sizeOf(context)) ? bar.show() : hideBar();
       });
     }
 
@@ -364,59 +351,14 @@ class _MyListPageState extends State<MyListPage> {
       watching: allTitles
           .where((m) => started.contains(m.slug) && !app.store.watched(m.slug))
           .length,
-      fresh: app.following.count,
     );
 
-    // All, the kinds there are | the stages of watching.
-    final kinds = [
-      for (final key in _kinds.keys)
-        if (key == 'all' ||
-            (key == 'folders' && allFolders.isNotEmpty) ||
-            allTitles.any((m) => m.type == key))
-          key,
-    ];
-    // Ones ticked under another chip are let go, so nothing hidden is changed.
-    final chips = ChipRow(
-      padding: wide ? EdgeInsets.zero : EdgeInsets.symmetric(horizontal: g),
-      children: [
-        for (final key in kinds)
-          ListChip(
-            label: _kinds[key]!,
-            on: kind == key,
-            onTap: () => setState(() {
-              kind = key;
-              app.memory.set('myListShow', key);
-              chosen.clear();
-            }),
-          ),
-        const ChipDivider(),
-        for (final MapEntry(:key, :value) in _states.entries)
-          ListChip(
-            label: value,
-            on: state == key,
-            // On again turns it off.
-            onTap: () => setState(() {
-              state = state == key ? null : key;
-              app.memory.set('myListState', state);
-              chosen.clear();
-            }),
-          ),
-      ],
-    );
-    final sortBox = Dropdown(
-      label: 'Sort by',
-      single: true,
-      floating: true,
-      panelWidth: dropdownWidth(context, 230),
-      options: [for (final e in _sorts.entries) Option(e.key.name, e.value, -1)],
-      chosen: [sort.name],
-      onToggle: (v) => setState(() {
-        sort = _Sort.values.byName(v);
-        app.memory.set('myListSort', v);
-      }),
-    );
-    final select = FilterButton(
-      label: selecting ? 'Done' : 'Select',
+    // Lit while choosing; Done, to stop, is with the actions, once.
+    final select = ToolButton(
+      label: 'Select',
+      icon: Icons.checklist,
+      iconOnly: phone,
+      on: selecting,
       onTap: () => startSelecting(!selecting),
     );
     final actions = SelectActions(
@@ -426,10 +368,26 @@ class _MyListPageState extends State<MyListPage> {
       onDownload: films.isEmpty ? null : () => downloadChosen(films),
       onTop: sort == _Sort.added && picked.isNotEmpty ? () => moveToTop(pickedSlugs) : null,
     );
+    // No chips: Sort, List | Posters and Select at the right.
+    final toolbar = ListToolbar(
+      tools: [
+        sortTool(
+          context,
+          options: [for (final e in _sorts.entries) Option(e.key.name, e.value, -1)],
+          chosen: sort.name,
+          onChoose: (v) => setState(() {
+            sort = _Sort.values.byName(v);
+            app.memory.set('myListSort', v);
+          }),
+        ),
+        viewTool(context),
+        select,
+      ],
+    );
 
-    // A computer's: one row 44 high, the chips taking what's left of it and scrolling if they
-    // must. Its bar of actions in Select mode is along the bottom of the window.
-    final Widget controls = wide
+    // One row 44 high. A computer's bar of actions in Select mode is along the bottom of the
+    // window; a narrower window's, and a TV's, sits under the row.
+    final Widget controls = floating
         ? OverlayPortal(
             controller: bar,
             overlayChildBuilder: (_) => Positioned(
@@ -450,13 +408,8 @@ class _MyListPageState extends State<MyListPage> {
               ),
             ),
             child: Padding(
-              padding: EdgeInsets.fromLTRB(g, 0, g, Space.s6),
-              child: MyListToolbar(
-                chips: chips,
-                sort: sortBox,
-                view: ViewSwitch(place: 'mylist', compact: size.width < 1500),
-                select: select,
-              ),
+              padding: const EdgeInsets.only(bottom: Space.s6),
+              child: toolbar,
             ),
           )
         : Padding(
@@ -464,27 +417,24 @@ class _MyListPageState extends State<MyListPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                SizedBox(height: controlHeight, child: chips),
-                const SizedBox(height: Space.s3),
-                Padding(
-                  padding: EdgeInsets.symmetric(horizontal: g),
-                  child: NarrowListControls(sort: sortBox, select: select),
-                ),
+                toolbar,
                 if (selecting)
-                  Padding(padding: EdgeInsets.fromLTRB(g, Space.s4, g, 0), child: actions),
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(g, Space.s4, g, 0),
+                    child: SelectActions(
+                      chosen: actions.chosen,
+                      onRemove: actions.onRemove,
+                      onMark: actions.onMark,
+                      onDownload: actions.onDownload,
+                      onTop: actions.onTop,
+                      onDone: done,
+                    ),
+                  ),
               ],
             ),
           );
 
-    Widget part(List<data.Title> list, {required String kind}) {
-      if (!posters && wide) {
-        return ListTable(
-          movies: list,
-          chosen: selecting ? chosen : null,
-          onTap: (m) => selecting ? choose(m.slug) : router.go(data.hrefOf(m)),
-          facts: rowFacts,
-        );
-      }
+    Widget narrowPart(List<data.Title> list, {required String kind}) {
       if (!posters && selecting) {
         return SliverPadding(
           padding: EdgeInsets.symmetric(horizontal: g),
@@ -503,15 +453,29 @@ class _MyListPageState extends State<MyListPage> {
         movies: list,
         kind: kind,
         router: router,
-        place: 'mylist',
         switchable: false,
         empty: '',
         chosen: selecting ? chosen : null,
         onChoose: selecting ? (m) => choose(m.slug) : null,
+        progress: watchedPart,
       );
     }
 
-    final filters = [if (kind != 'all') _kinds[kind]!, if (state != null) _states[state]!];
+    Widget part(List<data.Title> list, {required String kind}) {
+      if (!posters && wide) {
+        return ListTable(
+          movies: list,
+          chosen: selecting ? chosen : null,
+          onTap: (m) => selecting ? choose(m.slug) : router.go(data.hrefOf(m)),
+          facts: rowFacts,
+          // Too little room for the columns (a TV at a larger display size): the rows a
+          // narrower window has.
+          narrow: narrowPart(list, kind: kind),
+        );
+      }
+      return narrowPart(list, kind: kind);
+    }
+
     return SliverMainAxisGroup(
       slivers: [
         SliverToBoxAdapter(
@@ -519,13 +483,6 @@ class _MyListPageState extends State<MyListPage> {
             title: 'My list',
             aside: nothing || phone ? null : summary,
             bottom: nothing ? Space.s8 : Space.s6,
-            // New and coming episodes of the series here, with how many have something new.
-            action: FilterButton(
-              label: 'Coming soon',
-              // None while new episodes aren't to be told (Settings).
-              count: app.following.count,
-              onTap: () => router.go('/coming'),
-            ),
             intro: !nothing && phone ? Intro(summary) : null,
           ),
         ),
@@ -547,16 +504,8 @@ class _MyListPageState extends State<MyListPage> {
           const SliverToBoxAdapter(child: SizedBox(height: 48)),
         ],
         if (titles.isNotEmpty) part(titles, kind: 'all'),
-        if (!nothing && titles.isEmpty && folders.isEmpty)
-          SliverToBoxAdapter(
-            child: EmptyState(
-              icon: Icons.filter_alt_off_outlined,
-              seed: 29,
-              text: 'Nothing in My list is ${filters.join(' and ').toLowerCase()}.',
-            ),
-          ),
         // Room under the last row for the bar of actions along the bottom.
-        if (selecting && wide) const SliverToBoxAdapter(child: SizedBox(height: 96)),
+        if (selecting && floating) const SliverToBoxAdapter(child: SizedBox(height: 96)),
       ],
     );
   }
@@ -568,79 +517,14 @@ class _MyListPageState extends State<MyListPage> {
     final at = mark is Map && ((mark['time'] as num?) ?? 0) > 0
         ? (mark['updated'] as num?)?.toInt()
         : null;
-    final left = m.folder ? null : store.resumeOf(m.slug);
-    final duration = (left?['duration'] as num?)?.toDouble() ?? 0;
     return (
       watched: !m.folder && store.watched(m.slug),
-      part: left != null && duration > 0
-          ? ((left['time'] as num) / duration).clamp(0.0, 1.0).toDouble()
-          : null,
+      // An empty bar before it's started, as on the posters.
+      part: watchedPart(m),
       episode: placeParts(m),
       added: at == null || at <= 0 ? null : DateTime.fromMillisecondsSinceEpoch(at),
     );
   }
-}
-
-// The computer's toolbar: the chips, then Sort, List | Posters and Select at the right, all 44
-// high on one line.
-class MyListToolbar extends StatelessWidget {
-  const MyListToolbar({
-    super.key,
-    required this.chips,
-    required this.sort,
-    required this.view,
-    required this.select,
-  });
-
-  final Widget chips, sort, view, select;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    height: controlHeight,
-    child: Row(
-      children: [
-        Expanded(child: chips),
-        const SizedBox(width: Space.s4),
-        SizedBox(width: dropdownWidth(context, 200), child: sort),
-        const SizedBox(width: Space.s3),
-        view,
-        const SizedBox(width: Space.s3),
-        select,
-      ],
-    ),
-  );
-}
-
-// A narrower window's (a phone's) Sort, Select and List | Posters on one line: Sort gives up
-// room first, so Select and the pill keep their row at any text size.
-class NarrowListControls extends StatelessWidget {
-  const NarrowListControls({super.key, required this.sort, required this.select, this.view});
-
-  final Widget sort, select;
-  // The pill; the app's own unless given (a test's).
-  final Widget? view;
-
-  @override
-  Widget build(BuildContext context) => Row(
-    children: [
-      Expanded(
-        child: Row(
-          children: [
-            Flexible(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: dropdownWidth(context, 210)),
-                child: sort,
-              ),
-            ),
-            const SizedBox(width: Space.s3),
-            select,
-          ],
-        ),
-      ),
-      const SizedBox(width: Space.s3),
-      view ?? const ViewToggle(),
-    ],
-  );
 }
 
 // What Select mode can do with the ones ticked.
@@ -652,10 +536,13 @@ class SelectActions extends StatelessWidget {
     this.onMark,
     this.onDownload,
     this.onTop,
+    this.onDone,
   });
 
   final int chosen;
   final VoidCallback? onRemove, onMark, onDownload, onTop;
+  // Out of Select mode, at the end of the actions where there's no bar of them to hold it.
+  final VoidCallback? onDone;
 
   @override
   Widget build(BuildContext context) => Wrap(
@@ -671,6 +558,7 @@ class SelectActions extends StatelessWidget {
       FilterButton(label: 'Mark as watched', onTap: onMark),
       FilterButton(label: 'Download', onTap: onDownload),
       if (onTop != null) FilterButton(label: 'Move to top', onTap: onTop),
+      if (onDone != null) FilterButton(label: 'Done', onTap: onDone),
     ],
   );
 }
@@ -697,6 +585,8 @@ class SelectBar extends StatelessWidget {
     child: child,
   );
 }
+
+typedef _Progress = ({Set<String> started, Map<String, num> played, Map<String, int> episodes});
 
 // A row's facts for the list's columns: watched, how far a film is, where a series was left,
 // and when it was added (if that's still known).
@@ -726,39 +616,65 @@ class ListTable extends StatelessWidget {
     required this.onTap,
     required this.facts,
     this.chosen,
+    this.narrow,
   });
 
   final List<data.Title> movies;
   final ValueChanged<data.Title> onTap;
   final RowFacts Function(data.Title m) facts;
   final Set<String>? chosen;
+  // Shown instead where the columns don't fit (listTableFits).
+  final Widget? narrow;
 
   @override
   Widget build(BuildContext context) {
     final g = gutter(MediaQuery.sizeOf(context).width);
-    return SliverPadding(
-      padding: EdgeInsets.symmetric(horizontal: g),
-      sliver: SliverLayoutBuilder(
-        builder: (context, box) {
-          final room = listColumns(box.crossAxisExtent - (chosen == null ? 0 : 28 + Space.s4));
-          return SliverList.builder(
-            itemCount: movies.length + 1,
-            itemBuilder: (_, i) => i == 0
-                ? ListTableHead(room: room, ticking: chosen != null)
-                : ListTableRow(
-                    key: ValueKey(movies[i - 1].slug),
-                    movie: movies[i - 1],
-                    room: room,
-                    facts: facts(movies[i - 1]),
-                    chosen: chosen?.contains(movies[i - 1].slug),
-                    onTap: () => onTap(movies[i - 1]),
-                  ),
-          );
-        },
-      ),
+    return SliverLayoutBuilder(
+      builder: (context, outer) {
+        final inside = outer.crossAxisExtent - 2 * g;
+        if (narrow case final narrow? when !listTableFits(inside, ticking: chosen != null)) {
+          return narrow;
+        }
+        return SliverPadding(
+          padding: EdgeInsets.symmetric(horizontal: g),
+          sliver: SliverLayoutBuilder(
+            builder: (context, box) {
+              final room = listColumns(box.crossAxisExtent - (chosen == null ? 0 : 28 + Space.s4));
+              return SliverList.builder(
+                itemCount: movies.length + 1,
+                itemBuilder: (_, i) => i == 0
+                    ? ListTableHead(room: room, ticking: chosen != null)
+                    : ListTableRow(
+                        key: ValueKey(movies[i - 1].slug),
+                        movie: movies[i - 1],
+                        room: room,
+                        facts: facts(movies[i - 1]),
+                        chosen: chosen?.contains(movies[i - 1].slug),
+                        onTap: () => onTap(movies[i - 1]),
+                      ),
+              );
+            },
+          ),
+        );
+      },
     );
   }
 }
+
+// Whether the table's columns fit in [width]: the thumbnail and at least 200 of title, then the
+// columns always shown (director or star, progress, year, length), and a box to tick in Select
+// mode.
+bool listTableFits(double width, {bool ticking = false}) =>
+    width >=
+    56 +
+        Space.s4 +
+        200 +
+        _creditWidth +
+        _progressWidth +
+        _yearWidth +
+        _lengthWidth +
+        4 * Space.s5 +
+        (ticking ? 28 + Space.s4 : 0);
 
 const _creditWidth = 220.0, _genreWidth = 160.0, _progressWidth = 120.0;
 const _yearWidth = 64.0, _lengthWidth = 128.0, _addedWidth = 110.0;
@@ -880,8 +796,10 @@ class ListTableRow extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(width: Space.s2),
-              Text('${(part * 100).round()}%', style: quiet),
+              if (part > 0) ...[
+                const SizedBox(width: Space.s2),
+                Text('${(part * 100).round()}%', style: quiet),
+              ],
             ],
           )
         : const SizedBox.shrink();
@@ -932,196 +850,6 @@ class ListTableRow extends StatelessWidget {
       ),
     );
   }
-}
-
-// A row of chips that never runs off the screen: the page's margins are inside it, so a chip
-// scrolled to the edge is whole, and while more is out of sight at either end that end fades
-// out (24 across). The lit chip is brought into view as it's chosen.
-class ChipRow extends StatefulWidget {
-  const ChipRow({super.key, required this.children, this.padding = EdgeInsets.zero});
-
-  final List<Widget> children;
-  final EdgeInsets padding;
-
-  @override
-  State<ChipRow> createState() => _ChipRowState();
-}
-
-class _ChipRowState extends State<ChipRow> {
-  final scroll = ScrollController();
-  final keys = <GlobalKey>[];
-  bool before = false, after = false;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => reveal());
-  }
-
-  @override
-  void didUpdateWidget(ChipRow old) {
-    super.didUpdateWidget(old);
-    WidgetsBinding.instance.addPostFrameCallback((_) => reveal());
-  }
-
-  @override
-  void dispose() {
-    scroll.dispose();
-    super.dispose();
-  }
-
-  int? get lit {
-    for (final (i, c) in widget.children.indexed) {
-      if (c is ListChip && c.on) return i;
-    }
-    return null;
-  }
-
-  // The lit chip whole on screen, clear of the fade at either end.
-  void reveal() {
-    final i = lit;
-    if (!mounted || i == null || i >= keys.length || !scroll.hasClients) return;
-    final chip = keys[i].currentContext?.findRenderObject();
-    final row = context.findRenderObject();
-    if (chip is! RenderBox || row is! RenderBox || !chip.attached || !row.hasSize) return;
-    final left = chip.localToGlobal(Offset.zero, ancestor: row).dx;
-    final right = left + chip.size.width;
-    final p = scroll.position;
-    final room = row.size.width;
-    const edge = 24.0;
-    double? to;
-    if (right > room - edge) to = p.pixels + right - room + edge + widget.padding.right;
-    if (left < edge) to = p.pixels + left - edge - widget.padding.left;
-    if (to != null) scroll.jumpTo(to.clamp(p.minScrollExtent, p.maxScrollExtent));
-  }
-
-  bool measure(ScrollMetrics m) {
-    final b = m.pixels > m.minScrollExtent + 1, a = m.pixels < m.maxScrollExtent - 1;
-    if (b != before || a != after) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          setState(() {
-            before = b;
-            after = a;
-          });
-        }
-      });
-    }
-    return false;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    while (keys.length < widget.children.length) {
-      keys.add(GlobalKey());
-    }
-    final row = SingleChildScrollView(
-      controller: scroll,
-      scrollDirection: Axis.horizontal,
-      padding: widget.padding,
-      child: Row(
-        children: [
-          for (final (i, c) in widget.children.indexed) ...[
-            if (i > 0) const SizedBox(width: Space.s2),
-            KeyedSubtree(key: keys[i], child: c),
-          ],
-        ],
-      ),
-    );
-    return NotificationListener<ScrollMetricsNotification>(
-      onNotification: (n) => n.depth == 0 && measure(n.metrics),
-      child: NotificationListener<ScrollNotification>(
-        onNotification: (n) => n.depth == 0 && measure(n.metrics),
-        child: ShaderMask(
-          blendMode: BlendMode.dstIn,
-          shaderCallback: (r) => LinearGradient(
-            colors: [
-              before ? const Color(0x00000000) : const Color(0xFF000000),
-              const Color(0xFF000000),
-              const Color(0xFF000000),
-              after ? const Color(0x00000000) : const Color(0xFF000000),
-            ],
-            stops: [0, 24 / r.width, 1 - 24 / r.width, 1],
-          ).createShader(r),
-          child: row,
-        ),
-      ),
-    );
-  }
-}
-
-// The line between the kind chips and the state chips.
-class ChipDivider extends StatelessWidget {
-  const ChipDivider({super.key});
-
-  @override
-  Widget build(BuildContext context) => Container(
-    width: 1,
-    height: controlHeight - Space.s3,
-    margin: const EdgeInsets.symmetric(horizontal: Space.s2),
-    color: Tone.ruleStrong,
-  );
-}
-
-class ListChip extends StatelessWidget {
-  const ListChip({
-    super.key,
-    required this.label,
-    required this.on,
-    required this.onTap,
-    this.count,
-  });
-
-  final String label;
-  final bool on;
-  final VoidCallback onTap;
-  // How many it holds, after the label in a lighter weight ("Movies 31").
-  final int? count;
-
-  // Chosen, for a screen reader, outside the tap, whose label stands for what's inside it.
-  @override
-  Widget build(BuildContext context) => Semantics(
-    selected: on,
-    checked: on,
-    child: Tap(
-      onTap: onTap,
-      label: count == null ? label : '$label, $count',
-      builder: (_, hover) => Container(
-        height: controlHeight,
-        padding: const EdgeInsets.symmetric(horizontal: Space.s4),
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: on ? Tone.print : (hover ? Tone.controlHover : null),
-          borderRadius: BorderRadius.circular(controlHeight / 2),
-          border: Border.all(color: on ? Tone.print : Tone.controlEdge),
-        ),
-        child: Text.rich(
-          TextSpan(
-            text: label,
-            children: [
-              if (count != null)
-                TextSpan(
-                  text: ' ${count!}',
-                  style: textStyle(
-                    size: TypeSize.fs15,
-                    color: on ? Tone.onSelectedQuiet : Tone.silver,
-                    height: 1.2,
-                  ),
-                ),
-            ],
-          ),
-          maxLines: 1,
-          softWrap: false,
-          style: textStyle(
-            size: TypeSize.fs15,
-            weight: 600,
-            color: on ? Tone.screen : Tone.print,
-            height: 1.2,
-          ),
-        ),
-      ),
-    ),
-  );
 }
 
 // A row in Select mode on a narrower window's list: a box to tick, the poster and the name.

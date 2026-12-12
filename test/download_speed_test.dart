@@ -175,7 +175,8 @@ void main() {
   Future<void> measure(String what, HostSetup setup, String path, String kind, int size) async {
     final h = host = await BenchHost.start(setup);
     final d = Downloads(File('${folder.path}/list.json'))
-      ..setSettings(boost: 4, folder: folder.path);
+      ..boost = 4
+      ..setSettings(folder: folder.path);
     final clock = Stopwatch()..start();
     await d.add(
       slug: 'film',

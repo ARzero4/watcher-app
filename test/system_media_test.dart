@@ -1,4 +1,7 @@
 // What the system's media controls are told, and what their presses become.
+import 'dart:io' show pid;
+
+import 'package:dbus/dbus.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/player/system_media.dart';
@@ -101,4 +104,78 @@ void main() {
     await sub.cancel();
     await outSub.cancel();
   });
+
+  test('Linux: a bus that fails is closed, and not tried again at every update', () async {
+    final buses = <_FakeBus>[];
+    final media = mprisOver(() {
+      final bus = _FakeBus(refuse: true);
+      buses.add(bus);
+      return bus;
+    });
+    const now = NowPlaying(title: 'Heat', playing: true);
+    await media.show(now);
+    expect(buses, hasLength(1));
+    expect(buses.single.closed, isTrue, reason: 'a bus that failed is not left open');
+
+    // Tried again only after a while, not at every update.
+    await media.show(const NowPlaying(title: 'Heat'));
+    expect(buses, hasLength(1));
+  });
+
+  test('Linux: the name another Watcher holds is not taken over; removal always resets', () async {
+    final buses = <_FakeBus>[];
+    final media = mprisOver(() {
+      final bus = _FakeBus(taken: true);
+      buses.add(bus);
+      return bus;
+    });
+    await media.show(const NowPlaying(title: 'Heat', playing: true));
+    expect(buses.single.names, ['org.mpris.MediaPlayer2.watcher.instance$pid']);
+    expect(buses.single.closed, isFalse);
+
+    // The bus drops while the controls go: the next film connects afresh.
+    buses.single.broken = true;
+    await media.clear();
+    expect(buses.single.closed, isTrue);
+    await media.show(const NowPlaying(title: 'Dark', playing: true));
+    expect(buses, hasLength(2));
+    expect(buses.last.closed, isFalse);
+  });
+}
+
+class _FakeBus implements DBusClient {
+  _FakeBus({this.refuse = false, this.taken = false});
+
+  final bool refuse;
+  final bool taken;
+  bool broken = false;
+  bool closed = false;
+  final names = <String>[];
+
+  @override
+  Future<void> registerObject(DBusObject object) async {
+    if (refuse) throw StateError('no bus');
+  }
+
+  @override
+  Future<DBusRequestNameReply> requestName(
+    String name, {
+    Set<DBusRequestNameFlag> flags = const {},
+  }) async {
+    if (taken && name == 'org.mpris.MediaPlayer2.watcher') return DBusRequestNameReply.exists;
+    names.add(name);
+    return DBusRequestNameReply.primaryOwner;
+  }
+
+  @override
+  Future<DBusReleaseNameReply> releaseName(String name) async {
+    if (broken) throw StateError('bus dropped');
+    return DBusReleaseNameReply.released;
+  }
+
+  @override
+  Future<void> close() async => closed = true;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

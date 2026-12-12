@@ -146,6 +146,48 @@ void main() {
     },
   );
 
+  test('a service that answered 404 isn’t asked again on coming back, until hours later', () async {
+    final (:asked, :checks) = service({}, http: 404);
+    Future<Answer> ask(List<String> slugs) async {
+      asked.add(slugs);
+      return const Answer(http: 404);
+    }
+
+    checks.seen('a');
+    await checks.send();
+    expect(asked, hasLength(1));
+    // Each return to the app begins again (pullSync): the 404 still stands.
+    checks
+      ..begin(ask)
+      ..seen('b');
+    now = now.add(const Duration(minutes: 5));
+    await checks.send();
+    expect(asked, hasLength(1));
+    // Hours on, a newer service may have it.
+    now = now.add(SourceChecks.goneFor);
+    checks
+      ..begin(ask)
+      ..seen('c');
+    await checks.send();
+    expect(asked, hasLength(2));
+    expect(asked.last, ['c']);
+  });
+
+  test('past 2000 titles, the one seen longest ago is let go, not one just seen again', () {
+    final (asked: _, :checks) = service({});
+    checks.seen('first');
+    for (var i = 0; i < 1999; i++) {
+      checks.seen('film-$i');
+    }
+    // A minute on, the first is seen again: now the newest.
+    now = now.add(const Duration(minutes: 1));
+    checks.seen('first');
+    checks.seen('one-more');
+    expect(checks.onScreen('first'), isTrue);
+    expect(checks.onScreen('film-0'), isFalse, reason: 'the oldest went');
+    expect(checks.onScreen('film-1'), isTrue);
+  });
+
   test('hidden titles a list would offer are asked about too, a few at a time', () async {
     final (:asked, :checks) = service({});
     checks.hiddenNear([for (var i = 0; i < 30; i++) 'hidden-$i']);

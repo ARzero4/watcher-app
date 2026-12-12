@@ -5,6 +5,10 @@ import 'package:watcher/player/streams.dart';
 Stream stream(String name, [String? description, String addon = 'Add-on']) =>
     Stream({'url': 'https://x/$name', 'name': name, 'description': ?description, 'addon': addon});
 
+// The copies in "Best for you" order, as Play tries them with nothing picked.
+List<Stream> best(List<Stream> list, {Viewing viewing = const Viewing()}) =>
+    playOrder(list, null, null, viewing: viewing);
+
 void main() {
   test('reads what an add-on writes about a stream', () {
     final i = StreamInfo.of(
@@ -22,7 +26,6 @@ void main() {
     expect(i.bytes, 2400000000);
     expect(i.seeders, 120);
     expect(i.languages, {'hin'});
-    expect(i.summary, '1080p, HDR, Web download, 2.4 GB, Hindi, Atmos, 120 seeding');
   });
 
   test('knows a cinema recording, but not a file that merely ends in .ts', () {
@@ -30,7 +33,7 @@ void main() {
     expect(StreamInfo.of(stream('Film 2025 720p TS')).camera, isTrue);
     expect(StreamInfo.of(stream('film.ts', 'segment.ts 1080p')).camera, isFalse);
     expect(StreamInfo.of(stream('4K UHD Remux')).height, 2160);
-    expect(StreamInfo.of(stream('Plain')).summary, '');
+    expect(StreamInfo.of(stream('Plain')).height, isNull);
   });
 
   test('best match puts the viewer’s language first and cinema recordings last', () {
@@ -38,7 +41,7 @@ void main() {
     final hindi = stream('720p WEB-DL Hindi');
     final cam = stream('1080p HDCAM Hindi');
     final dv = stream('2160p DV WEB-DL Hindi');
-    final sorted = sortStreams([
+    final sorted = best([
       english,
       cam,
       dv,
@@ -46,7 +49,7 @@ void main() {
     ], viewing: const Viewing(languages: ['hin', 'eng']));
     expect(sorted, [hindi, english, dv, cam]);
     // Without a language preference, the cleaner, sharper copy leads.
-    expect(sortStreams([hindi, english]).first, english);
+    expect(best([hindi, english]).first, english);
   });
 
   test('quality lists go by bitrate, not by the resolution a name gives', () {
@@ -117,25 +120,6 @@ void main() {
     expect(sameQuality(chosen, [sharper, softer]), isEmpty);
   });
 
-  test('sorts by quality and size, and narrows by picture, language and recordings', () {
-    final sd = stream('480p DVDRip', '💾 700 MB');
-    final hd = stream('1080p WEB-DL', '💾 2.1 GB');
-    final uhd = stream('2160p Remux', '💾 40 GB');
-    final unknown = stream('Some copy');
-    final all = [sd, hd, unknown, uhd];
-    expect(sortStreams(all, by: StreamSort.quality), [uhd, hd, sd, unknown]);
-    expect(sortStreams(all, by: StreamSort.smallest), [sd, hd, uhd, unknown]);
-    expect(sortStreams(all, by: StreamSort.largest), [uhd, hd, sd, unknown]);
-    expect(sortStreams(all, band: '1080'), [hd]);
-    expect(sortStreams(all, band: 'lower'), [sd]);
-    final cam = stream('CAMRip');
-    expect(sortStreams([cam, hd], hideCamera: true), [hd]);
-    final tamil = stream('1080p Tamil');
-    expect(sortStreams([hd, tamil], onlyLanguage: 'tam'), [tamil]);
-    final a = stream('x', null, 'Zeta'), b = stream('y', null, 'alpha');
-    expect(sortStreams([a, b], by: StreamSort.addon), [b, a]);
-  });
-
   test('the player tries a chosen stream first, then the best for this device', () {
     final english = stream('1080p BluRay English');
     final hindi = stream('720p WEB-DL Hindi');
@@ -173,11 +157,11 @@ void main() {
     final hd = stream('1080p WEB-DL', '💾 4 GB');
     final sd = stream('720p WEB-DL', '💾 1.5 GB');
     // A 4K screen with room to spare takes the 4K copy; a 1080p one doesn't need it.
-    expect(sortStreams([sd, hd, uhd], viewing: const Viewing(screen: 2160)).first, uhd);
-    expect(sortStreams([sd, uhd, hd], viewing: const Viewing(screen: 1080)).first, hd);
+    expect(best([sd, hd, uhd], viewing: const Viewing(screen: 2160)).first, uhd);
+    expect(best([sd, uhd, hd], viewing: const Viewing(screen: 1080)).first, hd);
     // At 1 MB a second, a 2-hour film can be at most about 7 GB: the 4K copy would buffer.
     const slow = Viewing(screen: 2160, speed: 1e6, minutes: 120);
-    expect(sortStreams([uhd, hd, sd], viewing: slow).first, hd);
+    expect(best([uhd, hd, sd], viewing: slow).first, hd);
     expect(StreamInfo.of(uhd).quality, '4K');
     expect(StreamInfo.of(stream('1080p HDR')).quality, '1080p HDR');
     expect(StreamInfo.of(hd).size, '4.0 GB');
@@ -201,8 +185,8 @@ void main() {
     // A cleaner source beats the screen's match on a computer, not on a phone.
     const pc = Viewing(screen: 1080);
     final phone = Viewing(screen: 1080, decodes: (_) => true);
-    expect(sortStreams([hd, uhd], viewing: pc).first, uhd);
-    expect(sortStreams([uhd, hd], viewing: phone).first, hd);
+    expect(best([hd, uhd], viewing: pc).first, uhd);
+    expect(best([uhd, hd], viewing: phone).first, hd);
   });
 
   test('a stuck film moves to another host when the line has room, else to a lighter copy', () {

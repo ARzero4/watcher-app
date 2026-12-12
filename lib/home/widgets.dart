@@ -57,6 +57,7 @@ class Balanced extends StatelessWidget {
         textScaler: scale,
       )..layout();
       widest = max(widest, p.width);
+      p.dispose();
     }
     return widest;
   }
@@ -77,16 +78,23 @@ class Balanced extends StatelessWidget {
         );
         longest = _longestWord(style, scale);
       }
-      TextPainter lay(double width) => TextPainter(
-        text: TextSpan(text: text, style: style),
-        textDirection: TextDirection.ltr,
-        textScaler: scale,
-      )..layout(maxWidth: width);
-      final lines = lay(box.maxWidth).computeLineMetrics().length;
+      // How many lines the text takes in [width]; each measure let go once it's read.
+      int linesIn(double width) {
+        final p = TextPainter(
+          text: TextSpan(text: text, style: style),
+          textDirection: TextDirection.ltr,
+          textScaler: scale,
+        )..layout(maxWidth: width);
+        final n = p.computeLineMetrics().length;
+        p.dispose();
+        return n;
+      }
+
+      final lines = linesIn(box.maxWidth);
       var low = min(longest, box.maxWidth), high = box.maxWidth;
       while (high - low > 2) {
         final middle = (low + high) / 2;
-        if (lay(middle).computeLineMetrics().length > lines) {
+        if (linesIn(middle) > lines) {
           low = middle;
         } else {
           high = middle;
@@ -413,6 +421,11 @@ void noteCardOpened(BuildContext context, String slug) {
   if (cardsOpened.length > 50) cardsOpened.remove(cardsOpened.keys.first);
 }
 
+// Whether a page's first control (Play) takes the remote's focus as the page shows: on a TV, unless
+// a card on it is to have it back ([refocusCard]); a lazily built card's own would be passed over
+// with the focus already taken.
+bool get pageTakesFocus => onTv && refocusCard.value == null;
+
 // Whether this card takes the focus as its page shows again (on a TV).
 bool takesFocusBack(String slug) {
   if (!onTv || refocusCard.value != slug) return false;
@@ -673,10 +686,18 @@ double shelfGap(Size size) => phoneLayout(size)
     ? 72
     : Space.s24;
 
-// What a moving shelf keeps under its captions, inside its own box (conveyorHeight, its cards 8
-// down in it): room for a second line of title, and 8 more. Taken off the gap after it on a
-// short window, so the space that shows is [shelfGap] with titles on one line.
-double conveyorSlack(double text) => 19.5 * text + Space.s2;
+// What a moving shelf keeps in its own box (conveyorHeight, its cards 8 down in it) under the
+// foot of two lines of title and the line under them.
+const conveyorFoot = Space.s2;
+
+// On a computer or a TV, from the foot of a shelf's captions to the next heading, with room kept
+// for two lines of title under every shelf (a shelf whose titles all fit on one line shows 19.5
+// more): the same under every shelf, Continue watching too, whatever its titles.
+const shelfAfter = Space.s12;
+
+// The height of a card's captions with room for two lines of title: the title's two lines (15
+// at 1.3), 4, and the line under them (13 at 1.6), with 12 above them, at text scale [text].
+double captionRoom(double text) => Space.s3 + (39 + Space.s1 + 20.8) * text;
 
 // The shelf's heading, a link where it has somewhere to go (headingStyle, tokens.dart).
 class ShelfHeading extends StatelessWidget {

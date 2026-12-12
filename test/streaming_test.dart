@@ -135,6 +135,20 @@ void main() {
       ];
       expect(storedArchive(rar5(0)), isTrue);
       expect(storedArchive(rar5(3 << 7)), isFalse);
+      // A header whose data size is written in 63 bits (as large as it allows): not understood,
+      // never an error.
+      final huge = [
+        0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00, //
+        0, 0, 0, 0, 3, 3, 2, ...List.filled(8, 0xFF), 0x7F, //
+        ...List.filled(40, 0),
+      ];
+      expect(storedArchive(huge), isNull);
+      final wraps = [
+        0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00, //
+        0, 0, 0, 0, ...List.filled(8, 0xFF), 0x40, 3, 0, //
+        ...List.filled(40, 0),
+      ];
+      expect(storedArchive(wraps), isNull);
       final tar = List<int>.filled(512, 0)..setAll(257, 'ustar'.codeUnits);
       expect(storedArchive(tar), isTrue);
       expect(storedArchive([1, 2, 3]), isNull);
@@ -318,7 +332,7 @@ void main() {
       expect(asked, ['https://a.example/f', 'https://b.example/f']);
     });
 
-    test('the first copy has a head start over a worse one that answers sooner', () async {
+    test('the first copy has a head start only over one it\'s clearly better than', () async {
       final copies = [
         for (final n in ['a', 'b']) Stream({'url': 'https://$n.example/f'}),
       ];
@@ -327,34 +341,62 @@ void main() {
         return Verdict(at: DateTime.now(), alive: true);
       }
 
-      // The first answers within its head start: it plays, though the second came sooner.
+      // Clearly better (a head start of 0.3 s): it plays when it answers within that, though
+      // the second came sooner.
+      const lead = Duration(milliseconds: 300);
       final clock = Stopwatch()..start();
       final first = await race(
         copies,
-        (s) => look(s, const Duration(milliseconds: 400)),
+        (s) => look(s, const Duration(milliseconds: 200)),
         gap: const Duration(milliseconds: 50),
+        leadOver: (_) => lead,
       );
       expect(first?.url, 'https://a.example/f');
-      expect(clock.elapsed, lessThan(const Duration(milliseconds: 900)));
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 600)));
       // Past it: the second plays once the head start is over.
       clock.reset();
       final second = await race(
         copies,
         (s) => look(s, const Duration(seconds: 3)),
         gap: const Duration(milliseconds: 50),
+        leadOver: (_) => lead,
       );
       expect(second?.url, 'https://b.example/f');
-      expect(clock.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 950)));
-      expect(clock.elapsed, lessThan(const Duration(milliseconds: 2500)));
-      // The first not there: the second plays at once, without waiting out the head start.
+      expect(clock.elapsed, greaterThanOrEqualTo(const Duration(milliseconds: 280)));
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 1500)));
+      // Not clearly better: whichever answers well first plays, at once.
       clock.reset();
-      final gone = await race(copies, (s) async {
-        if (s.url.contains('a.')) return Verdict(at: DateTime.now(), alive: false);
-        await Future<void>.delayed(const Duration(milliseconds: 100));
-        return Verdict(at: DateTime.now(), alive: true);
-      }, gap: const Duration(milliseconds: 50));
+      final even = await race(
+        copies,
+        (s) => look(s, const Duration(milliseconds: 400)),
+        gap: const Duration(milliseconds: 50),
+      );
+      expect(even?.url, 'https://b.example/f');
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 300)));
+      // The first not there: the second plays at once, without waiting out a head start.
+      clock.reset();
+      final gone = await race(
+        copies,
+        (s) async {
+          if (s.url.contains('a.')) return Verdict(at: DateTime.now(), alive: false);
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          return Verdict(at: DateTime.now(), alive: true);
+        },
+        gap: const Duration(milliseconds: 50),
+        leadOver: (_) => lead,
+      );
       expect(gone?.url, 'https://b.example/f');
       expect(clock.elapsed, lessThan(const Duration(milliseconds: 600)));
+    });
+
+    test('the head start goes only to a copy clearly better than the other', () {
+      final w = Weighing();
+      Stream copy(String name) => Stream({'url': 'https://x.example/$name', 'name': name});
+      final sharp = copy('Film 2160p WEB-DL'), same = copy('Film 2160p WEB-DL x');
+      final soft = copy('Film 480p WEBRip');
+      expect(raceLead(w, sharp, soft), const Duration(milliseconds: 300));
+      expect(raceLead(w, sharp, same), Duration.zero);
+      expect(raceLead(w, soft, sharp), Duration.zero);
     });
 
     test('none answering well: null, and every answer is still heard', () async {
@@ -443,6 +485,15 @@ void main() {
       expect(speed.value, closeTo(3.4e6, 1));
       speed.flatOut(9e6);
       expect(speed.value, 9e6);
+    });
+
+    test('a reading from the future (the clock put back) counts as new, not as more', () {
+      var now = DateTime(2026, 11, 10, 20);
+      final on = ValueNotifier(const NetworkNow(key: 'wifi:home', known: true));
+      final speed = NetSpeed(_prefs(), null, () => now, on);
+      speed.saw(5e6);
+      now = now.subtract(const Duration(days: 1));
+      expect(speed.value, 5e6);
     });
 
     test('kept per network across starts', () {

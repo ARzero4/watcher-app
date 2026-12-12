@@ -21,23 +21,33 @@
 // already) is looked at again CONFIRM_MS later (confirmDue, each minute from main.js, and with
 // each request), and marked only if it has none then too; one empty answer, from an add-on still
 // searching or failing for a while, hides nothing. One not looked at again within CONFIRM_KEPT_MS
-// starts over.
+// starts over. And "no source" is marked (or a second look started) only when the last WINDOW_MS
+// of checks have at least WINDOW_SAMPLE titles answered, one or more of them with a source: in a
+// quiet half hour the guard below can't judge, and add-ons that all answer "nothing" for every
+// title (a debrid service down, the VPS quietly refused) must not hide titles one by one. Those
+// titles stay as they were and are asked about again later; quiet batches aren't a held guard
+// (the day's run counts them as `quiet`).
 // The guard is availability.js's, judged twice: over the batches of the last WINDOW_MS (at most
 // WINDOW of them, so a failure isn't diluted by good batches from long ago), and over each batch
 // on its own for what a few titles can show (an add-on failing, titles that had a source losing
 // it; BATCH_SAMPLE titles or asks at least). While it holds (an add-on failing a lot, its share
 // with a source fallen, titles losing their source, almost none with one), "no source" isn't
 // marked, nor a second look started.
-// Results go into availability.json through availability.js's writeResults (a short lock, the
-// file read again and the newer result for each title kept), so a run and the queue never
-// overwrite each other; build-db.mjs and hidden.js read it as before, and hidden.js is told at once,
-// so the apps hear within seconds. Each day's checks are kept as a run of kind 'queue' in the
-// file's runs (counts, add-ons, the guard's reasons), which the next asking order learns from.
-import { statSync } from 'node:fs'
+// Results are known at once in memory (results.js, shared with hidden.js, which so tells the apps
+// within seconds) and go into availability.json shortly after, a few batches in one write, in a
+// worker thread through availability.js's writeResults (a short lock, the file read again and the
+// newer result for each title kept), so a run and the queue never overwrite each other and the
+// API is never held up; build-db.mjs reads the file as before. Each day's checks are kept as a run
+// of kind 'queue' in the file's runs (counts, add-ons, the guard's reasons), which the next asking
+// order learns from.
+// Add-ons found dead for the day (nothing in AVAILABILITY_DEAD_AFTER answers, nor last run) are
+// judged only on titles not already marked "no source": looking again at those, which by then
+// have none, says nothing of an add-on.
 import { join } from 'node:path'
 
 import { lastViewerAsk, readAddons, supports } from './addons.js'
-import { checkTitles, guard, hostLimiter, newest, pastOf, readState, runGoing, settingsFrom, writeResults } from './availability.js'
+import { checkTitles, guard, hostLimiter, pastOf, runGoing, settingsFrom } from './availability.js'
+import { resultsState } from './results.js'
 import { servedCatalogue } from './served.js'
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -52,13 +62,15 @@ export const RETRY_UNKNOWN_MS = 30 * 60 * 1000
 const WINDOW = 10
 export const WINDOW_MS = 30 * 60 * 1000
 const BATCH_SAMPLE = 10
+// The least titles answered (with a source or none) over the last WINDOW_MS for "no source" to be
+// marked, one or more of them with a source.
+export const WINDOW_SAMPLE = 20
 export const CONFIRM_MS = 10 * 60 * 1000
 const CONFIRM_KEPT_MS = 6 * 60 * 60 * 1000
-const RUNS_KEPT = 30
 // Skipped titles whose kept result goes (sources.check): not released, Watcher's own, gone.
 const NOT_CHECKED = new Set(['unreleased', 'own', 'unknown'])
 
-export function sourceChecks({ config, store, db, torrents = null, net, clock = Date.now, hidden = null, env = process.env, log = console.log, ask, sleep, served = null }) {
+export function sourceChecks({ config, store, db, torrents = null, net, clock = Date.now, env = process.env, log = console.log, ask, sleep, served = null, results = null }) {
   const file = config.availability ?? join(config.work ?? '.', 'availability.json')
   const settings = settingsFrom(env)
   const shown = served ?? servedCatalogue({ config, maxSeasons: settings.maxSeasons, clock, log })
@@ -73,29 +85,9 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
   // Beside a run: one request per host, as far apart.
   const besideRun = hostLimiter(1, { now: clock, sleep, gap, users: lastViewerAsk })
 
-  // ---- the file, read again only when it changed ----
-  let seen = null
-  let state = { version: 1, titles: {}, runs: [], firstPass: null }
-  function current() {
-    let mark = 'none'
-    try {
-      const s = statSync(file)
-      mark = `${s.mtimeMs}:${s.size}`
-    } catch {
-      // No file yet.
-    }
-    if (mark !== seen) {
-      try {
-        state = readState(file)
-        seen = mark
-      } catch (error) {
-        // A damaged file: the last one read well stands, and is what the next write starts from.
-        log(`sources: ${file} unreadable (${error?.message}); keeping the last one read`)
-        seen = mark
-      }
-    }
-    return state
-  }
+  // ---- the results, in memory, the file read again only when something else wrote it ----
+  const book = results ?? resultsState({ file, clock, log })
+  const current = () => book.current()
 
   // ---- the catalogue being served (served.js) ----
   const catalogue = async () => (await shown.current())?.titles ?? null
@@ -107,7 +99,6 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
   // Titles found with no source once, waiting for the second look: slug -> { title, first }.
   const pending = new Map()
   let pumping = null
-  let forgetting = null
   // The last WINDOW batches, for the guard; and today's counts, kept as a run.
   const recent = []
   let day = null
@@ -166,32 +157,11 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
   }
 
   // Results kept for titles no longer to be checked (not released any more, Watcher's own now,
-  // gone from the catalogue) go, so nothing keeps hiding them. In the background, one write at a
-  // time; hidden.js is told at once.
+  // gone from the catalogue) go, so nothing keeps hiding them: at once in memory (hidden.js is
+  // told), in the file with the next write.
   function forget(slugs) {
-    const before = forgetting ?? Promise.resolve()
-    forgetting = before
-      .then(async () => {
-        const fallback = current()
-        await writeResults(
-          file,
-          (now) => {
-            const titles = { ...now.titles }
-            for (const slug of slugs) delete titles[slug]
-            return { ...now, titles }
-          },
-          { now: clock, fallback, daily: true, sleep }
-        )
-        seen = null
-        log(`sources: ${slugs.length} title(s) no longer to be checked lost their kept result (${slugs.slice(0, 5).join(', ')}${slugs.length > 5 ? ', ...' : ''})`)
-        hidden?.refreshCheck({ force: true })
-      })
-      .catch((error) => log(`sources: kept results not removed (${error?.message})`))
-      .finally(() => {
-        if (forgetting === settled) forgetting = null
-      })
-    const settled = forgetting
-    return forgetting
+    book.apply(slugs.map((slug) => [slug, null]))
+    log(`sources: ${slugs.length} title(s) no longer to be checked lost their kept result (${slugs.slice(0, 5).join(', ')}${slugs.length > 5 ? ', ...' : ''})`)
   }
 
   // Titles due their second look go into the queue; those left too long start over.
@@ -232,12 +202,13 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
   }
 
   // Add-ons found dead today (nothing in deadAfter answers, nor in the last run they answered
-  // in): not asked again today.
+  // in): not asked again today. Only answers about titles not already marked "no source" count
+  // (newAnswers): those have none by then whichever add-on is asked.
   function dead(runs) {
     const skip = new Map()
     if (!day || settings.deadAfter <= 0) return skip
     for (const a of day.addons.values()) {
-      const answers = a.answered + a.cached
+      const answers = a.newAnswers ?? a.answered + a.cached
       if (a.playable === 0 && answers >= settings.deadAfter && !pastOf(a.key, runs).found)
         skip.set(a.key, `no source in ${answers} answers today, nor last run`)
     }
@@ -265,6 +236,8 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
       deadline: clock() + BATCH_MINUTES * 60 * 1000,
       limiter: going ? besideRun : limiter,
       skip: dead(before.runs),
+      // Looked at again, already marked "no source": not counted towards an add-on being dead.
+      uncounted: new Set(batch.filter((t) => before.titles[t.slug]?.ok === false).map((t) => t.slug)),
       ask,
     })
     // The guard: over this batch on its own, and the recent batches with it.
@@ -279,6 +252,18 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
     ]
     const held = reasons.length > 0
     if (held) log(`sources: "no source" not marked for now: ${reasons.join('; ')}`)
+    // Too few answers lately to judge: not held, but nothing marked "no source" either.
+    let answered = 0
+    let withSource = 0
+    for (const r of windowOf(recent).results.values()) {
+      if (r === 'unknown') continue
+      answered++
+      if (r === 'ok') withSource++
+    }
+    const quiet = !held && (answered < WINDOW_SAMPLE || withSource === 0)
+    if (quiet && found.none > 0)
+      log(`sources: "no source" not marked for now: ${answered} titles answered in the last ${WINDOW_MS / 60000} minutes, ${withSource} with a source (at least ${WINDOW_SAMPLE}, and one with a source, are needed)`)
+    const marking = !held && !quiet
     const results = {}
     let waiting = 0
     for (const t of batch) {
@@ -287,7 +272,7 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
       if (r === 'ok') {
         results[t.slug] = { ok: true, at }
         pending.delete(t.slug)
-      } else if (r === 'none' && !held) {
+      } else if (r === 'none' && marking) {
         const first = pending.get(t.slug)?.first
         if (before.titles[t.slug]?.ok === false || (first !== undefined && clock() - first >= CONFIRM_MS)) {
           results[t.slug] = { ok: false, at }
@@ -299,32 +284,18 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
         }
       } else tried.set(t.slug, clock())
     }
-    const finished = tally(found, held, reasons, waiting)
-    const written = await writeResults(
-      file,
-      (now) => ({
-        ...now,
-        titles: newest(now.titles, results),
-        runs: finished ? [...now.runs, finished].slice(-RUNS_KEPT) : now.runs,
-      }),
-      { now: clock, fallback: before, daily: true, sleep }
-    )
-    state = written
-    try {
-      const s = statSync(file)
-      seen = `${s.mtimeMs}:${s.size}`
-    } catch {
-      seen = null
-    }
+    const finished = tally(found, held, reasons, waiting, quiet)
+    // Known at once (the apps hear of titles hidden or back within seconds, hidden.js), written
+    // shortly, off this thread (results.js).
+    book.apply(Object.entries(results), finished ? [finished] : [])
     const n = Object.values(results)
     log(`sources: checked ${batch.length}: ${n.filter((r) => r.ok).length} with a source, ${n.filter((r) => !r.ok).length} without, ${waiting} to look at again, ${batch.length - n.length - waiting} unknown${going ? ' (beside a run)' : ''}`)
-    // The apps hear of titles hidden or back within seconds (hidden.js).
-    hidden?.refreshCheck({ force: true })
   }
 
   // Today's counts, with this batch's; the day before's, once a new day starts, as a run to keep.
-  // A "no source" waiting for its second look counts as unknown until then.
-  function tally(found, held, reasons, waiting = 0) {
+  // A "no source" waiting for its second look counts as unknown until then, as does one in a
+  // batch held or too quiet to judge.
+  function tally(found, held, reasons, waiting = 0, quiet = false) {
     const now = new Date(clock()).toISOString()
     let done = null
     if (day && day.started.slice(0, 10) !== now.slice(0, 10)) {
@@ -340,26 +311,28 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
         left: 0,
         held: day.held > 0,
         reasons: day.reasons,
+        quiet: day.quiet,
         settings: { ...settings, perHost, gapMs: gap },
         addons: [...day.addons.values()],
       }
       day = null
     }
-    day ??= { started: now, finished: now, checked: 0, ok: 0, none: 0, unknown: 0, held: 0, reasons: [], addons: new Map() }
+    day ??= { started: now, finished: now, checked: 0, ok: 0, none: 0, unknown: 0, held: 0, quiet: 0, reasons: [], addons: new Map() }
     day.finished = now
     day.checked += found.results.size
     day.ok += found.ok
-    day.none += held ? 0 : found.none - waiting
-    day.unknown += found.unknown + (held ? found.none : waiting)
+    const off = held || quiet
+    day.none += off ? 0 : found.none - waiting
+    day.unknown += found.unknown + (off ? found.none : waiting)
     if (held) {
       day.held++
       day.reasons = reasons
-    }
+    } else if (quiet && found.none > 0) day.quiet++
     for (const a of found.addons) {
       const sum = day.addons.get(a.key)
       if (!sum) day.addons.set(a.key, { ...a })
       else {
-        for (const k of ['skips', 'asked', 'requests', 'answered', 'playable', 'errors', 'busy', 'cached', 'given', 'firstAnswers', 'firstPlayable', 'stolen', 'deferred']) sum[k] = (sum[k] ?? 0) + (a[k] ?? 0)
+        for (const k of ['skips', 'asked', 'requests', 'answered', 'playable', 'errors', 'busy', 'cached', 'given', 'firstAnswers', 'firstPlayable', 'stolen', 'deferred', 'newAnswers', 'newPlayable']) sum[k] = (sum[k] ?? 0) + (a[k] ?? 0)
         sum.gap = a.gap
       }
     }
@@ -369,9 +342,10 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
   return {
     check,
     confirmDue,
-    // For tests: done once the queue is empty and kept results gone.
+    // For tests: done once the queue is empty and its results written.
     idle: async () => {
-      while (pumping || forgetting) await (pumping ?? forgetting)
+      while (pumping) await pumping
+      await book.flush()
     },
     queued: () => queue.size + working.size,
     // How gently it asks: requests in flight per host, and the least ms between two to a host.
@@ -379,6 +353,7 @@ export function sourceChecks({ config, store, db, torrents = null, net, clock = 
     waiting: () => pending.size,
     close() {
       if (!served) shown.close()
+      if (!results) book.close()
     },
   }
 }

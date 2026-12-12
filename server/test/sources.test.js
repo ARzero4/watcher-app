@@ -3,7 +3,7 @@
 // `net` the add-on code takes, which never connects.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -109,8 +109,16 @@ function catalogue(titles, version = 'v1') {
 }
 const films = (n, from = 0) => Array.from({ length: n }, (_, i) => ({ slug: `f${from + i}`, imdb: `tt${100 + from + i}`, released: '2001-01-01' }))
 const file = () => join(dir, 'availability.json')
-const state = () => JSON.parse(readFileSync(file(), 'utf8'))
+const state = () => readState(file())
 const results = (titles, runs = []) => saveState(file(), { version: 1, titles, runs })
+// Twenty films with a source, checked first so the last half hour has enough answers for "no
+// source" to be marked (sources.js, WINDOW_SAMPLE).
+const FILLERS = films(20, 1000)
+const isFiller = (id) => /^tt1[01]\d\d$/.test(id) && Number(id.slice(2)) >= 1100
+const warmUp = async (who) => {
+  await ask(who, FILLERS.map((f) => f.slug))
+  await s.sources.idle()
+}
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'watcher-sources-'))
@@ -135,6 +143,7 @@ test('the apps ask about titles they are about to show: signed in, at most 50, w
 test('a title never checked is checked at once; one with no source is looked at again, then the apps hear within seconds', async () => {
   catalogue([
     ...films(3),
+    ...FILLERS,
     { slug: 'coming', imdb: 'tt900', released: '2027-03-01' },
     { slug: 'own', imdb: 'tt901', released: '1950-01-01', play: true },
     { slug: 'show', imdb: 'tt902', seasons: [[1, [[1, 'A', 2010, 0, 0]]], [2, [[1, 'B', 2012, 0, 0]]]] },
@@ -146,8 +155,9 @@ test('a title never checked is checked at once; one with no source is looked at 
   results({ own: old, coming: old, 'not-in-catalogue': old })
   s.hidden.refreshCheck()
   assert.deepEqual((await s.hidden.settled()).slugs, [])
-  answers = (host, id) => (id === 'tt100' || id === 'tt902:2:1' ? [FILE] : [])
+  answers = (host, id) => (id === 'tt100' || id === 'tt902:2:1' || isFiller(id) ? [FILE] : [])
   const ravi = await signUp()
+  await warmUp(ravi)
   const before = s.hidden.version()
   const first = await ask(ravi, ['f0', 'f1', 'coming', 'own', 'show', 'not-in-catalogue'])
   assert.equal(first.status, 200)
@@ -161,10 +171,15 @@ test('a title never checked is checked at once; one with no source is looked at 
   })
   await s.sources.idle()
   // The kept results of titles not to be checked are gone; f1's one empty answer hides nothing yet.
-  assert.deepEqual(state().titles, {
-    f0: { ok: true, at: iso(NOW) },
-    show: { ok: true, at: iso(NOW) },
-  })
+  const { f0, show, f1, own, coming } = state().titles
+  assert.deepEqual([f0, show, f1, own, coming, state().titles['not-in-catalogue']], [
+    { ok: true, at: iso(NOW) },
+    { ok: true, at: iso(NOW) },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  ])
   assert.ok(!asked.some((a) => /tt900|tt901/.test(a)), 'titles not to be checked are never asked about')
   assert.equal(s.sources.waiting(), 1)
   assert.deepEqual(s.hidden.served().slugs, [])
@@ -193,14 +208,14 @@ test('a title never checked is checked at once; one with no source is looked at 
   await s.sources.idle()
   const run = state().runs.at(-1)
   assert.equal(run.kind, 'queue')
-  assert.equal(run.checked, 4)
-  assert.equal(run.playable, 2)
+  assert.equal(run.checked, 24)
+  assert.equal(run.playable, 22)
   assert.equal(run.none, 1)
   assert.equal(run.addons[0].key, 'one')
 })
 
 test('a title with a source is checked again after 14 days, one with none after 3, an unknown not for half an hour', async () => {
-  catalogue(films(6))
+  catalogue([...films(6), ...FILLERS])
   results({
     f0: { ok: true, at: iso(NOW - 13 * DAY) },
     f1: { ok: true, at: iso(NOW - 15 * DAY) },
@@ -208,8 +223,10 @@ test('a title with a source is checked again after 14 days, one with none after 
     f3: { ok: false, at: iso(NOW - 4 * DAY) },
   })
   s.hidden.refreshCheck()
-  answers = (host, id) => (id === 'tt103' ? [FILE] : id === 'tt104' ? new Response('down', { status: 500 }) : [])
+  answers = (host, id) => (id === 'tt103' || isFiller(id) ? [FILE] : id === 'tt104' ? new Response('down', { status: 500 }) : [])
   const ravi = await signUp()
+  await warmUp(ravi)
+  asked.length = 0
   const r = await ask(ravi, ['f0', 'f1', 'f2', 'f3', 'f4'])
   assert.deepEqual(r.body.titles, {
     f0: { ok: true, at: iso(NOW - 13 * DAY) },
@@ -316,7 +333,7 @@ test('the queue spreads titles over the add-ons as the run does, each asking its
 })
 
 test('a run and the service’s checks write the same file without losing each other’s results', async () => {
-  catalogue(films(4))
+  catalogue([...films(4), ...FILLERS])
   // f0 known long ago, so the run asks about it last; f1 to f3 never checked, so first.
   results({ f0: { ok: true, at: iso(NOW - 20 * DAY) } })
   const ravi = await signUp()
@@ -327,6 +344,7 @@ test('a run and the service’s checks write the same file without losing each o
     if (id === 'tt100' && !during) {
       now = NOW + 1000
       during = (async () => {
+        await warmUp(ravi)
         assert.equal((await ask(ravi, ['f3'])).body.titles.f3.queued, true)
         await s.sources.idle()
         // Looked at again ten minutes on, and still none.
@@ -477,4 +495,118 @@ test('the queue asks more gently than a run: one at a time per host, at least 1.
   assert.deepEqual(make({}).limits(), { perHost: 1, gap: 1500 })
   assert.deepEqual(make({ AVAILABILITY_GAP_MS: '3000' }).limits(), { perHost: 1, gap: 3000 }, 'never closer than a run')
   assert.deepEqual(make({ AVAILABILITY_GAP_MS: '100' }).limits(), { perHost: 1, gap: 1500 })
+})
+
+test('in a quiet half hour, or with no title found with a source in it, nothing is marked "no source"', async () => {
+  catalogue([...films(4), ...FILLERS])
+  // Every add-on answering an empty list for everything (a debrid service down, say), a few
+  // titles at a time: none is hidden, however often it's looked at.
+  answers = () => []
+  const ravi = await signUp()
+  for (let round = 0; round < 3; round++) {
+    await ask(ravi, ['f0', 'f1', 'f2'])
+    await s.sources.idle()
+    assert.equal(s.sources.waiting(), 0, 'no second look is even started')
+    now += CONFIRM_MS
+    s.sources.confirmDue()
+    await s.sources.idle()
+    now += RETRY()
+  }
+  assert.deepEqual(state().titles, {})
+  assert.deepEqual(s.hidden.served().slugs, [])
+  // Twenty answers, none with a source: still nothing.
+  await ask(ravi, FILLERS.map((f) => f.slug))
+  await s.sources.idle()
+  now += CONFIRM_MS
+  s.sources.confirmDue()
+  await s.sources.idle()
+  assert.deepEqual(state().titles, {})
+  // With enough answers, some with a source, a title with none is marked on its second look.
+  now += RETRY()
+  answers = (host, id) => (isFiller(id) ? [FILE] : [])
+  await ask(ravi, [...FILLERS.map((f) => f.slug), 'f3'])
+  await s.sources.idle()
+  assert.equal(s.sources.waiting(), 1)
+  now += CONFIRM_MS
+  s.sources.confirmDue()
+  await s.sources.idle()
+  assert.deepEqual(state().titles.f3, { ok: false, at: iso(now) })
+  // Quiet batches aren't a held guard: the day's run counts them apart, with no reasons.
+  now += DAY
+  await ask(ravi, ['f0'])
+  await s.sources.idle()
+  const run = state().runs.at(-1)
+  assert.ok(run.quiet >= 3, 'quiet batches are counted apart from held ones')
+})
+
+test('looking again at titles already marked "no source" doesn’t make an add-on count as dead', async () => {
+  s = build(settings({ AVAILABILITY_DEAD_AFTER: '5' }), net, clock)
+  s.store.write('watcher:addons', [addon('big', 'big.example'), addon('niche', 'niche.example')])
+  catalogue(films(14))
+  // Ten titles marked "no source" four days ago, so looked at again: neither add-on has any.
+  const marked = {}
+  for (let i = 0; i < 10; i++) marked[`f${i}`] = { ok: false, at: iso(NOW - 4 * DAY) }
+  results(marked)
+  answers = () => []
+  const ravi = await signUp()
+  await ask(ravi, Object.keys(marked))
+  await s.sources.idle()
+  assert.equal(asked.filter((a) => a.startsWith('niche.example')).length, 10)
+  // New titles only the niche add-on has: it's still asked.
+  answers = (host) => (host === 'niche.example' ? [FILE] : [])
+  await ask(ravi, ['f10', 'f11', 'f12', 'f13'])
+  await s.sources.idle()
+  for (const slug of ['f10', 'f11', 'f12', 'f13']) assert.deepEqual(state().titles[slug], { ok: true, at: iso(now) })
+})
+
+test('results are known at once and written off the API’s thread; the hidden list isn’t read again from the file', async () => {
+  catalogue([...films(2), ...FILLERS])
+  answers = (host, id) => (isFiller(id) || id === 'tt100' ? [FILE] : [])
+  const ravi = await signUp()
+  await warmUp(ravi)
+  await ask(ravi, ['f0', 'f1'])
+  // Answered from memory as soon as the batch is done, before anything is written.
+  while (s.sources.queued()) await new Promise((r) => setTimeout(r, 5))
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual((await ask(ravi, ['f0'])).body.titles.f0, { ok: true, at: iso(NOW) })
+  await s.sources.idle()
+  assert.deepEqual(state().titles.f0, { ok: true, at: iso(NOW) })
+  // The service's own write isn't read back.
+  assert.equal(s.results.refresh(), false)
+  // A run's write (another process) is.
+  const run = readState(file())
+  saveState(file(), { ...run, titles: { ...run.titles, f1: { ok: false, at: iso(NOW + 1) } } })
+  const later = new Date(Date.now() + 5000)
+  utimesSync(file(), later, later)
+  assert.equal(s.results.refresh(), true)
+  assert.deepEqual(s.results.now().titles.f1, { ok: false, at: iso(NOW + 1) })
+  await s.hidden.settled()
+  assert.deepEqual(s.hidden.served().slugs, ['f1'])
+})
+
+test('the writer never starts a damaged file from nothing: its newest backup, else what the service holds', async () => {
+  const { resultsState } = await import('../src/results.js')
+  const lines = []
+  const path = file()
+  saveState(path, { version: 1, titles: { a: { ok: true, at: '2026-12-01T00:00:00Z' } }, runs: [] })
+  const book = resultsState({ file: path, clock, log: (l) => lines.push(l), flushMs: 10 })
+  assert.deepEqual(book.current().titles.a, { ok: true, at: '2026-12-01T00:00:00Z' })
+  // Damaged, with a backup: written over from the backup, with what came since.
+  writeFileSync(join(dir, 'availability.backup-20261207.json'), JSON.stringify({ version: 1, titles: { b: { ok: false, at: 'x' } }, runs: [] }))
+  writeFileSync(path, '{"version":1,"tit')
+  book.apply([['c', { ok: true, at: 'y' }]])
+  await book.flush()
+  assert.deepEqual(readState(path).titles, { b: { ok: false, at: 'x' }, c: { ok: true, at: 'y' } })
+  // Damaged with no backup: the first write fails, the next starts from what the service holds.
+  rmSync(join(dir, 'availability.backup-20261207.json'))
+  for (const f of readdirSync(dir)) if (f.startsWith('availability.backup-')) rmSync(join(dir, f))
+  writeFileSync(path, 'not json')
+  book.apply([['d', { ok: true, at: 'z' }]])
+  await book.flush()
+  assert.match(lines.join('\n'), /not written/)
+  await book.flush()
+  await new Promise((r) => setTimeout(r, 50))
+  await book.flush()
+  assert.deepEqual(Object.keys(readState(path).titles).sort(), ['b', 'c', 'd'])
+  book.close()
 })

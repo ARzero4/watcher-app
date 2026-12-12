@@ -15,81 +15,20 @@ const menuEdge = Tone.edgeSide;
 double get menuRowHeight => onTv ? 48 : 42;
 
 class MenuHead extends StatelessWidget {
-  const MenuHead({
-    super.key,
-    required this.title,
-    this.note,
-    this.onBack,
-    this.onClose,
-    this.on,
-    this.onSwitch,
-  });
+  const MenuHead({super.key, required this.title, this.onBack, this.onClose});
 
   final String title;
-  // A short fact beside the title, such as the connection's speed.
-  final String? note;
   final VoidCallback? onBack, onClose;
-  // A switch beside the title, for a page that is itself on or off (Subtitles).
-  final bool? on;
-  final ValueChanged<bool>? onSwitch;
 
   static TextStyle get _titleStyle => textStyle(size: TypeSize.fs15, weight: 600, height: 1.2);
-  static TextStyle get _noteStyle =>
-      textStyle(size: TypeSize.fs13, weight: 500, color: Tone.silver, height: 1.2);
-
-  // Whether the title and the note fit side by side in [room], at this text size.
-  static bool _fits(BuildContext context, String title, String note, double room) {
-    double measure(String text, TextStyle style) {
-      final p = TextPainter(
-        text: TextSpan(text: text, style: style),
-        maxLines: 1,
-        textDirection: TextDirection.ltr,
-        textScaler: MediaQuery.textScalerOf(context),
-      )..layout();
-      final w = p.width;
-      p.dispose();
-      return w;
-    }
-
-    return measure(title, _titleStyle) + Space.s3 + measure(note, _noteStyle) + Space.s2 <= room;
-  }
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, box) {
-      // Back, the switch and Close take about this much of the row.
-      final taken =
-          (onBack == null ? Space.s4 : Space.s1 + 32) + (on == null ? 0 : 56) + 76 + Space.s4;
-      final below = note != null && !_fits(context, title, note!, box.maxWidth - taken);
-      if (!below) return _row(context, note);
-      // Too narrow for both (a phone, a large text size): the note on its own line under them.
-      return Container(
-        decoration: const BoxDecoration(
-          border: Border(bottom: BorderSide(color: menuEdge)),
-        ),
-        padding: const EdgeInsets.only(bottom: Space.s2),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _row(context, null, edge: false),
-            Padding(
-              padding: EdgeInsets.only(left: onBack == null ? Space.s4 : Space.s1 + 32 + Space.s1),
-              child: Text(note!, style: _noteStyle),
-            ),
-          ],
-        ),
-      );
-    },
-  );
-
-  Widget _row(BuildContext context, String? note, {bool edge = true}) => Container(
+  Widget build(BuildContext context) => Container(
     constraints: const BoxConstraints(minHeight: 48),
     padding: EdgeInsets.only(left: onBack == null ? Space.s4 : Space.s1, right: Space.s2),
-    decoration: edge
-        ? const BoxDecoration(
-            border: Border(bottom: BorderSide(color: menuEdge)),
-          )
-        : null,
+    decoration: const BoxDecoration(
+      border: Border(bottom: BorderSide(color: menuEdge)),
+    ),
     child: Row(
       children: [
         if (onBack != null)
@@ -108,41 +47,15 @@ class MenuHead extends StatelessWidget {
             ),
           ),
         const SizedBox(width: Space.s1),
-        // The title keeps to one line, with all the room before Close when there's no note; a
-        // note beside it shares the room, then the title is cut short if it must (a long one at
-        // a large text size). Close stays at the end of the row either way.
+        // The title keeps to one line, with all the room before Close, cut short if it must (a
+        // long one at a large text size).
         Expanded(
-          child: Row(
-            children: [
-              Flexible(
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  softWrap: false,
-                  overflow: TextOverflow.ellipsis,
-                  style: _titleStyle,
-                ),
-              ),
-              if (on != null) ...[
-                const SizedBox(width: Space.s3),
-                MenuSwitch(on: on!, label: title, onChange: onSwitch),
-              ],
-              if (note != null) ...[
-                const SizedBox(width: Space.s3),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: Space.s2),
-                    child: Text(
-                      note,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.right,
-                      style: _noteStyle,
-                    ),
-                  ),
-                ),
-              ],
-            ],
+          child: Text(
+            title,
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.ellipsis,
+            style: _titleStyle,
           ),
         ),
         const SizedBox(width: Space.s3),
@@ -654,4 +567,127 @@ class MenuSwitch extends StatelessWidget {
       ),
     );
   }
+}
+
+// A square button with an icon, as high as the controls beside it, for a row or a toolbar with
+// little room. Its name is what a screen reader says, and a tooltip where a pointer rests.
+class IconBox extends StatelessWidget {
+  const IconBox({super.key, required this.icon, required this.label, required this.onTap});
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final button = Tap(
+      onTap: onTap,
+      label: label,
+      builder: (_, hover) => Opacity(
+        opacity: onTap == null ? 0.45 : 1,
+        child: Container(
+          width: controlHeight,
+          height: controlHeight,
+          decoration: BoxDecoration(
+            color: Tone.control,
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(color: hover && onTap != null ? Tone.print : Tone.controlEdge),
+          ),
+          child: Icon(icon, size: onTv ? 22 : 20, color: Tone.print),
+        ),
+      ),
+    );
+    if (onTv || touchOf(context)) return button;
+    return Tooltip(
+      message: label,
+      excludeFromSemantics: true,
+      waitDuration: const Duration(milliseconds: 500),
+      child: button,
+    );
+  }
+}
+
+// One thing a row's "⋯" can do.
+class RowMenuItem {
+  const RowMenuItem({required this.label, required this.icon, required this.onTap});
+
+  final String label;
+  final IconData icon;
+  // Null while it can't be done (a check already running).
+  final VoidCallback? onTap;
+}
+
+// A row's "⋯": what it keeps off the row, under the row's name. A sheet on a phone, a small box
+// elsewhere, as Settings' lists are.
+Future<void> showRowMenu(
+  BuildContext context, {
+  required String heading,
+  required List<RowMenuItem> items,
+}) {
+  final phone = phoneLayout(MediaQuery.sizeOf(context));
+  Widget body(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Padding(
+        padding: EdgeInsets.fromLTRB(Space.s5, phone ? 0 : Space.s4, Space.s5, Space.s2),
+        child: Text(heading, style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2)),
+      ),
+      for (final (i, item) in items.indexed)
+        Opacity(
+          opacity: item.onTap == null ? 0.45 : 1,
+          child: Tap(
+            autofocus: i == 0 && !phone,
+            label: item.label,
+            ring: 0,
+            onTap: item.onTap == null
+                ? null
+                : () {
+                    Navigator.of(context).pop();
+                    item.onTap!();
+                  },
+            builder: (_, hover) => Container(
+              constraints: const BoxConstraints(minHeight: 52),
+              color: hover ? Tone.surface3 : null,
+              padding: const EdgeInsets.symmetric(horizontal: Space.s5, vertical: Space.s3),
+              child: Row(
+                children: [
+                  Icon(item.icon, size: 22, color: Tone.print),
+                  const SizedBox(width: Space.s4),
+                  Expanded(
+                    child: Text(item.label, style: textStyle(size: TypeSize.fs15, height: 1.3)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      const SizedBox(height: Space.s3),
+    ],
+  );
+  if (phone) {
+    return showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Tone.surface2,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (sheet) => SafeArea(child: SingleChildScrollView(child: body(sheet))),
+    );
+  }
+  return showDialog<void>(
+    context: context,
+    barrierColor: Tone.veil,
+    builder: (dialog) => Center(
+      child: Container(
+        width: min(360, MediaQuery.sizeOf(dialog).width - 32),
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: Tone.surface2,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: Tone.edgeSide),
+        ),
+        child: Material(type: MaterialType.transparency, child: body(dialog)),
+      ),
+    ),
+  );
 }

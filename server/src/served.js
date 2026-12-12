@@ -25,6 +25,8 @@ export function servedCatalogue({ config, maxSeasons = 20, clock = Date.now, log
   let reader = null
   let opening = null
   let failed = null
+  // Once closed, nothing is opened again (a look still under way finds nothing).
+  let closed = false
   const listeners = new Set()
 
   async function versionNow() {
@@ -87,7 +89,7 @@ export function servedCatalogue({ config, maxSeasons = 20, clock = Date.now, log
     // The catalogue as it's served now, opened (null when none could be).
     async current() {
       const version = await versionNow()
-      if (!version || reader?.version === version) return reader
+      if (closed || !version || reader?.version === version) return reader
       if (failed?.version === version && clock() - failed.at < RETRY_MS) return reader
       opening ??= load(version).finally(() => {
         opening = null
@@ -103,6 +105,7 @@ export function servedCatalogue({ config, maxSeasons = 20, clock = Date.now, log
       return () => listeners.delete(listener)
     },
     close() {
+      closed = true
       reader?.close()
       reader = null
     },

@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:pointycastle/export.dart';
 import 'package:xml/xml.dart';
 
@@ -110,6 +111,19 @@ class PlaylistError implements Exception {
   final String message;
 }
 
+// The host turned a list away for now (busy, or failing: 429, 5xx and the like), which asking
+// again later may get past, unlike a refusal (PlaylistError). [retryAfter] is its Retry-After,
+// as it said it.
+class PlaylistUnavailable implements Exception {
+  const PlaylistUnavailable(this.status, [this.retryAfter]);
+
+  final int status;
+  final String? retryAfter;
+
+  @override
+  String toString() => 'The host answered $status.';
+}
+
 // A list's text, and the address it came from in the end: after a redirect, the pieces it names
 // are found from there, not from the address first asked.
 typedef Fetched = ({String text, String url});
@@ -122,9 +136,14 @@ Future<Fetched> fetchText(String url, Map<String, String> headers, {HttpClient? 
     final request = await http.getUrl(Uri.parse(url));
     headers.forEach(request.headers.set);
     final response = await request.close().timeout(const Duration(seconds: 30));
-    if (response.statusCode >= 400) {
+    final status = response.statusCode;
+    if (status >= 400) {
       unawaited(response.drain<void>().catchError((Object _) {}));
-      throw PlaylistError('The host answered ${response.statusCode}.');
+      // Gone or refused for good; anything else (busy, failing for now) may pass another time.
+      if (const {401, 403, 404, 410}.contains(status)) {
+        throw PlaylistError('The host answered $status.');
+      }
+      throw PlaylistUnavailable(status, response.headers.value(HttpHeaders.retryAfterHeader));
     }
     var at = Uri.parse(url);
     for (final hop in response.redirects) {
@@ -331,18 +350,73 @@ Future<Plan> planDash(String address, Fetch fetch, {String language = '', Fits? 
   return _read(() => _dashPlan(mpd, url, language, fits));
 }
 
+const _parted = PlaylistError(
+  'This stream is in parts that can’t be joined, so it can’t be saved.',
+);
+
+// A stream in several periods is saved whole, its periods' pieces one after another, when they
+// join into one file: each track starts from the same start piece in every period, so they're
+// one encoding cut up. Periods that differ (an advert spliced in, another format) can't be
+// joined, and saving only the first would end the film part way, so that fails instead.
 Plan _dashPlan(XmlDocument mpd, String url, String language, Fits? fits) {
   final root = mpd.rootElement;
   if (root.getAttribute('type') == 'dynamic') {
     throw const PlaylistError('This is a live stream, which has no end to save.');
   }
-  final period = root.findElements('Period').firstOrNull;
-  if (period == null) throw const PlaylistError('This stream lists nothing to save.');
-  // Only the first period is saved, so its own length counts when it gives one.
-  final length = _seconds(
-    period.getAttribute('duration') ?? root.getAttribute('mediaPresentationDuration'),
-  );
-  final base = _base(_base(url, root), period);
+  // A period with nothing in it (a marker some hosts leave) adds nothing.
+  final periods = [
+    for (final p in root.findElements('Period'))
+      if (p.findAllElements('Representation').isNotEmpty) p,
+  ];
+  if (periods.isEmpty) throw const PlaylistError('This stream lists nothing to save.');
+  final whole = root.getAttribute('mediaPresentationDuration');
+  if (periods.length == 1) {
+    final period = periods.single;
+    final length = _seconds(period.getAttribute('duration') ?? whole);
+    return _periodPlan(period, _base(url, root), length, language, fits);
+  }
+  // Each period's start: its own, else where the one before ends.
+  final starts = <double?>[];
+  double? at = 0;
+  for (final p in periods) {
+    final start = p.getAttribute('start') == null ? at : _seconds(p.getAttribute('start'));
+    starts.add(start);
+    final d = p.getAttribute('duration');
+    at = d != null && start != null ? start + _seconds(d) : null;
+  }
+  // Each period's length: its own, else until the next one starts, or the stream ends.
+  double lengthOf(int i) {
+    if (periods[i].getAttribute('duration') case final d?) return _seconds(d);
+    final start = starts[i];
+    final end = i + 1 < periods.length ? starts[i + 1] : (whole == null ? null : _seconds(whole));
+    return start == null || end == null || end <= start ? 0 : end - start;
+  }
+
+  final plans = [
+    for (final (i, p) in periods.indexed)
+      _periodPlan(p, _base(url, root), lengthOf(i), language, fits),
+  ];
+  Track? join(List<Track?> tracks) {
+    final first = tracks.first;
+    if (first == null) {
+      if (tracks.any((t) => t != null)) throw _parted;
+      return null;
+    }
+    final start = first.start;
+    if (start == null) throw _parted;
+    for (final t in tracks.skip(1)) {
+      final s = t?.start;
+      if (t == null || s == null || t.type != first.type) throw _parted;
+      if (s.url != start.url || s.from != start.from || s.to != start.to) throw _parted;
+    }
+    return Track([for (final t in tracks) ...t!.pieces], first.type, start: start, id: first.id);
+  }
+
+  return Plan(join([for (final p in plans) p.video])!, join([for (final p in plans) p.audio]));
+}
+
+Plan _periodPlan(XmlElement period, String from, double length, String language, Fits? fits) {
+  final base = _base(from, period);
   final sets = period.findElements('AdaptationSet').toList();
   if (sets.any((s) => s.findElements('ContentProtection').isNotEmpty)) {
     throw const PlaylistError('This stream is protected, so it can’t be saved.');
@@ -406,12 +480,26 @@ String _base(String from, XmlElement e) {
   return b == null || b.isEmpty ? from : _resolve(from, b);
 }
 
+// An ISO 8601 length ("PT1H30M2.5S", "P0Y0M0DT1H", "P1D"): an M before the T is months, after
+// it minutes. A year counts as 365 days and a month as 30, which only lengths of nothing use.
+@visibleForTesting
+double isoSeconds(String? iso) => _seconds(iso);
+
 double _seconds(String? iso) {
   if (iso == null) return 0;
-  final m = RegExp(r'P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?').firstMatch(iso);
+  const n = r'(\d+(?:\.\d+)?)';
+  final m = RegExp(
+    '^\\s*P(?:${n}Y)?(?:${n}M)?(?:${n}W)?(?:${n}D)?(?:T(?:${n}H)?(?:${n}M)?(?:${n}S)?)?\\s*\$',
+  ).firstMatch(iso);
   if (m == null) return 0;
-  double n(int i) => double.tryParse(m[i] ?? '') ?? 0;
-  return n(1) * 86400 + n(2) * 3600 + n(3) * 60 + n(4);
+  double at(int i) => double.tryParse(m[i] ?? '') ?? 0;
+  return at(1) * 365 * 86400 +
+      at(2) * 30 * 86400 +
+      at(3) * 7 * 86400 +
+      at(4) * 86400 +
+      at(5) * 3600 +
+      at(6) * 60 +
+      at(7);
 }
 
 String _fill(String template, XmlElement rep, {int? number, int? time}) => template

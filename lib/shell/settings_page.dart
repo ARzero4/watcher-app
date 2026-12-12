@@ -18,6 +18,8 @@ import '../android/notify_ask.dart';
 import '../app.dart';
 import '../browse/addons_page.dart' show AddonsPage;
 import '../browse/browse_page.dart' show PageColumn, PageHeading;
+import '../data/catalogue.dart' as data;
+import '../data/filters.dart' show bestMatches;
 import '../data/library.dart' show regionName;
 import '../data/store.dart';
 import '../data/ui_memory.dart';
@@ -26,8 +28,7 @@ import '../design/display_size.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../downloads/downloads.dart' show Downloads, MobileData, mobileDataLines, mobileDataNames;
-import '../downloads/downloads_page.dart'
-    show changeDownloadFolder, downloadLimits, showDownloadSettings;
+import '../downloads/downloads_page.dart' show changeDownloadFolder, useOwnStorage;
 import '../input/controller.dart' show Controllers;
 import '../main.dart' show tvOverscan;
 import '../player/net_speed.dart' show dataSaverOn, network;
@@ -39,7 +40,6 @@ import 'licences_page.dart';
 import 'page_frame.dart';
 import 'router.dart';
 import 'update_check.dart';
-import 'year_page.dart' show yearReviewDue, yearReviewed;
 
 // Settings' column on a window too narrow for two panes: narrower than other pages', as a
 // phone's settings are, in the middle. A phone's is its whole width, less the margins.
@@ -62,8 +62,10 @@ class SettingsData {
     required this.updates,
     this.username,
     this.version,
-    DateTime Function()? now,
-  }) : now = now ?? DateTime.now;
+    Future<List<data.Title>> Function()? titles,
+    String? Function(String slug)? nameOf,
+  }) : titles = titles ?? (() async => const []),
+       nameOf = nameOf ?? ((_) => null);
 
   final Store store;
   final UiMemory memory;
@@ -73,7 +75,9 @@ class SettingsData {
   final String? username;
   // The installed version, for About; null asks the platform.
   final String? version;
-  final DateTime Function() now;
+  // The titles to choose the film at the top of Home from, and a title's name by its slug.
+  final Future<List<data.Title>> Function() titles;
+  final String? Function(String slug) nameOf;
 }
 
 SettingsData Function() settingsData = () => SettingsData(
@@ -83,6 +87,11 @@ SettingsData Function() settingsData = () => SettingsData(
   downloads: app.downloads,
   updates: app.updates,
   username: app.api.username,
+  titles: () async {
+    await app.library.load(app.store.region);
+    return app.library.rows ?? const [];
+  },
+  nameOf: (slug) => (app.library.bySlug[slug] ?? app.catalogue.title(slug))?.title,
 );
 
 // Settings' own pages, each opened from a row on the main page. Add-ons' row there opens its own
@@ -102,16 +111,25 @@ enum SettingsSection {
 
   String get path => '/settings/$name';
 
-  // The section at an address such as /settings/watching, or null.
-  static SettingsSection? at(String path) => path.startsWith('/settings/')
-      ? values.asNameMap()[path.substring('/settings/'.length)]
-      : null;
+  // The section at an address such as /settings/watching, or null. Notifications, where nothing
+  // notifies (a TV, a computer), is Watching, which holds it where it shows.
+  static SettingsSection? at(String path) {
+    if (!path.startsWith('/settings/')) return null;
+    final s = values.asNameMap()[path.substring('/settings/'.length)];
+    return s == notifications && !notifies ? watching : s;
+  }
+
+  // The sections there are here: Notifications only where something notifies.
+  static List<SettingsSection> get shown => [
+    for (final s in values)
+      if (s != notifications || notifies) s,
+  ];
 }
 
-// What Settings' pages redraw for.
+// What Settings' pages redraw for: the downloads' own settings, not each tick of one downloading.
 Listenable _changes(SettingsData d) => Listenable.merge([
   d.store,
-  d.downloads,
+  _downloadSettings(d.downloads),
   d.memory,
   d.prefs,
   d.updates.state,
@@ -121,6 +139,16 @@ Listenable _changes(SettingsData d) => Listenable.merge([
   NotifyAsk.shared.on,
   Controllers.shared,
 ]);
+
+// Where downloads go and what data they may use, told only as that changes.
+Listenable _downloadSettings(Downloads d) => _downloadSettingsOf[d] ??= () {
+  Object now() => (d.folder, d.mobileData);
+  final told = ValueNotifier<Object>(now());
+  d.addListener(() => told.value = now());
+  return told;
+}();
+
+final _downloadSettingsOf = Expando<ValueNotifier<Object>>();
 
 // Settings' main page: who's signed in, then a row for each kind of setting. On a wide window,
 // the two panes with Watching chosen.
@@ -141,7 +169,7 @@ class SettingsPage extends StatelessWidget {
         listenable: _changes(d),
         builder: (context, _) {
           final rows = <(String, SettingsRow)>[
-            for (final s in SettingsSection.values)
+            for (final s in SettingsSection.shown)
               (
                 // Add-ons opens its own page.
                 s == SettingsSection.addons ? '/addons' : s.path,
@@ -223,7 +251,7 @@ Widget sectionBody(
   bool panes = false,
 }) => switch (section) {
   SettingsSection.watching => SettingsCard(
-    rows: [...watchingRows(context, d), if (panes) ...notificationRows()],
+    rows: [...watchingRows(context, d), if (panes && notifies) ...notificationRows()],
   ),
   SettingsSection.data => SettingsCard(rows: dataRows(context, d)),
   SettingsSection.notifications => SettingsCard(rows: notificationRows()),
@@ -232,7 +260,7 @@ Widget sectionBody(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       if (panes) ...[AccountLine(username: d.username), const SizedBox(height: Space.s4)],
-      AccountCard(router: router, now: d.now()),
+      const AccountCard(),
     ],
   ),
   SettingsSection.about => Column(
@@ -245,8 +273,9 @@ Widget sectionBody(
   ),
 };
 
-// Notifications: new episodes (the bell on a series' page follows or stops one series,
-// series_alerts.dart), and a way to Android's own switch while it keeps them off.
+// Notifications, on an Android phone or tablet: new episodes (Notify on a series' page follows or
+// stops one series, series_alerts.dart), and a way to Android's own switch while it keeps them
+// off.
 List<Widget> notificationRows() => [
   SettingsRow(
     icon: Icons.notifications_none,
@@ -286,7 +315,7 @@ class SettingsPanes extends StatelessWidget {
                 children: [
                   SizedBox(
                     width: settingsListWidth,
-                    // Kept on the kind just chosen with a key, as the page is drawn afresh.
+                    // Kept on the kind just chosen, as the page is drawn afresh.
                     child: FocusStart(
                       at: panesSections.indexOf(shown),
                       child: Column(
@@ -484,12 +513,7 @@ String sectionSummary(SettingsSection s, SettingsData d) {
           ? 'New episodes on'
           : 'New episodes off',
     SettingsSection.addons => 'Where streams come from',
-    SettingsSection.account => [
-      'Password',
-      'requests',
-      if (yearReviewDue(d.now())) 'your ${yearReviewed(d.now())} in review',
-      'sign out',
-    ].join(', '),
+    SettingsSection.account => 'Password, sign out',
     SettingsSection.about => switch (d.updates.state.value) {
       UpdateState(
         stage: UpdateStage.found || UpdateStage.downloading || UpdateStage.ready,
@@ -554,8 +578,8 @@ double dialogWidth(BuildContext context, [double most = 420]) =>
 bool get onComputer => !Platform.isAndroid && !Platform.isIOS;
 
 // Watching: the country lists are ranked for, the top of Home, how big Watcher draws, and how
-// films play: intros, opening in fullscreen (computers), drawing straight to the screen (Android
-// phones), and a controller's vibration once one that can has been used here.
+// films play: intros, opening in fullscreen (computers), and drawing straight to the screen
+// (Android phones).
 List<Widget> watchingRows(BuildContext context, SettingsData d) {
   final prefs = d.prefs;
   final phone = Platform.isAndroid && !onTv;
@@ -575,6 +599,13 @@ List<Widget> watchingRows(BuildContext context, SettingsData d) {
       value: heroChoiceNames[hero]!,
       onTap: () => showHeroChoices(context),
     ),
+    if (hero == HeroChoice.film)
+      SettingsRow(
+        icon: Icons.movie_outlined,
+        title: 'Choose the film',
+        value: homeFilmName(d),
+        onTap: () => showFilmSearch(context),
+      ),
     SettingsRow(
       icon: Icons.format_size,
       title: 'Display size',
@@ -609,62 +640,50 @@ List<Widget> watchingRows(BuildContext context, SettingsData d) {
         on: direct,
         onTap: () => prefs.set({'directToScreen': !direct}),
       ),
-    // Once a controller that can vibrate has been used or connected here (input/rumble.dart).
-    if (Controllers.shared.canVibrate)
-      SettingsRow(
-        icon: Icons.vibration,
-        title: 'Controller vibration',
-        value: 'A light tick as you move, a pulse as you choose',
-        on: Controllers.shared.vibration,
-        onTap: () => Controllers.shared.vibration = !Controllers.shared.vibration,
-      ),
   ];
 }
 
-// Downloads and data: the download settings, and what may use mobile data (phones). While
-// Android's Data Saver is on for Watcher, a line says so and what Watcher does about it.
+// Downloads and data: the download settings (the only place they are; the gear on Downloads
+// opens here), and what may use mobile data (phones). While Android's Data Saver is on for
+// Watcher, a line says so and what Watcher does about it.
 List<Widget> dataRows(BuildContext context, SettingsData d) {
   final saver = network.value.dataSaver;
   final phone = Platform.isAndroid && !onTv;
   final downloads = d.downloads;
-  final limit = downloads.limit ~/ (1024 * 1024);
+  final own = downloads.folder.isEmpty;
   return [
-    // A computer has the download settings as rows of their own; elsewhere they open together.
-    if (onComputer) ...[
-      SettingsRow(
-        icon: Icons.playlist_play,
-        title: 'Next episodes by themselves',
-        value: 'A series you’re watching downloads its next episodes, and watched ones go a week after',
-        on: downloads.smart,
-        onTap: () => downloads.setSettings(smart: !downloads.smart),
-      ),
-      SettingsRow(
-        icon: Icons.speed,
-        title: 'Speed limit',
-        value: speedLimitName(limit),
-        onTap: () => showChoices<int>(
-          context,
-          title: 'Speed limit',
-          lede: 'For a connection shared with others: downloads keep under it.',
-          choices: {for (final n in downloadLimits) n: speedLimitName(n)},
-          chosen: limit,
-          onChoose: (n) => downloads.setSettings(limit: n * 1024 * 1024),
-        ),
-      ),
-      SettingsRow(
-        icon: Icons.folder_outlined,
-        title: 'Download folder',
-        value: downloads.folder.isEmpty ? 'Watcher, in your Downloads folder' : downloads.folder,
-        valueLines: 1,
-        onTap: () => unawaited(changeDownloadFolder(context, downloads)),
-      ),
-    ] else
-      SettingsRow(
-        icon: Icons.download_outlined,
-        title: 'Download settings',
-        value: downloadSummary(downloads),
-        onTap: () => showDownloadSettings(context),
-      ),
+    // A computer picks any folder with its own picker. An Android phone chooses between
+    // Watcher's own storage and a folder picked with Android's; a TV has no picker, so it only
+    // says where they go.
+    SettingsRow(
+      icon: Icons.folder_outlined,
+      title: 'Download folder',
+      value: onComputer
+          ? (own ? 'Watcher, in your Downloads folder' : downloads.folder)
+          : (own ? 'Watcher’s own storage' : downloads.folder),
+      valueLines: 1,
+      onTap: onComputer
+          ? () => unawaited(changeDownloadFolder(context, downloads))
+          : phone
+          ? () => showChoices<bool>(
+              context,
+              title: 'Download folder',
+              lede: 'Where new downloads are saved. Ones already saved can move with them.',
+              choices: {
+                false: 'Watcher’s own storage',
+                true: own ? 'A folder you choose…' : 'Another folder…',
+              },
+              lines: {
+                false: 'Only Watcher can reach them',
+                true: own ? 'Other apps can reach them too' : 'Now ${downloads.folder}',
+              },
+              chosen: !own,
+              onChoose: (pick) => unawaited(
+                pick ? changeDownloadFolder(context, downloads) : useOwnStorage(context, downloads),
+              ),
+            )
+          : null,
+    ),
     if (phone) ...[
       SettingsRow(
         icon: Icons.signal_cellular_alt,
@@ -694,16 +713,13 @@ List<Widget> dataRows(BuildContext context, SettingsData d) {
   ];
 }
 
-// Said as a person would: whether downloads wait for Wi-Fi, and how fast they may go.
+// Said as a person would: whether downloads wait for Wi-Fi (a phone), and where they go.
 String downloadSummary(Downloads d) => _capital(
   [
     if (Platform.isAndroid && !onTv) d.wifiOnly ? 'on Wi-Fi only' : 'on Wi-Fi and mobile data',
-    if (d.limit > 0) 'up to ${speedLimitName(d.limit ~/ (1024 * 1024))}' else 'no speed limit',
-    if (d.smart) 'next episodes by themselves',
+    'where they’re saved',
   ].join(', '),
 );
-
-String speedLimitName(int mb) => mb == 0 ? 'None' : '$mb MB/s';
 
 // A short list to choose one from, the chosen one ticked; a sheet on a phone, a box elsewhere.
 Future<void> showChoices<T>(
@@ -732,36 +748,39 @@ Future<void> showChoices<T>(
         ),
       ),
       for (final e in choices.entries)
-        Tap(
-          onTap: () {
-            onChoose(e.key);
-            Navigator.of(context).pop();
-          },
-          label: e.value,
-          ring: 0,
-          autofocus: e.key == chosen && !phone,
-          builder: (_, hover) => Container(
-            constraints: const BoxConstraints(minHeight: 48),
-            color: hover ? Tone.surface3 : null,
-            padding: const EdgeInsets.symmetric(horizontal: Space.s5, vertical: Space.s2),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(e.value, style: textStyle(size: TypeSize.fs15, height: 1.2)),
-                      if (lines[e.key] case final line?)
-                        Text(
-                          line,
-                          style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
-                        ),
-                    ],
+        Semantics(
+          selected: e.key == chosen,
+          child: Tap(
+            onTap: () {
+              onChoose(e.key);
+              Navigator.of(context).pop();
+            },
+            label: e.value,
+            ring: 0,
+            autofocus: e.key == chosen && !phone,
+            builder: (_, hover) => Container(
+              constraints: const BoxConstraints(minHeight: 48),
+              color: hover ? Tone.surface3 : null,
+              padding: const EdgeInsets.symmetric(horizontal: Space.s5, vertical: Space.s2),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(e.value, style: textStyle(size: TypeSize.fs15, height: 1.2)),
+                        if (lines[e.key] case final line?)
+                          Text(
+                            line,
+                            style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
+                          ),
+                      ],
+                    ),
                   ),
-                ),
-                if (e.key == chosen) const Icon(Icons.check, size: 20, color: Tone.print),
-              ],
+                  if (e.key == chosen) const Icon(Icons.check, size: 20, color: Tone.print),
+                ],
+              ),
             ),
           ),
         ),
@@ -1015,7 +1034,8 @@ class SettingsRow extends StatelessWidget {
     if (onTap == null) return row(false);
     return Tap(
       onTap: onTap!,
-      label: title,
+      // What it's set to read out with its name, as the tap stands for what's drawn in it.
+      label: value == null ? title : '$title, $value',
       toggled: on,
       ring: 0,
       builder: (_, hover) => row(hover),
@@ -1061,25 +1081,35 @@ class SettingSwitch extends StatelessWidget {
 String displaySizeName(int step) =>
     '${displaySteps[step]}, ${(displaySize.factorFor(step) * 100).round()}%';
 
+// What the top of Home shows (ui_memory.dart's HeroChoice), one of the short lists, as the others
+// are: a sheet on a phone, a box elsewhere.
+Future<void> showHeroChoices(BuildContext context) {
+  final d = settingsData();
+  return showChoices<HeroChoice>(
+    context,
+    title: 'Top of Home',
+    lede:
+        'The big picture at the top of Home. “Show on my Home” on a poster or a title’s page '
+        'makes that title the one film.',
+    choices: {for (final c in HeroChoice.values) c: heroChoiceNames[c]!},
+    lines: {
+      HeroChoice.film: '${homeFilmName(d)}, until you choose another',
+      HeroChoice.pick: 'From For you, leaving out what you’ve watched',
+      HeroChoice.random: 'Any title that’s out, new each time you open Home',
+    },
+    chosen: heroChoiceIn(d.memory),
+    onChoose: (c) => d.memory.set('hero', c.name),
+  );
+}
+
+// The one film's name: the person's, or Interstellar.
+String homeFilmName(SettingsData d) {
+  final slug = d.store.homeFilm ?? defaultHomeFilm;
+  return d.nameOf(slug) ?? (slug == defaultHomeFilm ? 'Interstellar' : slug);
+}
+
 // How big Watcher draws everything: the steps around this screen's recommended size, the one in
 // use ticked. A choice applies at once.
-// What the top of Home shows: the person's favourites (chosen with "Show on my Home" in a
-// poster's options), a pick for them each day, or something new.
-HeroChoice heroChoiceIn(UiMemory memory) =>
-    HeroChoice.values.asNameMap()[memory.get<String>('hero')] ?? HeroChoice.favourites;
-
-// One of the short lists, as the others are: a sheet on a phone, a box elsewhere.
-Future<void> showHeroChoices(BuildContext context) => showChoices<HeroChoice>(
-  context,
-  title: 'Top of Home',
-  lede:
-      'Choose "Show on my Home" on a poster or a title’s page: it goes in My list, under On '
-      'Home. With several, they take turns, a day each.',
-  choices: {for (final c in HeroChoice.values) c: heroChoiceNames[c]!},
-  chosen: heroChoiceIn(settingsData().memory),
-  onChoose: (c) => settingsData().memory.set('hero', c.name),
-);
-
 Future<void> showDisplaySizes(BuildContext context) {
   final phone = phoneLayout(MediaQuery.sizeOf(context));
   Widget body(BuildContext context) => ListenableBuilder(
@@ -1104,28 +1134,31 @@ Future<void> showDisplaySizes(BuildContext context) {
           ),
         ),
         for (final step in displaySteps.keys)
-          Tap(
-            onTap: () {
-              displaySize.choose(step);
-              Navigator.of(context).pop();
-            },
-            label: displaySteps[step],
-            ring: 0,
-            builder: (_, hover) => Container(
-              height: 48,
-              color: hover ? Tone.surface3 : null,
-              padding: const EdgeInsets.symmetric(horizontal: Space.s5),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      displaySizeName(step),
-                      style: textStyle(size: TypeSize.fs15, height: 1.2),
+          Semantics(
+            selected: step == displaySize.step,
+            child: Tap(
+              onTap: () {
+                displaySize.choose(step);
+                Navigator.of(context).pop();
+              },
+              label: displaySteps[step],
+              ring: 0,
+              builder: (_, hover) => Container(
+                height: 48,
+                color: hover ? Tone.surface3 : null,
+                padding: const EdgeInsets.symmetric(horizontal: Space.s5),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        displaySizeName(step),
+                        style: textStyle(size: TypeSize.fs15, height: 1.2),
+                      ),
                     ),
-                  ),
-                  if (step == displaySize.step)
-                    const Icon(Icons.check, size: 20, color: Tone.print),
-                ],
+                    if (step == displaySize.step)
+                      const Icon(Icons.check, size: 20, color: Tone.print),
+                  ],
+                ),
               ),
             ),
           ),
@@ -1248,7 +1281,8 @@ class _CountryListState extends State<_CountryList> {
                   child: ArrowsLeave(
                     child: TextField(
                       controller: query,
-                      autofocus: !phoneLayout(MediaQuery.sizeOf(context)),
+                      // Not on a TV, where the focus in it brings up the keyboard at once.
+                      autofocus: !phoneLayout(MediaQuery.sizeOf(context)) && !onTv,
                       onChanged: (_) => setState(() {}),
                       style: style,
                       cursorColor: Tone.print,
@@ -1270,30 +1304,247 @@ class _CountryListState extends State<_CountryList> {
             padding: const EdgeInsets.only(bottom: Space.s4),
             children: [
               for (final c in codes)
-                Tap(
-                  onTap: () {
-                    app.store.setRegion(c);
-                    app.library.rank(c);
-                    Navigator.of(context).pop();
-                  },
-                  label: regionName(c),
-                  ring: 0,
-                  builder: (_, hover) => Container(
-                    height: 48,
-                    color: hover ? Tone.surface3 : null,
-                    padding: const EdgeInsets.symmetric(horizontal: Space.s5),
-                    child: Row(
-                      children: [
-                        Expanded(child: Text(regionName(c), style: style)),
-                        if (c == app.store.region)
-                          const Icon(Icons.check, size: 20, color: Tone.print),
-                      ],
+                Semantics(
+                  selected: c == app.store.region,
+                  child: Tap(
+                    onTap: () {
+                      app.store.setRegion(c);
+                      app.library.rank(c);
+                      Navigator.of(context).pop();
+                    },
+                    label: regionName(c),
+                    ring: 0,
+                    builder: (_, hover) => Container(
+                      height: 48,
+                      color: hover ? Tone.surface3 : null,
+                      padding: const EdgeInsets.symmetric(horizontal: Space.s5),
+                      child: Row(
+                        children: [
+                          Expanded(child: Text(regionName(c), style: style)),
+                          if (c == app.store.region)
+                            const Icon(Icons.check, size: 20, color: Tone.print),
+                        ],
+                      ),
                     ),
                   ),
                 ),
             ],
           ),
         ),
+      ],
+    );
+  }
+}
+
+// The one film at the top of Home: type to search the titles, and pick one. A sheet on a phone,
+// a box elsewhere, as the countries are.
+Future<void> showFilmSearch(BuildContext context) {
+  final phone = phoneLayout(MediaQuery.sizeOf(context));
+  if (phone) {
+    return showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Tone.surface2,
+      showDragHandle: true,
+      isScrollControlled: true,
+      // The search box's keyboard pushes the sheet up rather than covering the list.
+      builder: (sheet) => Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(sheet).bottom),
+        child: SizedBox(
+          height: MediaQuery.sizeOf(sheet).height * 0.75,
+          child: const SafeArea(child: FilmSearch()),
+        ),
+      ),
+    );
+  }
+  return showDialog<void>(
+    context: context,
+    barrierColor: Tone.veil,
+    builder: (dialog) => Padding(
+      padding: onTv ? tvOverscan : EdgeInsets.zero,
+      child: Center(
+        child: Container(
+          width: dialogWidth(dialog),
+          height: min(560.0, MediaQuery.sizeOf(dialog).height - 32),
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(
+            color: Tone.surface2,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: Tone.edgeSide),
+          ),
+          child: const Material(type: MaterialType.transparency, child: FilmSearch()),
+        ),
+      ),
+    ),
+  );
+}
+
+// The search and what it finds: before anything is typed, the film chosen now and the most
+// popular titles. Picking one makes it the film, and One film the choice.
+class FilmSearch extends StatefulWidget {
+  const FilmSearch({super.key});
+
+  @override
+  State<FilmSearch> createState() => _FilmSearchState();
+}
+
+class _FilmSearchState extends State<FilmSearch> {
+  final query = TextEditingController();
+  final d = settingsData();
+  // Null until the titles have been read.
+  List<data.Title>? titles;
+  List<data.Title> popular = const [];
+  bool failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    d.titles().then(
+      (all) {
+        if (!mounted) return;
+        // Not one marked Not for me, which Home never shows there.
+        final films = [
+          for (final m in all)
+            if (!m.folder && d.store.rating(m.slug) >= 0) m,
+        ];
+        final chosen = d.store.homeFilm ?? defaultHomeFilm;
+        final ranked = [...films]..sort((a, b) => a.rank.compareTo(b.rank));
+        setState(() {
+          titles = films;
+          popular = [
+            ...films.where((m) => m.slug == chosen),
+            ...ranked.where((m) => m.slug != chosen).take(30),
+          ];
+        });
+      },
+      onError: (Object _) {
+        if (mounted) setState(() => failed = true);
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    query.dispose();
+    super.dispose();
+  }
+
+  void choose(data.Title m) {
+    d.store.setHomeFilm(m.slug);
+    d.memory.set('hero', HeroChoice.film.name);
+    Navigator.of(context).pop();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final words = query.text.trim();
+    final all = titles;
+    final found = all == null
+        ? const <data.Title>[]
+        : words.isEmpty
+        ? popular
+        : bestMatches(words, all, 30);
+    final chosen = d.store.homeFilm ?? defaultHomeFilm;
+    final style = textStyle(size: TypeSize.fs15, height: 1.2);
+    final quiet = textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4);
+    final say = failed
+        ? 'The titles couldn’t be read just now. Try again in a moment.'
+        : all == null
+        ? 'Finding the titles…'
+        : found.isEmpty
+        ? 'Nothing found for “$words”.'
+        : null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // In line with the titles under it.
+        Padding(
+          padding: const EdgeInsets.fromLTRB(Space.s5, Space.s4, Space.s5, Space.s3),
+          child: Container(
+            height: 44,
+            padding: const EdgeInsets.symmetric(horizontal: Space.s3),
+            decoration: BoxDecoration(
+              color: Tone.control,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Tone.controlEdge),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.search, size: 20, color: Tone.silver),
+                const SizedBox(width: Space.s2),
+                Expanded(
+                  child: ArrowsLeave(
+                    child: TextField(
+                      controller: query,
+                      // Not on a TV, where the focus in it brings up the keyboard at once.
+                      autofocus: !phoneLayout(MediaQuery.sizeOf(context)) && !onTv,
+                      onChanged: (_) => setState(() {}),
+                      style: style,
+                      cursorColor: Tone.print,
+                      decoration: InputDecoration(
+                        isCollapsed: true,
+                        border: InputBorder.none,
+                        hintText: 'Search titles',
+                        hintStyle: style.copyWith(color: Tone.silver),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (say != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Space.s5, vertical: Space.s3),
+            child: Text(say, style: quiet),
+          )
+        else
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.only(bottom: Space.s4),
+              children: [
+                for (final m in found)
+                  Semantics(
+                    selected: m.slug == chosen,
+                    child: Tap(
+                      onTap: () => choose(m),
+                      label: [m.title, if (m.year != null) '${m.year}'].join(', '),
+                      ring: 0,
+                      builder: (_, hover) => Container(
+                        constraints: const BoxConstraints(minHeight: 52),
+                        color: hover ? Tone.surface3 : null,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: Space.s5,
+                          vertical: Space.s2,
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    m.title,
+                                    style: style,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  if (m.shortCredit.isNotEmpty)
+                                    Text(m.shortCredit, style: quiet, maxLines: 1),
+                                ],
+                              ),
+                            ),
+                            if (m.slug == chosen)
+                              const Icon(Icons.check, size: 20, color: Tone.print),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
       ],
     );
   }

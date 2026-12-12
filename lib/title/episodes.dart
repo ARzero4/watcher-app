@@ -4,7 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 
-import '../browse/coming_page.dart' show dayLabel;
+import '../data/coming.dart' show dayLabel;
 import '../browse/dropdown.dart';
 import '../data/catalogue.dart' as data;
 import '../data/filters.dart' show Option;
@@ -135,11 +135,13 @@ class _EpisodesState extends State<Episodes> {
     // saved, and says when it comes.
     final now = DateTime.now();
     final out = [for (final e in episodes) data.episodeOut(e, now: now)];
-    // Beside the season picker, saying it saves the whole season (the episodes out).
+    // Beside the season picker: a square that saves the whole season (the episodes out), its
+    // name on hover and read out.
     final saveSeason = season.number != 0 && widget.onSaveSeason != null && out.contains(true)
         ? SaveButton(
             key: ValueKey('save-season-${season.number}'),
-            label: 'Download season',
+            label: 'Download season ${season.number}',
+            square: true,
             onSave: () => widget.onSaveSeason!(season.number),
             saves: [
               for (final (i, e) in episodes.indexed)
@@ -152,49 +154,73 @@ class _EpisodesState extends State<Episodes> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // The heading, then the season and saving all of it beside it, all one control's height;
-        // under it when large text or a phone needs the room.
-        Wrap(
-          key: const Key('episodes-head'),
-          spacing: Space.s4,
-          runSpacing: Space.s3,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            ConstrainedBox(
+        // "Episodes 10", the season and saving all of it, one control high, on one row at every
+        // size: where large text leaves too little room, the count goes (the season's list has
+        // each one's), then the season's field gives up width.
+        LayoutBuilder(
+          builder: (context, box) {
+            final heading = headingStyle(width);
+            final countStyle = textStyle(color: Tone.silver);
+            final total = count(episodes.length);
+            final field = only ? 0.0 : Space.s4 + dropdownWidth(context, narrow ? 136 : 176);
+            final save = saveSeason == null ? 0.0 : Space.s3 + controlHeight;
+            final counted =
+                textWidth(context, 'Episodes', heading) +
+                    Space.s3 +
+                    textWidth(context, total, countStyle) +
+                    field +
+                    save <=
+                box.maxWidth;
+            return ConstrainedBox(
+              key: const Key('episodes-head'),
               constraints: BoxConstraints(minHeight: controlHeight),
               child: Row(
-                mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   Semantics(
                     header: true,
                     // As a shelf's heading, which More like this below it has.
-                    child: Text('Episodes', style: headingStyle(width)),
+                    child: Text('Episodes', maxLines: 1, style: heading),
                   ),
-                  const SizedBox(width: Space.s3),
-                  Text(count(episodes.length), style: textStyle(color: Tone.silver)),
+                  if (counted || only) ...[
+                    const SizedBox(width: Space.s3),
+                    // A single season's count stays, cut short with large text rather than
+                    // running over the edge.
+                    Flexible(
+                      child: Text(
+                        total,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.ellipsis,
+                        style: countStyle,
+                      ),
+                    ),
+                  ],
+                  if (!only) ...[
+                    const SizedBox(width: Space.s4),
+                    Flexible(
+                      child: SizedBox(
+                        key: const Key('season-choice'),
+                        width: dropdownWidth(context, narrow ? 136 : 176),
+                        child: Dropdown(
+                          label: 'Season',
+                          floating: true,
+                          panelWidth: dropdownWidth(context, 176),
+                          options: [
+                            for (final s in seasons)
+                              Option('${s.number}', seasonLabel(s.number, only), s.episodes.length),
+                          ],
+                          chosen: ['${season.number}'],
+                          onToggle: (value) => choose(int.parse(value)),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (saveSeason != null) ...[const SizedBox(width: Space.s3), saveSeason],
                 ],
               ),
-            ),
-            if (!only)
-              SizedBox(
-                key: const Key('season-choice'),
-                width: dropdownWidth(context, narrow ? 150 : 176),
-                child: Dropdown(
-                  label: 'Season',
-                  single: true,
-                  floating: true,
-                  panelWidth: dropdownWidth(context, 176),
-                  options: [
-                    for (final s in seasons)
-                      Option('${s.number}', seasonLabel(s.number, only), s.episodes.length),
-                  ],
-                  chosen: ['${season.number}'],
-                  onToggle: (value) => choose(int.parse(value)),
-                ),
-              ),
-            if (saveSeason != null) SizedBox(height: controlHeight, child: saveSeason),
-          ],
+            );
+          },
         ),
         const SizedBox(height: Space.s5),
         if (season.number == 0) ...[
@@ -248,6 +274,19 @@ class _EpisodesState extends State<Episodes> {
       ],
     );
   }
+}
+
+// How wide [text] is drawn in [style] at the text size set.
+double textWidth(BuildContext context, String text, TextStyle style) {
+  final p = TextPainter(
+    text: TextSpan(text: text, style: style),
+    maxLines: 1,
+    textDirection: TextDirection.ltr,
+    textScaler: MediaQuery.textScalerOf(context),
+  )..layout();
+  final w = p.width;
+  p.dispose();
+  return w;
 }
 
 class _Row extends StatelessWidget {
@@ -350,6 +389,18 @@ class _Row extends StatelessWidget {
             ),
           )
         : null;
+    // Its own stop for a screen reader, apart from the row it's in (which plays), saying which
+    // episode it saves.
+    Widget save(String name) => Semantics(
+      container: true,
+      child: SaveButton(
+        onSave: onSave!,
+        compact: true,
+        what: name,
+        saves: [?savedAs],
+        onOpen: onOpenDownloads,
+      ),
+    );
     return Tap(
       onTap: onTap,
       onHold: onHold,
@@ -407,13 +458,7 @@ class _Row extends StatelessWidget {
                         ],
                       ),
                     ),
-                    if (onSave != null)
-                      SaveButton(
-                        onSave: onSave!,
-                        compact: true,
-                        saves: [?savedAs],
-                        onOpen: onOpenDownloads,
-                      ),
+                    if (onSave != null) save(name),
                   ],
                 )
               // The name with its year and length under it, together, rather than at the far end.
@@ -429,15 +474,7 @@ class _Row extends StatelessWidget {
                         children: [title, if (meta.isNotEmpty) when],
                       ),
                     ),
-                    if (onSave != null) ...[
-                      const SizedBox(width: Space.s3),
-                      SaveButton(
-                        onSave: onSave!,
-                        compact: true,
-                        saves: [?savedAs],
-                        onOpen: onOpenDownloads,
-                      ),
-                    ],
+                    if (onSave != null) ...[const SizedBox(width: Space.s3), save(name)],
                   ],
                 ),
         );

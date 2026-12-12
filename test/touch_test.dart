@@ -377,7 +377,7 @@ void main() {
     expect(d.items.single.state, DownloadState.queued);
     expect(d.mayDownload, isFalse);
 
-    d.setSettings(wifiOnly: false);
+    d.setSettings(mobileData: MobileData.save);
     expect(d.items.single.state, DownloadState.downloading);
     expect(
       (jsonDecode(list.readAsStringSync()) as Map)['settings']['mobileData'],
@@ -385,7 +385,7 @@ void main() {
       reason: 'the choice is kept, as the one Mobile data choice',
     );
 
-    d.setSettings(wifiOnly: true);
+    d.setSettings(mobileData: MobileData.wifi);
     expect(
       d.items.single.state,
       DownloadState.queued,

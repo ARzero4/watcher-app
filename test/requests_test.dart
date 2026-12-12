@@ -2,7 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/access/access_client.dart';
 import 'package:watcher/data/catalogue.dart' as data;
-import 'package:watcher/shell/requests_page.dart';
+import 'package:watcher/shell/requests.dart';
 
 data.Title series(int? seasons) => data.Title(
   slug: 'dark-2017',
@@ -35,7 +35,6 @@ void main() {
       'told': false,
     });
     expect(r.label, 'Dark (2017) · Season 3');
-    expect(r.statusLabel, 'Declined');
     expect(r.added, isFalse);
     expect(TitleRequest.from({'id': 'r2', 'imdb': 'tt1', 'status': 'added'}).label, 'tt1');
     expect(TitleRequest.from({'id': 'r2', 'status': 'added'}).added, isTrue);
@@ -55,11 +54,84 @@ void main() {
     expect(searchAsk('blade runner 2049'), ('blade runner', 2049));
   });
 
-  testWidgets('asking starts on Film, needs a name, sends what was given, and says what went wrong', (
-    tester,
-  ) async {
-    final sent = <Map<String, Object?>>[];
-    var answer = const Answer(http: 429);
+  testWidgets(
+    'asking starts on Film, needs a name, sends what was given, and says what went wrong',
+    (tester) async {
+      final sent = <Map<String, Object?>>[];
+      var answer = const Answer(http: 429);
+      bool? closed;
+      Future<Answer> send({
+        required String kind,
+        String? imdb,
+        String? name,
+        int? year,
+        int? season,
+        String? note,
+      }) async {
+        sent.add({'kind': kind, 'imdb': imdb, 'name': name, 'year': year, 'note': note});
+        return answer;
+      }
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => Center(
+                child: TextButton(
+                  onPressed: () async {
+                    closed = await showDialog<bool>(
+                      context: context,
+                      builder: (_) => Dialog(
+                        child: SingleChildScrollView(
+                          child: AskForm(name: 'heat', year: 1995, send: send),
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+
+      // Film is chosen to begin with, and Series can be chosen instead.
+      await tester.tap(find.text('Series'));
+      await tester.pump();
+      await tester.tap(find.text('Film'));
+      await tester.pump();
+      // Nothing goes without a name.
+      await tester.enterText(find.byType(TextField).first, '');
+      await tester.tap(find.text('Ask'));
+      await tester.pump();
+      expect(sent, isEmpty);
+      await tester.enterText(find.byType(TextField).first, 'heat');
+      await tester.enterText(find.byType(TextField).last, 'the Mann one');
+      await tester.tap(find.text('Ask'));
+      await tester.pumpAndSettle();
+      expect(sent.single, {
+        'kind': 'movie',
+        'imdb': null,
+        'name': 'heat',
+        'year': 1995,
+        'note': 'the Mann one',
+      });
+      expect(find.textContaining('a lot of asking'), findsOneWidget);
+      expect(closed, isNull);
+
+      answer = const Answer(http: 201);
+      await tester.tap(find.text('Ask'));
+      await tester.pumpAndSettle();
+      expect(closed, isTrue);
+    },
+  );
+
+  testWidgets('missing seasons are ticked in one form, each asked for apart', (tester) async {
+    final seasons = <int?>[];
+    var answer = const Answer(http: 201);
     bool? closed;
     Future<Answer> send({
       required String kind,
@@ -69,8 +141,8 @@ void main() {
       int? season,
       String? note,
     }) async {
-      sent.add({'kind': kind, 'imdb': imdb, 'name': name, 'year': year, 'note': note});
-      return answer;
+      seasons.add(season);
+      return season == 4 ? answer : const Answer(http: 201);
     }
 
     await tester.pumpWidget(
@@ -84,7 +156,14 @@ void main() {
                     context: context,
                     builder: (_) => Dialog(
                       child: SingleChildScrollView(
-                        child: AskForm(name: 'heat', year: 1995, send: send),
+                        child: AskForm(
+                          kind: 'series',
+                          imdb: 'tt5753856',
+                          name: 'Dark',
+                          year: 2017,
+                          seasons: const [2, 4, 5],
+                          send: send,
+                        ),
                       ),
                     ),
                   );
@@ -98,34 +177,21 @@ void main() {
     );
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
-
-    // Film is chosen to begin with, and Series can be chosen instead.
-    await tester.tap(find.text('Series'));
+    // All ticked to start with; one let go.
+    expect(find.text('Season 2'), findsOneWidget);
+    expect(find.text('Season 4'), findsOneWidget);
+    await tester.tap(find.text('Season 5'));
     await tester.pump();
-    await tester.tap(find.text('Film'));
-    await tester.pump();
-    // Nothing goes without a name.
-    await tester.enterText(find.byType(TextField).first, '');
-    await tester.tap(find.text('Ask'));
-    await tester.pump();
-    expect(sent, isEmpty);
-    await tester.enterText(find.byType(TextField).first, 'heat');
-    await tester.enterText(find.byType(TextField).last, 'the Mann one');
+    // One that fails stops there; asking again doesn't ask twice for one already sent.
+    answer = const Answer(http: 429);
     await tester.tap(find.text('Ask'));
     await tester.pumpAndSettle();
-    expect(sent.single, {
-      'kind': 'movie',
-      'imdb': null,
-      'name': 'heat',
-      'year': 1995,
-      'note': 'the Mann one',
-    });
-    expect(find.textContaining('a lot of asking'), findsOneWidget);
+    expect(seasons, [2, 4]);
     expect(closed, isNull);
-
     answer = const Answer(http: 201);
     await tester.tap(find.text('Ask'));
     await tester.pumpAndSettle();
+    expect(seasons, [2, 4, 4]);
     expect(closed, isTrue);
   });
 }

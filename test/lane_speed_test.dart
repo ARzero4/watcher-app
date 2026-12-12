@@ -244,17 +244,15 @@ void main() {
   }, timeout: const Timeout(Duration(seconds: 60)));
 
   test('full speed on Wi-Fi; on mobile data only when chosen', () {
-    for (final (wifi, mobileFull, loadPaused, full, ahead) in [
-      (true, false, true, true, true),
-      (true, false, false, true, false),
-      (false, false, true, false, false),
-      (false, true, true, true, true),
-      (false, true, false, true, false),
+    for (final (wifi, mobileFull, full) in [
+      (true, false, true),
+      (false, false, false),
+      (false, true, true),
     ]) {
-      expect(laneRules(wifi: wifi, mobileFull: mobileFull, loadPaused: loadPaused), (
+      expect(laneRules(wifi: wifi, mobileFull: mobileFull), (
         full: full,
-        ahead: ahead,
-      ), reason: 'wifi $wifi, mobileFull $mobileFull, loadPaused $loadPaused');
+        ahead: full,
+      ), reason: 'wifi $wifi, mobileFull $mobileFull');
     }
   });
 
@@ -264,23 +262,6 @@ void main() {
     // Unknown either way: as before.
     expect(Engine.slowFor(null, 4.0 * mb), isFalse);
     expect(Engine.slowFor(3.5 * mb, null), isFalse);
-  });
-
-  test('what a film has used, said briefly', () {
-    expect(dataUsed(0), isNull);
-    expect(dataUsed(310 * mb), '310 MB used');
-    expect(dataUsed(1229 * mb), '1.2 GB used');
-    expect(dataUsed(12 * 1024 * mb), '12 GB used');
-  });
-
-  test('the lane counts what a film has used, until the player closes', () async {
-    final host = await FakeHost.start(length: 12 * mb);
-    addTearDown(host.close);
-    FastLane.shared.release();
-    await readAll(await FastLane.shared.wrap(host.url(), const {}));
-    expect(FastLane.shared.used, greaterThanOrEqualTo(12 * mb));
-    FastLane.shared.release();
-    expect(FastLane.shared.used, 0);
   });
 
   // Timings on awkward hosts, printed as "Measured ..." lines to compare one version of the lane

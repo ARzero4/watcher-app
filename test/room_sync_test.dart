@@ -1,4 +1,5 @@
 // Watch together: each player keeping to the room's place (room_sync.dart).
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -49,43 +50,15 @@ void main() {
   });
 
   test(
-    'the live stream’s events become devices, a remote’s status, the room and reactions',
+    'the live stream’s events become the room; older events (devices, reactions) are ignored',
     () async {
       final live = Live.shared;
       final now = DateTime.now().millisecondsSinceEpoch;
       live.heard('hello', jsonEncode({'device': 'pc1', 'name': 'ravi', 'now': now}));
       expect((live.me, live.myName), ('pc1', 'ravi'));
-      live.heard(
-        'devices',
-        jsonEncode({
-          'devices': [
-            {'id': 'tv1', 'label': '', 'kind': 'tv', 'status': null},
-          ],
-          'now': now,
-        }),
-      );
-      expect(live.devices.value.single.name, 'TV');
-      live.heard(
-        'status',
-        jsonEncode({
-          'from': 'tv1',
-          'status': {
-            'slug': 'dark',
-            'ep': '1:2',
-            'position': 300,
-            'duration': 3000,
-            'playing': true,
-            'at': now - 2000,
-          },
-          'now': now,
-        }),
-      );
-      final status = live.statuses.value['tv1']!;
-      expect(status.slug, 'dark');
-      // Two seconds after it was said, playing: two seconds on.
-      expect(status.positionAt(now), closeTo(302, 0.01));
-      final reactions = <String>[];
-      final sub = live.reactions.stream.listen((r) => reactions.add('${r.name} ${r.reaction}'));
+      // What an older service still sends is heard and let go.
+      live.heard('devices', jsonEncode({'devices': [], 'now': now}));
+      live.heard('reaction', jsonEncode({'name': 'sita', 'reaction': '😂', 'now': now}));
       live.heard(
         'room',
         jsonEncode({
@@ -112,16 +85,9 @@ void main() {
         ('ABC234', true, 61.0),
       );
       expect(room.members.map((m) => m.on), [true, false]);
-      live.heard('reaction', jsonEncode({'name': 'sita', 'reaction': '😂', 'now': now}));
-      await Future<void>.delayed(Duration.zero);
-      expect(reactions, ['sita 😂']);
       // The room closed: none.
       live.heard('room', jsonEncode({'room': null, 'now': now}));
       expect(live.room.value, isNull);
-      // The TV went off: no longer listed, and its status let go.
-      live.heard('devices', jsonEncode({'devices': [], 'now': now}));
-      expect(live.statuses.value, isEmpty);
-      await sub.cancel();
     },
   );
 
@@ -154,6 +120,52 @@ void main() {
     expect(live.room.value, isNull);
   });
 
+  test('the echo of a change made here never undoes a later one made here', () async {
+    final live = Live.shared;
+    addTearDown(() {
+      live.room.value = null;
+      live.postFor = null;
+    });
+    Map<String, dynamic> room(int version, {required bool playing, double position = 10}) => {
+      'code': 'ABC234',
+      'slug': 'heat',
+      'playing': playing,
+      'position': position,
+      'at': 0,
+      'version': version,
+    };
+    live.take(Room.from(room(1, playing: false)));
+    final answers = <Completer<Answer>>[];
+    var version = 1;
+    live.postFor = (path, body) {
+      final c = Completer<Answer>();
+      answers.add(c);
+      return c.future;
+    };
+    Answer said(Map<String, dynamic> body) =>
+        Answer(http: 200, data: {'room': room(++version, playing: body['playing'] as bool)});
+    // Played, then paused at once: two changes out.
+    final play = live.move(playing: true, position: 10);
+    final pause = live.move(playing: false, position: 10.4);
+    // The stream's word of the play comes while the pause is still out: held, not taken.
+    live.heard('room', jsonEncode({'room': room(2, playing: true), 'now': 1}));
+    expect(live.room.value!.playing, isFalse);
+    // The play's answer, then the pause's.
+    answers[0].complete(said({'playing': true}));
+    await play;
+    expect(live.room.value!.playing, isFalse, reason: 'the pause made later still stands');
+    answers[1].complete(said({'playing': false}));
+    await pause;
+    expect((live.room.value!.version, live.room.value!.playing), (3, false));
+
+    // Someone else's later change, heard while one made here is out, is taken once it's answered.
+    final mine = live.move(playing: true, position: 12);
+    live.heard('room', jsonEncode({'room': room(5, playing: false, position: 30), 'now': 1}));
+    answers[2].complete(Answer(http: 200, data: {'room': room(4, playing: true)}));
+    await mine;
+    expect((live.room.value!.version, live.room.value!.position), (5, 30.0));
+  });
+
   test('signing out lets go of the room and who this is, for the next account', () {
     final live = Live.shared;
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -168,7 +180,6 @@ void main() {
     expect(live.room.value, isNotNull);
     live.end();
     expect((live.room.value, live.me, live.myName), (null, null, null));
-    expect(live.devices.value, isEmpty);
   });
 
   test('the stream saying the titles with no source changed fetches the new list', () async {

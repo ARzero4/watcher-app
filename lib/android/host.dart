@@ -15,7 +15,6 @@ import 'package:path_provider/path_provider.dart';
 
 import '../access/invite_link.dart';
 import '../data/catalogue.dart' as data;
-import '../data/people_follow.dart';
 import '../data/series_alerts.dart';
 import '../data/store.dart';
 import '../design/tokens.dart' show onTv;
@@ -24,7 +23,6 @@ import '../player/net_speed.dart' show NetworkNow, network;
 import '../player/opened_file.dart';
 import '../player/streams.dart' show watchHref;
 import 'new_episodes.dart';
-import 'new_people.dart';
 import 'notify_ask.dart';
 import 'watch_next.dart';
 
@@ -310,10 +308,9 @@ abstract final class AndroidHost {
   // On a TV, the TV's own Continue watching row on its home screen keeps in step with Watcher's:
   // a title is added or moved on as its place is saved, and goes once it's finished or cleared.
   // A film playing saves its place every few seconds, which reaches the TV at most every half
-  // minute; anything else that changes the list, a moment after. Watcher's own row there, My
-  // list, follows My list the same way, and a newer catalogue ([catalogueChanged]). Signing out
-  // empties both, as a TV is often shared, and they stay empty until someone signs in again
-  // ([signedIn] says). Called once signed in; again, it only looks at the lists again.
+  // minute; anything else that changes the list, or a newer catalogue ([catalogueChanged]), a
+  // moment after. Signing out empties it, as a TV is often shared, and it stays empty until
+  // someone signs in again ([signedIn] says). Called once signed in; again, it only looks again.
   static void watchContinue(
     Store store,
     data.Title? Function(String slug) titleOf, {
@@ -328,19 +325,10 @@ abstract final class AndroidHost {
     }
     _watchingContinue = true;
     Timer? soon;
-    String? sent, sentList;
+    String? sent;
     void push() {
       soon = null;
       final out = signedIn != null && !signedIn();
-      // Watcher's own row, My list, follows the same way, and is emptied on sign-out too.
-      final listed = myListEntries(out ? const [] : store.list, titleOf);
-      if (listed.isNotEmpty || out || store.list.isEmpty) {
-        final now = jsonEncode(listed);
-        if (now != sentList) {
-          sentList = now;
-          unawaited(_call<void>('tvChannel', {'entries': listed}));
-        }
-      }
       final watching = out ? const <Map<String, dynamic>>[] : store.continueWatching;
       final entries = watchNextEntries(watching, titleOf);
       // None known while there's something to continue: the catalogue can't be read just now,
@@ -366,7 +354,7 @@ abstract final class AndroidHost {
     });
     store.progressTicks.addListener(() => after(const Duration(seconds: 30)));
     catalogueChanged?.addListener(() => after(const Duration(seconds: 2)));
-    // Signed out: the rows empty at once.
+    // Signed out: the row empties at once.
     signOuts?.addListener(() {
       soon?.cancel();
       push();
@@ -396,14 +384,11 @@ abstract final class AndroidHost {
     SeriesAlerts.shared.addListener(() => _episodeJob(SeriesAlerts.shared.on));
     signOuts?.addListener(() => _episodeJob(false));
     final alerts = NewEpisodeAlerts(File('${store.file.parent.path}/episode-alerts.json'));
-    // New titles of the people followed (new_people.dart), told when no episode is.
-    final followed = FollowedPeople.at(store.file.parent);
-    final fromPeople = NewPeopleAlerts(followed);
     void look() {
       if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) return;
       final EpisodeNote? note;
       try {
-        note = alerts.look(store, catalogue()) ?? fromPeople.look(catalogue());
+        note = alerts.look(store, catalogue());
       } on Object {
         // The catalogue can't be read just now: looked at next time.
         return;
@@ -428,7 +413,7 @@ abstract final class AndroidHost {
       look();
     };
     // The first look notes the time, so only episodes from then on are told. Notifications are
-    // never asked for here: only right after a bell or a download (notify_ask.dart).
+    // never asked for here: only right after Notify or a download (notify_ask.dart).
     void start() {
       if (alerts.since == null) {
         try {
@@ -440,7 +425,6 @@ abstract final class AndroidHost {
     }
 
     store.addListener(start);
-    followed.addListener(start);
     start();
   }
 
@@ -494,6 +478,13 @@ abstract final class AndroidHost {
         downloads.resumeAll();
       }
     };
+    // Resume on the "paused" notification, which outlives the app, opens it: they're resumed
+    // once they're here.
+    unawaited(
+      _call<bool>('resumeAsked').then((asked) {
+        if (asked ?? false) _onDownloadsButton?.call('resume');
+      }),
+    );
     // Downloads finished before now, so only one that finishes from here on is told.
     final told = {
       for (final d in downloads.items)

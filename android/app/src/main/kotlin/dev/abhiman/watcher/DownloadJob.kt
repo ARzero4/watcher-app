@@ -53,6 +53,11 @@ class DownloadJob : JobService() {
                 ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             // Asked for afresh when there's none, or when Wi-Fi only was turned on or off since.
             if (pending == null || !pending.isUserInitiated || onWifi != wifiOnly) {
+                // Asked again, a job running now is stopped as replaced, its notification going
+                // with it: from here this is a job not yet started, which shows what waits until
+                // Android starts the new one.
+                instance = null
+                params = null
                 val job = JobInfo.Builder(JOB, ComponentName(context, DownloadJob::class.java))
                     .setUserInitiated(true)
                     .setRequiredNetworkType(

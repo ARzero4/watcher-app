@@ -46,7 +46,7 @@ void main() {
     test('warmed on a title page: a few seconds from where it resumes, taken up at Play', () async {
       final host = await StreamHost.start(segments: 40);
       addTearDown(host.close);
-      final received = FastLane.shared.received, used = FastLane.shared.used;
+      final received = FastLane.shared.received;
       final ready = await FastLane.shared.warmHls(
         host.url,
         const {},
@@ -60,9 +60,8 @@ void main() {
       expect(fetched, contains('/v3/s20.ts'));
       expect(fetched, isNot(contains('/v3/s30.ts')));
       expect(fetched.length, lessThanOrEqualTo(8));
-      // Not counted towards how fast a film arrives, only towards what it costs.
+      // Not counted towards how fast a film arrives.
       expect(FastLane.shared.received, received);
-      expect(FastLane.shared.used, greaterThan(used));
       // Play opens it: the same film, its lists not asked for again.
       final lists = host.listsRead;
       final lane = await FastLane.shared.wrapHls(host.url, const {});
@@ -228,6 +227,30 @@ void main() {
       FastLane.shared.keepOnly(elsewhere);
       expect(FastLane.shared.playing!.connections, FastLane.atOnce);
     }, timeout: const Timeout(Duration(seconds: 60)));
+
+    test('the landings read alone first don\'t make a write drop other networks', () async {
+      int ago(int days) => DateTime.now().subtract(Duration(days: days)).millisecondsSinceEpoch;
+      File('${dir.path}/hosts.json').writeAsStringSync(
+        jsonEncode({
+          'networks': {
+            'home': {
+              'https://a.example': {'a': 5, 'at': ago(1)},
+            },
+            'cafe': {
+              'https://b.example': {'a': 6, 'at': ago(1)},
+            },
+          },
+          'landings': <String, Object?>{},
+        }),
+      );
+      // As on the player's thread when the lane has no thread of its own: the landings first.
+      await FastLane.loadLandings();
+      await FastLane.setNetwork('home');
+      await FastLane.saveHosts();
+      final networks = kept()['networks']! as Map;
+      expect(networks.keys, containsAll(['home', 'cafe']));
+      expect(((networks['cafe'] as Map)['https://b.example'] as Map)['a'], 6);
+    });
 
     test('nothing older than a week is taken up', () async {
       final host = await FakeHost.start(length: 64 * _mb);
@@ -414,8 +437,16 @@ void main() {
       }
       expect(clock.elapsed, lessThan(const Duration(seconds: 5)));
       // Asked again, the player hears the host's own answer at once, and the host isn't asked.
+      // On a busy machine the refusal can land a moment after the read above ends: within a
+      // second, then.
+      final settle = Stopwatch()..start();
+      var first = await statusOf(opened.address, from: 70 * _mb);
+      while (first != 403 && settle.elapsed < const Duration(seconds: 1)) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        first = await statusOf(opened.address, from: 70 * _mb);
+      }
+      expect(first, 403);
       final asked = host.forbidden;
-      expect(await statusOf(opened.address, from: 70 * _mb), 403);
       expect(await statusOf(opened.address, from: 80 * _mb), 403);
       await Future<void>.delayed(const Duration(seconds: 2));
       expect(host.forbidden, asked, reason: 'nothing asked of the host after its final word');
@@ -530,13 +561,12 @@ void main() {
     test('a copy fetched ahead for a switch doesn’t count towards the speed', () async {
       final host = await FakeHost.start(length: 64 * _mb);
       addTearDown(host.close);
-      final received = FastLane.shared.received, used = FastLane.shared.used;
+      final received = FastLane.shared.received;
       expect(
         await FastLane.shared.warm(host.url(), const {}, fraction: 0.5, bytesPerSecond: _mb),
         isTrue,
       );
       expect(FastLane.shared.received, received);
-      expect(FastLane.shared.used, greaterThan(used + 4 * _mb));
     }, timeout: const Timeout(Duration(seconds: 30)));
   });
 

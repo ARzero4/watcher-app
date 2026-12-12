@@ -9,6 +9,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -33,19 +34,13 @@ Future<int> sampleAhead(
 }) async {
   final folder = await getTemporaryDirectory();
   var heard = 0;
-  for (final (i, start) in starts.indexed) {
+  for (final start in starts) {
     if (still != null && !still()) break;
-    final file = File('${folder.path}/watcher-listen-$i.wav');
+    final file = File('${folder.path}/${soundFileName('listen')}');
     if (await _decode(url, headers, start, each, file, limit, audio: audio, still: still)) {
-      final bytes = await file.readAsBytes();
-      final readings = await Isolate.run(() {
-        final samples = wavSamples(bytes);
-        final h = Heard();
-        if (samples != null) hearSamples(h, samples, _rate, start);
-        return h;
-      });
+      final readings = await hearFile(file, start);
       // Heard of a copy no longer playing: another may be another cut.
-      if (readings.readings > 0 && (still == null || still())) {
+      if (readings != null && readings.readings > 0 && (still == null || still())) {
         into.addAll(readings);
         heard++;
       }
@@ -57,6 +52,29 @@ Future<int> sampleAhead(
     }
   }
   return heard;
+}
+
+// A name for a sound file of its own: two players at once (the mini player and a full one) never
+// write or delete each other's.
+var _files = 0;
+@visibleForTesting
+String soundFileName(String kind) => 'watcher-$kind-$pid-${_files++}.wav';
+
+// The loudness readings of the sound file [file] (from [start] seconds into the film); null when
+// it couldn't be read, as when the decode ended without writing it.
+@visibleForTesting
+Future<Heard?> hearFile(File file, double start) async {
+  try {
+    final bytes = await file.readAsBytes();
+    return await Isolate.run(() {
+      final samples = wavSamples(bytes);
+      final h = Heard();
+      if (samples != null) hearSamples(h, samples, _rate, start);
+      return h;
+    });
+  } on Object {
+    return null;
+  }
 }
 
 Future<bool> _decode(
@@ -137,7 +155,7 @@ Future<Int16List?> decodeSound(
   Duration limit = const Duration(seconds: 90),
 }) async {
   final folder = await getTemporaryDirectory();
-  final file = File('${folder.path}/watcher-print-${start.round()}.wav');
+  final file = File('${folder.path}/${soundFileName('print')}');
   try {
     if (!await _decode(url, headers, start, seconds, file, limit, audio: audio, still: still)) {
       return null;

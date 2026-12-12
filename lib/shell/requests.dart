@@ -1,8 +1,7 @@
-// Titles asked for: a film, or a series' season, Watcher doesn't have yet, asked of the admin,
-// and what came of it. Asked where a search finds nothing and on a series' page for a season it
-// lacks; listed on the Requests page, opened from Settings' Account page. The service keeps one
-// request for a title however many ask (server/src/requests.js), and marks it Added once the
-// catalogue has it; the app says so once, at the next start.
+// Titles asked for: a film, or a series' season, Watcher doesn't have yet, asked of the admin.
+// Asked where a search finds nothing and on a series' page for a season it lacks. The service
+// keeps one request for a title however many ask (server/src/requests.js), and marks it Added
+// once the catalogue has it; the app says so once, at the next start.
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
@@ -10,15 +9,13 @@ import 'package:material_ui/material_ui.dart';
 import '../access/access_client.dart' show Answer;
 import '../access/access_screen.dart' show AccessField;
 import '../app.dart';
-import '../browse/browse_page.dart' show Intro, PageColumn, PageHeading;
+import '../browse/results_view.dart' show TickBox;
 import '../data/catalogue.dart' as data;
 import '../data/library.dart' show fold;
-import '../design/empty_state.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import 'dialog_buttons.dart';
 import 'note.dart';
-import 'page_frame.dart';
 import 'router.dart';
 
 // The service's limits on what's sent.
@@ -28,22 +25,17 @@ const _noteMost = 500;
 class TitleRequest {
   TitleRequest.from(Map<String, dynamic> j)
     : id = j['id'] as String? ?? '',
-      kind = j['kind'] as String? ?? 'movie',
       imdb = j['imdb'] as String?,
       name = j['name'] as String?,
       year = j['year'] as int?,
       season = j['season'] as int?,
       status = j['status'] as String? ?? 'asked',
-      reply = j['reply'] as String?,
-      note = j['note'] as String?,
-      told = j['told'] == true,
-      askedAt = DateTime.tryParse(j['askedAt'] as String? ?? '');
+      told = j['told'] == true;
 
-  final String id, kind, status;
-  final String? imdb, name, reply, note;
+  final String id, status;
+  final String? imdb, name;
   final int? year, season;
   final bool told;
-  final DateTime? askedAt;
 
   bool get added => status == 'added';
 
@@ -52,21 +44,6 @@ class TitleRequest {
     if (year != null) '($year)',
     if (season != null) '· Season $season',
   ].join(' ');
-
-  String get statusLabel => switch (status) {
-    'approved' => 'Approved',
-    'declined' => 'Declined',
-    'added' => 'Added',
-    _ => 'Asked',
-  };
-
-  // What the status means for the person who asked.
-  String get statusLine => switch (status) {
-    'approved' => 'Approved. It’s added once the catalogue has it.',
-    'declined' => 'Declined.',
-    'added' => 'In Watcher now.',
-    _ => 'Waiting for the admin.',
-  };
 }
 
 // The person's requests, newest first, or null when the service can't be asked.
@@ -102,8 +79,8 @@ Future<Answer> askForTitle({
 );
 
 // The title a request was for, once this device's catalogue has it: by its name and year.
-data.Title? titleOfRequest(TitleRequest r, [List<data.Title>? given]) {
-  final rows = given ?? app.library.rows;
+data.Title? titleOfRequest(TitleRequest r) {
+  final rows = app.library.rows;
   final name = r.name;
   if (rows == null || name == null || name.isEmpty) return null;
   final wanted = fold(name);
@@ -116,8 +93,9 @@ data.Title? titleOfRequest(TitleRequest r, [List<data.Title>? given]) {
 }
 
 // Says once, a moment after start, which titles the person asked for are in Watcher now. Told
-// on one device is told on every other.
-Future<void> tellAddedRequests(BuildContext context) async {
+// on one device is told on every other. [router] opens the one title: [context] is the shell's,
+// above the router's scope.
+Future<void> tellAddedRequests(BuildContext context, {AppRouter? router}) async {
   if (!app.api.signedIn) return;
   final mine = await fetchRequests();
   final added = [...?mine?.where((r) => r.added && !r.told)];
@@ -125,23 +103,23 @@ Future<void> tellAddedRequests(BuildContext context) async {
   final text = added.length == 1
       ? '${added.first.label} is in Watcher now. You asked for it.'
       : '${added.length} titles you asked for are in Watcher now.';
-  // One title this device's catalogue has opens straight on it; otherwise the Requests page.
+  // One title this device's catalogue has opens straight on it.
   if (added.length == 1 && app.library.rows == null) {
     try {
       await app.library.load(app.store.region).timeout(const Duration(seconds: 10));
     } on Object {
-      // Not read in time: the note offers the Requests page.
+      // Not read in time: the note only says it.
     }
     if (!context.mounted) return;
   }
-  final router = RouterScope.of(context);
+  final open = router ?? RouterScope.of(context);
   final title = added.length == 1 ? titleOfRequest(added.first) : null;
   showNote(
     context,
     text,
     duration: const Duration(seconds: 8),
-    action: title == null ? 'See' : 'Open',
-    onAction: () => router?.go(title == null ? '/requests' : data.hrefOf(title)),
+    action: title == null ? null : 'Open',
+    onAction: title == null ? null : () => open?.go(data.hrefOf(title)),
   );
   await app.api.send(
     'POST',
@@ -152,132 +130,10 @@ Future<void> tellAddedRequests(BuildContext context) async {
   );
 }
 
-class RequestsPage extends StatefulWidget {
-  const RequestsPage({super.key});
-
-  @override
-  State<RequestsPage> createState() => _RequestsPageState();
-}
-
-class _RequestsPageState extends State<RequestsPage> {
-  List<TitleRequest>? items;
-  bool failed = false;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(load());
-  }
-
-  Future<void> load() async {
-    setState(() => failed = false);
-    final found = await fetchRequests();
-    if (!mounted) return;
-    setState(() {
-      items = found ?? items;
-      failed = found == null;
-    });
-    // Seen here, so the note at start doesn't say it again.
-    final untold = [...?found?.where((r) => r.added && !r.told)];
-    if (untold.isNotEmpty) {
-      await app.api.send(
-        'POST',
-        '/v1/requests/told',
-        body: {
-          'ids': [for (final r in untold) r.id],
-        },
-      );
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final list = items;
-    return SingleColumnPage(
-      seed: 17,
-      child: Padding(
-        padding: const EdgeInsets.only(bottom: Space.s24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            PageHeading(
-              title: 'Requests',
-              intro: failed
-                  ? Intro('Your requests couldn’t load.', action: 'Try again', onAction: load)
-                  : const Intro('Titles you asked for, and what came of them.'),
-            ),
-            PageColumn(
-              width: singleColumnWidth,
-              child: list == null
-                  ? const SizedBox(height: Space.s10)
-                  : list.isEmpty
-                  ? const EmptyState(
-                      icon: Icons.playlist_add,
-                      text:
-                          'You haven’t asked for anything yet. Where a search finds nothing, or a '
-                          'series is missing a season, you can ask for it.',
-                      seed: 19,
-                    )
-                  : Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [for (final r in list) _RequestRow(request: r)],
-                    ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _RequestRow extends StatelessWidget {
-  const _RequestRow({required this.request});
-
-  final TitleRequest request;
-
-  @override
-  Widget build(BuildContext context) {
-    final r = request;
-    final quiet = textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.35);
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: Space.s4),
-      decoration: const BoxDecoration(
-        border: Border(bottom: BorderSide(color: Tone.rule)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(r.label, style: textStyle(weight: 600, height: 1.3)),
-                const SizedBox(height: Space.s1),
-                Text('${r.kind == 'series' ? 'Series' : 'Film'}. ${r.statusLine}', style: quiet),
-                if (r.reply != null && r.reply!.isNotEmpty) Text('“${r.reply}”', style: quiet),
-                if (r.note != null && r.note!.isNotEmpty)
-                  Text('Your note: ${r.note}', style: quiet),
-              ],
-            ),
-          ),
-          const SizedBox(width: Space.s4),
-          Text(
-            r.statusLabel,
-            style: textStyle(
-              size: TypeSize.fs15,
-              weight: 600,
-              color: r.added ? Tone.print : Tone.silver,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 // "Ask for it": opens a short form for what's asked, with a note, and sends it. [kind] null
 // lets the person say whether it's a film or a series. [name] and [year] can be changed there,
-// as a search's words are seldom the exact title.
+// as a search's words are seldom the exact title. [seasons], two or more, are ticked in the form,
+// each asked for apart.
 class AskForIt extends StatelessWidget {
   const AskForIt({
     super.key,
@@ -287,17 +143,27 @@ class AskForIt extends StatelessWidget {
     this.name,
     this.year,
     this.season,
+    this.seasons = const [],
   });
 
   final String label;
   final String? kind, imdb, name;
   final int? year, season;
+  final List<int> seasons;
 
   @override
   Widget build(BuildContext context) => AskButton(
     label: label,
     onTap: () => unawaited(
-      showAskForIt(context, kind: kind, imdb: imdb, name: name, year: year, season: season),
+      showAskForIt(
+        context,
+        kind: kind,
+        imdb: imdb,
+        name: name,
+        year: year,
+        season: season,
+        seasons: seasons,
+      ),
     ),
   );
 }
@@ -309,19 +175,15 @@ Future<void> showAskForIt(
   String? name,
   int? year,
   int? season,
+  List<int> seasons = const [],
 }) async {
-  final router = RouterScope.of(context);
   final sent = await _panel<bool>(
     context,
-    (_) => AskForm(kind: kind, imdb: imdb, name: name, year: year, season: season),
+    (_) =>
+        AskForm(kind: kind, imdb: imdb, name: name, year: year, season: season, seasons: seasons),
   );
   if (sent != true || !context.mounted) return;
-  showNote(
-    context,
-    'Asked. You’ll hear here when it’s in Watcher.',
-    action: 'Requests',
-    onAction: () => router?.go('/requests'),
-  );
+  showNote(context, 'Asked. You’ll hear when it’s in Watcher.');
 }
 
 // [send] asks the service (askForTitle); tests give their own.
@@ -333,11 +195,14 @@ class AskForm extends StatefulWidget {
     this.name,
     this.year,
     this.season,
+    this.seasons = const [],
     this.send = askForTitle,
   });
 
   final String? kind, imdb, name;
   final int? year, season;
+  // A series' missing seasons to choose among, all ticked to start with; one request each.
+  final List<int> seasons;
   final Future<Answer> Function({
     required String kind,
     String? imdb,
@@ -356,9 +221,12 @@ class _AskFormState extends State<AskForm> {
   late final title = TextEditingController(text: widget.name ?? '');
   late final year = TextEditingController(text: widget.year?.toString() ?? '');
   final note = TextEditingController();
-  late String? kind = widget.kind ?? 'movie';
+  late String kind = widget.kind ?? 'movie';
+  late final ticked = {...widget.seasons};
   bool sending = false;
   String problem = '';
+
+  bool get choosing => widget.seasons.length > 1;
 
   // An IMDb id says which title already; only a name can be changed.
   bool get byName => widget.imdb == null;
@@ -382,21 +250,29 @@ class _AskFormState extends State<AskForm> {
   int? get yearGiven => int.tryParse(year.text.trim());
   bool get ready =>
       !sending &&
-      kind != null &&
+      (!choosing || ticked.isNotEmpty) &&
       (!byName || title.text.trim().isNotEmpty) &&
       (year.text.trim().isEmpty || yearGiven != null);
 
   Future<void> submit() async {
     if (!ready) return;
     setState(() => sending = true);
-    final answer = await widget.send(
-      kind: kind!,
-      imdb: widget.imdb,
-      name: byName ? title.text.trim() : widget.name,
-      year: byName ? yearGiven : widget.year,
-      season: widget.season,
-      note: note.text,
-    );
+    // Each season ticked is its own request, in order; one that fails stops the rest, and those
+    // already asked for are unticked, so asking again doesn't ask twice.
+    final asks = choosing ? (ticked.toList()..sort()) : [widget.season];
+    late Answer answer;
+    for (final season in asks) {
+      answer = await widget.send(
+        kind: kind,
+        imdb: widget.imdb,
+        name: byName ? title.text.trim() : widget.name,
+        year: byName ? yearGiven : widget.year,
+        season: season,
+        note: note.text,
+      );
+      if (!answer.ok) break;
+      ticked.remove(season);
+    }
     if (!mounted) return;
     if (answer.ok) return Navigator.of(context).pop(true);
     setState(() {
@@ -411,19 +287,24 @@ class _AskFormState extends State<AskForm> {
 
   @override
   Widget build(BuildContext context) {
-    final what = widget.season != null
+    final what = choosing
+        ? 'the seasons of ${widget.name ?? 'this series'} you tick'
+        : widget.season != null
         ? '${widget.name ?? 'This series'}, season ${widget.season}'
         : widget.name ?? 'this title';
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('Ask for it', style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2)),
+        Text(
+          choosing ? 'Ask for missing seasons' : 'Ask for it',
+          style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2),
+        ),
         const SizedBox(height: Space.s2),
         Text(
           byName
-              ? 'The admin sees what you ask for, and you’ll see here what came of it.'
-              : 'Ask the admin for $what. You’ll see here what came of it.',
+              ? 'The admin sees what you ask for. You’ll hear when it’s in Watcher.'
+              : 'Ask the admin for $what. You’ll hear when it’s in Watcher.',
           style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
         ),
         const SizedBox(height: Space.s5),
@@ -440,6 +321,18 @@ class _AskFormState extends State<AskForm> {
               ],
             ],
           ),
+          const SizedBox(height: Space.s4),
+        ],
+        if (choosing) ...[
+          for (final n in widget.seasons)
+            _SeasonTick(
+              season: n,
+              on: ticked.contains(n),
+              onTap: () => setState(() {
+                if (!ticked.remove(n)) ticked.add(n);
+                problem = '';
+              }),
+            ),
           const SizedBox(height: Space.s4),
         ],
         if (byName) ...[
@@ -484,8 +377,40 @@ class _AskFormState extends State<AskForm> {
   }
 }
 
-// The seasons a series' page lacks, by the number of seasons its details give, each with a
-// way to ask for it. Nothing when every season is here. A series still running counts the
+// A season to tick in the form, a box and its name on one line.
+class _SeasonTick extends StatelessWidget {
+  const _SeasonTick({required this.season, required this.on, required this.onTap});
+
+  final int season;
+  final bool on;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    checked: on,
+    child: Tap(
+      onTap: onTap,
+      label: 'Season $season',
+      ring: 0,
+      builder: (_, hover) => Container(
+        constraints: const BoxConstraints(minHeight: 48),
+        color: hover ? Tone.surface3 : null,
+        child: Row(
+          children: [
+            TickBox(on: on),
+            const SizedBox(width: Space.s4),
+            Expanded(
+              child: Text('Season $season', style: textStyle(size: TypeSize.fs15, height: 1.3)),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+// The seasons a series' page lacks, by the number of seasons its details give, with one way to
+// ask for them, the seasons ticked in its form. Nothing when every season is here. A series still running counts the
 // season announced next, which isn't asked for: its last, past the newest with an episode out.
 class MissingSeasons extends StatelessWidget {
   const MissingSeasons({super.key, required this.movie, required this.seasons});
@@ -531,20 +456,14 @@ class MissingSeasons extends StatelessWidget {
           style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.35),
         ),
         const SizedBox(height: Space.s3),
-        Wrap(
-          spacing: Space.s3,
-          runSpacing: Space.s3,
-          children: [
-            for (final n in missing)
-              AskForIt(
-                label: missing.length == 1 ? 'Ask for it' : 'Ask for season $n',
-                kind: 'series',
-                imdb: _imdbOf(movie),
-                name: movie.title,
-                year: movie.year,
-                season: n,
-              ),
-          ],
+        AskForIt(
+          label: missing.length == 1 ? 'Ask for it' : 'Ask for missing seasons',
+          kind: 'series',
+          imdb: _imdbOf(movie),
+          name: movie.title,
+          year: movie.year,
+          season: missing.length == 1 ? missing.first : null,
+          seasons: missing,
         ),
       ],
     );

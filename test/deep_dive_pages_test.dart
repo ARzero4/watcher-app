@@ -10,13 +10,11 @@ import 'package:watcher/access/access_client.dart';
 import 'package:watcher/data/catalogue.dart';
 import 'package:watcher/data/catalogue_file.dart';
 import 'package:watcher/data/dub_names.dart' show catalogueSource;
-import 'package:watcher/data/filter_memory.dart';
 import 'package:watcher/data/filters.dart';
 import 'package:watcher/data/people.dart' show creditSearches;
 import 'package:watcher/data/store.dart';
 import 'package:watcher/data/view_choice.dart';
-import 'package:watcher/data/year_review.dart';
-import 'package:watcher/shell/requests_page.dart' show MissingSeasons;
+import 'package:watcher/shell/requests.dart' show MissingSeasons;
 import 'package:watcher/title/title_page.dart' show episodeIsOut, episodesOf, waitingLine;
 
 Title row(String slug, {int rank = 0, int? runtime = 100, String type = 'movie'}) => Title(
@@ -114,42 +112,24 @@ void main() {
   });
 
   group('filters', () {
-    test('seven groups at once; Length, Seasons, Format, Country and Network under More', () {
+    test('six groups: Type, Genre, Years, Rating, Language and Your viewing', () {
       expect(
-        [
-          for (final g in groups)
-            if (g.more) g.key,
-        ],
-        ['length', 'seasons', 'format', 'country', 'network'],
-      );
-      expect(
-        [
-          for (final g in groups)
-            if (!g.more) g.key,
-        ],
+        [for (final g in groups) g.key],
         ['type', 'genre', 'decade', 'rating', 'language', 'viewing'],
         reason: 'and People, from the catalogue\'s people',
       );
     });
 
-    test('Shortest and Longest are gone: kept filters and addresses sort the usual way', () {
-      final state = readFilters(const {});
-      expect(sortsFor('movies', state).map((s) => s.value), isNot(contains('shortest')));
+    test('sorts no longer offered, and options left out, from older addresses are let go', () {
+      expect(sortChoices.map((s) => s.value), ['popular', 'rated', 'added', 'title', 'newest']);
       final store = Store(File('${dir.path}/s.json'));
       final rows = [row('a', rank: 1, runtime: 90), row('b', rank: 0, runtime: 200)];
-      final view = browse('movies', {'sort': 'longest'}, store, rows, 1);
-      expect(view.sort, defaultSort);
-      expect(view.results.map((m) => m.slug), ['b', 'a']);
-      expect(filterParams({'sort': 'shortest', 'genre': 'drama'}), {'genre': 'drama'});
-      File('${dir.path}/filters.json').writeAsStringSync(
-        jsonEncode({
-          'movies': {'sort': 'longest'},
-          'series': {'sort': 'newest'},
-        }),
-      );
-      final kept = FilterMemory(File('${dir.path}/filters.json'));
-      expect(kept.of('movies'), isNull);
-      expect(kept.of('series'), {'sort': 'newest'});
+      for (final sort in ['longest', 'oldest', 'director', 'lead', 'nonsense']) {
+        final view = browse('movies', {'sort': sort}, store, rows, 1);
+        expect(view.sort, defaultSort, reason: sort);
+        expect(view.results.map((m) => m.slug), ['b', 'a']);
+      }
+      expect(readFilters(const {'genre': '-drama,crime', 'length': 'short'})['genre'], ['crime']);
     });
 
     test('a keyword chip lists the titles with that keyword, read away from the screen', () async {
@@ -210,8 +190,8 @@ void main() {
         for (var i = 0; i < 500; i++) row('the alien hunter $i', rank: i + 1),
         row('alien', rank: 900),
       ];
-      final first = search('alien', '', rows);
-      expect(identical(search('alien', '', rows), first), isTrue);
+      final first = search('alien', rows);
+      expect(identical(search('alien', rows), first), isTrue);
       final best = bestMatches('alien', rows, 3);
       expect(best.first.slug, 'alien', reason: 'the name itself, though 500 come before it');
       expect(best.skip(1).map((m) => m.rank), [1, 2]);
@@ -277,19 +257,9 @@ void main() {
         ..setEpisodesWatched(['show/1:3'], false);
       expect(Store.isFinished(store.progress['show/1:1']), isTrue);
       expect(Store.isFinished(store.progress['show/1:3']), isFalse, reason: 'duration 0, time 0');
-      expect(Store.markedByHand(store.progress['show/1:2']), isTrue);
-      expect(Store.markedByHand(store.progress['show/1:1']), isFalse);
-    });
-
-    test('the year in review leaves episodes ticked by hand out of time and binges', () {
-      final store = Store(File('${dir.path}/y.json'))
-        ..saveProgress('show/1:1', 2390, 2400)
-        ..setEpisodesWatched(['show/1:2', 'show/1:3', 'show/1:4', 'other/1:1'], true);
-      final r = yearInReview(store, DateTime.now().year, (_) => null);
-      expect(r.episodes, 1);
-      expect(r.binge, isNull);
-      expect(r.series, 2, reason: 'a series ticked is still one watched');
-      expect(r.hours, closeTo(2390 / 3600, 0.001));
+      // Marked by hand: the mark's time, 1; played: how far it went.
+      expect(store.progress['show/1:2']['time'], 1);
+      expect(store.progress['show/1:1']['time'], greaterThan(1));
     });
   });
 

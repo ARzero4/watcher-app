@@ -90,30 +90,21 @@ if (-not $Force) {
 Write-Host '=== upload'
 $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 & ssh @Ssh $Host_ "mkdir -p /root/watcher-upload/catalogue-$Stamp"
-& scp @Ssh "$Dist\watcher.db.gz" "$Dist\watcher.db.json" @Patch "${Host_}:/root/watcher-upload/catalogue-$Stamp/"
+& scp @Ssh "$Dist\watcher.db.gz" "$Dist\watcher.db.json" @Patch "$PSScriptRoot\publish-catalogue.sh" "${Host_}:/root/watcher-upload/catalogue-$Stamp/"
 if ($LASTEXITCODE) { throw 'Upload failed; the service still has the old catalogue.' }
 
-# The files go in before the note naming them, each by a rename, so a device never reads of a
-# version or a patch that isn't there yet. The catalogue it replaces is kept for going back.
+# The swap every publish makes (publish-catalogue.sh, sent with it): the version's files in
+# v/<version>/, the files in before the note naming them, each by a rename, so a device never
+# reads of a version or a patch that isn't there yet; the set it replaces kept as .previous for
+# going back; a .zst or patch of another version gone.
 $swap = @"
 set -e
 up=/root/watcher-upload/catalogue-$Stamp
 dir=/opt/watcher/data/catalogue
 # Never at the same time as the VPS's own daily publish.
 if [ -d /opt/moviepedia-collect/daily ]; then exec 8>/opt/moviepedia-collect/daily/publish.lock; flock -w 3600 8; fi
-gzip -t "`$up/watcher.db.gz"
-cp -p "`$dir/watcher.db.gz" "`$dir/watcher.db.gz.previous" 2>/dev/null || true
-cp -p "`$dir/watcher.db.json" "`$dir/watcher.db.json.previous" 2>/dev/null || true
-if [ -f "`$up/watcher.db.patch.gz" ]; then
-  gzip -t "`$up/watcher.db.patch.gz"
-  install -m 644 "`$up/watcher.db.patch.gz" "`$dir/watcher.db.patch.gz.next"
-  mv -f "`$dir/watcher.db.patch.gz.next" "`$dir/watcher.db.patch.gz"
-fi
-install -m 644 "`$up/watcher.db.gz" "`$dir/watcher.db.gz.next"
-install -m 644 "`$up/watcher.db.json" "`$dir/watcher.db.json.next"
-mv -f "`$dir/watcher.db.gz.next" "`$dir/watcher.db.gz"
-mv -f "`$dir/watcher.db.json.next" "`$dir/watcher.db.json"
-[ -f "`$up/watcher.db.patch.gz" ] || rm -f "`$dir/watcher.db.patch.gz"
+. <(tr -d '\r' < "`$up/publish-catalogue.sh")
+publish_catalogue "`$up" "`$dir"
 rm -rf "`$up"
 echo "The service now offers catalogue `$(cat "`$dir/watcher.db.json")"
 "@

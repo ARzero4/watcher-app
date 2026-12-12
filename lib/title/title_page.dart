@@ -1,15 +1,16 @@
 // A title page, as src/pages/Title.jsx.
 import 'dart:async';
+import 'dart:math' show max;
 
 import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
 import '../browse/browse_page.dart';
-import '../browse/coming_page.dart' show comesOut, dayLabel;
 import '../browse/person_page.dart' show MoreFrom, creditFacts, hasCredits;
 import '../data/catalogue.dart' as data;
+import '../data/hidden.dart' show HiddenTitles;
 import '../data/catalogue.dart' show episodeOut, imageUrl, outDayOf;
-import '../data/coming.dart' show releaseOf;
+import '../data/coming.dart' show comesOut, dayLabel, releaseOf;
 import '../data/series_alerts.dart';
 import '../data/filters.dart' show genreLabel;
 import '../data/library.dart' show regionName;
@@ -19,15 +20,14 @@ import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../home/for_you.dart' show alike;
 import '../home/home_page.dart' show Spill, TitleArt, heroFacts, heroFactsColor;
-import '../home/shelves.dart' show MovingShelves;
+import '../home/shelves.dart' show MovingShelves, UnderShelves;
 import '../home/widgets.dart';
 import '../downloads/save_best.dart';
 import '../player/streams.dart' show watchHref;
 import '../player/best_copies.dart' show playLabel;
 import '../player/streams_ahead.dart';
-import '../player/together.dart' show Live;
 import '../shell/header.dart' show phoneBarSpace;
-import '../shell/requests_page.dart' show MissingSeasons;
+import '../shell/requests.dart' show MissingSeasons;
 import '../shell/router.dart';
 import 'ask_ahead.dart';
 import 'episodes.dart';
@@ -85,12 +85,14 @@ class _TitlePageState extends State<TitlePage> {
   // for them (streams_ahead.dart); a page passed through on the way elsewhere doesn't.
   Timer? askAhead;
 
+  // What the parts that change with the store hear: what's watched and listed, the whole
+  // catalogue arriving (the Rating line, More like this) and the titles with no source. Only those
+  // parts are built again, not the page.
+  static Listenable get changes => Listenable.merge([app.store, app.library, HiddenTitles.shared]);
+
   @override
   void initState() {
     super.initState();
-    app.store.addListener(refresh);
-    // The Rating line comes from the whole catalogue, read soon after Watcher starts.
-    app.library.addListener(refresh);
     askAhead = Timer(pageAsksAfter, () {
       final m = movie;
       if (!mounted || m == null || app.offline.value || waitingNext != null) return;
@@ -101,13 +103,7 @@ class _TitlePageState extends State<TitlePage> {
   @override
   void dispose() {
     askAhead?.cancel();
-    app.store.removeListener(refresh);
-    app.library.removeListener(refresh);
     super.dispose();
-  }
-
-  void refresh() {
-    if (mounted) setState(() {});
   }
 
   // Where this was left: a film's own place, or a series' latest episode left part way (saved
@@ -142,42 +138,6 @@ class _TitlePageState extends State<TitlePage> {
     return episodeIsOut(seasons, ep) ? null : ep;
   }
 
-  // The facts beside the overview: the people first (links to their pages, with the catalogue's
-  // people), then the rest.
-  List<(String, Widget)> facts(data.Title m, String? years) {
-    final tv = m.series;
-    final language = m.language == null ? '' : languageNames[m.language] ?? '';
-    Widget plain(String text) => Text(text, style: textStyle(size: TypeSize.fs15, height: 1.4));
-    return [
-      if (linked) ...creditFacts(m),
-      for (final (term, value) in [
-        ('Directed by', linked ? '' : m.director.join(', ')),
-        ('Starring', linked ? '' : m.cast.join(', ')),
-        ('Genre', m.genres.map(genreLabel).join(', ')),
-        ('Network', m.networks.join(', ')),
-        ('Country', m.countries.map(regionName).join(', ')),
-        ('Language', language),
-        (tv ? 'Years' : 'Year', years ?? ''),
-        ('Seasons', m.seasons == null || m.seasons == 0 ? '' : '${m.seasons}'),
-        ('Episodes', m.episodes == null || m.episodes == 0 ? '' : '${m.episodes}'),
-        ('Running time', m.runtime == null ? '' : '${m.runtime} minutes'),
-        ('Certificate', certificateOf(m) ?? ''),
-        ('Fan score', m.fans == null ? '' : '${m.fans}'),
-        // The score is the catalogue row's (the list is read soon after Watcher starts).
-        ('Rating', ratingLine(app.library.bySlug[m.slug])),
-      ])
-        if (value.isNotEmpty) (term, plain(value)),
-    ];
-  }
-
-  // "7.8 out of 10, from 12,345 votes on TMDB"; an anime's own score has no count, and has its
-  // Fan score line already.
-  static String ratingLine(data.Title? row) {
-    if (row == null || !row.rated || row.votes == -1) return '';
-    final votes = '${row.votes}'.replaceAllMapped(RegExp(r'\B(?=(\d{3})+$)'), (_) => ',');
-    return '${row.scoreLabel} out of 10, from $votes votes on TMDB';
-  }
-
   // The season of the episode being watched, for the list to open on.
   int? get watchingSeason {
     final ep = (resume?['ep'] as String?)?.split(':');
@@ -190,40 +150,44 @@ class _TitlePageState extends State<TitlePage> {
     final size = MediaQuery.sizeOf(context);
     final phone = phoneLayout(size);
     if (m == null) {
-      return Padding(
-        padding: EdgeInsets.only(top: phone ? phoneBarSpace(context) : 0),
-        child: NotFoundPage(router: widget.router),
+      return SliverToBoxAdapter(
+        child: Padding(
+          padding: EdgeInsets.only(top: phone ? phoneBarSpace(context) : 0),
+          child: NotFoundPage(router: widget.router),
+        ),
       );
     }
     final g = gutter(size.width);
-    final progress = resume;
     final until = m.ended != '${m.year}' ? m.ended : null;
     final years = m.series
         ? [if (m.year != null) '${m.year}', ?until].join('–')
         : m.year == null
         ? null
         : '${m.year}';
-    final waiting = waitingNext;
-    final words = _Words(
-      movie: m,
-      years: years,
-      progress: progress,
-      watch: watchAddress,
-      router: widget.router,
-      phone: phone,
-      seasons: seasons,
-      waiting: waiting,
+    final words = ListenableBuilder(
+      listenable: changes,
+      builder: (_, _) => _Words(
+        movie: m,
+        years: years,
+        progress: resume,
+        watch: watchAddress,
+        router: widget.router,
+        phone: phone,
+        seasons: seasons,
+        waiting: waitingNext,
+      ),
     );
     final picture = titlePicture(context, m);
-    final like = moreLikeThis;
     final body = TitleBody(
       overview: m.overview,
       tagline: m.tagline,
-      facts: facts(m, years),
+      facts: titleFacts(m, linked: linked),
       phone: phone,
+      // At the foot of the facts it adds to.
+      more: MoreInfo(movie: m, top: phone ? Space.s4 : Space.s6),
     );
     final gap = phone ? Space.s8 : Space.s16;
-    final page = Column(
+    final column = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (phone)
@@ -231,42 +195,42 @@ class _TitlePageState extends State<TitlePage> {
         else
           TitleHero(picture: picture, words: words, top: widget.top),
         Padding(
-          padding: EdgeInsets.fromLTRB(
-            g,
-            phone ? Space.s6 : Space.s4,
-            g,
-            like.isEmpty && !phone ? Space.s24 : gap,
-          ),
+          padding: EdgeInsets.fromLTRB(g, phone ? Space.s6 : Space.s4, g, gap),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               body,
-              // Close under the facts on a phone: the episodes keep their own gap below it.
-              MoreInfo(movie: m, top: phone ? Space.s4 : Space.s8),
               if (m.series && seasons.isNotEmpty) ...[
                 SizedBox(height: gap),
-                Episodes(
-                  key: ValueKey(widget.slug),
-                  remember: widget.slug,
-                  saveSlug: m.slug,
-                  onOpenDownloads: () => widget.router.go('/downloads'),
-                  watching: watchingSeason,
-                  upNext: progress != null && upNext(progress) && waiting == null
-                      ? progress['ep'] as String
-                      : null,
-                  seasons: seasons,
-                  onPlay: (season, number) =>
-                      widget.router.go(watchHref(m.slug, '$season:$number')),
-                  onSave: (season, number) => saveChosen(context, m, '$season:$number'),
-                  onSaveSeason: (season) => saveEpisodes(
-                    context,
-                    m,
-                    episodesOf(seasons.where((s) => s.number == season)),
-                    'Season $season',
-                  ),
+                ListenableBuilder(
+                  listenable: app.store,
+                  builder: (context, _) {
+                    final progress = resume;
+                    final waiting = waitingNext;
+                    return Episodes(
+                      key: ValueKey(widget.slug),
+                      remember: widget.slug,
+                      saveSlug: m.slug,
+                      onOpenDownloads: () => widget.router.go('/downloads'),
+                      watching: watchingSeason,
+                      upNext: progress != null && upNext(progress) && waiting == null
+                          ? progress['ep'] as String
+                          : null,
+                      seasons: seasons,
+                      onPlay: (season, number) =>
+                          widget.router.go(watchHref(m.slug, '$season:$number')),
+                      onSave: (season, number) => saveChosen(context, m, '$season:$number'),
+                      onSaveSeason: (season) => saveEpisodes(
+                        context,
+                        m,
+                        episodesOf(seasons.where((s) => s.number == season)),
+                        'Season $season',
+                      ),
+                    );
+                  },
                 ),
               ],
-              // Seasons this series lacks, to ask for (requests_page.dart).
+              // Seasons this series lacks, to ask for (requests.dart).
               if (m.series && MissingSeasons.of(m, seasons).isNotEmpty) ...[
                 SizedBox(height: gap),
                 MissingSeasons(movie: m, seasons: seasons),
@@ -278,42 +242,59 @@ class _TitlePageState extends State<TitlePage> {
             ],
           ),
         ),
-        MoreFrom(movie: m, router: widget.router, gap: phone ? Space.s8 : Space.s24),
-        // Titles like this one, as For you finds them, watched ones too.
-        // A moving shelf, as Home's are.
-        if (like.isNotEmpty) ...[
-          MovingShelves(
-            key: ValueKey('like:${m.slug}'),
-            head: const SizedBox.shrink(),
-            router: widget.router,
-            hide: (slug) => app.store.rating(slug) < 0,
-            shelves: [
+      ],
+    );
+    // A computer's picture brings its own colour; a phone's page has the poster's glow under it,
+    // as Home's has, under everything on the page. A Stack either way, so the page keeps its state
+    // as a window is made narrower or wider across a phone's width.
+    final top = Stack(
+      clipBehavior: Clip.none,
+      // The page as wide as the list on a computer, as it was before the glow went under it.
+      fit: phone ? StackFit.loose : StackFit.passthrough,
+      children: [
+        if (phone)
+          Positioned(
+            top: -widget.top,
+            left: 0,
+            right: 0,
+            child: UnderShelves(
+              child: Spill(movie: m, height: (size.height * 1.1).clamp(0.0, 1100.0)),
+            ),
+          ),
+        KeyedSubtree(key: const ValueKey('page'), child: column),
+      ],
+    );
+    final after = phone ? Space.s8 : Space.s24;
+    // The parts under the page's own, More from and More like this, built only as they come near
+    // the window; the page above them isn't built again as the store changes.
+    return ListenableBuilder(
+      listenable: changes,
+      child: top,
+      builder: (_, top) {
+        final like = moreLikeThis;
+        return MovingShelves(
+          key: ValueKey('title:${m.slug}'),
+          head: top!,
+          keepHead: true,
+          router: widget.router,
+          hide: (slug) => app.store.rating(slug) < 0,
+          between: [
+            MoreFrom(key: const ValueKey('more-from'), movie: m, router: widget.router, gap: after),
+          ],
+          // Titles like this one, as For you finds them, watched ones too: a moving shelf, as
+          // Home's are.
+          shelves: [
+            if (like.isNotEmpty)
               data.Shelf(
                 title: 'More like this',
                 href: null,
                 rows: like,
                 id: 'more-like:${m.slug}',
               ),
-            ],
-          ),
-          SizedBox(height: phone ? Space.s8 : Space.s24),
-        ],
-      ],
-    );
-    // A computer's picture brings its own colour; a phone's page has the poster's glow under it,
-    // as Home's has.
-    if (!phone) return page;
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        Positioned(
-          top: -widget.top,
-          left: 0,
-          right: 0,
-          child: Spill(movie: m, height: (size.height * 1.1).clamp(0.0, 1100.0)),
-        ),
-        page,
-      ],
+          ],
+          end: like.isNotEmpty ? after : (phone ? 0 : max(0.0, Space.s24 - gap)),
+        );
+      },
     );
   }
 
@@ -329,6 +310,33 @@ class _TitlePageState extends State<TitlePage> {
 
   List<data.Title> _like = const [];
   (int, int)? _likeFor;
+}
+
+// The facts beside the overview: the people first (links to their pages, with the catalogue's
+// people), then the rest. What the hero's line says already (heroFacts: the year or years, the
+// running time or the seasons, the genres, the score) isn't said again.
+List<(String, Widget)> titleFacts(data.Title m, {required bool linked}) {
+  final tv = m.series;
+  final language = m.language == null ? '' : languageNames[m.language] ?? '';
+  Widget plain(String text) => Text(text, style: textStyle(size: TypeSize.fs15, height: 1.4));
+  return [
+    if (linked) ...creditFacts(m),
+    for (final (term, value) in [
+      ('Directed by', linked ? '' : m.director.join(', ')),
+      ('Starring', linked ? '' : m.cast.join(', ')),
+      // The hero shows three at most.
+      ('Genre', m.genres.length > 3 ? m.genres.map(genreLabel).join(', ') : ''),
+      ('Network', m.networks.join(', ')),
+      ('Country', m.countries.map(regionName).join(', ')),
+      ('Language', language),
+      ('Episodes', m.episodes == null || m.episodes == 0 ? '' : '${m.episodes}'),
+      // A film's is in the hero; a series' there is its seasons, so an episode's length is here.
+      ('Running time', !tv || m.runtime == null || m.runtime == 0 ? '' : '${m.runtime} minutes'),
+      ('Certificate', certificateOf(m) ?? ''),
+      ('Fan score', m.fans == null ? '' : '${m.fans}'),
+    ])
+      if (value.isNotEmpty) (term, plain(value)),
+  ];
 }
 
 // Every episode a series can save, as "season:episode", in order: those out ([now] by default;
@@ -439,7 +447,8 @@ class _Words extends StatelessWidget {
     final width = MediaQuery.sizeOf(context).width;
     final p = progress;
     final factsLine = titleFactsLine(m, years, app.library.bySlug[m.slug]);
-    // Not out yet: the day it comes out stands where Play would, and Notify is in the row.
+    // Not out yet: the day it comes out stands where Play would (and a series' Notify is in the
+    // row, where Watcher notifies).
     final release = releaseOf(m, seasons);
     final big = textStyle(size: phone ? TypeSize.fs17 : TypeSize.fs21, weight: 600, height: 1.3);
     final noPlay = !release.out || waiting != null;
@@ -458,13 +467,14 @@ class _Words extends StatelessWidget {
               if (m.noSource && what == null) {
                 return QuietPlay(
                   label: 'No source right now',
-                  autofocus: onTv,
+                  autofocus: pageTakesFocus,
                   onTap: () => router.go(watch),
                 );
               }
               return PlayButton(
-                // A TV opens the page with Play focused, so OK plays at once.
-                autofocus: onTv,
+                // A TV opens the page with Play focused, so OK plays at once (not when Back
+                // brings the focus back to a card on it).
+                autofocus: pageTakesFocus,
                 label: what == null ? start : '$start, $what',
                 // Straight into the film: the player starts the stream best for this device,
                 // and its Quality page lists the others that answered.
@@ -472,21 +482,21 @@ class _Words extends StatelessWidget {
               );
             },
           );
-    // Lit as things change: a download, the bell, another device coming on.
+    // Lit as things change: a title going in or out of Downloads (not each tick of one
+    // downloading), Notify.
     final actions = ListenableBuilder(
-      listenable: Listenable.merge([app.downloads, SeriesAlerts.shared, Live.shared.devices]),
+      listenable: Listenable.merge([inDownloads(app.downloads), SeriesAlerts.shared]),
       builder: (context, _) {
         final all = titleActions(
           context,
           m,
           out: release.out,
           episodes: m.series ? episodesOf(seasons) : const [],
-          watch: watch,
         );
         // A phone keeps the most used in its row, the rest behind "⋯".
         return TitleActionRow(
           heading: m.title,
-          autofocus: onTv && noPlay,
+          autofocus: pageTakesFocus && noPlay,
           actions: phone
               ? [
                   for (final a in all)
@@ -531,41 +541,91 @@ class _Words extends StatelessWidget {
           ),
         ],
         SizedBox(height: phone ? Space.s4 : Space.s5),
-        play,
-        SizedBox(height: phone ? Space.s4 : Space.s5),
-        actions,
+        // Where it was left goes with Resume, from 0 with the saved place left as it is until the
+        // player saves a new one, so backing out at once loses nothing.
+        if (p == null || upNext(p))
+          play
+        else
+          PlayWithPlace(
+            play: play,
+            time: p['time'] as num,
+            duration: p['duration'] as num,
+            phone: phone,
+            onStartOver: () => router.go(fromStart(watch)),
+          ),
         // An episode waiting that isn't out yet is said where Play would be.
         if (waiting == null && p != null && upNext(p)) ...[
-          const SizedBox(height: Space.s3),
+          SizedBox(height: phone ? Space.s3 : Space.s4),
           Text('Up next: ${episodeName(p['ep'] as String)}.', style: quiet),
-        ] else if (p != null && !upNext(p)) ...[
-          const SizedBox(height: Space.s3),
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                'You stopped at ${formatClock(p['time'] as num)} of '
-                '${formatClock(p['duration'] as num)}. ',
-                style: quiet,
-              ),
-              // From 0, with the saved place left as it is until the player saves a new one, so
-              // backing out at once loses nothing.
-              Tap(
-                onTap: () => router.go(fromStart(watch)),
-                builder: (_, hover) => Text(
-                  'Start from the beginning',
-                  style: quiet.copyWith(
-                    color: Tone.print,
-                    fontWeight: FontWeight.w500,
-                    decoration: TextDecoration.underline,
-                    decorationColor: hover ? Tone.print : Tone.ruleStrong,
-                  ),
-                ),
-              ),
-            ],
-          ),
         ],
+        SizedBox(height: phone ? Space.s4 : Space.s5),
+        actions,
       ],
+    );
+  }
+}
+
+// Resume with where it was left, "9:41 of 2:49:04 · Start over": beside it, or under it on a
+// phone.
+class PlayWithPlace extends StatelessWidget {
+  const PlayWithPlace({
+    super.key,
+    required this.play,
+    required this.time,
+    required this.duration,
+    required this.phone,
+    required this.onStartOver,
+  });
+
+  final Widget play;
+  final num time, duration;
+  final bool phone;
+  final VoidCallback onStartOver;
+
+  @override
+  Widget build(BuildContext context) {
+    final quiet = textStyle(
+      size: phone ? TypeSize.fs15 : TypeSize.fs17,
+      color: heroFactsColor,
+      height: 1.4,
+    );
+    final left = Wrap(
+      key: const Key('resume-left'),
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text('${formatClock(time)} of ${formatClock(duration)} · ', style: quiet),
+        Tap(
+          onTap: onStartOver,
+          label: 'Start from the beginning',
+          builder: (_, hover) => Text(
+            'Start over',
+            style: quiet.copyWith(
+              color: Tone.print,
+              fontWeight: FontWeight.w500,
+              decoration: TextDecoration.underline,
+              decorationColor: hover ? Tone.print : Tone.ruleStrong,
+            ),
+          ),
+        ),
+      ],
+    );
+    if (phone) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        // A finger's Start over is 48 high already, room enough under Resume.
+        children: [
+          play,
+          if (!bigTargets) const SizedBox(height: Space.s2),
+          left,
+        ],
+      );
+    }
+    return Wrap(
+      spacing: Space.s5,
+      runSpacing: Space.s2,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [play, left],
     );
   }
 }
@@ -620,11 +680,14 @@ class TitleBody extends StatelessWidget {
     required this.tagline,
     required this.facts,
     required this.phone,
+    this.more,
   });
 
   final String? overview, tagline;
   final List<(String, Widget)> facts;
   final bool phone;
+  // Under the facts: More info (more_info.dart), which opens more of them.
+  final Widget? more;
 
   static const overviewMost = 720.0;
 
@@ -652,7 +715,7 @@ class TitleBody extends StatelessWidget {
               : Text(overview!, style: textStyle(size: TypeSize.fs21, height: 1.55)),
       ],
     );
-    final list = Table(
+    final table = Table(
       key: const Key('title-facts'),
       columnWidths: const {0: IntrinsicColumnWidth(), 1: FlexColumnWidth()},
       children: [
@@ -677,6 +740,9 @@ class TitleBody extends StatelessWidget {
           ),
       ],
     );
+    final list = more == null
+        ? table
+        : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [table, more!]);
     if (phone) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,

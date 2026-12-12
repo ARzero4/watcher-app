@@ -365,6 +365,98 @@ void main() {
     expect(FastLane.countedFor('realdebrid'), 0);
   }, timeout: const Timeout(Duration(seconds: 30)));
 
+  test('an open the race at Play stopped is let go, with nothing said of the host', () async {
+    final client = ScriptClient(400 * mb)..answerAfter = const Duration(seconds: 2);
+    LaneNet.test = (_) => client;
+    const url = 'https://cdn.real-debrid.test/film.mkv';
+    final opening = FastLane.shared.open(url, const {});
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    FastLane.shared.stopOpening([url]);
+    final opened = await opening;
+    expect(opened.address, url);
+    // Not "unreachable": the copy isn't taken as dead, nor its host as in trouble.
+    expect(opened.heard, isNotNull);
+    expect(opened.heard!.unreachable, isFalse);
+    expect(opened.heard!.trouble, isFalse);
+    expect(opened.heard!.answered, isFalse);
+    expect(client.aborted, greaterThanOrEqualTo(1));
+    expect(client.open, 0);
+    expect(FastLane.countedFor('realdebrid'), 0);
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('an open on a debrid account with no room waits for it', () async {
+    final client = ScriptClient(400 * mb);
+    LaneNet.test = (_) => client;
+    final lane = FastLane.shared;
+    // The account full (a film from it, a speed test).
+    expect(lane.borrow('realdebrid', 3), 3);
+    final opening = lane.open('https://cdn.real-debrid.test/film.mkv', const {});
+    await Future<void>.delayed(const Duration(milliseconds: 700));
+    expect(client.requests, 0);
+    lane.giveBack('realdebrid', 1);
+    final opened = await opening;
+    expect(opened.heard?.parts, isTrue);
+    expect(client.requests, greaterThanOrEqualTo(1));
+    lane.release();
+    for (var i = 0; i < 50 && FastLane.countedFor('realdebrid') > 2; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    // Stopped by the race while it waits: let go, nothing asked, nothing said of the host.
+    expect(lane.borrow('realdebrid', 1), 1);
+    expect(FastLane.countedFor('realdebrid'), 3);
+    const other = 'https://cdn.real-debrid.test/other.mkv';
+    final waiting = lane.open(other, const {});
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final asked = client.requests;
+    lane.stopOpening([other]);
+    final stopped = await waiting;
+    expect(stopped.address, other);
+    expect(stopped.heard?.answered, isFalse);
+    expect(stopped.heard?.trouble, isFalse);
+    expect(client.requests, asked);
+    lane.giveBack('realdebrid', 3);
+    expect(FastLane.countedFor('realdebrid'), 0);
+  }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('a 429 from where a host sent its parts isn\'t taken as an expired link', () async {
+    FastLane.keptOnDisk = 0;
+    FastLane.loadAhead = false;
+    final host = await FakeHost.start(length: 400 * mb, perConnection: 16 * mb, redirect: true);
+    addTearDown(host.close);
+    final lane = await FastLane.shared.wrap(host.url(), const {});
+    FastLane.shared.keepOnly(lane);
+    await readSome(lane, 0, 2 * mb);
+    // Everything near the start is here; nothing is being fetched.
+    await Future<void>.delayed(const Duration(seconds: 3));
+    final redirects = host.redirects;
+    host.tooManyNext = 1;
+    final (_, got) = await readSome(lane, 200 * mb, mb);
+    expect(got, filmBytes(200 * mb, 201 * mb));
+    expect(host.refused, 1);
+    // Asked again where it was, not through the host's own address (a fresh link) first.
+    expect(host.redirects, redirects);
+  }, timeout: const Timeout(Duration(seconds: 40)));
+
+  test('a host that says how long to wait while the film opens is taken at its word', () async {
+    FastLane.keptOnDisk = 0;
+    FastLane.loadAhead = false;
+    final client = ScriptClient(400 * mb, perConnection: 6 * mb);
+    LaneNet.test = (_) => client;
+    // The film's first answer comes; every request after it is refused for 8 s, saying wait
+    // 8 s, while nothing has been shown yet (the player starts where it resumes).
+    final until = DateTime.now().add(const Duration(seconds: 8));
+    client
+      ..retryAfter = '8'
+      ..refuse = (from) => from > 0 && DateTime.now().isBefore(until) ? 429 : null;
+    final lane = await FastLane.shared.wrap('https://example.test/film.mkv', const {});
+    FastLane.shared.keepOnly(lane);
+    final (took, got) = await readSome(lane, 200 * mb, mb);
+    expect(got, filmBytes(200 * mb, 201 * mb));
+    // A couple of refusals, then its wait: not asked again every second of it.
+    expect(client.refused, lessThanOrEqualTo(3), reason: '${client.refusedAt}');
+    expect(took, greaterThan(const Duration(seconds: 7)));
+  }, timeout: const Timeout(Duration(seconds: 40)));
+
   test('a header a request refuses stops that request, rather than holding it', () async {
     final client = ScriptClient(64 * mb)..strict = true;
     LaneNet.test = (_) => client;

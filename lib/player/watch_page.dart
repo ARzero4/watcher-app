@@ -34,7 +34,7 @@ import '../shell/router.dart';
 import '../shell/window_bar.dart';
 import '../title/title_page.dart' show NotFoundPage, formatClock;
 import 'audio.dart';
-import 'best_copies.dart' show GoodCopies, Weighing, fasterStart, slowStart;
+import 'best_copies.dart' show GoodCopies, Weighing, fasterStart, raceLead, slowStart;
 import 'bottom_tools.dart';
 import 'decoders.dart';
 import 'engine.dart';
@@ -104,7 +104,34 @@ class WatchPage extends StatefulWidget {
   State<WatchPage> createState() => WatchPageState();
 }
 
-class WatchPageState extends State<WatchPage> implements LivePlayer {
+// The copy to try after [failed] (an address in [order], at [at]) wouldn't play: mid-film, the
+// copy that was playing ([played]) when it isn't the one that failed and hasn't failed itself;
+// otherwise the next one down the list not found [broken]. Past the end when none is left.
+int nextCopyAfter(
+  List<String> order, {
+  required int at,
+  required String failed,
+  String? played,
+  required Set<String> broken,
+}) {
+  if (played != null && played != failed && !broken.contains(played)) {
+    final i = order.indexOf(played);
+    if (i >= 0) return i;
+  }
+  var i = at + 1;
+  while (i < order.length && broken.contains(order[i])) {
+    i++;
+  }
+  return i;
+}
+
+// What an up-and-down swipe on the picture changes, by where it starts ([x] of [width]): the
+// volume on the right, and the brightness on the left where it can be set (Android); a
+// computer's touch screen has the volume on both sides.
+String swipeChanges(double x, double width, {required bool android}) =>
+    x > width / 2 || !android ? 'volume' : 'light';
+
+class WatchPageState extends State<WatchPage> {
   late final Map<String, String> params = widget.address.queryParameters;
   // A video file another app opened Watcher with (opened_file.dart), rather than a title from
   // the catalogue: it plays alone, as a copy on this device.
@@ -136,9 +163,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   final checks = <String, Future<bool?>>{};
   // What each stream's check said once it came back: false for one that didn't answer.
   final answered = <String, bool?>{};
-  // Each "Try again" starts a new attempt: checks and lists from the one before that come back
-  // late are let go, rather than ruling out a copy the new attempt is opening.
-  int attempt = 0;
   // What each copy's host said to its check, handed to the fast lane so it needn't ask again.
   final heardFrom = <String, HostAnswer>{};
   // Hosts and copies the film got stuck on, so Auto doesn't go back to them for this film.
@@ -239,35 +263,58 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // the light by the health line.
   final health = PlayHealth();
 
-  // Whether the film is held up, waiting for more of it: meant to be playing, under way, and its
-  // time hasn't moved for 0.6 s. This, not media_kit's "buffering", shows the loading circle
-  // once a film plays: media_kit's follows mpv's core-idle, which is also on while a track or a
-  // copy starts, after a seek, and in moments the picture goes on moving, so the circle often
-  // sat over a playing film.
+  // Whether the film is held up, waiting for more of it: meant to be playing, under way, its
+  // time hasn't moved for 0.6 s, and mpv says it's waiting to fill its store or its sound hasn't
+  // moved either (health.dart's StallWatch). This, not media_kit's "buffering", shows the
+  // loading circle once a film plays: media_kit's follows mpv's core-idle, which is also on while
+  // a track or a copy starts, after a seek, and in moments the picture goes on moving. Hidden
+  // the moment the time moves again.
   final stalled = ValueNotifier<bool>(false);
-  Duration _lastPos = Duration.zero;
-  DateTime _lastMove = DateTime.now();
+  late final stallWatch = StallWatch(
+    ask: () async => (
+      cachePaused: await engine.read('paused-for-cache') == 'yes',
+      sound: double.tryParse(await engine.read('audio-pts')),
+    ),
+  );
   Timer? stallTimer;
 
   void checkStall() {
     if (!mounted) return;
-    final now = DateTime.now(), at = player.state.position;
-    if (at != _lastPos) {
-      _lastPos = at;
-      _lastMove = now;
+    final meant = playing && !player.state.completed && (started || oldPlaying);
+    unawaited(stallWatch.check(playing: meant).then(showHeld));
+  }
+
+  // The film's time moved: the circle goes at once. The first time after a copy started, its
+  // picture is up: the lane hears so, and the checks held back until then go.
+  void timeMoved() {
+    if (!mounted) return;
+    if (stallWatch.moved()) showHeld(false);
+    if (!started) return;
+    // Each copy's first picture: its lane hears so, after a switch too.
+    if (picturedLoad != loads) {
+      picturedLoad = loads;
+      final address = handedAddress;
+      if (address != null) Lane.shared.pictured(address);
     }
-    final still =
-        playing &&
-        !player.state.completed &&
-        now.difference(_lastMove) > const Duration(milliseconds: 600);
+    if (pictureShown) return;
+    pictureShown = true;
+    _nextChecks();
+  }
+
+  // The film's first picture has shown (see [timeMoved]), and the load whose copy's has.
+  bool pictureShown = false;
+  int picturedLoad = 0;
+
+  void showHeld(bool held) {
+    if (!mounted) return;
     // The copy before, still playing while another opens, stopped too: the viewer is waiting
     // now, so the circle shows (loadingShown). Not counted as a wait of the copy opening.
-    final waitingOnOld = oldPlaying && still;
+    final waitingOnOld = oldPlaying && held;
     if (waitingOnOld != oldHeld) setState(() => oldHeld = waitingOnOld);
-    final held = started && still;
-    if (held == stalled.value) return;
-    stalled.value = held;
-    onBuffering(held);
+    final now = started && held;
+    if (now == stalled.value) return;
+    stalled.value = now;
+    onBuffering(now);
   }
 
   void onBuffering(bool waiting) {
@@ -408,11 +455,17 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // lighter one, without fetching ahead first: the film is stopped anyway, and on a stuck line
   // that fetch is what wouldn't arrive. A copy chosen by hand is left as it is, with nothing
   // said: quality never puts a message over the film.
+  // The stall [rescue] last counted against its host.
+  DateTime? _stuckFor;
+
   Future<void> rescue(s.Stream current) async {
     if (!autoQuality) return;
     stuckHosts.add(hostOf(current));
     stuckCopies.add(current.url);
-    app.hosts.stuck(current.url);
+    // Counted against the host once a stall, not at each of the checks a long one sees.
+    final since = waitingSince;
+    if (since == null || since != _stuckFor) app.hosts.stuck(current.url);
+    _stuckFor = since;
     final all = [
       for (final c in autoCopies)
         if (c.$1 != current && !stuckCopies.contains(c.$1.url)) c,
@@ -446,10 +499,9 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     }
     asking = true;
     lastAsked = DateTime.now();
-    final tries = attempt;
     try {
       final found = await s.findStreams(app.api, m, ep, again: true);
-      if (!mounted || found.error || tries != attempt) return;
+      if (!mounted || found.error) return;
       final known = {for (final x in order) x.url};
       final fresh = [
         for (final x in s.playOrder(found.streams, null, null, viewing: viewing))
@@ -622,6 +674,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       alongside: true,
       playing: stream?.url,
       playingSpeed: arriving,
+      metered: meteredNow(),
     );
     testBudget -= spent;
   }
@@ -732,7 +785,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   s.StreamAnswer? answer;
   List<s.Stream> order = const [];
   int at = 0;
-  final tried = <(String, String)>[];
   String notice = '';
   String osd = '';
   String tab = '';
@@ -763,7 +815,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   final clicks = DoubleClick();
   Timer? hide, stall, noticeTimer, osdTimer, ticker, saver, sleepTimer, nextTimer, errorCheck;
   int sleep = 0;
-  Duration? loopA, loopB;
   s.Subtitle? chosen;
   // The subtitle the player has now, which may stay after subtitles are turned off: off only
   // stops drawing them, as giving the player another subtitle track (one in the file) makes it
@@ -833,7 +884,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   }
 
   // The subtitle tracks in the film's own file. mpv lists the subtitles added beside it (an
-  // add-on's, the second language's, a synced file) among them, and media_kit doesn't tell them
+  // add-on's, a synced file) among them, and media_kit doesn't tell them
   // apart, so those are left out by mpv's own word ([addedTracks]).
   Iterable<SubtitleTrack> get fileTracks => player.state.tracks.subtitle.where(
     (t) => t.id != 'auto' && t.id != 'no' && !t.uri && !t.data && !addedTracks.contains(t.id),
@@ -986,12 +1037,11 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       player.stream.playing.listen((v) {
         if (!mounted) return;
         // Going on from a pause: the time is given a moment to move before it counts as held.
-        if (v) _lastMove = DateTime.now();
+        if (v) stallWatch.restart();
         setState(() => playing = v);
         tellSystem();
         if (Platform.isAndroid) followPlaying(v);
         if (v) {
-          handedOff = false;
           countdown = null;
           askStill = false;
           nextTimer?.cancel();
@@ -1057,6 +1107,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       player.stream.buffering.listen((b) {
         if (!started) onBuffering(b);
       }),
+      player.stream.position.listen((_) => timeMoved()),
       SystemMedia.shared.commands.listen((c) {
         if (newest) onSystemCommand(c);
       }),
@@ -1078,7 +1129,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       unawaited(watchDrops());
       unawaited(sampleSpeed().then((_) => adapt()).then((_) => keepUp()));
     });
-    stallTimer = Timer.periodic(const Duration(milliseconds: 200), (_) => checkStall());
+    stallTimer = Timer.periodic(StallWatch.every, (_) => checkStall());
     var ticks = 0;
     ticker = Timer.periodic(const Duration(seconds: 1), (_) {
       syncTick();
@@ -1095,7 +1146,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       }
       ticks++;
       keepWithRoom();
-      if (Live.shared.steered && ticks % 3 == 0) tellLive();
       unawaited(followDevice());
       followSkips();
       followSleepEnd();
@@ -1152,10 +1202,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     }
     HardwareKeyboard.instance.addHandler(onMiniKey);
     HardwareKeyboard.instance.addHandler(onLostKey);
-    // A controller: its right stick sets a computer's volume, and while the film plays it only
-    // vibrates for what was meant (input/rumble.dart).
+    // A controller on a phone: its right stick sets the volume.
     Controllers.shared.rightStick.addListener(onStick);
-    Controllers.shared.filmPlaying = filmPlaying;
     // A computer set to open films in fullscreen (Settings > Watching).
     if (!Platform.isAndroid &&
         !Platform.isIOS &&
@@ -1191,11 +1239,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     // Android 7 and before: quieter while another app's short sound plays (a notification,
     // directions), as Android 8 on does by itself.
     SystemMedia.shared.ducked.addListener(onDucked);
-    // The newest player answers another device that steers this one, and follows the room.
+    // The newest player follows the room.
     if (opened == null) {
       Live.shared.player = this;
       Live.shared.room.addListener(onRoom);
-      subs.add(Live.shared.reactions.stream.listen(onReaction));
       WidgetsBinding.instance.addPostFrameCallback((_) => joinedHere());
     }
     unawaited(begin());
@@ -1416,7 +1463,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       if (moved.dx.abs() > moved.dy.abs()) {
         dragging = 'seek';
         dragBase = player.state.position.inMilliseconds / 1000;
-      } else if (from.dx > size.width / 2) {
+      } else if (swipeChanges(from.dx, size.width, android: Platform.isAndroid) == 'volume') {
         dragging = 'volume';
         volumeSteps = 0;
       } else {
@@ -1583,8 +1630,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // subtitle, which has none.
   Future<void> mpvDrawsSubtitles(bool on) => engine.set('sub-visibility', on ? 'yes' : 'no');
 
-  // The switch beside Subtitles. On brings back the language last chosen (English at first), or
-  // the first language there is when that one isn't offered.
+  // Subtitles' "Show subtitles" switch. On brings back the language last chosen (English at
+  // first), or the first language there is when that one isn't offered.
   void setSubtitles(bool on) {
     if (!on) {
       unawaited(pick(null));
@@ -1609,22 +1656,17 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
 
   // [early]: the list already asked for (begin); [earlyAhead], whether it was asked ahead, so a
   // failure there is asked again.
-  Future<void> ask({
-    bool again = false,
-    Future<s.StreamAnswer>? early,
-    bool earlyAhead = false,
-  }) async {
+  Future<void> ask({Future<s.StreamAnswer>? early, bool earlyAhead = false}) async {
     final m = movie;
     if (m == null) return;
-    final tries = attempt;
     // The add-ons' subtitles are asked for beside the list, which doesn't wait for them.
     final subtitles = findSubtitles(app.api, m, ep);
     // A list asked for ahead (streams_ahead.dart), when there's one still fresh.
-    final ahead = early ?? (again ? null : StreamsAhead.take(m.slug, ep));
+    final ahead = early ?? StreamsAhead.take(m.slug, ep);
     final wasAhead = early != null ? earlyAhead : ahead != null;
-    var found = ahead == null ? await s.findStreams(app.api, m, ep, again: again) : await ahead;
+    var found = ahead == null ? await s.findStreams(app.api, m, ep) : await ahead;
     if (wasAhead && found.error) found = await s.findStreams(app.api, m, ep);
-    if (!mounted || tries != attempt) return;
+    if (!mounted) return;
     // A copy on this device plays first, and plays without the internet.
     final local = app.downloads.copyOf(saveAs);
     if (local != null) {
@@ -1645,7 +1687,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     }
     await Decoders.load();
     await screenChecked;
-    if (!mounted || tries != attempt) return;
+    if (!mounted) return;
     // In order by each copy's whole score (best_copies.dart): its name, its test, its host.
     final weighing = Weighing.here(widget.slug, ep, viewing: viewing);
     var ranked = s.playOrder(
@@ -1671,8 +1713,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       ranked = [...mine, ...ranked.where((x) => x.url != local.file)];
     }
     // Nothing known yet of the copies Play would start on: the best few race (raceStart).
-    if (params['pick'] == null && local == null) ranked = await raceStart(ranked);
-    if (!mounted || tries != attempt) return;
+    if (params['pick'] == null && local == null) {
+      ranked = await raceStart(ranked, weighing: weighing);
+    }
+    if (!mounted) return;
     listIn ??= startClock.elapsed;
     setState(() {
       answer = found;
@@ -1693,8 +1737,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         setState(() => answer = withSubtitles(listed, more));
         fetchSubtitlesAhead();
         if (!started) return;
-        // The second language may be one only the add-ons offer.
-        unawaited(showSecondSubtitles());
         // A picture or forced track taken at the start for want of better: chosen again now.
         final stood = chosen != null && chosen!.id == standIn;
         if (chosen != null && !stood) return;
@@ -1711,8 +1753,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // to answer well plays (tester.dart's race). Their answers count as their checks. A web file
   // is asked through the fast lane, as it would open: the winner's connection and first part are
   // then the ones it plays from, not asked for again, and the others' are let go. A list (HLS,
-  // DASH) is asked for a quick read. Gives the order with the winner first, or as it was.
-  Future<List<s.Stream>> raceStart(List<s.Stream> ranked) async {
+  // DASH) is asked for a quick read. Gives the order with the winner first, or as it was. The
+  // best copy waits a moment for its own answer only over a copy it's clearly better than, by
+  // [weighing] (raceLead); the opens of the copies that lost are stopped once it's decided.
+  Future<List<s.Stream>> raceStart(List<s.Stream> ranked, {Weighing? weighing}) async {
     final first = ranked.firstOrNull;
     if (first == null || app.offline.value || !Tester.testable(first)) return ranked;
     if (app.tester.of(first.url)?.alive == true) return ranked;
@@ -1726,7 +1770,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     var over = false;
     String? kept;
     final resume = resumeFraction;
-    final tries = attempt;
     Future<Verdict> look(s.Stream x) async {
       if (x.kind != 'file' || !x.url.startsWith('http') || x.live) return quickRead(x);
       final lane = await Lane.shared.open(x.url, x.headers, resume: resume);
@@ -1744,15 +1787,17 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       return Verdict(at: DateTime.now(), alive: tookIt ? true : null);
     }
 
+    final w = weighing ?? Weighing(verdictOf: app.tester.of);
     final winner = await race(
       top,
       look,
+      leadOver: (x) => raceLead(w, top.first, x),
       found: (x, v) {
         app.tester.raced(x, v);
         final a = v.answer;
         if (a != null) heardFrom[x.url] = a;
         final alive = v.alive;
-        if (alive == null || !mounted || tries != attempt) return;
+        if (alive == null || !mounted) return;
         checks[x.url] ??= Future<bool?>.value(alive);
         if (answer == null) {
           answered[x.url] = alive;
@@ -1766,6 +1811,12 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     for (final e in opened.entries) {
       if (e.key != kept) Lane.shared.discard(e.value);
     }
+    // Those still waiting for their host's first answer stop now: they'd hold its connections
+    // (and a debrid account's few) up to ten seconds, beside the film's own.
+    Lane.shared.stopOpening([
+      for (final x in top)
+        if (x.url != kept && !opened.containsKey(x.url)) x.url,
+    ]);
     if (winner == null) return ranked;
     return [winner, ...ranked.where((x) => x != winner)];
   }
@@ -1778,7 +1829,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   int _checking = 0;
 
   void checkAll() {
-    final tries = attempt;
     for (final stream in order) {
       if (checks.containsKey(stream.url)) continue;
       final done = Completer<bool?>();
@@ -1786,7 +1836,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       _checkQueue.add((stream, done));
       unawaited(
         check.then((alive) {
-          if (!mounted || tries != attempt) return;
+          if (!mounted) return;
           setState(() => answered[stream.url] = alive);
           // The film opened without waiting for this check, and the host turned out not to be
           // there: on to the next copy now, rather than after the stall's wait.
@@ -1802,13 +1852,25 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // One check at a time on a debrid account (tester.dart's nextCheck): the service counts every
   // connection to it, the film's own too, and bans an account that opens too many. The checks go
   // through the fast lane, which counts them with the films' connections (FastLane.check).
+  // Before the first picture only the next one or two, none on the opening copy's host or
+  // debrid account (whose connections its start needs); the rest once the film shows
+  // ([pictureShown]).
   void _nextChecks() {
     while (_checking < _checksAtOnce) {
-      final i = nextCheck([for (final j in _checkQueue) j.$1.url], _checkingOn);
+      if (!pictureShown && _checksEarly >= checksBeforePicture) return;
+      final i = nextCheck(
+        [for (final j in _checkQueue) j.$1.url],
+        _checkingOn,
+        beside: pictureShown ? null : stream?.url,
+      );
       if (i == null) return;
+      if (!pictureShown) _checksEarly++;
       _runCheck(_checkQueue.removeAt(i));
     }
   }
+
+  // Checks started before the first picture.
+  int _checksEarly = 0;
 
   // Checks under way on each debrid account, or address whose links' landing isn't known yet.
   final _checkingOn = <String, int>{};
@@ -1848,6 +1910,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
 
   // A copy is opening, not yet playing.
   bool opening = false;
+  // The lane's address of the copy opening, until the engine is given it.
+  String? pendingLane;
 
   Future<void> load() async {
     stall?.cancel();
@@ -1877,10 +1941,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     opening = false;
     while (stream != null) {
       final current = stream!;
-      // A copy found to be one the player can't show (a protected stream) isn't tried.
-      if (!current.playsHere) {
-        tried.add((current.name, 'It’s protected, so it can’t play here'));
-        setState(() => at++);
+      // A copy found to be one the player can't show (a protected stream) isn't tried, nor one
+      // that already failed in this player.
+      if (!current.playsHere || broken.contains(current.url)) {
+        passOver(current);
         continue;
       }
       // A copy found dead in the last few minutes (by its check, a test, or a torrent no one
@@ -1888,8 +1952,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       // own (the fast lane's opening request is its check).
       final known = app.tester.of(current.url);
       if (known?.dead ?? false) {
-        tried.add((current.name, 'The host isn’t answering'));
-        setState(() => at++);
+        passOver(current);
         continue;
       }
       if (known?.alive == true) break;
@@ -1904,15 +1967,15 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
           : await check.timeout(_quickLook, onTimeout: () => null);
       if (run != loads || !mounted) return;
       if (alive != false) break;
-      tried.add((current.name, 'The host isn’t answering'));
-      setState(() => at++);
+      passOver(current);
     }
     final current = stream;
     if (current == null) return;
     var address = current.url;
     // Moving off a torrent to another kind of copy: the helper stops fetching and sharing the
-    // one before (opening another torrent lets it go by itself).
-    if (current.kind != 'torrent') stopTorrent();
+    // one before (opening another torrent lets it go by itself). Mid-film, once this one has
+    // taken over: the one before plays on until then.
+    if (current.kind != 'torrent' && !switching) stopTorrent();
     if (current.kind == 'torrent') {
       final helper = await Torrents.shared;
       // The film's length lets the helper size how far ahead it reads.
@@ -1963,8 +2026,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       () => laneRules(
         wifi: app.downloads.onWifi && !meteredNow(),
         mobileFull: prefs.get<bool>('mobileFull') && !dataSaverNow(),
-        // Always, where it's at full speed: not on mobile data unless chosen, nor Data Saver.
-        loadPaused: true,
       ),
     );
     var headers = current.headers;
@@ -2049,8 +2110,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       }
     }
     opening = true;
-    // One film at a time: parts kept for any other copy are let go.
-    Lane.shared.keepOnly(address);
+    // One film at a time: parts kept for any other copy are let go; mid-film, once this one has
+    // taken over, as the one before plays on from its own until then.
+    if (throughLane) pendingLane = address;
+    if (!switching) Lane.shared.keepOnly(address);
     stall = Timer(current.kind == 'torrent' ? _torrentStalled : _stalled, () {
       if (!started && mounted) skipStream('It took too long to start');
     });
@@ -2107,13 +2170,18 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       live: current.live,
       bytes: info.bytes,
       tenBit: info.tenBit,
-      quickLook: !lookFully.contains(current.url) && quickLookFits(current, address),
+      quickLook: !lookFully.contains(current.url) && quickLookFits(current),
       // Another copy asked for meanwhile (a quick skip): this one isn't opened after all.
       still: () => run == loads && mounted,
       handing: () => handedOver = run,
     );
     if (run != loads || !mounted) return;
     handedOver = run;
+    if (pendingLane == address) pendingLane = null;
+    if (switching) {
+      Lane.shared.keepOnly(address);
+      if (current.kind != 'torrent') stopTorrent();
+    }
     // The copy before has stopped now: the circle shows while this one starts (loadingShown),
     // and the health line and skip buttons that were the old copy's go until it plays.
     loadedAhead = 0;
@@ -2288,6 +2356,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     if (!mounted) return;
     if (!playedOnce) sayResumed();
     playedOnce = true;
+    playedUrl = stream?.url;
     switchingCopy = false;
     unawaited(applyEnhance());
     if (asleep) {
@@ -2297,7 +2366,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     stall?.cancel();
     lengthIn ??= startClock.elapsed;
     // From here the circle and the waits go by the film's time moving (checkStall).
-    _lastMove = DateTime.now();
+    stallWatch.restart();
     stalled.value = false;
     onBuffering(false);
     unawaited(engine.resumed());
@@ -2322,6 +2391,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     if (startAt >= player.state.duration) {
       startAt = Duration.zero;
       await player.seek(Duration.zero);
+      if (!mounted || run != loads) return;
     }
     // C pressed before any subtitles were on offer: those that came meanwhile (or the file's own)
     // go on now. Otherwise the one in use, and the one C would turn on, made ready unseen.
@@ -2331,7 +2401,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       restoreSubtitles();
       unawaited(primeSubtitles());
     }
-    unawaited(showSecondSubtitles());
     unawaited(readChapters());
     Future<void>.delayed(const Duration(milliseconds: 800), () {
       if (mounted && started) restoreSound();
@@ -2414,7 +2483,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     setState(() => chapterList = chaptersOf(json));
   }
 
-  // The copy's chapters, for the timeline's marks, PgUp and PgDn, and the menu's list.
+  // The copy's chapters, for the timeline's marks, PgUp and PgDn.
   List<({String title, double start})> chapterList = const [];
 
   // PgDn: the next chapter; PgUp: the start of this one, or the one before within its first
@@ -2740,7 +2809,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // Copies whose tracks the quick look missed (see Engine.open), opened again with the full one.
   final lookFully = <String>{};
 
-  static bool quickLookFits(s.Stream x, String address) {
+  static bool quickLookFits(s.Stream x) {
     if (x.kind == 'hls' || x.kind == 'dash') return true;
     final path = (Uri.tryParse(x.url)?.path ?? '').toLowerCase();
     return RegExp(r'\.(ts|m2ts|mts|avi)$').hasMatch(path);
@@ -2775,17 +2844,37 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     if (now > Duration.zero) startAt = now;
   }
 
-  // Gives up on this stream, keeping why for the list if nothing plays.
+  // The copy that last played in this player: a copy taken over to mid-film that won't play
+  // goes back to it, rather than on down the list (and to closing the film after the last).
+  String? playedUrl;
+
+  // [x] won't play: it's left out from now on, and the next copy is the one that was playing
+  // mid-film, or else the next one down the list not found broken.
+  void passOver(s.Stream x) {
+    broken.add(x.url);
+    setState(() => at = nextAfter(x));
+  }
+
+  int nextAfter(s.Stream failed) => nextCopyAfter(
+    order.map((x) => x.url).toList(),
+    at: at,
+    failed: failed.url,
+    played: playedOnce ? playedUrl : null,
+    broken: broken,
+  );
+
+  // Gives up on this stream.
   void skipStream(String why) {
+    debugPrint('watcher-start passed over: $why');
     keepPlace();
     final current = stream;
-    tried.add((current?.name ?? 'A stream', why));
     if (current != null) {
-      broken.add(current.url);
       // A copy remembered as good that didn't play this time isn't tried first again.
       GoodCopies.shared.failed(widget.slug, ep, current);
+      passOver(current);
+    } else {
+      setState(() => at++);
     }
-    setState(() => at++);
     if (stream != null) {
       // Quietly on to the next copy: the viewer only needs to know if none will play.
       unawaited(load());
@@ -2955,29 +3044,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     unawaited(moveWhenReady(target));
   }
 
-  void again() {
-    attempt++;
-    app.tester.forget(order.map((x) => x.url));
-    _checkQueue.clear();
-    setState(() {
-      tried.clear();
-      checks.clear();
-      answered.clear();
-      broken.clear();
-      answer = null;
-      order = const [];
-      at = 0;
-    });
-    if (opened != null) return playOpened();
-    unawaited(ask(again: true));
-  }
-
-  // Played on another device (Play on): this one's place is the film's no longer, so it isn't
-  // saved over the other's until it's played here again.
-  bool handedOff = false;
-
   void save({bool finished = false}) {
-    if (handedOff) return;
     final d = player.state.duration.inMilliseconds / 1000;
     final t = finished ? d : player.state.position.inMilliseconds / 1000;
     // A stream that can't skip ahead plays from the start; the place already saved stays until
@@ -3192,11 +3259,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // volume, the same size from 0 to 200%; only at its ends (200% going up, 5% going down) the
   // device's volume instead, where it can be set, and the other way retraces that first
   // (volume_boost.dart). A step down never unmutes anything.
-  // Whether the film plays in the full player now: a controller then vibrates only for what was
-  // meant (input/rumble.dart).
-  bool filmPlaying() => mounted && !widget.mini && playing;
-
-  // A controller's right stick, up or down, steps a computer's volume as Up and Down do, about
+  // A controller's right stick, up or down, steps a phone's volume as Up and Down do, about
   // seven steps a second while it's held. A TV keeps its own volume.
   Timer? stickVolume;
 
@@ -3239,6 +3302,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       }
       return showVolume(device: moved);
     }
+    // Louder with the device itself muted: its sound comes back too, or nothing would be heard.
+    if (by > 0 && engine.device.muted) engine.device.write(muted: false);
     if (next.app != engine.volume) return setVolume(next.app, unmute: by > 0);
     showVolume();
   }
@@ -3295,8 +3360,13 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
 
   // The picture-in-picture button and P: the film shrinks into the mini player, in a corner of
   // Watcher, and the rest of the app can be used around it. A TV keeps the system's own small
-  // window instead: a box in a corner is no use with a remote.
-  Future<void> togglePip() => onTv ? systemPip() : toMini();
+  // window instead: a box in a corner is no use with a remote. A computer set to (Options, More's
+  // "Mini player on top of other apps") makes the whole window small, on top, instead.
+  Future<void> togglePip() => onTv
+      ? systemPip()
+      : !Platform.isAndroid && !Platform.isIOS && prefs.miniOnTop
+      ? toggleSmallWindow()
+      : toMini();
 
   // Android's own small window, which the film enters and the system leaves; a computer's small
   // window otherwise.
@@ -3444,34 +3514,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     return true;
   }
 
-  void markLoop() {
-    final time = player.state.position;
-    setState(() {
-      if (loopA == null) {
-        loopA = time;
-      } else if (loopB == null && time > loopA!) {
-        loopB = time;
-      } else {
-        loopA = loopB = null;
-      }
-    });
-    unawaited(engine.loop(loopA, loopB));
-    final a = loopA, b = loopB;
-    flash(
-      a == null
-          ? 'Loop off'
-          : b == null
-          ? 'Loop from ${formatClock(a.inSeconds)}: press B again at its end'
-          : 'Looping ${formatClock(a.inSeconds)} to ${formatClock(b.inSeconds)}',
-    );
-  }
-
-  // The subtitles' delay, for the second language's too (mpv keeps that apart), so the two lines
-  // stay together.
-  Future<void> setSubtitleDelay(double delay) async {
-    await engine.set('sub-delay', '$delay');
-    await engine.set('secondary-sub-delay', '$delay');
-  }
+  // The subtitles' delay.
+  Future<void> setSubtitleDelay(double delay) => engine.set('sub-delay', '$delay');
 
   void moveSubtitles(double by) {
     final next = ((prefs.delayOf(delayKey) + by) * 1000).round() / 1000;
@@ -3541,93 +3585,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     unawaited(engine.applyVolume());
   }
 
-  // --- Another device steering this one, and watching together (together.dart) ---
-
-  // Asked by another of the person's devices (its remote). Opening a title is the app's to do
-  // (Live); the rest is the player's.
-  @override
-  void onRemote(Map<String, dynamic> c) {
-    if (!mounted) return;
-    noteViewer();
-    switch (c['type']) {
-      case 'play':
-        if (countdown != null && nextHref != null) return playNextNow();
-        unawaited(player.play());
-        tellRoom(playing: true);
-      case 'pause':
-        unawaited(player.pause());
-        tellRoom(playing: false);
-      case 'toggle':
-        unawaited(togglePlay());
-      case 'seek':
-        final at = (c['at'] as num?)?.toDouble();
-        if (at != null) seekTo(Duration(milliseconds: (at * 1000).round()));
-      case 'skip':
-        final by = (c['by'] as num?)?.toInt();
-        if (by != null) skipBy(by);
-      case 'next':
-        if (nextHref != null) playNextNow();
-      case 'volume':
-        final by = (c['by'] as num?)?.toDouble();
-        if (by != null) nudgeVolume(by);
-      case 'subtitles':
-        final on = c['on'] == true;
-        if (on != (chosen != null)) setSubtitles(on);
-      case 'skipPart':
-        skipPart();
-      case 'sound':
-        final t = audioTracks.where((t) => t.id == c['id']).firstOrNull;
-        if (t != null) chooseSound(t);
-      case 'subtitleLang':
-        final lang = '${c['lang'] ?? ''}';
-        if (lang.isEmpty) {
-          unawaited(pick(null));
-        } else {
-          final g = groups.where((g) => g.lang == lang).firstOrNull;
-          if (g != null && g.items.isNotEmpty) unawaited(pick(g.items.first));
-        }
-    }
-    // The remote shows what came of it.
-    Future<void>.delayed(const Duration(milliseconds: 600), () {
-      if (mounted) tellLive();
-    });
-  }
-
-  // How this player is playing, for a device steering it.
-  void tellLive() {
-    if (movie == null || !started) return;
-    unawaited(
-      Live.shared.tell(
-        DeviceStatus(
-          slug: widget.slug,
-          ep: ep,
-          title: heading,
-          position: player.state.position.inMilliseconds / 1000,
-          duration: player.state.duration.inMilliseconds / 1000,
-          playing: playing,
-          volume: engine.volume,
-          subtitles: chosen != null,
-          hasNext: nextHref != null,
-          skip: skipSeconds,
-          skipOffer: skipShown?.kind,
-          sounds: [
-            for (final t in audioTracks.take(30))
-              (
-                id: t.id,
-                label:
-                    t.title ?? (t.language == null ? 'Track ${t.id}' : s.languageName(t.language!)),
-              ),
-          ],
-          sound: playingAudio.isEmpty ? player.state.track.audio.id : playingAudio,
-          subtitleLangs: [
-            for (final g in groups.take(60))
-              if (RegExp(r'^[A-Za-z0-9:_-]{1,40}$').hasMatch(g.lang)) (id: g.lang, label: g.name),
-          ],
-          subtitleLang: chosen?.lang ?? '',
-        ),
-      ),
-    );
-  }
+  // --- Watching together (together.dart) ---
 
   // This player is in the room, which plays what it plays.
   bool get inRoom {
@@ -3751,20 +3709,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     );
   }
 
-  // Reactions in the room, showing for a few seconds each.
-  final reactions = <({String name, String reaction, int id})>[];
-  int _reactionIds = 0;
-
-  void onReaction(({String name, String reaction}) r) {
-    if (!mounted || !inRoom) return;
-    final id = ++_reactionIds;
-    setState(() => reactions.add((name: r.name, reaction: r.reaction, id: id)));
-    if (reactions.length > 5) reactions.removeAt(0);
-    Future<void>.delayed(const Duration(seconds: 4), () {
-      if (mounted) setState(() => reactions.removeWhere((x) => x.id == id));
-    });
-  }
-
   // --- Intros and credits found by sound (intro_finder.dart) ---
   //
   // For series no skip-time source knows: once an episode has played past its first ten and a
@@ -3782,7 +3726,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // lane's reader (one that was took itself for a seek and dropped the film's parts, then fetched
   // the first ten minutes again). A copy read straight from its host isn't fingerprinted at all,
   // as that would be a second download beside the film. One try for each part on each copy: a
-  // failure isn't tried again every second.
+  // failure isn't tried again every second. An episode whose print is kept already (played
+  // before) isn't read again.
   bool _printingOpen = false, _printingEnd = false, _printedOpen = false, _printedEnd = false;
   final _printTried = <String>{};
 
@@ -3840,6 +3785,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     _printingOpen = true;
     try {
       final copy = loads;
+      if (await IntroPrints.shared.has(who.imdb, who.season, who.episode, 'open')) {
+        _printedOpen = true;
+        return;
+      }
       final sound = await decodeSound(
         source.url,
         source.headers,
@@ -3885,6 +3834,10 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     _printingEnd = true;
     try {
       final copy = loads;
+      if (await IntroPrints.shared.has(who.imdb, who.season, who.episode, 'end')) {
+        _printedEnd = true;
+        return;
+      }
       final from = max(0, length - _endFor);
       final sound = await decodeSound(
         source.url,
@@ -4028,6 +3981,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   // Subtitles a sync moved to another frame rate, or to a delay that changes part way, as files
   // of their own (by the subtitle's id): the one shown in place of the subtitle as made.
   final retimedFiles = <String, String>{};
+  // Every synced file this player wrote, deleted as it closes.
+  final syncedFiles = <String>{};
   bool get retimedNow => inPlayer != null && retimedFiles.containsKey(inPlayer!.id);
   bool syncing = false;
   // What the sync did last, for the menu.
@@ -4202,7 +4157,11 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       final ratio = steps?.ratio ?? fit.ratio;
       final folder = await getTemporaryDirectory();
       final kind = text.trimLeft().startsWith('WEBVTT') ? 'vtt' : 'srt';
-      final file = File('${folder.path}/watcher-sub-synced-${s.streamKey(x.url)}.$kind');
+      // Named for this player too: the mini player and a full one may sync the same subtitle.
+      final file = File(
+        '${folder.path}/watcher-sub-synced-${identityHashCode(this)}-${s.streamKey(x.url)}.$kind',
+      );
+      syncedFiles.add(file.path);
       await file.writeAsString(
         steps == null
             ? retimed(text, ratio)
@@ -4267,53 +4226,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     flash('Subtitles back as they were');
   }
 
-  // The second subtitle language (prefs' subLang2), shown under the first, smaller: a track in
-  // the file in it, or the first an add-on offers, added beside the film without taking the
-  // first's place, as the player's secondary subtitle. Off clears it.
-  Future<void> showSecondSubtitles() async {
-    final lang = prefs.get<String>('subLang2');
-    if (lang.isEmpty || !started) {
-      _secondShown = null;
-      await engine.set('secondary-sid', 'no');
-      return;
-    }
-    // Already showing for this copy: asked again as the add-ons answer, it isn't added twice.
-    final key = '$loads $lang';
-    if (_secondShown == key) return;
-    final track = fileTracks.where((t) => sameLanguage(t.language ?? '', lang)).firstOrNull;
-    if (track != null) {
-      _secondShown = key;
-      return engine.set('secondary-sid', track.id);
-    }
-    final sub = groups.where((g) => sameLanguage(g.lang, lang)).firstOrNull?.items.firstOrNull;
-    if (sub == null) return;
-    final copy = loads;
-    final path = await subtitleFile(sub);
-    if (path == null || !mounted || prefs.get<String>('subLang2') != lang) return;
-    // Another copy opened meanwhile (it shows its own once it plays), or another call added it.
-    if (copy != loads || _secondShown == key) return;
-    _secondShown = key;
-    try {
-      await engine.native.command(['sub-add', path, 'auto', sub.label ?? lang, sub.lang]);
-    } on Object {
-      return;
-    }
-    // Its number among the tracks, found by its file.
-    try {
-      final list = jsonDecode(await engine.read('track-list')) as List;
-      final added = list
-          .cast<Map<String, dynamic>>()
-          .where((t) => t['type'] == 'sub' && t['external-filename'] == path)
-          .lastOrNull;
-      if (added != null) await engine.set('secondary-sid', '${added['id']}');
-    } on Object {
-      // The engine didn't say: only the first language shows.
-    }
-  }
-
-  // The copy and language the second subtitle was last shown for.
-  String? _secondShown;
-
   // The subtitle C would turn on, put in the player ahead and not drawn (see [inPlayer]), so C
   // only starts drawing it: no download then, no reading of the film again, and the line being
   // spoken shows at once, as the player already has it. An add-on's file is fetched for it (a
@@ -4348,7 +4260,7 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   String? _priming;
 
   // Each add-on subtitle's file on this device, fetched once for the film (by id): C, the
-  // language put back at the start, another copy, the second language and the syncer all use
+  // language put back at the start, another copy and the syncer all use
   // the one fetch. One that failed is let go, so the next ask tries again.
   final _subtitleFiles = <String, Future<String?>>{};
 
@@ -4369,19 +4281,13 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
   }
 
   // The moment the add-ons' subtitles are listed, while the copy is still opening: the subtitle
-  // the film will show (the one in use, or the one C turns on) and the second language's are
-  // fetched, so they show with the first line rather than a moment after the film starts. Not
-  // under Data Saver unless subtitles are on (then they're needed anyway).
+  // the film will show (the one in use, or the one C turns on) is fetched, so it shows with the
+  // first line rather than a moment after the film starts. Not under Data Saver unless subtitles
+  // are on (then they're needed anyway).
   void fetchSubtitlesAhead() {
     if (dataSaverNow() && !subtitlesOn) return;
     final likely = chosen ?? toTurnOn;
-    final second = prefs.get<String>('subLang2');
-    final also = second.isEmpty
-        ? null
-        : groups.where((g) => sameLanguage(g.lang, second)).firstOrNull?.items.firstOrNull;
-    for (final x in [likely, also].nonNulls) {
-      if (!x.id.startsWith('track:')) unawaited(subtitleFile(x));
-    }
+    if (likely != null && !likely.id.startsWith('track:')) unawaited(subtitleFile(likely));
   }
 
   // The subtitle keys (C on a computer): off, or on in the language last chosen (English unless
@@ -4654,7 +4560,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
       // F11 and Alt+Enter, as in other players, besides f.
       unawaited(toggleFullscreen());
     } else if (_seekKeys[key] case final forward?) {
-      Controllers.shared.buzz(Buzz.seek, repeat: held);
       runSeek(forward, by, repeat: held);
     } else if (key == LogicalKeyboardKey.pageDown || key == LogicalKeyboardKey.pageUp) {
       toChapter(key == LogicalKeyboardKey.pageDown);
@@ -4706,8 +4611,8 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         key == LogicalKeyboardKey.gameButtonThumbLeft) {
       nextSound();
     } else if (key == LogicalKeyboardKey.gameButtonThumbRight) {
-      // Pressing the right stick: fullscreen, on a computer.
-      if (!Platform.isAndroid) unawaited(toggleFullscreen());
+      // Pressing the right stick does nothing in the player (a page goes back to its top), and is
+      // kept from the page under it. Only Android reads controllers.
     } else if (key == LogicalKeyboardKey.info || key == LogicalKeyboardKey.gameButtonSelect) {
       flash(
         [
@@ -4760,8 +4665,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         'k': togglePlay,
         'j': () => skipBy(-10),
         'l': () => skipBy(10),
-        ',': () => stepFrame(-1),
-        '.': () => stepFrame(1),
         '<': () => stepSpeed(-1),
         '>': () => stepSpeed(1),
         'c': toggleSubtitles,
@@ -4778,15 +4681,12 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
         '-': () => delaySound(-0.05),
         '+': () => delaySound(0.05),
         '=': () => setSpeed(1),
-        'e': () => stepFrame(1),
-        'w': () => stepFrame(-1),
         'v': toggleSubtitles,
         'g': () => moveSubtitles(-0.1),
         'h': () => moveSubtitles(0.1),
         // The same list as the button beside the volume (frames).
         'a': cycleFrame,
         'z': () => cyclePicture('zoom', zooms),
-        'b': markLoop,
         if (skipShown != null) 's': skipPart,
         'n': () => episodeKey(true),
         't': () => flash(formatClock(player.state.position.inSeconds)),
@@ -4806,11 +4706,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     LogicalKeyboardKey.gameButtonStart,
     LogicalKeyboardKey.contextMenu,
   };
-
-  // A frame back or on (, . W E): it pauses, so a room is told, as for any pause.
-  void stepFrame(int by) {
-    unawaited(engine.stepFrame(by).then((_) => tellRoom(playing: false)));
-  }
 
   // The Controls page (every key and button Watcher answers), over the film: from ? and the
   // menu's Keyboard shortcuts.
@@ -4996,7 +4891,14 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     healthRead.dispose();
     stallTimer?.cancel();
     stalled.dispose();
+    // Subtitles synced to this film, written for the player: no longer needed.
+    for (final path in syncedFiles) {
+      unawaited(File(path).delete().then((_) {}, onError: (Object _) {}));
+    }
     Lane.shared.release(handedAddress);
+    // A copy the lane opened that the engine was never given (closed while it opened).
+    final pending = pendingLane;
+    if (pending != null && pending != handedAddress) Lane.shared.discard(pending);
     stopTorrent(after: const Duration(seconds: 8));
     for (final t in [
       hide,
@@ -5053,7 +4955,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     HardwareKeyboard.instance.removeHandler(onLostKey);
     Controllers.shared.rightStick.removeListener(onStick);
     stickVolume?.cancel();
-    if (Controllers.shared.rumble.filmPlaying == filmPlaying) Controllers.shared.filmPlaying = null;
     // Back upright outside the player; the next episode's player is already open when this one
     // closes, so it keeps the screen free, and the window fullscreen or small as it was. A film
     // in the mini player wants the window and the screen as the pages have them, so a player
@@ -5064,6 +4965,13 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
     _players.remove(this);
     if (!widget.mini) _full--;
     app.playersOpen.value = _open;
+    // Another player still open (the mini player, or the next episode) takes over following the
+    // room, and keeps the screen on while it plays.
+    final left = _players.isEmpty ? null : _players.last;
+    if (left != null && left.mounted) {
+      if (Live.shared.player == null && left.opened == null) Live.shared.player = left;
+      if (Platform.isAndroid) left.followPlaying(left.playing);
+    }
     // The last player gone, or the mini player's box closed (its X, or another film taking over
     // from it): the sleep timer and the brightness swiped to were for that sitting, as with
     // leave(). The next episode in the box keeps them.
@@ -5305,7 +5213,6 @@ class WatchPageState extends State<WatchPage> implements LivePlayer {
                   ),
                 if (tapRun != null) _TapRipple(page: this),
                 if (skipped != null && !pip) _SkippedNote(page: this),
-                if (reactions.isNotEmpty) _Reactions(page: this),
                 if (volumeShown != null) _VolumeShown(page: this),
                 if (ghost != null) _SeekGhost(page: this),
                 if (resumedAt != null && !pip && !ended)
@@ -5447,11 +5354,7 @@ class _Subtitles extends StatelessWidget {
         builder: (_, snapshot) {
           final lines = snapshot.data ?? const [];
           final first = lines.firstOrNull ?? '';
-          // The second language's line, under the first and smaller.
-          final second = lines.length > 1 ? lines[1] : '';
-          if ((first.isEmpty && second.isEmpty) || page.chosen == null) {
-            return const SizedBox.shrink();
-          }
+          if (first.isEmpty || page.chosen == null) return const SizedBox.shrink();
           TextStyle look(double size) =>
               textStyle(size: size, weight: 500, color: color, height: 1.3).copyWith(
                 backgroundColor: back,
@@ -5471,18 +5374,7 @@ class _Subtitles extends StatelessWidget {
               child: Padding(
                 padding: EdgeInsets.symmetric(horizontal: small ? Space.s2 : Space.s10),
                 child: Text.rich(
-                  TextSpan(
-                    children: [
-                      if (first.isNotEmpty) TextSpan(text: first, style: look(fontSize)),
-                      if (first.isNotEmpty && second.isNotEmpty) const TextSpan(text: '\n'),
-                      if (second.isNotEmpty)
-                        TextSpan(
-                          text: second,
-                          style: look(fontSize * 0.8)
-                              .copyWith(color: color.withValues(alpha: 0.85)),
-                        ),
-                    ],
-                  ),
+                  TextSpan(text: first, style: look(fontSize)),
                   textAlign: TextAlign.center,
                 ),
               ),
@@ -5746,7 +5638,6 @@ class _BottomBar extends StatelessWidget {
       'subtitles',
       'versions',
       'sublang',
-      'sublang2',
       'timing',
       'style',
       'audio',
@@ -6027,52 +5918,6 @@ class _Times extends StatelessWidget {
         ),
       );
     },
-  );
-}
-
-// Reactions in the room, at the right, newest lowest, each with who sent it.
-class _Reactions extends StatelessWidget {
-  const _Reactions({required this.page});
-
-  final WatchPageState page;
-
-  @override
-  Widget build(BuildContext context) => Positioned(
-    right: Space.s6,
-    bottom: 140,
-    child: IgnorePointer(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          for (final r in page.reactions)
-            Padding(
-              key: ValueKey(r.id),
-              padding: const EdgeInsets.only(top: Space.s2),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s1),
-                decoration: BoxDecoration(
-                  color: const Color.fromRGBO(0, 0, 0, 0.6),
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Text.rich(
-                  TextSpan(
-                    children: [
-                      TextSpan(
-                        text: '${r.reaction} ',
-                        style: textStyle(size: TypeSize.fs21),
-                      ),
-                      TextSpan(
-                        text: r.name,
-                        style: textStyle(size: TypeSize.fs13, color: Tone.silver),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    ),
   );
 }
 

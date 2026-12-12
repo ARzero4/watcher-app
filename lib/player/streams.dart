@@ -658,10 +658,13 @@ bool? storedArchive(List<int> head) {
         return compression == null ? null : (compression >> 7) & 7 == 0;
       }
       if (type == 4) return false; // encrypted throughout
-      // The data that follows a header, when it says.
+      // The data that follows a header, when it says. Sizes past what any file could be (up
+      // to 63 bits are written) would wrap below zero: the archive is then not understood.
       var data = 0;
       if (flags & 1 != 0) next();
       if (flags & 2 != 0) data = next() ?? 0;
+      const most = 1 << 48;
+      if (size < 0 || size > most || data < 0 || data > most) return null;
       at = start + size + data;
     }
     return null;
@@ -713,12 +716,4 @@ Future<List<int>?> readHead(
   final total = a?.total;
   if (a == null || !a.parts || a.html || total == null) return null;
   return (total: total, type: a.type);
-}
-
-// Seconds from "1:02:03", "2:03" or "90"; null for anything else, a number too long to be a
-// time included.
-int? parseTime(String text) {
-  final parts = text.trim().split(':');
-  if (parts.length > 3 || parts.any((p) => !RegExp(r'^\d{1,9}$').hasMatch(p))) return null;
-  return parts.fold<int>(0, (total, p) => total * 60 + int.parse(p));
 }

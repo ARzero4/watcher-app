@@ -1,10 +1,10 @@
 // A title page's actions, a row of round buttons under Play: My list, Download (with its quality
-// picker), the trailer, Watched (a film; a series is marked in its episode list), On Home, I like
-// this and Not for me, Notify (a series' new episodes, or the day one not out yet comes) and Play
-// on another device (while one is on). Each has a short label under it: always on a TV and under
-// touch, on hover or focus with a mouse (and a tooltip saying what it does). Lit while on. A phone
-// keeps the most used in the row and the rest behind "⋯", in a sheet. Also the short list of
-// choices the episode list's marks use.
+// picker), the trailer, Watched (a film; a series is marked in its episode list), On Home (the
+// film at the top of Home) and, on a series where Watcher notifies (an Android phone or tablet),
+// Notify (its new episodes). Each has a short label
+// under it: always on a TV and under touch, on hover or focus with a mouse (and a tooltip saying
+// what it does). Lit while on. A phone keeps the most used in the row and the rest behind "⋯", in
+// a sheet. Also the short list of choices the episode list's marks use.
 import 'dart:async';
 
 import 'package:flutter/rendering.dart' show OverflowBoxFit;
@@ -16,13 +16,11 @@ import '../app.dart';
 import '../data/catalogue.dart' as data;
 import '../data/coming.dart' show followedTitles;
 import '../data/series_alerts.dart';
-import '../data/store.dart' show mostFavourites;
 import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../downloads/save_best.dart' show saveChosen, saveEpisodes;
 import '../home/home_page.dart' show heroFactsColor;
-import '../player/remote_sheet.dart' show showPlayOn;
-import '../player/together.dart' show Live;
+import '../home/poster_options.dart' show onMyHome, showOnMyHome;
 import '../shell/note.dart';
 import '../shell/router.dart';
 
@@ -88,7 +86,7 @@ Future<void> showChoices(
 );
 
 // What the title page can do for a title.
-enum TitleDo { myList, download, trailer, watched, onHome, like, notForMe, notify, otherDevice }
+enum TitleDo { myList, download, trailer, watched, onHome, notify }
 
 // A phone's row: the most used. The rest are behind "⋯".
 const phoneRow = {TitleDo.myList, TitleDo.download, TitleDo.onHome, TitleDo.trailer};
@@ -103,26 +101,23 @@ typedef TitleNow = ({
   bool saved,
   bool inList,
   bool watched,
-  bool favourite,
-  int rating,
+  bool onHome,
   bool followed,
-  bool otherDevice,
+  bool notifies,
 });
 
 // Each action this title has now, in the row's order, and whether it's on. Download is lit once
-// every episode (or the film) is saved; the trailer and Play on another device are never on.
+// every episode (or the film) is in Downloads, waiting, downloading or done; the trailer is never
+// on.
 List<(TitleDo, bool)> titleDos(TitleNow t) => [
   (TitleDo.myList, t.inList),
   if (t.out && !t.noSource && t.canSave) (TitleDo.download, t.saved),
   if (t.trailer) (TitleDo.trailer, false),
   // A series is marked episode by episode, in its list (hold an episode).
   if (!t.series && t.out) (TitleDo.watched, t.watched),
-  (TitleDo.onHome, t.favourite),
-  (TitleDo.like, t.rating > 0),
-  (TitleDo.notForMe, t.rating < 0),
-  // A series' new episodes; a title not out yet, the day it comes (Coming soon).
-  if (t.series || !t.out) (TitleDo.notify, t.followed),
-  if (t.out && !t.noSource && t.otherDevice) (TitleDo.otherDevice, false),
+  (TitleDo.onHome, t.onHome),
+  // A series' new episodes, told only where Watcher notifies (an Android phone or tablet).
+  if (t.series && t.notifies) (TitleDo.notify, t.followed),
 ];
 
 // One round button of the row.
@@ -135,6 +130,7 @@ class TitleAction {
     required this.act,
     this.lit = false,
     this.toggled,
+    this.busy = false,
   });
 
   // Null for "⋯".
@@ -147,7 +143,10 @@ class TitleAction {
   final bool lit;
   // A switch's state for a screen reader; null for a button.
   final bool? toggled;
-  final VoidCallback act;
+  // Doing it now (Download looking for a copy): it turns, and a press does nothing.
+  final bool busy;
+  // What it does; for Download, a Future while it looks, for the button to turn until it's done.
+  final FutureOr<void> Function() act;
 
   // A switch says its name and whether it's on; a button says what it does.
   String get spoken => toggled == null ? tip : label;
@@ -158,16 +157,15 @@ class TitleAction {
   TitleDo what, {
   required bool on,
   bool series = false,
-  bool out = true,
 }) => switch (what) {
   TitleDo.myList => (
     label: 'My list',
-    tip: on ? 'Remove from My list' : 'Add to My list',
+    tip: on ? 'Remove from my list' : 'Add to my list',
     icon: on ? Icons.bookmark : Icons.bookmark_add_outlined,
     toggled: on,
   ),
   TitleDo.download => (
-    label: on ? 'Downloaded' : 'Download',
+    label: on ? 'In Downloads' : 'Download',
     tip: on ? 'Open in Downloads' : (series ? 'Download series' : 'Download'),
     icon: on ? Icons.download_done : Icons.download_outlined,
     toggled: null,
@@ -184,37 +182,18 @@ class TitleAction {
     icon: on ? Icons.check_circle : Icons.check_circle_outline,
     toggled: on,
   ),
+  // A button, not a switch: it can't be turned off, only another title put there.
   TitleDo.onHome => (
     label: 'On Home',
-    tip: on ? 'Take off my Home' : 'Show on my Home',
+    tip: on ? 'On your Home' : 'Show on my Home',
     icon: on ? Icons.star : Icons.star_outline,
-    toggled: on,
-  ),
-  TitleDo.like => (
-    label: 'I like this',
-    tip: on ? 'Take back I like this' : 'I like this',
-    icon: on ? Icons.thumb_up : Icons.thumb_up_outlined,
-    toggled: on,
-  ),
-  TitleDo.notForMe => (
-    label: 'Not for me',
-    tip: on ? 'Take back Not for me' : 'Not for me',
-    icon: on ? Icons.thumb_down : Icons.thumb_down_outlined,
-    toggled: on,
+    toggled: null,
   ),
   TitleDo.notify => (
     label: 'Notify',
-    tip: series && out
-        ? (on ? 'Stop telling me of new episodes' : 'Tell me of new episodes')
-        : (on ? 'Stop telling me when it comes out' : 'Tell me when it comes out'),
+    tip: on ? 'Stop notifying me' : 'Notify me of new episodes',
     icon: on ? Icons.notifications_active : Icons.notifications_none,
     toggled: on,
-  ),
-  TitleDo.otherDevice => (
-    label: 'Other device',
-    tip: 'Play on another device',
-    icon: Icons.cast,
-    toggled: null,
   ),
 };
 
@@ -225,7 +204,6 @@ List<TitleAction> titleActions(
   data.Title m, {
   required bool out,
   required List<String> episodes,
-  required String watch,
 }) {
   final store = app.store;
   final slug = m.slug;
@@ -235,7 +213,6 @@ List<TitleAction> titleActions(
     if (text.isNotEmpty) showNoteWith(messenger, text);
   }
 
-  final rating = store.rating(slug);
   final saves = m.series ? [for (final ep in episodes) '$slug/$ep'] : [slug];
   final now = (
     out: out,
@@ -247,20 +224,28 @@ List<TitleAction> titleActions(
     saved: saves.isNotEmpty && saves.every((k) => app.downloads.entryFor(k) != null),
     inList: store.list.contains(slug),
     watched: store.watched(slug),
-    favourite: store.favourite(slug),
-    rating: rating,
-    followed: followedTitles(store).contains(slug),
-    otherDevice: Live.shared.devices.value.isNotEmpty,
+    onHome: onMyHome(store, app.memory, slug),
+    followed: notifies && followedTitles(store).contains(slug),
+    notifies: notifies,
   );
 
-  VoidCallback actOf(TitleDo what, bool on) => switch (what) {
+  // One look for a copy at a time: a second press while the first looks does nothing, rather
+  // than starting another (two quality lists on a series).
+  Future<void> download() async {
+    if (!_looking.add(slug)) return;
+    try {
+      final said = m.series
+          ? saveEpisodes(context, m, episodes, 'the series')
+          : saveChosen(context, m, null);
+      say(await said);
+    } finally {
+      _looking.remove(slug);
+    }
+  }
+
+  FutureOr<void> Function() actOf(TitleDo what, bool on) => switch (what) {
     TitleDo.myList => () => store.toggleList(slug),
-    TitleDo.download =>
-      on
-          ? () => router?.go('/downloads')
-          : m.series
-          ? () async => say(await saveEpisodes(context, m, episodes, 'the series'))
-          : () async => say(await saveChosen(context, m, null)),
+    TitleDo.download => on ? () => router?.go('/downloads') : download,
     TitleDo.trailer => () => openLink(
       'https://www.youtube.com/watch?v=${Uri.encodeComponent(m.trailer!)}',
     ),
@@ -277,52 +262,22 @@ List<TitleAction> titleActions(
                 onAction: () => store.putBack(before),
               );
             },
-    TitleDo.onHome =>
-      on
-          ? () => store.setFavourite(slug, false)
-          : () {
-              final pushed = store.favourites.length >= mostFavourites
-                  ? store.favourites.first
-                  : null;
-              store.setFavourite(slug, true);
-              say(
-                pushed == null ? 'It takes its turn at the top of Home.' : 'It takes its turn at the top of Home, in place of the one chosen longest ago.',
-              );
-            },
-    TitleDo.like => () => store.setRating(slug, on ? 0 : 1),
-    TitleDo.notForMe =>
-      on
-          ? () => store.setRating(slug, 0)
-          : () {
-              store.setRating(slug, -1);
-              showNoteWith(
-                messenger,
-                'You won’t see it on Home.',
-                action: 'Undo',
-                onAction: () => store.setRating(slug, rating),
-              );
-            },
+    // The film at the top of Home; already there, it only says so.
+    TitleDo.onHome => () => showOnMyHome(store, app.memory, slug, messenger),
     TitleDo.notify =>
       on
           ? () => SeriesAlerts.shared.follow(slug, false)
           : () {
-              // A thumbs down stops them; following again takes it off.
+              // Not for me stops them; following again takes it off.
               if (store.rating(slug) < 0) store.setRating(slug, 0);
               SeriesAlerts.shared.follow(slug, true);
               if (context.mounted) unawaited(NotifyAsk.shared.after(context, NotifyWhy.series));
             },
-    TitleDo.otherDevice => () {
-      final uri = Uri.parse(watch);
-      final ep = uri.queryParameters['ep'];
-      final place = store.resumeOf(ep == null ? slug : '$slug/$ep');
-      final at = (place?['time'] as num?)?.toDouble() ?? 0;
-      unawaited(showPlayOn(context, slug: slug, ep: ep, title: m.title, position: at));
-    },
   };
 
   return [
     for (final (what, on) in titleDos(now))
-      if (describe(what, on: on, series: m.series, out: out) case final d)
+      if (describe(what, on: on, series: m.series) case final d)
         TitleAction(
           what: what,
           label: d.label,
@@ -330,10 +285,14 @@ List<TitleAction> titleActions(
           icon: d.icon,
           toggled: d.toggled,
           lit: on,
+          busy: what == TitleDo.download && _looking.contains(slug),
           act: actOf(what, on),
         ),
   ];
 }
+
+// The titles whose Download is looking for a copy now.
+final _looking = <String>{};
 
 // How big the row's buttons are: 44, 48 on a TV.
 double get actionSize => onTv ? 48 : 44;
@@ -371,7 +330,7 @@ class TitleActionRow extends StatelessWidget {
             always: always,
             action: TitleAction(
               label: 'More',
-              tip: 'More',
+              tip: 'More actions',
               icon: Icons.more_horiz,
               act: () => showMoreActions(context, heading, more),
             ),
@@ -400,17 +359,33 @@ class ActionButton extends StatefulWidget {
 
 class _ActionButtonState extends State<ActionButton> {
   bool hover = false, focus = false;
+  // What a press started is still being done.
+  bool working = false;
+
+  Future<void> press() async {
+    if (working || widget.action.busy) return;
+    final doing = widget.action.act();
+    // Only Download turns: the others are done at once, or open something of their own.
+    if (doing is! Future<void> || widget.action.what != TitleDo.download) return;
+    setState(() => working = true);
+    try {
+      await doing;
+    } finally {
+      if (mounted) setState(() => working = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final a = widget.action;
     final size = actionSize;
     final shown = widget.always || hover || focus;
+    final busy = working || a.busy;
     Widget button = Tap(
       label: a.spoken,
       toggled: a.toggled,
       autofocus: widget.autofocus,
-      onTap: a.act,
+      onTap: press,
       onHover: (v) => setState(() => hover = v),
       onFocus: (v) => setState(() => focus = v),
       builder: (_, over) => AnimatedContainer(
@@ -422,7 +397,18 @@ class _ActionButtonState extends State<ActionButton> {
           color: a.lit ? Tone.print : (over ? Tone.controlHover : const Color(0x66000000)),
           border: Border.all(color: a.lit || over ? Tone.print : Tone.controlEdge),
         ),
-        child: Icon(a.icon, size: onTv ? 24 : 22, color: a.lit ? Tone.screen : Tone.print),
+        child: busy
+            ? Center(
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: a.lit ? Tone.screen : Tone.print,
+                  ),
+                ),
+              )
+            : Icon(a.icon, size: onTv ? 24 : 22, color: a.lit ? Tone.screen : Tone.print),
       ),
     );
     if (!widget.always) {

@@ -6,6 +6,7 @@ import 'dart:math';
 
 import 'package:material_ui/material_ui.dart' show Colors;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import '../design/tokens.dart';
@@ -44,11 +45,27 @@ class Wordmark extends StatefulWidget {
   final VoidCallback onTap;
 
   // How much room it takes at [size], for the header to work out whether it fits on one row.
-  static Size sizeAt(double size) => _Layout(size).size;
+  static Size sizeAt(double size) => _Layout.of(size).size;
 
   @override
   State<Wordmark> createState() => _WordmarkState();
 }
+
+// Where the pupils look: they ease toward the pointer's latest place each frame, on one ticker
+// that stops once they've arrived, and the painter is told directly (no rebuild).
+class _Look extends ChangeNotifier {
+  Offset a = Offset.zero, e = Offset.zero;
+
+  void set(Offset a, Offset e) {
+    this.a = a;
+    this.e = e;
+    notifyListeners();
+  }
+}
+
+// How quickly the pupils close on where they're going: about two thirds of the way in this time,
+// whatever the frame rate, so they arrive in about 140 ms as the site's do.
+const _follow = 0.045; // seconds
 
 class _WordmarkState extends State<Wordmark> with TickerProviderStateMixin {
   final random = Random();
@@ -56,11 +73,10 @@ class _WordmarkState extends State<Wordmark> with TickerProviderStateMixin {
     vsync: this,
     duration: const Duration(milliseconds: 70),
   );
-  late final AnimationController lookState = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 140),
-  );
-  Offset fromA = Offset.zero, fromE = Offset.zero, toA = Offset.zero, toE = Offset.zero;
+  late final Ticker looking = createTicker(onTick);
+  final look = _Look();
+  Offset toA = Offset.zero, toE = Offset.zero;
+  Duration last = Duration.zero;
   Timer? idle, opening, blinkTimer;
 
   @override
@@ -77,19 +93,35 @@ class _WordmarkState extends State<Wordmark> with TickerProviderStateMixin {
     opening?.cancel();
     blinkTimer?.cancel();
     blinkState.dispose();
-    lookState.dispose();
+    looking.dispose();
+    look.dispose();
     super.dispose();
   }
 
-  Offset currentOf(Offset from, Offset to) =>
-      Offset.lerp(from, to, ease.transform(lookState.value))!;
-
+  // Toward [a] and [e] from wherever the pupils are now: the ticker carries them there.
   void aim(Offset a, Offset e) {
-    fromA = currentOf(fromA, toA);
-    fromE = currentOf(fromE, toE);
     toA = a;
     toE = e;
-    lookState.forward(from: 0);
+    if (look.a == a && look.e == e) return;
+    if (!looking.isActive) {
+      last = Duration.zero;
+      looking.start();
+    }
+  }
+
+  void onTick(Duration now) {
+    final dt = last == Duration.zero ? 1 / 60 : (now - last).inMicroseconds / 1e6;
+    last = now;
+    final k = 1 - exp(-min(dt, 0.1) / _follow);
+    var a = Offset.lerp(look.a, toA, k)!, e = Offset.lerp(look.e, toE, k)!;
+    // Close enough to be still: there, and the ticker stops until the pointer moves again.
+    final done = (a - toA).distance < 0.05 && (e - toE).distance < 0.05;
+    if (done) {
+      a = toA;
+      e = toE;
+      looking.stop();
+    }
+    look.set(a, e);
   }
 
   Offset reach(Offset pointerAt, Offset eyeCentre, _Glyph g) {
@@ -108,13 +140,15 @@ class _WordmarkState extends State<Wordmark> with TickerProviderStateMixin {
     final at = widget.pointer.value;
     final box = context.findRenderObject() as RenderBox?;
     if (at == null || box == null || !box.attached) return;
-    final layout = _Layout(widget.size);
+    final layout = _Layout.of(widget.size);
     aim(
       reach(at, box.localToGlobal(layout.centreOf(_a)), _a),
       reach(at, box.localToGlobal(layout.centreOf(_e)), _e),
     );
     idle?.cancel();
-    idle = Timer(const Duration(seconds: 4), () => aim(Offset.zero, Offset.zero));
+    idle = Timer(const Duration(seconds: 4), () {
+      if (mounted) aim(Offset.zero, Offset.zero);
+    });
   }
 
   void blink() {
@@ -133,7 +167,7 @@ class _WordmarkState extends State<Wordmark> with TickerProviderStateMixin {
 
   @override
   Widget build(BuildContext context) {
-    final layout = _Layout(widget.size);
+    final layout = _Layout.of(widget.size);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
@@ -145,17 +179,9 @@ class _WordmarkState extends State<Wordmark> with TickerProviderStateMixin {
         child: Semantics(
           link: true,
           label: 'Watcher, home',
-          child: AnimatedBuilder(
-            animation: Listenable.merge([blinkState, lookState]),
-            builder: (_, _) => CustomPaint(
-              size: layout.size,
-              painter: _Painter(
-                layout,
-                currentOf(fromA, toA),
-                currentOf(fromE, toE),
-                1 - Curves.easeIn.transform(blinkState.value) * 0.94,
-              ),
-            ),
+          // Its own layer: the eyes moving draw only the wordmark, not the header around it.
+          child: RepaintBoundary(
+            child: CustomPaint(size: layout.size, painter: _Painter(layout, look, blinkState)),
           ),
         ),
       ),
@@ -180,14 +206,35 @@ TextPainter _letters(String text, double size, int weight, double spacing, doubl
       ),
     )..layout();
 
-// One row with a shared baseline, laid out as the site's inline-flex row is.
+// One row with a shared baseline, laid out as the site's inline-flex row is. Made once for each
+// size and kept, the eyes' letters with it, so neither a build nor a frame lays out any text.
 class _Layout {
+  factory _Layout.of(double em) {
+    // A font arriving later (a system one) lays them out afresh. Not before the app has started
+    // (Header.fitsOneRow asked on its own): nothing is kept then.
+    if (!_heard) {
+      try {
+        PaintingBinding.instance.systemFonts.addListener(_made.clear);
+        _heard = true;
+      } on FlutterError {
+        return _Layout(em);
+      }
+    }
+    if (_made.length > 8) _made.clear();
+    return _made[em] ??= _Layout(em);
+  }
+
+  static final _made = <double, _Layout>{};
+  static var _heard = false;
+
   _Layout(this.em) {
     final spacing = em * _letterSpacing;
     w = _letters('W', em, 700, spacing, 18);
     tch = _letters('tch', em, 700, spacing, 18);
     r = _letters('r', em, 700, spacing, 18);
     scale = em * _big / 1000;
+    glyphA = _letters(_a.letter, 1000 * scale, 400, 0, 10);
+    glyphE = _letters(_e.letter, 1000 * scale, 400, 0, 10);
     final margin = em * _eyeMargin;
     final aWidth = _a.width * scale;
     final eWidth = _e.width * scale;
@@ -203,7 +250,7 @@ class _Layout {
   }
 
   final double em;
-  late final TextPainter w, tch, r;
+  late final TextPainter w, tch, r, glyphA, glyphE;
   late final double scale, xA, xTch, xE, xR, baseline;
   late final Size size;
 
@@ -213,24 +260,22 @@ class _Layout {
 }
 
 class _Painter extends CustomPainter {
-  _Painter(this.layout, this.lookA, this.lookE, this.open);
+  _Painter(this.layout, this.look, this.blink) : super(repaint: Listenable.merge([look, blink]));
 
   final _Layout layout;
-  final Offset lookA, lookE;
-  final double open;
+  final _Look look;
+  final Animation<double> blink;
 
   void word(Canvas canvas, TextPainter text, double x) {
     final baseline = text.computeDistanceToActualBaseline(TextBaseline.alphabetic);
     text.paint(canvas, Offset(x, layout.baseline - baseline));
   }
 
-  void eye(Canvas canvas, _Glyph g, Offset look) {
+  void eye(Canvas canvas, _Glyph g, TextPainter glyph, Offset look, double open) {
     final s = layout.scale;
     final x = layout.xOf(g);
     final top = layout.eyeTop;
-    final glyph = _letters(g.letter, 1000 * s, 400, 0, 10);
-    final baseline = glyph.computeDistanceToActualBaseline(TextBaseline.alphabetic);
-    glyph.paint(canvas, Offset(x, layout.baseline - baseline));
+    word(canvas, glyph, x);
 
     final centre = Offset(x + g.cx * s, top + g.cy * s);
     final ball = Rect.fromCenter(center: centre, width: g.rx * 2 * s, height: g.ry * 2 * s * open);
@@ -248,14 +293,15 @@ class _Painter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final open = 1 - Curves.easeIn.transform(blink.value) * 0.94;
     word(canvas, layout.w, 0);
-    eye(canvas, _a, lookA);
+    eye(canvas, _a, layout.glyphA, look.a, open);
     word(canvas, layout.tch, layout.xTch);
-    eye(canvas, _e, lookE);
+    eye(canvas, _e, layout.glyphE, look.e, open);
     word(canvas, layout.r, layout.xR);
   }
 
   @override
   bool shouldRepaint(_Painter old) =>
-      old.lookA != lookA || old.lookE != lookE || old.open != open || old.layout.em != layout.em;
+      !identical(old.layout, layout) || old.look != look || old.blink != blink;
 }

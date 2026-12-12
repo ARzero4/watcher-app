@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart';
 
 import 'catalogue.dart';
+import 'hidden.dart';
 import 'names.dart';
 
 // For matching: lower case without accents.
@@ -111,13 +112,41 @@ class Library extends ChangeNotifier {
   }
 
   // The service's list of titles with no source changed (data/hidden.dart): the titles offered are
-  // picked again from those read, and everything worked out from them redone.
+  // picked again from those read, and everything worked out from them redone. Only the titles
+  // whose say changed are looked at, when that's known: those now hidden leave the list, those
+  // back join it in their place.
   void refilter() {
-    if (rows == null) return;
-    rows = [
-      for (final m in _all)
-        if (!m.noSource) m,
-    ];
+    final list = rows;
+    if (list == null) return;
+    final changed = HiddenTitles.shared.changedSlugs;
+    if (changed == null || changed.length > 5000) {
+      rows = [
+        for (final m in _all)
+          if (!m.noSource) m,
+      ];
+    } else {
+      final going = <String>{}, coming = <Title>[];
+      for (final slug in changed) {
+        final m = bySlug[slug];
+        if (m == null) continue;
+        m.noSource ? going.add(slug) : coming.add(m);
+      }
+      if (going.isEmpty && coming.isEmpty) return;
+      final shown = {for (final m in coming) m.slug};
+      // In the catalogue's order, as the whole list is.
+      coming.sort((a, b) => (a.at ?? 0).compareTo(b.at ?? 0));
+      final next = <Title>[];
+      var c = 0;
+      for (final m in list) {
+        if (going.contains(m.slug) || shown.contains(m.slug)) continue;
+        while (c < coming.length && (coming[c].at ?? 0) < (m.at ?? 0)) {
+          next.add(coming[c++]);
+        }
+        next.add(m);
+      }
+      next.addAll(coming.skip(c));
+      rows = next;
+    }
     version++;
     notifyListeners();
   }

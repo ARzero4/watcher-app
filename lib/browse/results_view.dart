@@ -23,9 +23,8 @@ import '../shell/router.dart';
 // list, folders), on the line with the count. [compact] draws only the icons, for a phone's line
 // or a full toolbar; each side still says its name to a screen reader.
 class ViewSwitch extends StatelessWidget {
-  const ViewSwitch({super.key, this.place, this.choice, this.compact = false});
+  const ViewSwitch({super.key, this.choice, this.compact = false});
 
-  final String? place;
   // The device's remembered choices; the app's unless given (a test's).
   final ViewChoice? choice;
   final bool compact;
@@ -36,11 +35,11 @@ class ViewSwitch extends StatelessWidget {
     return ListenableBuilder(
       listenable: views,
       builder: (context, _) {
-        final now = views.of(place);
+        final now = views.of();
         Widget side(ResultsView v, String label, IconData icon) {
           final on = now == v;
           return Tap(
-            onTap: () => views.choose(place, v),
+            onTap: () => views.choose(null, v),
             label: '$label${on ? ', chosen' : ''}',
             // Inside the switch's edge and its 2 of padding, so the whole is controlHeight.
             builder: (_, hover) => Container(
@@ -93,14 +92,38 @@ class ViewSwitch extends StatelessWidget {
   }
 }
 
-// The same pill, icons only, for a row with little room in it (a phone's line under its bar).
+// The choice as one square button, for a row with little room in it (a phone's toolbar): it
+// shows the other way, posters while the list shows and a list while posters do, and a tap
+// switches to it; it says so to a screen reader.
 class ViewToggle extends StatelessWidget {
   const ViewToggle({super.key, this.choice});
 
   final ViewChoice? choice;
 
   @override
-  Widget build(BuildContext context) => ViewSwitch(choice: choice, compact: true);
+  Widget build(BuildContext context) {
+    final views = choice ?? app.views;
+    return ListenableBuilder(
+      listenable: views,
+      builder: (context, _) {
+        final posters = views.of() == ResultsView.posters;
+        return Tap(
+          onTap: () => views.choose(null, posters ? ResultsView.list : ResultsView.posters),
+          label: posters ? 'Show as a list' : 'Show as posters',
+          builder: (_, hover) => Container(
+            width: controlHeight,
+            height: controlHeight,
+            decoration: BoxDecoration(
+              color: hover ? Tone.controlHover : Tone.control,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: hover ? Tone.print : Tone.controlEdge),
+            ),
+            child: Icon(posters ? Icons.view_list : Icons.grid_view, size: 20, color: Tone.print),
+          ),
+        );
+      },
+    );
+  }
 }
 
 // How many posters across: two or three on a phone, four on a tablet, five to seven on a
@@ -117,6 +140,11 @@ int posterColumns(double width) {
 // two lines of title and two of facts.
 double posterTileHeight(double tile, double textScale) => tile * 1.5 + 104 * max(1.0, textScale);
 
+// How wide each of a grid's [cols] posters is in [room] across, inside margins of [g] and with
+// [gap] between them.
+double gridTile(double room, double g, int cols, double gap) =>
+    max(0.0, (room - 2 * g - (cols - 1) * gap) / cols);
+
 class PosterGrid extends StatelessWidget {
   const PosterGrid({
     super.key,
@@ -127,11 +155,17 @@ class PosterGrid extends StatelessWidget {
     this.trails = false,
     this.chosen,
     this.onChoose,
+    this.progress,
+    this.tileBuilder,
   });
 
   final List<data.Title> movies;
   final String kind;
   final AppRouter router;
+  // What each poster is, [width] across: a PosterTile unless given (a test's).
+  final Widget Function(data.Title m, double width)? tileBuilder;
+  // How far each was watched, for a bar always along its poster (My list's); IndexSliver's.
+  final double? Function(data.Title m)? progress;
   // Why a search found each one through someone (Browsed.why).
   final Map<String, String> why;
   // A colour trail behind each row of posters, as Home's still row has (search's results).
@@ -140,23 +174,33 @@ class PosterGrid extends StatelessWidget {
   final Set<String>? chosen;
   final ValueChanged<data.Title>? onChoose;
 
+  // Laid out in the room the page has, which on a TV is less than the screen by the edges it
+  // keeps clear of (main.dart's tvOverscan): a row of posters as wide as the screen would run off
+  // its right edge.
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      SliverLayoutBuilder(builder: (context, box) => grid(context, box.crossAxisExtent));
+
+  Widget grid(BuildContext context, double room) {
     final width = MediaQuery.sizeOf(context).width;
     final g = gutter(width);
     final cols = posterColumns(width);
     const gap = Space.s5;
-    final tile = (width - 2 * g - (cols - 1) * gap) / cols;
+    final tile = gridTile(room, g, cols, gap);
     final height = posterTileHeight(tile, MediaQuery.textScalerOf(context).scale(1));
-    Widget tileOf(data.Title m) => PosterTile(
-      key: ValueKey(m.slug),
-      movie: m,
-      kind: kind,
-      width: tile,
-      why: why[m.slug],
-      chosen: chosen?.contains(m.slug),
-      onTap: onChoose != null ? () => onChoose!(m) : () => router.go(data.hrefOf(m)),
-    );
+    Widget tileOf(data.Title m) =>
+        tileBuilder?.call(m, tile) ??
+        PosterTile(
+          key: ValueKey(m.slug),
+          movie: m,
+          kind: kind,
+          width: tile,
+          why: why[m.slug],
+          chosen: chosen?.contains(m.slug),
+          part: progress?.call(m),
+          always: progress != null,
+          onTap: onChoose != null ? () => onChoose!(m) : () => router.go(data.hrefOf(m)),
+        );
     if (trails && !phoneLayout(MediaQuery.sizeOf(context))) {
       final rows = (movies.length / cols).ceil();
       return SliverPadding(
@@ -329,6 +373,9 @@ List<String> gridMore(data.Title m, {String? why, String? place}) {
 
 // The longest start of [text], cut after a whole word, that fits in [lines] lines [width] wide,
 // with "…" when it's cut. A first word too long by itself is left for the text's own ellipsis.
+// The text is laid out once to find where its last line ends, then cut back a word at a time
+// from there until it fits with its "…" (once or twice); each answer is kept, as the same
+// captions are fitted again at every rebuild.
 String fitWords(
   String text,
   TextStyle style,
@@ -336,32 +383,49 @@ String fitWords(
   int lines = 1,
   TextScaler scaler = TextScaler.noScaling,
 }) {
-  bool fits(String t) {
-    final p = TextPainter(
-      text: TextSpan(text: t, style: style),
-      maxLines: lines,
-      textDirection: TextDirection.ltr,
-      textScaler: scaler,
-    )..layout(maxWidth: width);
+  if (width <= 0 || !width.isFinite) return text;
+  final key = (text, width, style, scaler, lines);
+  final kept = _fitted[key];
+  if (kept != null) return kept;
+  if (_fitted.length > 4000) _fitted.clear();
+  return _fitted[key] = _fit(text, style, width, lines, scaler);
+}
+
+final _fitted = <(String, double, TextStyle, TextScaler, int), String>{};
+
+String _fit(String text, TextStyle style, double width, int lines, TextScaler scaler) {
+  TextPainter laid(String t) => TextPainter(
+    text: TextSpan(text: t, style: style),
+    maxLines: lines,
+    textDirection: TextDirection.ltr,
+    textScaler: scaler,
+  )..layout(maxWidth: width);
+  final whole = laid(text);
+  if (!whole.didExceedMaxLines) {
+    whole.dispose();
+    return text;
+  }
+  // Where the last line shown ends: no more than the words before it can stay.
+  final rows = whole.computeLineMetrics();
+  final bottom = rows.fold(0.0, (h, r) => h + r.height);
+  final end = whole.getPositionForOffset(Offset(width, bottom - rows.last.height / 2)).offset;
+  whole.dispose();
+  final words = text.split(' ');
+  var n = 0;
+  for (var at = 0; n < words.length; n++) {
+    at += words[n].length;
+    if (at > end) break;
+    at++;
+  }
+  String cut(int n) => '${words.take(n).join(' ').replaceFirst(RegExp(r'[\s,;:·–—-]+$'), '')}…';
+  for (n = n.clamp(0, words.length - 1); n > 0; n--) {
+    final t = cut(n);
+    final p = laid(t);
     final over = p.didExceedMaxLines;
     p.dispose();
-    return !over;
+    if (!over) return t;
   }
-
-  if (width <= 0 || !width.isFinite || fits(text)) return text;
-  final words = text.split(' ');
-  var lo = 1, hi = words.length - 1, best = 0;
-  String cut(int n) => '${words.take(n).join(' ').replaceFirst(RegExp(r'[\s,;:·–—-]+$'), '')}…';
-  while (lo <= hi) {
-    final mid = (lo + hi) ~/ 2;
-    if (fits(cut(mid))) {
-      best = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return best == 0 ? text : cut(best);
+  return text;
 }
 
 // As many of [parts] as fit on one line [width] wide, whole, joined with [between]; the first
@@ -474,6 +538,27 @@ class PosterOrCard extends StatelessWidget {
   }
 }
 
+// How far a title was watched, as a bar along the bottom of its poster: a dark track, filled
+// from the left.
+class WatchedBar extends StatelessWidget {
+  const WatchedBar({super.key, required this.part, this.height = 3});
+
+  final double part;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    height: height,
+    color: const Color.fromRGBO(0, 0, 0, 0.6),
+    alignment: Alignment.centerLeft,
+    child: FractionallySizedBox(
+      widthFactor: part.clamp(0.0, 1.0),
+      heightFactor: 1,
+      child: const ColoredBox(color: Tone.print),
+    ),
+  );
+}
+
 // A box to tick on a poster in Select mode, 28 across at its top left.
 class TickBox extends StatelessWidget {
   const TickBox({super.key, required this.on});
@@ -502,12 +587,18 @@ class PosterTile extends StatefulWidget {
     required this.onTap,
     this.why,
     this.chosen,
+    this.part,
+    this.always = false,
   });
 
   final data.Title movie;
   final String kind;
   final double width;
   final VoidCallback onTap;
+  // How far it was watched, given (My list's), and whether its bar shows even before it's
+  // started.
+  final double? part;
+  final bool always;
   // Why a search found it through someone, said in place of its length.
   final String? why;
   // In Select mode, whether it's ticked; null otherwise.
@@ -537,7 +628,7 @@ class _PosterTileState extends State<PosterTile> {
     // About to be shown: checked for a source if it's due (data/source_checks.dart).
     SourceChecks.shared.seen(m.slug);
     final picking = widget.chosen != null;
-    final watched = m.folder ? null : _watched;
+    final watched = m.folder ? null : (widget.always ? widget.part : _watched);
     final seen = !m.folder && app.store.watched(m.slug);
     return Builder(
       builder: (context) => Semantics(
@@ -566,6 +657,7 @@ class _PosterTileState extends State<PosterTile> {
             more: gridMore(m, why: widget.why, place: placeOf(m)),
             watched: watched,
             seen: seen,
+            always: widget.always,
             chosen: widget.chosen,
           ),
         ),
@@ -587,12 +679,16 @@ class PosterFace extends StatelessWidget {
     this.more = const [],
     this.watched,
     this.seen = false,
+    this.always = false,
     this.chosen,
   });
 
   final data.Title movie;
   final double width;
   final bool hover;
+  // The bar along the bottom even before it's started, empty, and full once it's watched
+  // (My list's), rather than only while it's being watched.
+  final bool always;
   // The start of its story, while the pointer or the remote is on it, in place of [more].
   final String story;
   final List<String> more;
@@ -616,20 +712,12 @@ class PosterFace extends StatelessWidget {
             child: Stack(
               children: [
                 PosterOrCard(movie: m, width: width, hover: hover),
-                if (watched != null)
+                if (watched != null || (always && !m.folder))
                   Positioned(
                     left: 0,
                     right: 0,
                     bottom: 0,
-                    height: 3,
-                    child: ColoredBox(
-                      color: const Color.fromRGBO(0, 0, 0, 0.6),
-                      child: FractionallySizedBox(
-                        alignment: Alignment.centerLeft,
-                        widthFactor: watched,
-                        child: const ColoredBox(color: Tone.print),
-                      ),
-                    ),
+                    child: WatchedBar(part: seen && always ? 1 : watched ?? 0),
                   ),
                 if (seen && chosen == null)
                   const Positioned(

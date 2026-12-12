@@ -49,16 +49,16 @@ void main() {
     final spider = film('Spider-Man: No Way Home', year: 2021, who: 'Jon Watts');
     final amelie = film('Amélie', year: 2001, who: 'Jean-Pierre Jeunet');
     final all = [knight, spider, amelie];
-    expect(search('knight dark', '', all), [knight]);
-    expect(search('the dark knight', '', all), [knight]);
-    expect(search('nolan knight', '', all), [knight]);
-    expect(search('dark 2008', '', all), [knight]);
-    expect(search('dark 2009', '', all), isEmpty);
-    expect(search('man spider home', '', all), [spider]);
-    expect(search('spiderman nowayhome', '', all), [spider]);
-    expect(search('darkknight', '', all), [knight]);
-    expect(search('AMELIE jeunet', '', all), [amelie]);
-    expect(search('  ', '', all), all);
+    expect(search('knight dark', all), [knight]);
+    expect(search('the dark knight', all), [knight]);
+    expect(search('nolan knight', all), [knight]);
+    expect(search('dark 2008', all), [knight]);
+    expect(search('dark 2009', all), isEmpty);
+    expect(search('man spider home', all), [spider]);
+    expect(search('spiderman nowayhome', all), [spider]);
+    expect(search('darkknight', all), [knight]);
+    expect(search('AMELIE jeunet', all), [amelie]);
+    expect(search('  ', all), all);
   });
 
   test('names written in English another way are found, and one typo in a long word', () {
@@ -68,18 +68,18 @@ void main() {
     final pyaar = film('Pyaar Ka Punchnama', year: 2011, who: 'Luv Ranjan');
     final dark = film('The Dark Knight', year: 2008, who: 'Christopher Nolan');
     final all = [bulbbul, dhoom, khiladi, pyaar, dark];
-    expect(search('bulbul', '', all), [bulbbul]);
-    expect(search('dhum', '', all), [dhoom]);
-    expect(search('kiladi', '', all), [khiladi]);
-    expect(search('pyar ka punchnama', '', all), [pyaar]);
-    expect(search('tripti dimri', '', all), [bulbbul]);
+    expect(search('bulbul', all), [bulbbul]);
+    expect(search('dhum', all), [dhoom]);
+    expect(search('kiladi', all), [khiladi]);
+    expect(search('pyar ka punchnama', all), [pyaar]);
+    expect(search('tripti dimri', all), [bulbbul]);
     // The spelt-another-way name answers ahead of names that only hold the letters.
     expect(searchTier(bulbbul, 'bulbul'), 1);
     // A typo is forgiven only when nothing matches otherwise, and only in a longer word.
-    expect(search('knigth', '', all), [dark]);
-    expect(search('dakr', '', all), isEmpty);
+    expect(search('knigth', all), [dark]);
+    expect(search('dakr', all), isEmpty);
     // Short words aren't matched loosely, so "the" doesn't find everything with a "t".
-    expect(search('the', '', all), [dark]);
+    expect(search('the', all), [dark]);
   });
 
   test('other names people use find a title, ahead of names that only hold the letters', () {
@@ -94,16 +94,16 @@ void main() {
     final kabhi = film('Kabhi Khushi Kabhie Gham...', year: 2001, rank: 4, aka: 'k3g');
     final oddly = film('Addle Jumps', rank: 0, who: 'Ddljones Smith');
     final all = [ddlj, endgame, infinity, kabhi, oddly];
-    expect(search('ddlj', '', all), containsAll([ddlj, oddly]));
+    expect(search('ddlj', all), containsAll([ddlj, oddly]));
     expect(searchTier(ddlj, 'ddlj'), 1);
     expect(searchTier(oddly, 'ddlj'), 2);
-    expect(search('avengers 4', '', all), [endgame]);
-    expect(search('k3g', '', all), [kabhi]);
-    expect(search('dilwale dulhaniya', '', all), [ddlj]);
+    expect(search('avengers 4', all), [endgame]);
+    expect(search('k3g', all), [kabhi]);
+    expect(search('dilwale dulhaniya', all), [ddlj]);
     // Spelt another way again, or with a typo, still finds it.
-    expect(search('dilvale dulhaniyaa', '', all), [ddlj]);
+    expect(search('dilvale dulhaniyaa', all), [ddlj]);
     // Nothing else changes: Avengers alone finds both, and the other names show nowhere.
-    expect(search('avengers', '', all), containsAll([endgame, infinity]));
+    expect(search('avengers', all), containsAll([endgame, infinity]));
   });
 
   test('more letters written in English two ways', () {
@@ -111,9 +111,9 @@ void main() {
     final qayamat = film('Qayamat Se Qayamat Tak', year: 1988);
     final pyari = film('Pyari Behna', year: 1985);
     final all = [zindagi, qayamat, pyari];
-    expect(search('jindagi', '', all), [zindagi]);
-    expect(search('kayamat se kayamat tak', '', all), [qayamat]);
-    expect(search('pyary', '', all), [pyari]);
+    expect(search('jindagi', all), [zindagi]);
+    expect(search('kayamat se kayamat tak', all), [qayamat]);
+    expect(search('pyary', all), [pyari]);
     expect(loose('quick'), loose('kuik'));
   });
 
@@ -300,12 +300,12 @@ void main() {
     r.go('/movies?genre=Crime', replace: true);
     r.back();
     expect(r.path, '/');
-    // Pages opened from a page go back to it: Coming soon, a franchise, Year in review.
+    // Pages opened from a page go back to it: a franchise, a person, Year in review.
     r.go('/list');
-    r.go('/coming');
+    r.go('/franchise/mcu');
     r.go('/title/d');
     r.back();
-    expect(r.path, '/coming');
+    expect(r.path, '/franchise/mcu');
     r.back();
     expect(r.path, '/list');
     // A page opened again cuts the way back to it.

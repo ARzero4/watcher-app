@@ -154,7 +154,9 @@ class NetSpeed extends ChangeNotifier {
   double? get value {
     final r = _known[on.value.key];
     if (r != null) {
-      final age = now().difference(r.at);
+      // A reading from the future (the clock was put back) counts as new, not as more than it was.
+      var age = now().difference(r.at);
+      if (age.isNegative) age = Duration.zero;
       if (age <= _forget) {
         final halves = age.inMinutes / _halfLife.inMinutes;
         return r.v * (0.5 + 0.5 * pow(0.5, halves));
@@ -231,7 +233,9 @@ class NetSpeed extends ChangeNotifier {
     _watchers[who] = hosts;
     _again ??= Timer.periodic(const Duration(seconds: 4), (_) {
       final asked = _watchers.values.lastOrNull;
-      if (asked == null || _test != null || (playing() != null && _metered)) return;
+      // Data Saver turned on while the page is open stops the tests too.
+      if (asked == null || _test != null || on.value.dataSaver) return;
+      if (playing() != null && _metered) return;
       _test = _run(asked(), quick: true).whenComplete(() => _test = null);
     });
   }

@@ -4,6 +4,9 @@
 import { createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
 import { promisify } from 'node:util'
 
+import { ownList } from './addons.js'
+import { keysFrom } from './keys.js'
+
 const SCRYPT = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }
 const KEY_BYTES = 32
 const MINUTE = 60 * 1000
@@ -188,18 +191,22 @@ export function appVersionOf(header) {
   return match ? match[1] : null
 }
 
-export function signSession(payload, secret) {
+export function signSession(payload, key) {
   const body = base64(Buffer.from(JSON.stringify(payload)))
-  return `${body}.${base64(createHmac('sha256', secret).update(body).digest())}`
+  return `${body}.${base64(createHmac('sha256', key).update(body).digest())}`
 }
 
-export function verifySession(token, secret, now) {
+// `keys`: the key sessions are signed with, or a list of those accepted (keys.js).
+export function verifySession(token, keys, now) {
   if (typeof token !== 'string' || token.length > 1024) return null
   const [body, signature] = token.split('.')
   if (!body || !signature) return null
-  const expected = createHmac('sha256', secret).update(body).digest()
   const given = Buffer.from(signature, 'base64url')
-  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null
+  const signedBy = (key) => {
+    const expected = createHmac('sha256', key).update(body).digest()
+    return given.length === expected.length && timingSafeEqual(given, expected)
+  }
+  if (!(Array.isArray(keys) ? keys : [keys]).some(signedBy)) return null
   try {
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString())
     return payload.e > now ? payload : null
@@ -208,17 +215,27 @@ export function verifySession(token, secret, now) {
   }
 }
 
-export function accounts({ db, secret, clock = Date.now }) {
+export function accounts({ db, secret, clock = Date.now, keys = keysFrom(secret, { db, clock }) }) {
   const log = (type, user, detail = null) =>
     db
       .prepare('INSERT INTO activity (at, type, person_id, username, detail) VALUES (?,?,?,?,?)')
       .run(clock(), type, user?.id ?? null, user?.username ?? null, detail)
-  const hardwareKey = (hardware) => createHmac('sha256', secret).update(hardware).digest('hex')
+  const hardwareKey = (hardware) => createHmac('sha256', keys.hardware).update(hardware).digest('hex')
+  // As devices linked before the derived keys were stored (keys.js).
+  const oldHardwareKey = (hardware) => createHmac('sha256', keys.legacy).update(hardware).digest('hex')
   const userBy = (column, value) => db.prepare(`SELECT * FROM users WHERE ${column} = ?`).get(value)
   const signedOut = () => new AccountError(401, 'SIGNED_OUT', 'Please sign in again.')
   const disabled = () => new AccountError(403, 'DISABLED', 'This account has been disabled.')
-  const sameHardware = (row, hardware) =>
-    HARDWARE.test(hardware ?? '') && row.hardware === hardwareKey(hardware)
+  // Whether a device row holds this hardware id. One stored the old way is stored the new way
+  // once it matches.
+  const sameHardware = (row, hardware, id = row.device_id ?? row.id) => {
+    if (!HARDWARE.test(hardware ?? '')) return false
+    const now = hardwareKey(hardware)
+    if (row.hardware === now) return true
+    if (row.hardware !== oldHardwareKey(hardware)) return false
+    db.prepare('UPDATE devices SET hardware = ? WHERE id = ?').run(now, id)
+    return true
+  }
 
   // Runs `work` as one write, so nothing it checked can change before it acts. A refusal can
   // carry `record`, activity kept even though the rest is undone.
@@ -241,7 +258,7 @@ export function accounts({ db, secret, clock = Date.now }) {
     const held = db
       .prepare('SELECT * FROM devices WHERE user_id = ? AND slot = ?')
       .get(user.id, device.slot)
-    if (held && held.hardware !== hardware) {
+    if (held && !sameHardware(held, device.hardware, held.id)) {
       const error = new AccountError(
         403,
         'DEVICE_LIMIT',
@@ -323,7 +340,7 @@ export function accounts({ db, secret, clock = Date.now }) {
     )
     db.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').run(now, user.id)
     return {
-      session: signSession({ u: user.id, d: deviceId, e: now + SESSION_MS, n: nonce }, secret),
+      session: signSession({ u: user.id, d: deviceId, e: now + SESSION_MS, n: nonce }, keys.session),
       sessionExpiresAt: now + SESSION_MS,
       renewal,
       username: user.username,
@@ -359,17 +376,25 @@ export function accounts({ db, secret, clock = Date.now }) {
   }
 
   return {
-    async signUp({ invite, username, password, device }, app) {
+    // `retry` runs the password check of a sign-up sent again (below) as a sign-in is run, so it
+    // counts against the same failure budget (viewer.js's attempt): (username, work) => result.
+    async signUp({ invite, username, password, device }, app, { retry = (_, work) => work() } = {}) {
       const name = checkUsername(username)
       const pass = checkPassword(password)
       const hardware = checkDevice(device)
       const row = db.prepare('SELECT * FROM invites WHERE code = ?').get(codeHash(invite))
       // The same sign-up again soon after, most likely because its answer was lost: the invite
-      // made this very account, so this signs in to it instead.
+      // made this very account, so this signs in to it instead. A wrong password here is a failed
+      // sign-in for the account, so guesses through a used invite are limited as sign-ins are.
       if (row?.used_by && row.used_at > clock() - SIGN_UP_RETRY_MS) {
         const made = userBy('id', row.used_by)
-        if (made?.username === name && (await samePassword(pass, made.password)))
-          return signIn({ username: name, password: pass, device }, app)
+        if (made?.username === name) {
+          try {
+            return await retry(name, () => signIn({ username: name, password: pass, device }, app))
+          } catch (error) {
+            if (error?.code !== 'BAD_CREDENTIALS') throw error
+          }
+        }
       }
       if (!row || row.used_by || row.used_at || row.revoked_at || row.expires_at <= clock())
         throw new AccountError(400, 'BAD_INVITE', 'That invite code isn’t valid. Ask for a new one.')
@@ -519,7 +544,7 @@ export function accounts({ db, secret, clock = Date.now }) {
     // The account behind a session, checked against the database, so disabling, unlinking,
     // signing out and a new password work straight away, without waiting for it to run out.
     who(token, app) {
-      const payload = verifySession(token, secret, clock())
+      const payload = verifySession(token, keys.accepted(keys.session), clock())
       if (!payload) return null
       const user = userBy('id', payload.u)
       const device = db
@@ -625,8 +650,11 @@ export function accounts({ db, secret, clock = Date.now }) {
       log('device_unlinked', user, `${device.platform}: ${device.label}`)
       return true
     },
+    // The account and what's kept for it alone: its devices, renewals and resets go with it
+    // (the database's own links), and its own add-on list here.
     remove(user) {
       db.prepare('DELETE FROM users WHERE id = ?').run(user.id)
+      db.prepare('DELETE FROM kv WHERE key = ?').run(ownList(user.id))
       log('account_deleted', user)
     },
     userBy,
