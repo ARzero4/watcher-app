@@ -358,7 +358,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
         Weighing.here(page.widget.slug, page.ep, viewing: viewing),
         playing: page.at,
         gone: (s) => page.broken.contains(s.url) || page.answered[s.url] == false,
-        waiting: (s) => page.checkingNow.contains(s.url),
       );
       final waiting = page.checkingNow.length;
       final auto = page.autoQuality;

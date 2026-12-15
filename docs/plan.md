@@ -3236,3 +3236,47 @@ Plan, in order:
   opening, and once it plays, the sharper copies the speed carries (upCopies), sharpest first,
   3 at a time, re-asked every 5 s as the speed changes; testAhead reads only those too. Others
   stay unchecked and can still be chosen in the Quality list (it hides only those being checked).
+
+## Decided 15 Dec: back to 1.0.18's stream finding (for 1.0.26)
+
+What made 1.0.18 start fast, now brought back:
+- The race at Play: the top 3 (2 where data costs), a quarter second apart (Happy Eyeballs); a
+  web file only opened through the lane, its host's answer alone, no half-megabyte read; the
+  first that answers well plays at once (tester.dart's race). Gone: racing up to 64 (later 6),
+  the 1.3x speed bar at Play, per-host race limits, and waiting on better-ranked copies
+  (raceLead).
+- The start copy: the sharpest the measured speed carries (autoStart); 720p first only while the
+  speed isn't known. The title page's warm-up readies that same copy (Weighing.speedStart).
+- The server's list wait: 1 s after the first add-on with something to play, for every add-on
+  (LONG_GRACE_MS = GRACE_MS; was up to 3 s for add-ons the viewer relies on).
+Also in 1.0.26: the circle cleared once a new copy's time moves; mid-film switches only to a
+copy proven first (a web file's stretch fetched ahead, a torrent the helper found shared and
+fast enough), back to the working copy after 8 s (15 for a torrent) if one still fails, and a
+copy that failed isn't tried again; no copy ever leaves the Quality list; the next episode's
+list asked ahead without testing its copies (tests start when a page opens, or at Play).
+
+## Planned: faster stream finding, next (15 Dec; nothing below is built yet)
+
+1. Race on the title page, not at Play: the page already asks for the list and tests the copies
+   200 ms after it opens; run the quick race there too, so Play opens the winner at once.
+2. The list from the server at once from its cache, refreshed behind (stale while revalidate),
+   for titles asked within the last hour; Play never waits on the add-ons for a title just seen.
+3. Connect early: on a page opening, open the TLS connection to the hosts of the top two copies
+   (and the debrid service), so the race's first answer saves a round trip or two.
+4. Remember per add-on and per host how often its copies started first time, and rank by it
+   (the host record has speed; add "started first time").
+5. One number to compare versions: time from Play to the first picture, kept on this device for
+   the last 50 films with what was raced, so a change that slows starts shows at once.
+6. HLS/DASH copies: open them with the lane's quick start (first segments in parallel) in the
+   race too, rather than a separate quick read.
+
+Found while testing 1.0.26 (16 Dec, lane_start_test):
+- The race opens only the best-ranked web file through the lane; the others get a 64 KB read of
+  their own (on a debrid account counted by roomFor). All three through the lane held the
+  winner's first picture back to 3.5 s.
+- No speed hint ([need]) at the race's open for a known plain host (it opened in order, slowly);
+  one for an address whose landing isn't known yet, which keeps a debrid account within three.
+- The race never takes two copies from one source (raceTop): when the best share a debrid
+  account, the next from elsewhere fill in (from the first 12).
+- Nothing is checked while a copy opens: a check of the copy opening took the connections its
+  start needed.

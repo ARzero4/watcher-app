@@ -34,7 +34,7 @@ import '../shell/router.dart';
 import '../shell/window_bar.dart';
 import '../title/title_page.dart' show NotFoundPage, formatClock;
 import 'audio.dart';
-import 'best_copies.dart' show GoodCopies, Weighing, fasterStart, raceLead, slowStart;
+import 'best_copies.dart' show GoodCopies, Weighing, fasterStart, slowStart;
 import 'bottom_tools.dart';
 import 'decoders.dart';
 import 'engine.dart';
@@ -73,6 +73,12 @@ const _stalled = Duration(seconds: 20); // the check found the host, so this is 
 // later, before the film has started, still moves on to the next copy.
 const _quickLook = Duration(milliseconds: 1500);
 const _torrentStalled = Duration(seconds: 60); // peers take a while to find
+// A copy taking over mid-film: the one before was playing, so it isn't waited for long. Past
+// this, the film goes back to the one before (nextCopyAfter), and this one isn't tried again.
+const _switchStalled = Duration(seconds: 8);
+// A torrent taking over mid-film, its peers already found and its stretch fetched (torrentWorks):
+// a little longer, as the helper opens it afresh.
+const _torrentSwitchStalled = Duration(seconds: 15);
 const _errorGrace = Duration(milliseconds: 1500);
 // The controls go this long after the last move: longer on a TV, read from across the room.
 const _hideAfter = Duration(seconds: 3);
@@ -288,6 +294,22 @@ class WatchPageState extends State<WatchPage> {
   void timeMoved() {
     if (!mounted) return;
     if (stallWatch.moved()) showHeld(false);
+    // A copy is under way once its time moves, even when its length never said so: the length can
+    // come before the copy was handed to the engine (and is ignored then), and a copy of the same
+    // film taking over mid-film has the same length, so it may not come again. Without this the
+    // loading circle stayed over a film that was playing.
+    if (!started && !failed && handedOver == loads && answer != null) {
+      final at = player.state.position;
+      // The first time heard from this copy is where it opened (a copy opened mid-film says so
+      // before it plays): it has to move on from there.
+      if (_heardLoad != loads) {
+        _heardLoad = loads;
+        _heardAt = at;
+      } else if (at != _heardAt && player.state.duration > Duration.zero) {
+        unawaited(onStarted());
+      }
+      return;
+    }
     if (!started) return;
     // Each copy's first picture: its lane hears so, after a switch too, and its health.
     if (picturedLoad != loads) {
@@ -304,6 +326,10 @@ class WatchPageState extends State<WatchPage> {
       if (mounted && started) unawaited(testAhead());
     });
   }
+
+  // The load whose time [timeMoved] first heard before it started, and that time.
+  int _heardLoad = -1;
+  Duration _heardAt = Duration.zero;
 
   // The film's first picture has shown (see [timeMoved]), and the load whose copy's has.
   bool pictureShown = false;
@@ -444,9 +470,15 @@ class WatchPageState extends State<WatchPage> {
       }
       final loaded = await readAhead() ?? 0;
       if (loaded < 30 || !mounted) return;
-      // Straight to the sharpest copy this speed carries, not a size at a time.
+      // Straight to the sharpest copy this speed carries, not a size at a time; only to one that
+      // can be proven before the film moves (moveWhenReady): a web file fetched ahead, or a
+      // torrent the helper found working.
       target = autoStep(
-        copies,
+        [
+          for (final c in copies)
+            if (c == here || (fetchableAhead(c.$1) && !notReady.contains(c.$1.url))) c,
+          ...torrentCopies(),
+        ],
         here,
         speed: speed,
         minutes: minutes,
@@ -454,6 +486,18 @@ class WatchPageState extends State<WatchPage> {
         most: sharpest,
         hostOf: hostSpeedOf,
       );
+      // A copy playing well is left only for one known to play: its own test found its first
+      // bytes coming at [hostMargin] times what it needs (startsWell). Until one is tested, the
+      // ones Auto could move up to are (testAhead), and the film stays where it is.
+      if (target != null &&
+          target.kind != 'torrent' &&
+          !startsWell(
+            app.tester.of(target.url),
+            needOf(target, minutes, app.tester.of(target.url)),
+          )) {
+        unawaited(testAhead());
+        target = null;
+      }
     }
     if (target == null || !mounted) {
       if (struggling) unawaited(lookAgain());
@@ -626,6 +670,36 @@ class WatchPageState extends State<WatchPage> {
 
   // Auto moves quietly: the Quality list shows what's playing, and nothing pops up over the film.
   // [why], when given, is said as the move is made.
+  // A web file that isn't live: the fast lane can fetch its stretch ahead before the film moves to
+  // it ([moveWhenReady]).
+  // The torrents Auto may move up to, in the sound language of the copy playing, that this device
+  // decodes; proven by the helper before the film moves (torrentWorks). None where data costs.
+  List<(s.Stream, StreamInfo)> torrentCopies() {
+    final current = stream;
+    if (current == null || meteredNow()) return [];
+    final language = StreamInfo.of(current).languages;
+    return [
+      for (final x in order)
+        if (x.kind == 'torrent' &&
+            x.playsHere &&
+            !broken.contains(x.url) &&
+            !notReady.contains(x.url))
+          if (StreamInfo.of(x) case final info
+              when (decodes?.call(info) ?? true) &&
+                  (language.isEmpty ||
+                      info.languages.isEmpty ||
+                      info.multiAudio ||
+                      info.languages.intersection(language).isNotEmpty))
+            (x, info),
+    ];
+  }
+
+  // Copies that didn't get ready when the film would have moved to them: not moved to again.
+  final notReady = <String>{};
+
+  static bool fetchableAhead(s.Stream x) =>
+      x.kind == 'file' && x.url.startsWith('http') && !x.live && x.addon != 'This device';
+
   Future<void> moveWhenReady(s.Stream target, {String? why}) async {
     if (warming != null) return;
     warming = target;
@@ -633,19 +707,21 @@ class WatchPageState extends State<WatchPage> {
     // decided already.
     final from = stream;
     try {
-      if (target.kind == 'file' && target.url.startsWith('http')) {
-        final duration = player.state.duration.inMilliseconds;
-        // A few seconds on from now, as getting ready takes a moment.
-        final from = player.state.position.inMilliseconds + 8000;
-        final minutes = viewing.minutes ?? 0;
-        final bytes = StreamInfo.of(target).bytes;
-        final ready = await Lane.shared.warm(
-          target.url,
-          target.headers,
-          fraction: duration > 0 ? from / duration : 0,
-          bytesPerSecond: bytes != null && minutes > 0 ? bytes ~/ (minutes * 60) : 1024 * 1024,
-        );
-        if (!ready) return;
+      // Only a copy whose start, end and the stretch from here have already arrived (the fast
+      // lane's warm) is switched to: one that wouldn't play is never handed the film, and the one
+      // playing goes on. A copy that can't be fetched ahead (a playlist, a torrent, a live
+      // stream) isn't switched to mid-film at all.
+      if (notReady.contains(target.url)) return;
+      if (target.kind == 'torrent') {
+        if (!await torrentWorks(target)) {
+          notReady.add(target.url);
+          return;
+        }
+      } else if (!fetchableAhead(target)) {
+        return;
+      } else if (!await laneReady(target)) {
+        notReady.add(target.url);
+        return;
       }
       // Something else may have changed while it got ready; then what was fetched is let go.
       // A copy the phone has since found too heavy isn't moved to either.
@@ -655,7 +731,7 @@ class WatchPageState extends State<WatchPage> {
           stream == target ||
           !order.contains(target) ||
           !(decodes?.call(StreamInfo.of(target)) ?? true)) {
-        if (stream != target) Lane.shared.unwarm(target.url);
+        if (stream != target && target.kind != 'torrent') Lane.shared.unwarm(target.url);
         return;
       }
       moveTo(order.indexOf(target));
@@ -663,6 +739,46 @@ class WatchPageState extends State<WatchPage> {
     } finally {
       warming = null;
     }
+  }
+
+  // A web copy's start, end and the stretch from a few seconds on, fetched by the fast lane
+  // before the film moves to it: true once they've arrived (see [moveWhenReady]).
+  Future<bool> laneReady(s.Stream target) async {
+    final duration = player.state.duration.inMilliseconds;
+    // A few seconds on from now, as getting ready takes a moment.
+    final ahead = player.state.position.inMilliseconds + 8000;
+    final minutes = viewing.minutes ?? 0;
+    final bytes = StreamInfo.of(target).bytes;
+    final ready = await Lane.shared.warm(
+      target.url,
+      target.headers,
+      fraction: duration > 0 ? ahead / duration : 0,
+      bytesPerSecond: bytes != null && minutes > 0 ? bytes ~/ (minutes * 60) : 1024 * 1024,
+    );
+    if (!ready) Lane.shared.unwarm(target.url);
+    return ready;
+  }
+
+  // A torrent proven before the film moves to it: the helper joins its swarm, fetches the film's
+  // start and end and the stretch from a few seconds on, and keeps its peers for the open just
+  // after. It works when people share it and it came at [hostMargin] times what the film needs.
+  // Never where data costs.
+  Future<bool> torrentWorks(s.Stream target) async {
+    if (meteredNow()) return false;
+    final helper = await Torrents.shared;
+    final minutes = viewing.minutes;
+    if (helper == null || minutes == null || minutes <= 0) return false;
+    final health = await helper.peek(
+      target.url,
+      wait: 15,
+      warm: true,
+      file: target.fileIdx,
+      minutes: minutes,
+      at: player.state.position + const Duration(seconds: 8),
+    );
+    final need = needFor(StreamInfo.of(target), minutes);
+    if (health == null || health.peers <= 0 || need == null) return false;
+    return health.speed >= need * hostMargin;
   }
 
   // What the copies are like, tested beside the film (tester.dart): this one and the next few,
@@ -1709,14 +1825,14 @@ class WatchPageState extends State<WatchPage> {
       weigh: weighing.score,
     );
     // Unless a copy was picked, the film starts on the copy that played this title through
-    // lately, or the best one tested and found good; failing those, on a light copy (720p where
-    // there's one: Weighing.lightStart), which starts quickly on any line, and Auto climbs to
-    // sharper ones as it plays (adapt). The ranking above only orders the rest, to fall back on.
+    // lately, or the best one tested and found good; failing those, the one Auto would choose:
+    // the sharpest the measured speed carries (autoStart, as 1.0.18). With no speed known yet,
+    // a light copy (720p where there's one: Weighing.lightStart), which starts quickly on any
+    // line; Auto then moves up as it plays (adapt). The ranking above orders the rest.
     health.step('list');
     listIn ??= startClock.elapsed;
-    lightCopies = 0;
     if (params['pick'] == null) {
-      final start = weighing.startOn(ranked, binge: params['binge']);
+      final start = weighing.startOn(ranked, binge: params['binge']) ?? autoStart(ranked, weighing);
       if (start != null) {
         ranked = [start, ...ranked.where((x) => x != start)];
       } else {
@@ -1725,7 +1841,6 @@ class WatchPageState extends State<WatchPage> {
             .where((x) => decodes?.call(StreamInfo.of(x)) ?? true)
             .toList();
         ranked = [...light, ...ranked.where((x) => !light.contains(x))];
-        lightCopies = light.length;
       }
       // Copies on hosts that failed twice in a row lately go after the rest.
       ranked = app.hosts.order(ranked, (x) => x.url);
@@ -1772,142 +1887,94 @@ class WatchPageState extends State<WatchPage> {
     );
   }
 
-  // Play pressed, the copy it would start on not known to start well: every copy is asked at
-  // once with a small read (tester.dart's race and quickRead: the first half megabyte of a web file,
-  // a quarter megabyte where data costs, or a list), within what each host allows at once (raceKey,
-  // raceMost: a debrid account's three connections, a host that refused more than so many); the
-  // rest of a host's copies follow as its reads end. The best-ranked copy whose first bytes came
-  // at 1.3 times its bitrate plays as soon as every copy ranked above it has been heard of; by 5
-  // s, the best that did, or the one that came nearest. A copy clearly better than the one that
-  // passed is waited for a moment longer (raceLead). The other reads stop then. What each
-  // found is kept (the Quality list shows it) and counts as its check. A copy tested a moment ago
-  // isn't read again. The best-ranked copy, when it's a web file, is opened through the fast lane
-  // as it would be to play, and its first bytes read through it: when it wins, its connection and
-  // first part are the ones it plays from, not asked for again; when it doesn't, it's let go at
-  // once, so its host's (or debrid account's) connections are free for the rest. Gives the order
-  // with the winner first, or as it was.
+  // Play pressed with nothing known of the copies it would start on (none tested before Play):
+  // the best two or three (two where data costs) are asked, a quarter second apart, and the first
+  // to answer well plays (tester.dart's race). Their answers count as their checks. The best-ranked
+  // web file is asked through the fast lane, as it would open: when it wins, its connection and
+  // first part are the ones it plays from; when it doesn't, it's let go. The others are asked for
+  // a small read (64 KB). Gives the order with the winner first, or as it was. As
+  // 1.0.18 did: few copies, no reads beyond the host's answer, and no waiting on a better one.
   Future<List<s.Stream>> raceStart(List<s.Stream> ranked, {Weighing? weighing}) async {
     final first = ranked.firstOrNull;
     if (first == null || app.offline.value || !Tester.testable(first)) return ranked;
-    final w = weighing ?? Weighing(verdictOf: app.tester.of, hosts: app.hosts);
-    if (w.passes(first)) return ranked;
-    // The light copies Play starts on, when there are any (lightCopies), else the best few.
-    final among = lightCopies > 0 ? min(lightCopies, _raceAmong) : _raceAmong;
-    final all = [
-      for (final x in ranked.take(among))
-        // One an add-on marks as not on its debrid service yet is only opened when it's chosen:
-        // a read would have the service fetch it into the account.
-        if (Tester.testable(x) &&
-            !app.tester.knownDead(x.url) &&
-            (x == first || !Tester.uncached(x)))
-          x,
-    ];
-    if (all.length < 2) return ranked;
-    final metered = meteredNow();
-    final bytes = (metered ? 256 : 512) * 1024;
-    final over = Completer<void>();
-    final throughLane = first.kind == 'file' && first.url.startsWith('http') && !first.live;
-    // The lane's address of the best-ranked copy, while it's open and may still win.
-    String? firstLane;
+    if (app.tester.of(first.url)?.alive == true) return ranked;
+    // Never two from one source (raceTop). One an add-on marks as not on its debrid service yet
+    // is only opened when it's chosen: a read would have the service fetch it into the account.
+    final top = raceTop(
+      ranked,
+      meteredNow() ? 2 : 3,
+      (x) =>
+          Tester.testable(x) && !app.tester.knownDead(x.url) && (x == first || !Tester.uncached(x)),
+    );
+    if (top.length < 2) return ranked;
+    // The lane's addresses of the files raced, and, once the race is over, the copy kept.
+    final opened = <String, String>{};
+    var over = false;
+    String? kept;
+    final resume = resumeFraction;
     Future<Verdict> look(s.Stream x) async {
-      final known = app.tester.of(x.url);
-      if (known != null && known.alive == true && known.speed != null) return known;
-      if (x != first || !throughLane) {
-        // On a debrid account, counted with the lane's connections (roomFor).
+      // Only the best-ranked web file through the lane, as it would open; the others, and lists,
+      // a small read of their own. Opened through the lane, each would start fetching the film
+      // and hold back the winner's start (a fast host's first picture at 3.5 s rather than 0.7 s
+      // in lane_start_test).
+      if (x != first || x.kind != 'file' || !x.url.startsWith('http') || x.live) {
+        // On a debrid account, counted with the lane's connections (roomFor), so the race never
+        // takes the account past its most.
         final got = await roomFor(x.url, 1, wait: const Duration(seconds: 4));
-        if (got == null || over.isCompleted) {
-          if (got != null) roomBack(x.url, got);
-          return Verdict(at: DateTime.now());
-        }
+        if (got == null) return Verdict(at: DateTime.now());
         try {
-          return await quickRead(x, bytes: bytes, need: w.need(x), stop: over.future);
+          return await quickRead(x, bytes: 64 * 1024);
         } finally {
           roomBack(x.url, got);
         }
       }
+      // [need] only for an address whose landing isn't known yet (a resolver, which may land on
+      // a debrid account): it then opens in order, within the account's few connections. A host
+      // known to be a plain one opens in parallel, as in 1.0.18: in order, a fast host's first
+      // picture came at 3.5 s rather than 0.7 s in lane_start_test.
+      final unknown = checkKey(x.url)?.startsWith('?') ?? false;
       final lane = await Lane.shared.open(
         x.url,
         x.headers,
-        known: s.laneKnows(heardFrom[x.url] ?? known?.answer),
-        resume: resumeFraction,
-        need: w.need(x)?.round(),
+        known: s.laneKnows(heardFrom[x.url] ?? app.tester.of(x.url)?.answer),
+        resume: resume,
+        need: unknown ? needFor(StreamInfo.of(x), viewing.minutes)?.round() : null,
       );
+      final tookIt = lane.address != x.url;
+      if (tookIt) {
+        // Over already, and not the copy playing: let go at once.
+        if (over && kept != x.url) {
+          Lane.shared.discard(lane.address);
+        } else {
+          opened[x.url] = lane.address;
+        }
+      }
       final heard = lane.heard;
-      if (lane.address == x.url) {
-        // The lane didn't take it (a host that sends the whole film, or no answer).
-        return heard == null
-            ? Verdict(at: DateTime.now())
-            : Verdict.fromAnswer(heard, at: DateTime.now());
-      }
-      if (over.isCompleted) {
-        Lane.shared.discard(lane.address);
-        return Verdict(at: DateTime.now(), alive: true, answer: heard);
-      }
-      firstLane = lane.address;
-      final v = await quickRead(
-        x,
-        bytes: bytes,
-        need: w.need(x),
-        stop: over.future,
-        via: lane.address,
-      );
-      final done = Verdict(
-        at: DateTime.now(),
-        alive: heard == null ? v.alive : !(heard.gone || heard.html),
-        parts: heard?.parts ?? true,
-        bytes: heard?.total,
-        speed: v.speed,
-        atLeast: true,
-        firstByte: heard?.waited ?? v.firstByte,
-        read: v.read,
-        answer: heard,
-        landed: lane.landed?.toString(),
-      );
-      // Not good enough to play at once: let go now, so the rest of its host's copies (or its
-      // debrid account's) can be read. It's opened again if it's still the one chosen.
-      if (!startsWell(done, w.need(x)) && !over.isCompleted) {
-        firstLane = null;
-        Lane.shared.discard(lane.address);
-      }
-      return done;
+      if (heard != null) return Verdict.fromAnswer(heard, at: DateTime.now());
+      return Verdict(at: DateTime.now(), alive: tookIt ? true : null);
     }
 
-    final s.Stream? winner;
-    try {
-      winner = await race(
-        all,
-        look,
-        need: w.need,
-        keyOf: (x) => raceKey(x.url, landed: app.tester.of(x.url)?.landed),
-        most: raceMost,
-        // Opened through the lane, the best-ranked copy may read over several connections.
-        slots: (x) => x == first && throughLane ? Tester.perAccount : 1,
-        leadOver: (better, x) => raceLead(w, better, x),
-        // A few at a time, so a slow line isn't split between many reads as the film starts.
-        atOnce: _raceAtOnce,
-        found: (x, v) {
-          if (!identical(v, app.tester.of(x.url))) app.tester.raced(x, v);
-          final a = v.answer;
-          if (a != null) heardFrom[x.url] = a;
-          final alive = v.alive;
-          if (alive == null || !mounted) return;
-          checks[x.url] ??= Future<bool?>.value(alive);
-          if (answer == null) {
-            answered[x.url] = alive;
-          } else {
-            setState(() => answered[x.url] = alive);
-          }
-        },
-      );
-    } finally {
-      // The reads still going stop: they'd share the line, and a debrid account's few
-      // connections, with the film's start.
-      if (!over.isCompleted) over.complete();
-    }
-    if (winner != first) {
-      final opened = firstLane;
-      if (opened != null) Lane.shared.discard(opened);
-      if (throughLane) Lane.shared.stopOpening([first.url]);
+    final winner = await race(
+      top,
+      look,
+      found: (x, v) {
+        if (!identical(v, app.tester.of(x.url))) app.tester.raced(x, v);
+        final a = v.answer;
+        if (a != null) heardFrom[x.url] = a;
+        final alive = v.alive;
+        if (alive == null || !mounted) return;
+        checks[x.url] ??= Future<bool?>.value(alive);
+        if (answer == null) {
+          answered[x.url] = alive;
+        } else {
+          setState(() => answered[x.url] = alive);
+        }
+      },
+    );
+    over = true;
+    kept = (winner ?? ranked.first).url;
+    for (final e in opened.entries) {
+      if (e.key != kept) Lane.shared.discard(e.value);
     }
     health.step('race');
     raceIn ??= startClock.elapsed;
@@ -1917,14 +1984,7 @@ class WatchPageState extends State<WatchPage> {
 
   // Every copy is queued for a check as soon as the list arrives (a first byte each); only those
   // that matter run ([_nextChecks]).
-  // Of the copies Play would start on, how many are raced ([raceStart]), and how many of those are
-  // read at once.
-  static const _raceAmong = 6;
-  static const _raceAtOnce = 3;
 
-  // How many light copies lead the order ([ask]): those Play started on, none when it started on
-  // one known to be good, or picked.
-  int lightCopies = 0;
   final _checkQueue = <(s.Stream, Completer<bool?>)>[];
   int _checking = 0;
 
@@ -1949,9 +2009,10 @@ class WatchPageState extends State<WatchPage> {
     _nextChecks();
   }
 
-  // Only the checks that matter run: the copy opening (a host that isn't there is left at once),
-  // and once the film shows, the copies Auto could step up to ([stepUpCopies]), [_upAtOnce] at a
-  // time. Every other copy waits, unchecked, and can still be chosen from the Quality list: on a
+  // Only the checks that matter run: once the film shows, the copies Auto could step up to
+  // ([stepUpCopies]), [_upAtOnce] at a time. None before: a check of the copy opening, or of
+  // another on its host or debrid account, takes the connections its start needs (a first
+  // picture 3 s later in lane_start_test). A copy that won't open shows itself by not starting. Every other copy waits, unchecked, and can still be chosen from the Quality list: on a
   // slower line, checking them all would share it with the film. Asked again every few seconds
   // ([adapt]), as the speed and the copy playing change. One check at a time on a debrid account
   // (tester.dart's nextCheck): the service counts every connection to it, the film's own too, and
@@ -1959,7 +2020,7 @@ class WatchPageState extends State<WatchPage> {
   // with the films' connections (FastLane.check).
   void _nextChecks() {
     final up = {for (final x in stepUpCopies()) x.url};
-    bool wanted(s.Stream x) => x.url == stream?.url || up.contains(x.url);
+    bool wanted(s.Stream x) => up.contains(x.url);
     while (_checking < _upAtOnce) {
       final jobs = [
         for (final (k, j) in _checkQueue.indexed)
@@ -1999,7 +2060,16 @@ class WatchPageState extends State<WatchPage> {
                       info.languages.intersection(language).isNotEmpty))
             (x, info),
     ];
-    return upCopies(web, playing, speed: speed, minutes: minutes, most: sharpest);
+    return upCopies(
+      [
+        for (final c in web)
+          if (fetchableAhead(c.$1) && !notReady.contains(c.$1.url)) c,
+      ],
+      playing,
+      speed: speed,
+      minutes: minutes,
+      most: sharpest,
+    );
   }
 
   // Checks under way on each debrid account, or address whose links' landing isn't known yet.
@@ -2252,9 +2322,16 @@ class WatchPageState extends State<WatchPage> {
     // taken over, as the one before plays on from its own until then.
     if (throughLane) pendingLane = address;
     if (!switching) Lane.shared.keepOnly(address);
-    stall = Timer(current.kind == 'torrent' ? _torrentStalled : _stalled, () {
-      if (!started && mounted) skipStream('It took too long to start');
-    });
+    stall = Timer(
+      switching
+          ? (current.kind == 'torrent' ? _torrentSwitchStalled : _switchStalled)
+          : current.kind == 'torrent'
+          ? _torrentStalled
+          : _stalled,
+      () {
+        if (!started && mounted) skipStream('It took too long to start');
+      },
+    );
     // A slow start isn't waited out when a tested copy is faster (switchIfSlow).
     Timer(slowStart, () => switchIfSlow(run));
     // A new copy opens with no subtitle of ours in the player, and mpv draws none of its own
@@ -2660,7 +2737,8 @@ class WatchPageState extends State<WatchPage> {
     if (state.duration == Duration.zero) return;
     if (state.duration - state.position > const Duration(minutes: 3)) return;
     askedNext = true;
-    StreamsAhead.ask(app.api, m, next);
+    // The list only: copies are tested when a page opens, or at Play.
+    StreamsAhead.ask(app.api, m, next, test: false);
   }
 
   // Every second: which of the buttons the film's place calls for.
@@ -3148,6 +3226,36 @@ class WatchPageState extends State<WatchPage> {
       firstPicture: health.firstPicture,
       stallShare: enough ? health.stallShare : null,
       steps: health.steps,
+    );
+  }
+
+  // The copy Auto would start on: the sharpest the connection's speed carries, from the web
+  // copies in the sound language wanted (and the same release as the episode before, when
+  // there's one), that this device decodes. Null when the speed or the sizes aren't known yet.
+  //
+  // A copy whose host is known to be slower than it needs, with room to spare, doesn't fit, however
+  // fast the line (bestFor's hostOf, [weighing]'s hostSpeed).
+  s.Stream? autoStart(List<s.Stream> ranked, [Weighing? weighing]) {
+    final speed = app.netSpeed.value, minutes = viewing.minutes;
+    if (speed == null || speed <= 0 || minutes == null || minutes <= 0) return null;
+    final wanted = viewing;
+    final binge = params['binge'];
+    var copies = [
+      for (final x in ranked)
+        if (x.kind != 'torrent' && x.addon != 'This device')
+          if (StreamInfo.of(x) case final info
+              when (decodes?.call(info) ?? true) && heardWell(info, wanted))
+            (x, info),
+    ];
+    if (binge != null && copies.any((c) => c.$1.bingeGroup == binge)) {
+      copies = copies.where((c) => c.$1.bingeGroup == binge).toList();
+    }
+    return bestFor(
+      copies,
+      speed,
+      minutes,
+      most: sharpest,
+      hostOf: (weighing ?? Weighing(verdictOf: app.tester.of, hosts: app.hosts)).hostSpeed,
     );
   }
 

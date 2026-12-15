@@ -221,12 +221,14 @@ class StreamsAhead {
         if (s.playsHere && s.addon != 'This device') s,
     ]);
     unawaited(_peekStart(movie, ep, ranked, weighing));
-    // The copy Play would start on; while nothing is tested good yet, the first light one not
-    // tested yet (Weighing.lightStart: Play starts on those), else the best one not tested yet
-    // (a copy found bad or slow is never warmed).
+    // The copy Play would start on: one known good, else the sharpest the measured speed carries
+    // (Weighing.speedStart, as the player's autoStart), else with no speed known the first light
+    // one (lightStart), else the best one; never one found bad or slow.
     bool untested(Stream s) => s.kind != 'torrent' && weighing.rating(s) == null;
+    final bySpeed = weighing.speedStart(ranked);
     final start =
         weighing.startOn(ranked) ??
+        (bySpeed != null && untested(bySpeed) ? bySpeed : null) ??
         weighing.lightStart(ranked).where(untested).firstOrNull ??
         ranked.where(untested).firstOrNull;
     if (start != null) await _warmCopy(movie, ep, start, weighing);

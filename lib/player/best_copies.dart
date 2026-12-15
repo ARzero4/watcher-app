@@ -257,6 +257,24 @@ class Weighing {
         .firstOrNull;
   }
 
+  // The copy Play starts on when none is known to start well ([startOn]) and the speed is known:
+  // the sharpest web copy the measured speed carries (stream_info.dart's bestFor), as the player's
+  // autoStart, of those this viewer can use, from [binge]'s release while it's offered. Null with
+  // no speed or length known, or no sizes.
+  Stream? speedStart(List<Stream> ranked, {String? binge}) {
+    final speed = viewing.speed, minutes = viewing.minutes;
+    if (speed == null || speed <= 0 || minutes == null || minutes <= 0) return null;
+    var copies = [
+      for (final s in ranked)
+        if (s.kind != 'torrent' && s.addon != 'This device' && s.playsHere && !dead(s))
+          if (StreamInfo.of(s) case final i when suits(i)) (s, i),
+    ];
+    if (binge != null && copies.any((c) => c.$1.bingeGroup == binge)) {
+      copies = copies.where((c) => c.$1.bingeGroup == binge).toList();
+    }
+    return bestFor(copies, speed, minutes, hostOf: hostSpeed);
+  }
+
   // The copies Play starts on when none is known to start well ([startOn]): light ones, so the
   // film starts quickly on any line, a few read at a time; Auto then climbs to sharper ones while
   // it plays, straight to the sharpest the speed carries (watch_page.dart's adapt, upCopies). 720p
@@ -415,45 +433,26 @@ Future<int> testBeforePlay(
   return spent;
 }
 
-// How long a better-ranked copy raced at Play ([better]) is waited for, once [other] has passed
-// (tester.dart's race): a moment, and only when [better] is clearly the better copy by what it
-// offers (its name's score a fair way ahead, as a better picture or the language wanted is), not
-// by what the race itself has just read of each. Otherwise the one that passed plays at once.
-Duration raceLead(Weighing w, Stream better, Stream other) =>
-    bestScore(StreamInfo.of(other), w.viewing) - bestScore(StreamInfo.of(better), w.viewing) >=
-        _clearlyBetter
-    ? const Duration(milliseconds: 1500)
-    : Duration.zero;
-
-const _clearlyBetter = 40;
-
 // --- The short list ---
 
 // A copy on a short list, with where it is in the player's order and, for those folded away,
 // why.
 typedef Listed = ({int index, Stream stream, StreamInfo info, String? why});
 
-// The copies that would play well, best first, and the rest, folded under "Show N more": those
-// not answering, too slow here, cinema recordings, those this phone would stutter on, and the
-// same file from another add-on. A torrent nobody shares isn't listed at all, nor a stream found
-// to be one the player can't show (a protected one). [playing] is the
-// index of the copy playing, which always stays on the list. [gone] says a copy didn't answer or
-// wouldn't play; [waiting], one still being checked, left out until it answers. For downloads
-// ([forPlay] false), the speed doesn't fold a copy away.
+// The copies that would play well, best first, and the rest, folded under "Show N more", each
+// with why: one the player can't show (a protected stream), a torrent nobody shares, those not
+// answering, too slow here, cinema recordings, those this phone would stutter on, and the same
+// file from another add-on. No copy ever leaves the list: one still being checked is listed as
+// any other. [playing] is the index of the copy playing, always first. [gone] says a copy didn't
+// answer or wouldn't play. For downloads ([forPlay] false), the speed doesn't fold a copy away.
 ({List<Listed> best, List<Listed> more}) shortList(
   List<Stream> copies,
   Weighing w, {
   int? playing,
   bool Function(Stream)? gone,
-  bool Function(Stream)? waiting,
   bool forPlay = true,
 }) {
-  final all = [
-    for (final (i, s) in copies.indexed)
-      if (i == playing ||
-          (s.playsHere && !((s.kind == 'torrent' && w.dead(s)) || (waiting?.call(s) ?? false))))
-        (i, s, StreamInfo.of(s)),
-  ];
+  final all = [for (final (i, s) in copies.indexed) (i, s, StreamInfo.of(s))];
   final scores = {for (final c in all) c.$1: w.score(c.$2, c.$3)};
   all.sort((a, b) {
     if (a.$1 == playing) return -1;
@@ -462,6 +461,8 @@ typedef Listed = ({int index, Stream stream, StreamInfo info, String? why});
     return by != 0 ? by : a.$1 - b.$1;
   });
   String? why(Stream s, StreamInfo i) {
+    if (!s.playsHere) return 'Can’t play in Watcher';
+    if (s.kind == 'torrent' && w.dead(s)) return 'Nobody is sharing it';
     if (w.dead(s) || (gone?.call(s) ?? false)) return 'Not answering';
     if (i.camera) return 'Cinema recording';
     if (!(w.viewing.decodes?.call(i) ?? true)) return 'May stutter on this phone';

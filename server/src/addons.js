@@ -35,8 +35,9 @@ const FAILED_CACHE_SECONDS = 3 * 60
 const GRACE_MS = 1000
 // Except for an add-on still asking that the viewer has lately played from (the app says, by
 // name), or that has lately answered with something to play most times it was asked: those
-// have up to this long after the first, so a slow one the viewer relies on isn't left out.
-const LONG_GRACE_MS = 3000
+// may have up to this long after the first. The same second as the rest since 15 Dec: as in
+// 1.0.18, Play waits no longer for any add-on (the later answers are still kept for next time).
+const LONG_GRACE_MS = GRACE_MS
 const RATE_ANSWERS = 10 // an add-on's latest answers counted for its rate
 const RATE_LEAST = 3 // fewer than this tells nothing
 const RATE_MOST = 0.6 // the share with something to play that earns the longer grace

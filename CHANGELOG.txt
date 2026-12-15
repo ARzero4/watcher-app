@@ -3,6 +3,17 @@ What's new in Watcher
 Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
 
 
+1.0.26  (16 December)
+
+- Films start the way they did in 1.0.18: Watcher tries the best three copies a moment apart
+  and plays the first that answers, on the sharpest copy your connection carries.
+- A film playing well is only left for a better copy that has already shown it plays, and
+  torrents can be that copy too. If a new copy still won't start, the film goes back to the one
+  that was playing within seconds.
+- The loading circle no longer stays over a film that's playing.
+- Every copy stays in the Quality list.
+
+
 1.0.25  (15 December)
 
 - While a film plays, Watcher moves straight to the best quality your connection can carry,

@@ -168,104 +168,77 @@ class Play {
   final tester = Tester(run: testCopy);
   final checks = <String, Future<bool?>>{};
   final _queue = <(s.Stream, Completer<bool?>)>[];
+  // Checks under way (checkNow runs one on demand); only counted, as nothing waits on them here.
+  // ignore: unused_field
   int _checking = 0;
   final _checkingOn = <String, int>{};
   String? playing;
   bool shown = false;
 
-  // raceStart: every copy read at once (the best-ranked through the lane), within each host's
-  // and debrid account's limits.
+  // raceStart, as the player's (1.0.18's): the best three, a quarter second apart, a web file
+  // opened through the lane with its host's answer alone; the first to answer well plays.
   Future<List<s.Stream>> raceStart(List<s.Stream> ranked) async {
     final first = ranked.first;
-    // A two-hour film: what each copy needs is known from its size.
-    final w = Weighing(viewing: const Viewing(minutes: 120), verdictOf: tester.of);
-    if (w.passes(first)) return ranked;
-    final all = [
-      for (final x in ranked.take(64))
-        if (Tester.testable(x) && (x == first || !Tester.uncached(x))) x,
-    ];
-    if (all.length < 2) return ranked;
-    final over = Completer<void>();
-    final throughLane = first.kind == 'file' && !first.live;
-    String? firstLane;
+    if (tester.of(first.url)?.alive == true) return ranked;
+    final top = raceTop(
+      ranked,
+      3,
+      (x) => Tester.testable(x) && !tester.knownDead(x.url) && (x == first || !Tester.uncached(x)),
+    );
+    if (top.length < 2) return ranked;
+    final opened = <String, String>{};
+    var over = false;
+    String? kept;
     Future<Verdict> look(s.Stream x) async {
-      if (x != first || !throughLane) {
+      // Only the best-ranked web file through the lane; the others, and lists, a small read.
+      if (x != first || x.kind != 'file' || !x.url.startsWith('http') || x.live) {
+        // On a debrid account, counted with the lane's connections (roomFor), so the race never
+        // takes the account past its most.
         final got = await roomFor(x.url, 1, wait: const Duration(seconds: 4));
-        if (got == null || over.isCompleted) {
-          if (got != null) roomBack(x.url, got);
-          return Verdict(at: DateTime.now());
-        }
+        if (got == null) return Verdict(at: DateTime.now());
         try {
-          return await quickRead(x, bytes: 512 * 1024, need: w.need(x), stop: over.future);
+          return await quickRead(x, bytes: 64 * 1024);
         } finally {
           roomBack(x.url, got);
         }
       }
-      final lane = await Lane.shared.open(x.url, x.headers, resume: resume);
+      final unknown = checkKey(x.url)?.startsWith('?') ?? false;
+      final lane = await Lane.shared.open(
+        x.url,
+        x.headers,
+        resume: resume,
+        need: unknown ? total ~/ (120 * 60) : null,
+      );
+      final tookIt = lane.address != x.url;
+      if (tookIt) {
+        if (over && kept != x.url) {
+          Lane.shared.discard(lane.address);
+        } else {
+          opened[x.url] = lane.address;
+        }
+      }
       final heard = lane.heard;
-      if (lane.address == x.url) {
-        return heard == null
-            ? Verdict(at: DateTime.now())
-            : Verdict.fromAnswer(heard, at: DateTime.now());
-      }
-      if (over.isCompleted) {
-        Lane.shared.discard(lane.address);
-        return Verdict(at: DateTime.now(), alive: true, answer: heard);
-      }
-      firstLane = lane.address;
-      final v = await quickRead(
-        x,
-        bytes: 512 * 1024,
-        need: w.need(x),
-        stop: over.future,
-        via: lane.address,
-      );
-      final done = Verdict(
-        at: DateTime.now(),
-        alive: heard == null ? v.alive : !(heard.gone || heard.html),
-        parts: heard?.parts ?? true,
-        bytes: heard?.total,
-        speed: v.speed,
-        atLeast: true,
-        firstByte: heard?.waited ?? v.firstByte,
-        read: v.read,
-        answer: heard,
-        landed: lane.landed?.toString(),
-      );
-      if (!startsWell(done, w.need(x)) && !over.isCompleted) {
-        firstLane = null;
-        Lane.shared.discard(lane.address);
-      }
-      return done;
+      if (heard != null) return Verdict.fromAnswer(heard, at: DateTime.now());
+      return Verdict(at: DateTime.now(), alive: tookIt ? true : null);
     }
 
-    final s.Stream? winner;
-    try {
-      winner = await race(
-        all,
-        look,
-        need: w.need,
-        keyOf: (x) => raceKey(x.url, landed: tester.of(x.url)?.landed),
-        most: raceMost,
-        slots: (x) => x == first && throughLane ? Tester.perAccount : 1,
-        leadOver: (better, x) => raceLead(w, better, x),
-        found: (x, v) {
-          tester.raced(x, v);
-          final a = v.answer;
-          if (a != null) heardFrom[x.url] = a;
-          final alive = v.alive;
-          if (alive == null) return;
-          checks[x.url] ??= Future<bool?>.value(alive);
-          answered[x.url] = alive;
-        },
-      );
-    } finally {
-      if (!over.isCompleted) over.complete();
-    }
-    if (winner != first) {
-      final opened = firstLane;
-      if (opened != null) Lane.shared.discard(opened);
-      if (throughLane) Lane.shared.stopOpening([first.url]);
+    final winner = await race(
+      top,
+      look,
+      found: (x, v) {
+        tester.raced(x, v);
+        final a = v.answer;
+        if (a != null) heardFrom[x.url] = a;
+        final alive = v.alive;
+        if (alive == null) return;
+        checks[x.url] ??= Future<bool?>.value(alive);
+        answered[x.url] = alive;
+      },
+    );
+    over = true;
+    kept = (winner ?? ranked.first).url;
+    for (final e in opened.entries) {
+      if (e.key != kept) Lane.shared.discard(e.value);
     }
     if (winner == null) return ranked;
     return [winner, ...ranked.where((x) => x != winner)];
@@ -283,20 +256,9 @@ class Play {
     _nextChecks();
   }
 
-  // As the player: only the copy opening is checked (copies to step up to come later, once
+  // As the player: nothing is checked while a copy opens (copies to step up to come later, once
   // the film plays, and none of them here).
-  void _nextChecks() {
-    while (_checking < 3) {
-      final jobs = [
-        for (final (k, j) in _queue.indexed)
-          if (j.$1.url == playing) k,
-      ];
-      if (jobs.isEmpty) return;
-      final i = nextCheck([for (final k in jobs) _queue[k].$1.url], _checkingOn);
-      if (i == null) return;
-      _runCheck(_queue.removeAt(jobs[i]));
-    }
-  }
+  void _nextChecks() {}
 
   Future<bool?> checkOne(s.Stream x) => s.checkStream(
     x,
@@ -354,6 +316,8 @@ class Play {
           x.headers,
           known: s.laneKnows(heardFrom[x.url]),
           resume: resume,
+          // As the player's load(): what a two-hour film of its size needs a second.
+          need: total ~/ (120 * 60),
         );
         final heard = lane.heard;
         if (heard != null) heardFrom[x.url] = heard;

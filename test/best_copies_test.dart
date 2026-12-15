@@ -312,8 +312,10 @@ void main() {
         crawl.url: slow(),
         nobody.url: gone(),
       });
-      final list = shortList(all, w, gone: (s) => s == down, waiting: (s) => s == checking);
-      expect([for (final c in list.best) c.stream], [best, other]);
+      final list = shortList(all, w, gone: (s) => s == down);
+      // No copy leaves the list: one still being checked is listed as any other.
+      expect([for (final c in list.best) c.stream], unorderedEquals([best, other, checking]));
+      expect(list.best.first.stream, best);
       expect(
         {for (final c in list.more) c.stream: c.why},
         {
@@ -321,15 +323,17 @@ void main() {
           crawl: 'May pause to load',
           cam: 'Cinema recording',
           down: 'Not answering',
+          nobody: 'Nobody is sharing it',
         },
       );
+      expect(list.best.length + list.more.length, all.length);
       // The index is the player's own, for choosing.
       expect(list.best.first.index, all.indexOf(best));
       // The one playing always shows, first, whatever it is.
-      final playing = shortList(all, w, playing: all.indexOf(cam), waiting: (s) => s == checking);
+      final playing = shortList(all, w, playing: all.indexOf(cam));
       expect(playing.best.first.stream, cam);
       // Downloads don't fold a copy away for its speed.
-      final saving = shortList(all, w, forPlay: false, waiting: (s) => s == checking);
+      final saving = shortList(all, w, forPlay: false);
       expect([for (final c in saving.best) c.stream], contains(crawl));
     });
 

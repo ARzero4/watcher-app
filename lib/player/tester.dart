@@ -1295,145 +1295,58 @@ bool startsWell(Verdict? v, double? need) {
   return s != null && s >= n * hostMargin;
 }
 
-// Play pressed: every copy is asked at once, each with a small read ([look]), within what each
-// host allows at once: [keyOf] says what a copy's connections count under (its debrid account, the
-// host its link lands on), [most] how many reads that allows at once (null: no limit). The rest of
-// a host's copies follow as its reads end. A copy passes when its read says so ([startsWell], with
-// [need]). The best-ranked copy that passes plays as soon as every copy ranked above it has been
-// heard of, or has had its head start over it: [leadOver] (a better copy, the one that passed;
-// best_copies.dart's raceLead: a moment, and only for a copy clearly better), or with none given,
-// until [limit]. By [limit], the best-ranked one that passed; with none, the one that came nearest
-// to what it needs of those that answered; null with none answering. Each answer goes to [found].
-// [slots]: how many of its key's places a copy's read takes (one opened through the fast lane, which
-// may read it over several connections, takes them all); one by default. [atOnce]: how many reads
-// run at once in all, whatever their keys allow (null: no such limit), so a slow line isn't
-// shared between many copies' reads.
+// Play pressed with nothing tested yet: the best copies are asked at once, Happy Eyeballs
+// fashion (RFC 8305): the first straight away, the next [gap] later, the one after [gap] after
+// that, each with a light look ([look]: a web file opened as it would play, its host's answer
+// alone). The first that answers well plays; copies not yet asked by then aren't. Each answer
+// goes to [found], the winner's or not. Null when none answers well within [limit]: the film then
+// opens as it always has. (As 1.0.18 did: deciding at once is what made it start quickly.)
 Future<Stream?> race(
   List<Stream> copies,
   Future<Verdict> Function(Stream) look, {
+  Duration gap = const Duration(milliseconds: 250),
   Duration limit = const Duration(seconds: 5),
-  double? Function(Stream)? need,
-  String? Function(Stream)? keyOf,
-  int? Function(String key)? most,
-  int Function(Stream)? slots,
-  Duration Function(Stream better, Stream passed)? leadOver,
   void Function(Stream, Verdict)? found,
-  int? atOnce,
 }) {
   if (copies.isEmpty) return Future.value();
   final won = Completer<Stream?>();
-  final clock = Stopwatch()..start();
-  Timer? again;
-  final heard = <int, Verdict>{};
-  final waiting = [for (var i = 0; i < copies.length; i++) i];
-  final running = <String, int>{};
-  var busy = 0;
-  Timer? timer;
-  void win(Stream? s) {
-    if (won.isCompleted) return;
-    timer?.cancel();
-    again?.cancel();
-    won.complete(s);
+  var left = copies.length;
+  void lost() {
+    if (--left == 0 && !won.isCompleted) won.complete(null);
   }
 
-  bool ok(int i) => startsWell(heard[i], need?.call(copies[i]));
-  // Of those that answered, the one that came nearest to what it needs; the best ranked first
-  // where that can't be told.
-  Stream? nearest() {
-    int? best;
-    double ratio(int i) {
-      final v = heard[i]!, n = need?.call(copies[i]) ?? v.need, s = v.speed;
-      return n == null || n <= 0 || s == null ? 0 : s / n;
-    }
-
-    for (final i in heard.keys.toList()..sort()) {
-      if (heard[i]!.alive != true) continue;
-      if (best == null || ratio(i) > ratio(best)) best = i;
-    }
-    return best == null ? null : copies[best];
-  }
-
-  void decide({bool end = false}) {
-    if (won.isCompleted) return;
-    for (var i = 0; i < copies.length; i++) {
-      if (!heard.containsKey(i) || !ok(i)) continue;
-      // The best-ranked that passed: better ones not heard of yet are waited for while their
-      // head start over it lasts.
-      var hold = Duration.zero;
-      if (!end) {
-        for (var j = 0; j < i; j++) {
-          if (heard.containsKey(j)) continue;
-          final lead = leadOver?.call(copies[j], copies[i]) ?? limit;
-          if (lead > hold) hold = lead;
-        }
+  for (final (i, s) in copies.indexed) {
+    Future<void>.delayed(gap * i, () async {
+      if (won.isCompleted) return lost();
+      Verdict v;
+      try {
+        v = await look(s);
+      } on Object {
+        return lost();
       }
-      final left = hold - clock.elapsed;
-      if (left <= Duration.zero) return win(copies[i]);
-      again?.cancel();
-      again = Timer(left, decide);
-      return;
-    }
-    if (end || heard.length == copies.length) win(nearest());
+      found?.call(s, v);
+      if (v.alive == true && !won.isCompleted) won.complete(s);
+      lost();
+    });
   }
-
-  void pump() {
-    for (var k = 0; k < waiting.length && !won.isCompleted;) {
-      if (atOnce != null && busy >= atOnce) return;
-      final s = copies[waiting[k]];
-      final key = keyOf?.call(s);
-      final cap = key == null ? null : most?.call(key);
-      final taking = cap == null ? 1 : min(max(1, slots?.call(s) ?? 1), cap);
-      final now = key == null ? 0 : running[key] ?? 0;
-      if (key != null && cap != null && now > 0 && now + taking > cap) {
-        k++;
-        continue;
-      }
-      final i = waiting.removeAt(k);
-      if (key != null) running[key] = now + taking;
-      busy++;
-      unawaited(() async {
-        Verdict v;
-        try {
-          v = await look(s);
-        } on Object {
-          v = Verdict(at: DateTime.now());
-        }
-        if (key != null) running[key] = running[key]! - taking;
-        busy--;
-        heard[i] = v;
-        found?.call(s, v);
-        decide();
-        pump();
-      }());
-    }
-  }
-
-  timer = Timer(limit, () => decide(end: true));
-  pump();
-  return won.future;
+  return won.future.timeout(limit, onTimeout: () => null);
 }
 
-// What a copy's reads at Play count under, for [race]'s limits ([raceMost]): its debrid account,
-// wherever its link comes from; an address not yet seen to land anywhere, which may be a resolver
-// for one; or else the host its link lands on ([landed], when a read has seen it).
-String? raceKey(String url, {String? landed}) {
-  final account = debridOf(url);
-  if (account != null) return 'debrid:$account';
-  final unknown = checkKey(url);
-  if (unknown != null) return unknown;
-  final host = Hosts.hostOf(landed ?? url);
-  return host == null ? null : 'host:$host';
-}
-
-// How many reads at Play run at once under a [raceKey]: a debrid account's few connections
-// ([Tester.perAccount]); one at a time at an address whose links' landing isn't known yet, until
-// the first says whether they land on a debrid account; on a host that refused more than so many
-// connections, what it allowed (fast_lane.dart's learned limit); anywhere else, no limit.
-int? raceMost(String key) {
-  if (key.startsWith('debrid:')) return Tester.perAccount;
-  if (key.startsWith('?')) return 1;
-  if (key.startsWith('host:')) return limitAt('https://${key.substring(5)}/');
-  return null;
+// The copies raced at Play: the best [most] of [ranked] that may be ([ok]), none two from the same
+// source (its debrid account, a resolver whose links' landing isn't known yet, or its host), as a
+// debrid service counts every connection and bans an account that opens too many, and a host
+// shared would only race itself. When the best share one, the next from elsewhere fill in, from
+// as far as the first [within].
+List<Stream> raceTop(List<Stream> ranked, int most, bool Function(Stream) ok, {int within = 12}) {
+  final seen = <String>{};
+  final top = <Stream>[];
+  for (final x in ranked.take(within)) {
+    if (top.length >= most) break;
+    if (ok(x) && seen.add(checkKey(x.url) ?? debridOf(x.url) ?? Hosts.hostOf(x.url) ?? x.url)) {
+      top.add(x);
+    }
+  }
+  return top;
 }
 
 // Room for [want] connections of a read made outside the fast lane (a test's), on the debrid
