@@ -2409,6 +2409,42 @@ test('an add-on answering only links doesn’t start the grace: playable copies 
   assert.deepEqual(found.streams.map((s) => s.addon).sort(), ['Links', 'Real'])
 })
 
+test('a look a second later joins an add-on still asking, and takes its answer once kept', async () => {
+  const { gather } = await import('../src/addons.js')
+  const { openDb } = await import('../src/db.js')
+  const { store } = openDb(':memory:')
+  await store.write('watcher:addons', [
+    addonAt('quick', 'quick.example', film('Quick')),
+    addonAt('slow', 'slow.example', film('Slow')),
+  ])
+  let slowAsked = 0
+  const net = {
+    lookup: PUBLIC,
+    fetch: async (url) => {
+      const host = new URL(url).hostname
+      if (host === 'quick.example') return answer({ streams: [{ url: 'https://cdn.example/quick.mp4' }] })
+      if (host === 'slow.example') {
+        slowAsked++
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        return answer({ streams: [{ url: 'https://cdn.example/slow.mp4' }] })
+      }
+      return new Response(null, { status: 206 })
+    },
+  }
+  const deps = { store, net, secret: 's'.repeat(40), grace: 30, apart: true, defer: (w) => w.catch(() => {}) }
+  const names = async () => (await within(2000, gather('movie', 'tt42', deps))).streams.map((s) => s.addon)
+  // The first look comes back with the quick one; the slow one goes on asking behind it.
+  assert.deepEqual(await names(), ['Quick'])
+  // A second look while it's still asking joins that ask: the add-on is asked once.
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  await names()
+  assert.equal(slowAsked, 1)
+  // Once it has answered, the next look has it, from what was kept.
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  assert.deepEqual((await names()).sort(), ['Quick', 'Slow'])
+  assert.equal(slowAsked, 1)
+})
+
 test('a slow add-on that mostly has something to play, or that the viewer played from, gets a longer grace', async () => {
   const { gather, answersMostly, playedFrom } = await import('../src/addons.js')
   const { openDb } = await import('../src/db.js')

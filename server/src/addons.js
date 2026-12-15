@@ -35,8 +35,10 @@ const FAILED_CACHE_SECONDS = 3 * 60
 const GRACE_MS = 1000
 // Except for an add-on still asking that the viewer has lately played from (the app says, by
 // name), or that has lately answered with something to play most times it was asked: those
-// may have up to this long after the first. The same second as the rest since 15 Dec: as in
-// 1.0.18, Play waits no longer for any add-on (the later answers are still kept for next time).
+// may have up to this long after the first. Since 16 Dec the same second as the rest: the list
+// comes back quickly, a slower add-on goes on asking behind it (up to ANSWER_MS), and the app asks
+// again each second for five (watch_page.dart's askMore), taking its answer as soon as it's kept.
+// A second ask while an add-on is still asking joins that ask (asksUnderWay), never a new one.
 const LONG_GRACE_MS = GRACE_MS
 const RATE_ANSWERS = 10 // an add-on's latest answers counted for its rate
 const RATE_LEAST = 3 // fewer than this tells nothing
@@ -765,12 +767,28 @@ const roomFor = (left) => ({ languages: {}, left })
 // in the cache can't be told from nothing there, so answers are stored in `{ value }`. A failure
 // is kept too, as `{ failed: true }`, for FAILED_CACHE_SECONDS; asking afresh skips both. Asked
 // afresh and failing, a good answer kept from before is better than none: it's given, and kept.
-async function ask(addon, resource, type, id, cached, deps) {
+// Asks under way, by answer key: a look while an add-on is still asking for the same title (the
+// app asking again a second later) waits on that ask rather than starting another.
+const asksUnderWay = new Map()
+
+function ask(addon, resource, type, id, cached, deps) {
   if (cached && !deps.fresh) {
-    if (cached.failed) throw new AddonError('The add-on failed a moment ago.')
-    return cached.value
+    if (cached.failed) return Promise.reject(new AddonError('The add-on failed a moment ago.'))
+    return Promise.resolve(cached.value)
   }
   const key = answerKey(addon, resource, type, id)
+  const under = asksUnderWay.get(key)
+  if (under) return under
+  const asked = askNow(addon, resource, type, id, cached, deps, key)
+  asksUnderWay.set(key, asked)
+  const done = () => {
+    if (asksUnderWay.get(key) === asked) asksUnderWay.delete(key)
+  }
+  asked.then(done, done)
+  return asked
+}
+
+async function askNow(addon, resource, type, id, cached, deps, key) {
   let answer, list
   try {
     const address = resourceAddress(addon, resource, type, id)
