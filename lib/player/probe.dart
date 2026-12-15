@@ -64,6 +64,13 @@ class HostAnswer {
   bool get trouble => gone || timedOut;
 }
 
+// An add-on's way of saying a link won't play: a short clip in the film's place ("link expired",
+// "not cached yet", "wrong IP", "too many requests", as ElfHosted documents its own), with a
+// normal answer. A copy the add-on listed as a film ([listed] bytes, over 200 MB) whose host sends
+// a file under a tenth of that ([total]) is one of those, not the film.
+bool placeholder(int? total, int? listed) =>
+    total != null && listed != null && listed > 200 * 1000 * 1000 && total < listed / 10;
+
 // Connections kept open between checks, so checking several copies on one host (or the same
 // copy again a little later) needs no new handshake. Answers come as they are: a host asked for
 // compressed answers may compress a film, so none is asked for.

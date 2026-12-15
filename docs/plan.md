@@ -3280,3 +3280,31 @@ Found while testing 1.0.26 (16 Dec, lane_start_test):
   account, the next from elsewhere fill in (from the first 12).
 - Nothing is checked while a copy opens: a check of the copy opening took the connections its
   start needed.
+
+## Decided 16 Dec, for 1.0.27 (from reports/Fast reliable source picking.md)
+
+- The server answers after 1 s; a slower add-on goes on asking and a repeat ask joins it
+  (asksUnderWay). The app asks again each second for 5 s and adds what's new (askMore).
+- Start headroom: a film starts on a copy needing at most 60% of the measured speed, 50% past
+  25 Mbps (remux peaks); Auto moves up as it plays, proven first.
+- A short clip in the film's place (an add-on's "link expired / not cached" video) is skipped:
+  a file under a tenth of the size listed (over 200 MB), or a length under half the running time
+  and under 5 minutes (placeholder, onStarted).
+- 8 s to the first picture when other copies wait (20 s for the last one).
+- A struggling film moves down without the proof an up-move needs (moveWhenReady's down).
+- No loading circle while the film's time moves (filmMoving).
+- Audio has its own button beside Subtitles.
+- Start log on each device (starts.json, the last 100, hosts only): timings, the copy, what was
+  passed over and why.
+- The next episode's list asked 10 minutes before the end.
+
+## Planned next, from the report (not built)
+
+- Deadlines by stage: 3 s with no first byte, then the next copy; a 20 s total before showing the
+  list with the failures marked, and a visible Skip during a start.
+- Rank by what this device decodes: Dolby Vision profile 5 without gpu-next, AV1 on boxes with
+  no AV1 decoder, TrueHD-only sound, 4K on low-RAM boxes, lower.
+- Sustained speed for pricing heavy copies: at least 2 s and 4 MB, the lower of two moving
+  averages; in the first minute, a lighter copy if the buffer grows slower than real time.
+- A failed host demoted for the session and left out for 5 minutes.
+- Tune all of the above from the start log.

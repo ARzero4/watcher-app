@@ -347,6 +347,22 @@ bool playsAt(double need, double speed) => fitOf(need, speed).index <= Fit.fine.
 // eleven), so a copy whose bitrate only just fits under its host's speed stops to load.
 const hostMargin = 1.3;
 
+// How much of the measured speed a film may start on: a copy needing more than this share isn't
+// started on, as hosts are uneven and the line's best isn't what a host brings (a heavy copy
+// started on stuttered in 1.0.26). Auto moves up from there as the film plays.
+const startShare = 0.6;
+
+// Above this measured speed (25 Mbps, in bytes a second), copies are the heavy ones (remuxes),
+// whose bitrate peaks far above their average: a half of the speed, not [startShare].
+const heavyFrom = 25e6 / 8;
+const heavyShare = 0.5;
+
+// The speed a film's first copy is chosen by: [startShare] of the measured one ([heavyShare] on a
+// line past [heavyFrom]), as bestFor (which keeps a fifth spare itself) is given it scaled so a
+// copy fits only within that share.
+double startSpeed(double measured) =>
+    measured * (measured > heavyFrom ? heavyShare : startShare) / 0.8;
+
 // Whether a copy needing [need] bytes a second plays from a host known to bring [speed]: its
 // bitrate within the host's speed over [hostMargin].
 bool fitsHost(double need, double speed) => speed > 0 && need * hostMargin <= speed;

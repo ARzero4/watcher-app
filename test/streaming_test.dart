@@ -359,6 +359,28 @@ void main() {
       expect(startsWell(Verdict(at: DateTime.now(), alive: true), 1e6), isFalse);
     });
 
+    test('a film starts on a copy needing at most 60% of the measured speed', () {
+      const gb = 1000 * 1000 * 1000;
+      (Stream, StreamInfo) c(String name, int bytes) {
+        final s = Stream({'url': 'https://h.example/$name', 'name': 'Film $name', 'size': bytes});
+        return (s, StreamInfo.of(s));
+      }
+
+      // 100 minutes: 6 GB needs 1 MB/s, 12 GB 2 MB/s.
+      final copies = [c('720p', 3 * gb), c('1080p', 6 * gb), c('2160p', 12 * gb)];
+      String? start(double speed) => bestFor(copies, startSpeed(speed), 100)?.url.split('/').last;
+      // 2 MB/s measured: the 2 MB/s copy would only just fit; 60% of it is 1.2, so 1080p.
+      expect(start(2e6), '1080p');
+      // Past 25 Mbps (3.125 MB/s) only half: 3.4 MB/s gives 1.7, short of the 2 MB/s 4K copy;
+      // 4.1 MB/s gives 2.05, enough.
+      expect(start(3.4e6), '1080p');
+      expect(start(4.1e6), '2160p');
+      // 1.5 MB/s: 60% is 0.9, short of the 1 MB/s copy; 1.7 MB/s: 1.02, enough.
+      expect(start(1.5e6), '720p');
+      expect(start(1.7e6), '1080p');
+      expect(start(1e6), '720p');
+    });
+
     test('only sharper copies the speed carries are checked, sharpest first', () {
       const gb = 1000 * 1000 * 1000;
       (Stream, StreamInfo) c(String name, int bytes) {

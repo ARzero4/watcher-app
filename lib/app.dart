@@ -34,6 +34,7 @@ import 'player/hosts.dart';
 import 'player/net_speed.dart';
 import 'player/prefs.dart';
 import 'player/skip_store.dart';
+import 'player/start_log.dart';
 import 'player/sound_order.dart';
 import 'player/tester.dart';
 import 'player/torrents.dart';
@@ -216,6 +217,8 @@ class App {
   );
   // Skip times found for series beyond the catalogue's, asked of the service per series.
   late final SkipStore skipStore = SkipStore(File('${store.file.parent.path}/skips.json'));
+  // How films started on this device lately (player/start_log.dart).
+  late final StartLog startLog = StartLog(File('${store.file.parent.path}/starts.json'));
 
   // The account's copy of the list and progress. A failure is tried again, 5 seconds on at
   // first, then twice as long each time, up to 5 minutes.

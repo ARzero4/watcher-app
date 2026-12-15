@@ -272,7 +272,7 @@ class Weighing {
     if (binge != null && copies.any((c) => c.$1.bingeGroup == binge)) {
       copies = copies.where((c) => c.$1.bingeGroup == binge).toList();
     }
-    return bestFor(copies, speed, minutes, hostOf: hostSpeed);
+    return bestFor(copies, startSpeed(speed), minutes, hostOf: hostSpeed);
   }
 
   // The copies Play starts on when none is known to start well ([startOn]): light ones, so the

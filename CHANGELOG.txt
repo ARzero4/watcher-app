@@ -3,6 +3,20 @@ What's new in Watcher
 Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
 
 
+1.0.27  (16 December)
+
+- More copies to choose from: the list comes back within a second and keeps filling in while
+  the film starts, as slower add-ons answer.
+- Fewer stutters: a film starts on a copy your connection carries with room to spare, then
+  moves up to a better one once it's proven to play.
+- A copy that's really a short "link expired" or "not cached" clip is skipped at once, and one
+  that won't start is left after 8 seconds when others are waiting.
+- A film that keeps stopping can move to a lighter copy again.
+- The loading circle never shows while the film is playing.
+- Audio has its own button in the player, beside Subtitles.
+- Watcher keeps a record of how each film started on this device, to find slow starts.
+
+
 1.0.26  (16 December)
 
 - Films start the way they did in 1.0.18: Watcher tries the best three copies a moment apart

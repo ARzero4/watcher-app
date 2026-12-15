@@ -1,7 +1,7 @@
 // Which of the player's buttons fit along its bottom row. A small window, a phone or a larger
 // display size has room for fewer; the ones left out first are also in the player's menu or have
-// keys of their own. Aspect ratio, Audio track and Previous episode aren't on the row at all
-// (the A key, the menu's Picture, Audio & subtitles and Episodes have them).
+// keys of their own. Aspect ratio and Previous episode aren't on the row at all (the A key, the
+// menu's Picture and Episodes have them). Audio has a button of its own beside Subtitles.
 
 // Each button's width, and the volume slider's when it slides out.
 const toolWidth = 44.0;
@@ -13,6 +13,7 @@ const timesWidth = 110.0;
 class BottomTools {
   const BottomTools({
     required this.subtitles,
+    required this.audio,
     required this.next,
     required this.sound,
     required this.skip,
@@ -21,7 +22,7 @@ class BottomTools {
     required this.times,
   });
 
-  final bool subtitles, next, sound, skip, pip;
+  final bool subtitles, audio, next, sound, skip, pip;
   // How wide the volume slider opens; 0 when there's no room for it.
   final double slider;
   // Whether the time sits in the row (it goes above the bar when the row is narrow).
@@ -33,7 +34,7 @@ class BottomTools {
       toolWidth * 3 +
       _gap +
       (times ? timesWidth : 0) +
-      [subtitles, next, sound, pip].where((b) => b).length * toolWidth +
+      [subtitles, audio, next, sound, pip].where((b) => b).length * toolWidth +
       (skip ? toolWidth * 2 : 0) +
       slider;
 }
@@ -61,6 +62,7 @@ BottomTools bottomTools({
 
   // Most wanted first.
   final subtitles = fits(true, toolWidth);
+  final audio = fits(true, toolWidth);
   final next = fits(hasNext, toolWidth);
   final sound = fits(true, toolWidth);
   final pip = fits((!phone || android) && !phoneHeld, toolWidth);
@@ -74,6 +76,7 @@ BottomTools bottomTools({
   }
   return BottomTools(
     subtitles: subtitles,
+    audio: audio,
     next: next,
     sound: sound,
     skip: skip,
