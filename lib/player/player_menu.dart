@@ -358,9 +358,9 @@ class _PlayerMenuState extends State<PlayerMenu> {
         Weighing.here(page.widget.slug, page.ep, viewing: viewing),
         playing: page.at,
         gone: (s) => page.broken.contains(s.url) || page.answered[s.url] == false,
-        waiting: (s) => !page.answered.containsKey(s.url),
+        waiting: (s) => page.checkingNow.contains(s.url),
       );
-      final waiting = page.order.where((s) => !page.answered.containsKey(s.url)).length;
+      final waiting = page.checkingNow.length;
       final auto = page.autoQuality;
       final topPick = list.best.firstOrNull?.index;
       final best = inBitrateOrder(list.best), more = inBitrateOrder(list.more);

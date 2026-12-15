@@ -1522,7 +1522,7 @@ String? checkKey(String url) {
 //
 // [beside]: the copy opening, before its first picture. None on its host or its debrid account
 // is checked yet: those would take the connections its start needs, and a host that takes only
-// a few would refuse the film's own. (The player checks only [checksBeforePicture] then.)
+// a few would refuse the film's own.
 int? nextCheck(List<String> urls, Map<String, int> running, {String? beside}) {
   for (final (i, url) in urls.indexed) {
     if (beside != null && sameSource(url, beside)) continue;
@@ -1531,10 +1531,6 @@ int? nextCheck(List<String> urls, Map<String, int> running, {String? beside}) {
   }
   return null;
 }
-
-// How many copies are checked before the first picture: the next one or two, so a copy to move
-// to is known if this one fails, and the rest only once the film shows.
-const checksBeforePicture = 2;
 
 // Whether two links share what a host counts: the same address (scheme, name and port), or the
 // same debrid account wherever their links land.

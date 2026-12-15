@@ -3227,3 +3227,12 @@ Plan, in order:
   never inside the page margin. Centring the text in the middle of the picture was tried and
   turned down (13 Dec). Phones keep their hero as it was.
 - Continue watching stays as it is (asked 13 Dec).
+
+## Decided 15 Dec, for 1.0.25
+
+- While a film plays, Auto moves straight to the sharpest copy the speed carries (adapt, most:
+  sharpest), not a size at a time as 1.0.24 did. The start stays on 720p (lightStart).
+- Copies are no longer all checked once the picture shows ("Checking 56 more…"): only the copy
+  opening, and once it plays, the sharper copies the speed carries (upCopies), sharpest first,
+  3 at a time, re-asked every 5 s as the speed changes; testAhead reads only those too. Others
+  stay unchecked and can still be chosen in the Quality list (it hides only those being checked).

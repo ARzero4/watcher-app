@@ -142,7 +142,6 @@ void main() {
       expect(nextCheck(waiting.sublist(1), {}, beside: 'https://c.real-debrid.com/d/9'), 2);
       expect(sameSource('https://cdn.example/1', 'https://cdn.example/2'), isTrue);
       expect(sameSource('https://cdn.example/1', 'http://cdn.example/1'), isFalse);
-      expect(checksBeforePicture, inInclusiveRange(1, 2));
     });
 
     test('a resolver’s links are checked one at a time until it’s known where they land', () {

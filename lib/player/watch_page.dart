@@ -363,6 +363,8 @@ class WatchPageState extends State<WatchPage> {
   Future<void> adapt() async {
     // The speed reading it follows can come back after the player closed.
     if (!mounted) return;
+    // The copies worth checking change with the speed and the copy playing (stepUpCopies).
+    _nextChecks();
     final current = stream, minutes = viewing.minutes;
     final now = DateTime.now();
     if (started && playing && current != null && current.addon != 'This device') {
@@ -442,16 +444,14 @@ class WatchPageState extends State<WatchPage> {
       }
       final loaded = await readAhead() ?? 0;
       if (loaded < 30 || !mounted) return;
-      // Up a size at a time (720p, then 1080p, then 4K), each step on what that copy brings in.
-      final step = nextHeight([for (final c in copies) c.$2], here.$2.height);
-      final most = sharpest;
+      // Straight to the sharpest copy this speed carries, not a size at a time.
       target = autoStep(
         copies,
         here,
         speed: speed,
         minutes: minutes,
         struggling: false,
-        most: step == null ? most : (most == null ? step : min(most, step)),
+        most: sharpest,
         hostOf: hostSpeedOf,
       );
     }
@@ -690,10 +690,9 @@ class WatchPageState extends State<WatchPage> {
 
   Future<void> _testAhead() async {
     final minutes = viewing.minutes;
-    final next = [
-      for (final x in order.skip(at))
-        if (!broken.contains(x.url) && x.addon != 'This device') x,
-    ];
+    // Only what Auto could step up to: the rest would share the line with the film for nothing.
+    final next = stepUpCopies();
+    if (next.isEmpty) return;
     final spent = await app.tester.ahead(
       next,
       budget: testBudget,
@@ -1916,11 +1915,8 @@ class WatchPageState extends State<WatchPage> {
     return [winner, ...ranked.where((x) => x != winner)];
   }
 
-  // Every stream is checked as soon as the list arrives, all at once (a first byte each), so
-  // dead hosts cost no time of their own. [_checksAtOnce] only guards against a list of
-  // hundreds; past it they go in the player's order, the copy opening ahead of the rest.
-  static const _checksAtOnce = 64;
-
+  // Every copy is queued for a check as soon as the list arrives (a first byte each); only those
+  // that matter run ([_nextChecks]).
   // Of the copies Play would start on, how many are raced ([raceStart]), and how many of those are
   // read at once.
   static const _raceAmong = 6;
@@ -1953,34 +1949,65 @@ class WatchPageState extends State<WatchPage> {
     _nextChecks();
   }
 
-  // One check at a time on a debrid account (tester.dart's nextCheck): the service counts every
-  // connection to it, the film's own too, and bans an account that opens too many. The checks go
-  // through the fast lane, which counts them with the films' connections (FastLane.check).
-  // Before the first picture only the next one or two, none on the opening copy's host or
-  // debrid account (whose connections its start needs); the rest once the film shows
-  // ([pictureShown]).
+  // Only the checks that matter run: the copy opening (a host that isn't there is left at once),
+  // and once the film shows, the copies Auto could step up to ([stepUpCopies]), [_upAtOnce] at a
+  // time. Every other copy waits, unchecked, and can still be chosen from the Quality list: on a
+  // slower line, checking them all would share it with the film. Asked again every few seconds
+  // ([adapt]), as the speed and the copy playing change. One check at a time on a debrid account
+  // (tester.dart's nextCheck): the service counts every connection to it, the film's own too, and
+  // bans an account that opens too many. The checks go through the fast lane, which counts them
+  // with the films' connections (FastLane.check).
   void _nextChecks() {
-    while (_checking < _checksAtOnce) {
-      if (!pictureShown && _checksEarly >= checksBeforePicture) return;
-      final i = nextCheck(
-        [for (final j in _checkQueue) j.$1.url],
-        _checkingOn,
-        beside: pictureShown ? null : stream?.url,
-      );
+    final up = {for (final x in stepUpCopies()) x.url};
+    bool wanted(s.Stream x) => x.url == stream?.url || up.contains(x.url);
+    while (_checking < _upAtOnce) {
+      final jobs = [
+        for (final (k, j) in _checkQueue.indexed)
+          if (wanted(j.$1)) k,
+      ];
+      if (jobs.isEmpty) return;
+      final i = nextCheck([for (final k in jobs) _checkQueue[k].$1.url], _checkingOn);
       if (i == null) return;
-      if (!pictureShown) _checksEarly++;
-      _runCheck(_checkQueue.removeAt(i));
+      _runCheck(_checkQueue.removeAt(jobs[i]));
     }
   }
 
-  // Checks started before the first picture.
-  int _checksEarly = 0;
+  static const _upAtOnce = 3;
+
+  // Copies being checked now (the Quality list leaves them out until they answer).
+  final checkingNow = <String>{};
+
+  // The copies Auto could move up to from the one playing (stream_info.dart's upCopies): sharper,
+  // in its sound language, that this device decodes, and whose bitrate the speed this film
+  // actually comes at (else the connection's measured speed) carries without pausing, sharpest
+  // first. None before the first picture, with Auto off, a torrent playing, or no speed known.
+  List<s.Stream> stepUpCopies() {
+    final current = stream, minutes = viewing.minutes;
+    if (!pictureShown || !autoQuality || current == null || current.kind == 'torrent') return [];
+    final speed = arriving > 0 ? arriving : (app.netSpeed.value ?? 0);
+    if (speed <= 0 || minutes == null || minutes <= 0) return [];
+    final playing = StreamInfo.of(current);
+    final language = playing.languages;
+    final web = [
+      for (final x in order)
+        if (x.kind != 'torrent' && x.addon != 'This device' && !broken.contains(x.url))
+          if (StreamInfo.of(x) case final info
+              when (decodes?.call(info) ?? true) &&
+                  (language.isEmpty ||
+                      info.languages.isEmpty ||
+                      info.multiAudio ||
+                      info.languages.intersection(language).isNotEmpty))
+            (x, info),
+    ];
+    return upCopies(web, playing, speed: speed, minutes: minutes, most: sharpest);
+  }
 
   // Checks under way on each debrid account, or address whose links' landing isn't known yet.
   final _checkingOn = <String, int>{};
 
   void _runCheck((s.Stream, Completer<bool?>) job) {
     _checking++;
+    checkingNow.add(job.$1.url);
     final account = checkKey(job.$1.url);
     if (account != null) _checkingOn[account] = (_checkingOn[account] ?? 0) + 1;
     unawaited(
@@ -1988,6 +2015,7 @@ class WatchPageState extends State<WatchPage> {
           .then(job.$2.complete, onError: (Object _) => job.$2.complete(null))
           .whenComplete(() {
             _checking--;
+            checkingNow.remove(job.$1.url);
             if (account != null) _checkingOn[account] = _checkingOn[account]! - 1;
             if (mounted) _nextChecks();
           }),

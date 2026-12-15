@@ -18,7 +18,7 @@ import '../design/tokens.dart' show handheld;
 
 /// This build's version. The fallback must equal pubspec.yaml's version, which a test checks;
 /// release builds may pass `--dart-define=WATCHER_VERSION=x.y.z`.
-const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.24');
+const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.25');
 
 // Watcher's own certificate, which signs every Windows file it ships. An update signed by
 // anything else isn't run.

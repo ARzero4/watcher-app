@@ -168,7 +168,7 @@ class Play {
   final tester = Tester(run: testCopy);
   final checks = <String, Future<bool?>>{};
   final _queue = <(s.Stream, Completer<bool?>)>[];
-  int _checking = 0, _early = 0;
+  int _checking = 0;
   final _checkingOn = <String, int>{};
   String? playing;
   bool shown = false;
@@ -283,17 +283,18 @@ class Play {
     _nextChecks();
   }
 
+  // As the player: only the copy opening is checked (copies to step up to come later, once
+  // the film plays, and none of them here).
   void _nextChecks() {
-    while (_checking < 64) {
-      if (!shown && _early >= checksBeforePicture) return;
-      final i = nextCheck(
-        [for (final j in _queue) j.$1.url],
-        _checkingOn,
-        beside: shown ? null : playing,
-      );
+    while (_checking < 3) {
+      final jobs = [
+        for (final (k, j) in _queue.indexed)
+          if (j.$1.url == playing) k,
+      ];
+      if (jobs.isEmpty) return;
+      final i = nextCheck([for (final k in jobs) _queue[k].$1.url], _checkingOn);
       if (i == null) return;
-      if (!shown) _early++;
-      _runCheck(_queue.removeAt(i));
+      _runCheck(_queue.removeAt(jobs[i]));
     }
   }
 

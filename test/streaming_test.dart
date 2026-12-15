@@ -392,15 +392,33 @@ void main() {
       expect(most, 3);
     });
 
-    test('Auto climbs a size at a time', () {
-      final sizes = [
-        for (final h in ['720p', '1080p', '2160p'])
-          StreamInfo.of(Stream({'url': 'u', 'name': 'Film $h'})),
+    test('only sharper copies the speed carries are checked, sharpest first', () {
+      const gb = 1000 * 1000 * 1000;
+      (Stream, StreamInfo) c(String name, int bytes) {
+        final s = Stream({'url': 'https://h.example/$name', 'name': 'Film $name', 'size': bytes});
+        return (s, StreamInfo.of(s));
+      }
+
+      final copies = [
+        c('720p', gb),
+        c('1080p', 4 * gb),
+        c('1080p.x', 12 * gb),
+        c('2160p', 30 * gb),
       ];
-      expect(nextHeight(sizes, 720), 1080);
-      expect(nextHeight(sizes, 1080), 2160);
-      expect(nextHeight(sizes, 2160), isNull);
-      expect(nextHeight(sizes, null), isNull);
+      // 100 minutes: 4 GB needs about 0.67 MB/s, 12 GB 2 MB/s.
+      List<String> up(double speed, {int? most, int at = 0}) => [
+        for (final x in upCopies(copies, copies[at].$2, speed: speed, minutes: 100, most: most))
+          x.url.split('/').last,
+      ];
+      // 100 minutes: 30 GB needs 5 MB/s.
+      expect(up(1.5e6), ['1080p']);
+      expect(up(5e6), ['1080p.x', '1080p']);
+      expect(up(0.5e6), isEmpty);
+      // A fast line: 4K first, straight from 720p.
+      expect(up(50e6), ['2160p', '1080p.x', '1080p']);
+      expect(up(50e6, at: 1), ['2160p']);
+      expect(up(50e6, most: 1080), ['1080p.x', '1080p']);
+      expect(up(50e6, at: 3), isEmpty);
     });
 
     test('a lower copy that passes waits for better-ranked ones still reading', () async {

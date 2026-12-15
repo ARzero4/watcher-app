@@ -414,16 +414,28 @@ Stream? autoStep(
   return next >= now * 4 / 3 ? target : null;
 }
 
-// Auto climbs a size at a time while a film plays: the next picture size above [now] of those
-// on offer ([copies]), as high as a step up goes. Null at the top, or with [now] not known.
-int? nextHeight(Iterable<StreamInfo> copies, int? now) {
-  if (now == null) return null;
-  int? next;
-  for (final i in copies) {
-    final h = i.height;
-    if (h != null && h > now && (next == null || h < next)) next = h;
-  }
-  return next;
+// The copies Auto could move up to from [playing]: any sharper one whose bitrate [speed] (bytes a
+// second) carries without pausing ([playsAt]), sharpest first (then the larger file), so Auto goes
+// straight to the best the connection carries rather than a size at a time. None past [most] (a
+// phone's screen) or with a size not known. Only these are checked while a film plays.
+List<Stream> upCopies(
+  List<(Stream, StreamInfo)> copies,
+  StreamInfo playing, {
+  required double speed,
+  required int minutes,
+  int? most,
+}) {
+  final now = playing.height ?? 0;
+  final up =
+      [
+        for (final c in copies)
+          if ((c.$2.height ?? 0) > now && (most == null || c.$2.height! <= most))
+            if (needFor(c.$2, minutes) case final need? when playsAt(need, speed)) c,
+      ]..sort((a, b) {
+        final taller = b.$2.height!.compareTo(a.$2.height!);
+        return taller != 0 ? taller : byBitrate(a.$2, b.$2);
+      });
+  return [for (final c in up) c.$1];
 }
 
 // The film has stopped loading: the copy to move to at once, from [others]. When the line has

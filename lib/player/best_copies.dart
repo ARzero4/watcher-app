@@ -259,7 +259,7 @@ class Weighing {
 
   // The copies Play starts on when none is known to start well ([startOn]): light ones, so the
   // film starts quickly on any line, a few read at a time; Auto then climbs to sharper ones while
-  // it plays, a size at a time (watch_page.dart's adapt, stream_info.dart's nextHeight). 720p
+  // it plays, straight to the sharpest the speed carries (watch_page.dart's adapt, upCopies). 720p
   // where any is offered, else the lightest picture above it, else the sharpest below. Web copies
   // this viewer can use, in [ranked]'s order, in the most wanted language on offer; empty when
   // none says its picture size, or [binge]'s release, while it's offered, has none.
