@@ -78,9 +78,9 @@ const _defaults = <String, Object>{
   'subSize': 100,
   'subBack': 'soft',
   'subLine': 88,
-  // Subtitles show, in English until another language is chosen; the switch beside Subtitles
-  // turns them off and on, keeping the language.
-  'subtitles': true,
+  // Subtitles start off with every film (watch_page.dart's restoreSubtitles); turned on, they come
+  // in the language last chosen, English until another is.
+  'subtitles': false,
   'subLang': 'eng',
 
   'audioLang': 'hin',

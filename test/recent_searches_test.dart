@@ -2,6 +2,8 @@
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/data/recent_searches.dart';
 import 'package:watcher/shell/header.dart';
@@ -56,6 +58,42 @@ void main() {
     await tester.tap(find.text('dune'));
     await tester.pump(searchPause);
     expect(router.here.toString(), '/all?q=dune');
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pump();
+  });
+
+  testWidgets('on a computer, a click on a recent search goes to it, and one on the magnifier '
+      'puts the cursor in the box', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final router = AppRouter();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Material(
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(width: 300, child: SearchBox(router: router)),
+          ),
+        ),
+      ),
+    );
+    // A click at the box's left end, on the magnifier, not on the words.
+    final box = tester.getRect(find.byType(SearchBox));
+    await tester.tapAt(box.centerLeft + const Offset(14, 0), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    final field = tester.widget<TextField>(find.byType(TextField));
+    expect(field.focusNode!.hasFocus, isTrue);
+    await tester.enterText(find.byType(TextField), 'heat');
+    await tester.pump(searchPause);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.enterText(find.byType(TextField), '');
+    await tester.pump(searchPause);
+    await tester.pump();
+    expect(find.text('heat'), findsOneWidget);
+    // A mouse click on it: pressing outside the box would have closed the list first.
+    await tester.tap(find.text('heat'), kind: PointerDeviceKind.mouse);
+    await tester.pump(searchPause);
+    expect(router.here.toString(), '/all?q=heat');
     FocusManager.instance.primaryFocus?.unfocus();
     await tester.pump();
   });

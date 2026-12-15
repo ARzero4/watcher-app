@@ -3308,3 +3308,18 @@ Found while testing 1.0.26 (16 Dec, lane_start_test):
   averages; in the first minute, a lighter copy if the buffer grows slower than real time.
 - A failed host demoted for the session and left out for 5 minutes.
 - Tune all of the above from the start log.
+
+## Decided 16 Dec, for 1.0.28
+
+- A switch between copies mid-film never shows black: where two engines fit (not a TV, a box
+  short of memory, or a phone drawing straight to the screen), the copy taking over opens in a
+  second engine, silent and unseen, waits 2 s ahead of the film with its picture ready, and
+  takes over as the film reaches it (twoPlayers, playsOn, swapTo); one that doesn't play within
+  12 s is closed and the film goes on (stayOn). Elsewhere the last picture is held still over
+  the switch (frozen). Checked in a preview build with two archive.org copies (WATCHER_SWITCH).
+- The search box: its suggestions are part of its own taps (TextFieldTapRegion), so a click on a
+  recent search no longer takes the cursor away first on a computer; a press anywhere in the
+  box puts the cursor in it.
+- Subtitles start off with every film; one chosen in a film is kept across its copy switches.
+- A copy chosen by hand is tried whatever was held against it this film.
+- The Quality menu's "Picture size of this copy" is gone.

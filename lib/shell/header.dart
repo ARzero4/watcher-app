@@ -1483,18 +1483,23 @@ class _SearchBoxState extends State<SearchBox> {
       link: link,
       targetAnchor: Alignment.bottomLeft,
       offset: const Offset(0, 6),
+      // Part of the box's own taps (TextFieldTapRegion): pressing a suggestion doesn't count as
+      // pressing outside the box, which on a computer took the cursor away and closed the list
+      // before the click arrived, so a recent search often did nothing.
       child: Align(
         alignment: Alignment.topLeft,
-        child: _Suggestions(
-          active: active,
-          recent: shownRecent,
-          titles: matches,
-          genres: genresFound,
-          onRecent: again,
-          onForget: _searches.remove,
-          onClear: _searches.clear,
-          onTitle: openTitle,
-          onGenre: openGenre,
+        child: TextFieldTapRegion(
+          child: _Suggestions(
+            active: active,
+            recent: shownRecent,
+            titles: matches,
+            genres: genresFound,
+            onRecent: again,
+            onForget: _searches.remove,
+            onClear: _searches.clear,
+            onTitle: openTitle,
+            onGenre: openGenre,
+          ),
         ),
       ),
     ),
@@ -1503,75 +1508,89 @@ class _SearchBoxState extends State<SearchBox> {
 
   Widget box(BuildContext context) {
     final style = textStyle(size: TypeSize.fs15, height: 1.2);
+    // A press anywhere in the box puts the cursor in it: the words take only a line in its middle,
+    // and a press on the magnifier, or above or below the words, did nothing.
     return MouseRegion(
       cursor: SystemMouseCursors.text,
       onEnter: (_) => setState(() => hover = true),
       onExit: (_) => setState(() => hover = false),
-      child: AnimatedContainer(
-        duration: _duration,
-        curve: ease,
-        height: 40,
-        decoration: BoxDecoration(
-          color: focus.hasFocus ? Tone.controlHover : Tone.control,
-          borderRadius: BorderRadius.circular(4),
-          border: Border.all(
-            color: focus.hasFocus
-                ? Tone.print
-                : hover
-                ? Tone.silver
-                : Tone.controlEdge,
-          ),
-        ),
-        child: Material(
-          type: MaterialType.transparency,
-          child: Stack(
-            alignment: Alignment.centerLeft,
-            children: [
-              const Positioned(left: 11, child: _SearchIcon()),
-              Padding(
-                padding: EdgeInsets.only(
-                  left: 37,
-                  right: widget.phone || text.text.isNotEmpty ? _clearWidth : Space.s3,
-                ),
-                child: ArrowsLeave(
-                  child: Focus(
-                    canRequestFocus: false,
-                    skipTraversal: true,
-                    onKeyEvent: onBoxKey,
-                    child: TextField(
-                      controller: text,
-                      onChanged: onInput,
-                      focusNode: focus,
-                      textInputAction: widget.phone ? TextInputAction.search : null,
-                      onSubmitted: widget.phone ? (_) => focus.unfocus() : null,
-                      style: style,
-                      cursorColor: Tone.print,
-                      cursorWidth: 1,
-                      decoration: InputDecoration(
-                        isCollapsed: true,
-                        border: InputBorder.none,
-                        hintText: 'Search titles',
-                        hintStyle: style.copyWith(color: Tone.silver),
+      child: TextFieldTapRegion(
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTapDown: (_) {
+            if (!focus.hasFocus) focus.requestFocus();
+          },
+          child: AnimatedContainer(
+            duration: _duration,
+            curve: ease,
+            height: 40,
+            decoration: BoxDecoration(
+              color: focus.hasFocus ? Tone.controlHover : Tone.control,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(
+                color: focus.hasFocus
+                    ? Tone.print
+                    : hover
+                    ? Tone.silver
+                    : Tone.controlEdge,
+              ),
+            ),
+            child: Material(
+              type: MaterialType.transparency,
+              child: Stack(
+                alignment: Alignment.centerLeft,
+                children: [
+                  const Positioned(left: 11, child: _SearchIcon()),
+                  Padding(
+                    padding: EdgeInsets.only(
+                      left: 37,
+                      right: widget.phone || text.text.isNotEmpty ? _clearWidth : Space.s3,
+                    ),
+                    child: ArrowsLeave(
+                      child: Focus(
+                        canRequestFocus: false,
+                        skipTraversal: true,
+                        onKeyEvent: onBoxKey,
+                        child: TextField(
+                          controller: text,
+                          onChanged: onInput,
+                          focusNode: focus,
+                          textInputAction: widget.phone ? TextInputAction.search : null,
+                          onSubmitted: widget.phone ? (_) => focus.unfocus() : null,
+                          style: style,
+                          cursorColor: Tone.print,
+                          cursorWidth: 1,
+                          decoration: InputDecoration(
+                            isCollapsed: true,
+                            border: InputBorder.none,
+                            hintText: 'Search titles',
+                            hintStyle: style.copyWith(color: Tone.silver),
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ),
-              // An × to empty the box, on every screen.
-              if (text.text.isNotEmpty)
-                Positioned(
-                  right: 0,
-                  child: Tap(
-                    onTap: clear,
-                    label: 'Clear search',
-                    builder: (_, hover) => SizedBox(
-                      width: _clearWidth,
-                      height: 38,
-                      child: Icon(Icons.close, size: 20, color: hover ? Tone.print : Tone.silver),
+                  // An × to empty the box, on every screen.
+                  if (text.text.isNotEmpty)
+                    Positioned(
+                      right: 0,
+                      child: Tap(
+                        onTap: clear,
+                        label: 'Clear search',
+                        builder: (_, hover) => SizedBox(
+                          width: _clearWidth,
+                          height: 38,
+                          child: Icon(
+                            Icons.close,
+                            size: 20,
+                            color: hover ? Tone.print : Tone.silver,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-            ],
+                ],
+              ),
+            ),
           ),
         ),
       ),

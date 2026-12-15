@@ -322,26 +322,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  // A copy with picture sizes of its own (an HLS stream's): each one, on the Quality page.
-  List<Widget> get pictureSizes {
-    final tracks = page.videoTracks;
-    if (tracks.length < 2) return const [];
-    final current = page.player.state.track.video;
-    return [
-      const MenuHelp('Picture size of this copy'),
-      for (final t in tracks)
-        MenuOption(
-          label: t.h == null ? 'Track ${t.id}' : '${t.h}p',
-          chosen: t.id == current.id,
-          onTap: () {
-            unawaited(page.player.setVideoTrack(t));
-            close();
-          },
-        ),
-      const MenuLine(),
-    ];
-  }
-
   // The rest of the Quality list, folded under "Show N more" until asked for.
   bool showMore = false;
 
@@ -391,7 +371,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
                     : 'Your connection: ${connectionMbps(speed)} Mbps',
               ),
             ),
-          ...pictureSizes,
           if (page.order.length > 1) ...[
             MenuOption(
               label: 'Auto',

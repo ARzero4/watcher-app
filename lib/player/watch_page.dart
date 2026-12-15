@@ -149,7 +149,9 @@ class WatchPageState extends State<WatchPage> {
       : null;
   late final data.Title? movie = opened != null ? null : app.catalogue.title(widget.slug);
   late final PlayerPrefs prefs = app.playerPrefs;
-  late final Engine engine = Engine(prefs);
+  // The engine the film plays in. Mid-film, a copy taking over opens in a second one, unseen and
+  // silent, and becomes this one only once it plays (swapTo).
+  late Engine engine = Engine(prefs);
   // "season:episode"; anything else in the address counts as no episode.
   late final String? ep = switch (params['ep']) {
     final e? when RegExp(r'^\d+:\d+$').hasMatch(e) => e,
@@ -328,6 +330,8 @@ class WatchPageState extends State<WatchPage> {
     // Each copy's first picture: its lane hears so, after a switch too, and its health.
     if (picturedLoad != loads) {
       picturedLoad = loads;
+      // The still held over a switch goes: this copy's own picture is moving now.
+      frozen.value = null;
       health.pictured();
       final address = handedAddress;
       if (address != null) Lane.shared.pictured(address);
@@ -341,6 +345,12 @@ class WatchPageState extends State<WatchPage> {
     });
   }
 
+  // The picture held still over a switch between copies (load), until the next copy's moves.
+  final frozen = ValueNotifier<Uint8List?>(null);
+
+  // Development only: the switch WATCHER_SWITCH asks for, made once.
+  bool _switchTried = false;
+
   // When the film's time last moved, and to where (timeMoved).
   DateTime _timeMovedAt = DateTime(2000);
   Duration? _lastTime;
@@ -348,6 +358,87 @@ class WatchPageState extends State<WatchPage> {
   // The film's time moved within the last moment while it plays: no loading circle then.
   bool get filmMoving =>
       playing && DateTime.now().difference(_timeMovedAt) < const Duration(milliseconds: 1200);
+
+  // Two engines at once, for a switch with no break (load): not on a TV or a box short of memory,
+  // whose decoders may not run two films, nor on a phone drawing straight to the screen.
+  Future<bool> twoPlayers() async => !onTv && !engine.direct && !await Engine.lowMemory();
+
+  // Whether the copy opened in [e] (unseen, silent) plays: its picture drawn and its time moving,
+  // within [_takesOverIn]. Null-safe against another copy asked for meanwhile ([run]).
+  static const _takesOverIn = Duration(seconds: 12);
+
+  // How far ahead of the film the copy taking over waits for it (swapTo).
+  static const _swapLead = Duration(seconds: 2);
+
+  Future<bool> playsOn(Engine e, int run) async {
+    await e.player.play();
+    final clock = Stopwatch()..start();
+    var drawn = false;
+    unawaited(e.video.waitUntilFirstFrameRendered.then((_) => drawn = true));
+    Duration? first;
+    while (clock.elapsed < _takesOverIn) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      if (run != loads || !mounted || e.disposed) return false;
+      final at = e.player.state.position;
+      if (e.player.state.duration <= Duration.zero || at <= Duration.zero) continue;
+      first ??= at;
+      if (drawn && at - first >= const Duration(milliseconds: 400)) return true;
+    }
+    return false;
+  }
+
+  // [next] plays: it takes over. Lined up with where the film is now, given its sound, volume and
+  // speed, then shown in place of the engine before, which is stopped and let go a moment later,
+  // once the new picture is on the screen.
+  Future<void> swapTo(Engine next) async {
+    final before = engine;
+    // Lined up ahead of the film: [next] goes, paused, to a moment [_swapLead] on and waits there
+    // with that picture ready, and takes over as the film reaches it, so there's no wait for it
+    // to find its place after the swap (which held the picture still for over a second).
+    await next.player.pause();
+    await next.set('hr-seek', 'yes');
+    final meet = before.player.state.position + _swapLead;
+    await next.player.seek(meet);
+    final ready = Stopwatch()..start();
+    while (ready.elapsed < const Duration(seconds: 3) &&
+        (next.player.state.position - meet).abs() > const Duration(milliseconds: 300)) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    // The film comes up to it (or, paused, is lined up with it at once).
+    final waiting = Stopwatch()..start();
+    while (before.player.state.playing &&
+        before.player.state.position < meet - const Duration(milliseconds: 40) &&
+        waiting.elapsed < _swapLead + const Duration(seconds: 1)) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    final was = before.player.state;
+    unawaited(next.resumed());
+    await next.player.setRate(was.rate);
+    await next.set('mute', 'no');
+    await next.applyVolume();
+    if (was.playing) await next.player.play();
+    if (!mounted) {
+      unawaited(next.dispose());
+      return;
+    }
+    setState(() => engine = next);
+    listenTo(next);
+    await before.player.pause();
+    WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(before.dispose()));
+  }
+
+  // The copy opened beside the film didn't play: the film goes on as it was, on the copy that was
+  // playing, and the other isn't tried again.
+  void stayOn(s.Stream failed) {
+    notReady.add(failed.url);
+    final back = order.indexWhere((x) => x.url == playedUrl);
+    handedOver = loads;
+    setState(() {
+      if (back >= 0) at = back;
+      started = true;
+      switchingCopy = false;
+    });
+  }
 
   // The load whose time [timeMoved] first heard before it started, and that time.
   int _heardLoad = -1;
@@ -1062,6 +1153,7 @@ class WatchPageState extends State<WatchPage> {
     if (gaveUp || !mounted) return;
     gaveUp = true;
     keepStart('nothing played');
+    frozen.value = null;
     final messenger = ScaffoldMessenger.maybeOf(context);
     final offline = answer?.error ?? false;
     // Nothing plays here, but an add-on offered it as a link (a web page, a YouTube video): that
@@ -1205,6 +1297,97 @@ class WatchPageState extends State<WatchPage> {
   static final _players = <WatchPageState>[];
   bool get newest => _players.isNotEmpty && identical(_players.last, this);
 
+  // The engine's own news (playing or not, its length, errors, the end, the picture's height, its
+  // tracks, loading, its time), heard from [e]: the engine the film plays in, again after a swap
+  // (swapTo), when the last one's are let go.
+  final _engineSubs = <StreamSubscription<Object?>>[];
+
+  void listenTo(Engine e) {
+    for (final s in _engineSubs) {
+      unawaited(s.cancel());
+    }
+    _engineSubs
+      ..clear()
+      ..addAll([
+        e.player.stream.playing.listen((v) {
+          if (!mounted) return;
+          // Going on from a pause: the time is given a moment to move before it counts as held.
+          if (v) stallWatch.restart();
+          setState(() => playing = v);
+          tellSystem();
+          if (Platform.isAndroid) followPlaying(v);
+          if (v) {
+            countdown = null;
+            askStill = false;
+            nextTimer?.cancel();
+          } else {
+            keepPlace();
+            save();
+            // A pause is a good moment to send the place to the account at once.
+            unawaited(app.flushSync());
+            reveal();
+          }
+        }),
+        // Only once this copy is the engine's: until then a length is the copy before's, still
+        // playing during a switch (a live or HLS one, whose length grows).
+        e.player.stream.duration.listen((d) {
+          if (d > Duration.zero && !started && handedOver == loads && answer != null) onStarted();
+        }),
+        // An error can arrive after the next stream has begun, so it counts only if nothing
+        // has started a moment later.
+        e.player.stream.error.listen((_) {
+          // Only once this copy was handed to the engine: until then, an error is the last copy's,
+          // still closing.
+          if (started || answer == null || errorCheck?.isActive == true || handedOver != loads) {
+            return;
+          }
+          // Only for the copy that was opening: another one opened since gets its own chance.
+          final run = loads;
+          errorCheck = Timer(_errorGrace, () {
+            if (run == loads && !started && mounted && stream != null) {
+              skipStream('It wouldn’t play');
+            }
+          });
+        }),
+        e.player.stream.completed.listen((done) {
+          if (!done || !started) return;
+          // Ending well before the credits means the connection dropped: carry on from here.
+          final left = player.state.duration - player.state.position;
+          if (player.state.duration > Duration.zero && left > const Duration(minutes: 3)) {
+            return reconnect();
+          }
+          save(finished: true);
+          // The sleep timer set for the end of this episode: it stops here, with no next one.
+          if (sleepAtEnd) return sleptAtEnd();
+          // The countdown may have begun at the credits already.
+          if (nextHref != null) {
+            if (countdown == null) beginCountdown();
+          } else {
+            setState(() => ended = true);
+          }
+        }),
+        // The picture's enhancement suits its height, known once the picture is.
+        e.player.stream.height.listen((_) {
+          if (!mounted) return;
+          unawaited(applyEnhance());
+          fitPhone();
+        }),
+        e.player.stream.tracks.listen((_) async {
+          if (!mounted) return;
+          setState(() {});
+          await readAddedTracks();
+          if (!mounted) return;
+          // The file's own subtitles are known now: C pressed before there were any goes on.
+          if (started && chosen == null && subtitlesAsked && subtitlesOnOffer) toggleSubtitles();
+        }),
+        // Before the film starts, media_kit's own word on it; once it plays, [checkStall]'s.
+        e.player.stream.buffering.listen((b) {
+          if (!started) onBuffering(b);
+        }),
+        e.player.stream.position.listen((_) => timeMoved()),
+      ]);
+  }
+
   String? get nextHref => following == null
       ? null
       : s.watchHref(widget.slug, following, {
@@ -1235,81 +1418,8 @@ class WatchPageState extends State<WatchPage> {
     savedLength = file != null
         ? null
         : (app.store.resumeOf(saveAs)?['duration'] as num?)?.toDouble();
+    listenTo(engine);
     subs.addAll([
-      player.stream.playing.listen((v) {
-        if (!mounted) return;
-        // Going on from a pause: the time is given a moment to move before it counts as held.
-        if (v) stallWatch.restart();
-        setState(() => playing = v);
-        tellSystem();
-        if (Platform.isAndroid) followPlaying(v);
-        if (v) {
-          countdown = null;
-          askStill = false;
-          nextTimer?.cancel();
-        } else {
-          keepPlace();
-          save();
-          // A pause is a good moment to send the place to the account at once.
-          unawaited(app.flushSync());
-          reveal();
-        }
-      }),
-      // Only once this copy is the engine's: until then a length is the copy before's, still
-      // playing during a switch (a live or HLS one, whose length grows).
-      player.stream.duration.listen((d) {
-        if (d > Duration.zero && !started && handedOver == loads && answer != null) onStarted();
-      }),
-      // An error can arrive after the next stream has begun, so it counts only if nothing
-      // has started a moment later.
-      player.stream.error.listen((_) {
-        // Only once this copy was handed to the engine: until then, an error is the last copy's,
-        // still closing.
-        if (started || answer == null || errorCheck?.isActive == true || handedOver != loads) {
-          return;
-        }
-        // Only for the copy that was opening: another one opened since gets its own chance.
-        final run = loads;
-        errorCheck = Timer(_errorGrace, () {
-          if (run == loads && !started && mounted && stream != null) skipStream('It wouldn’t play');
-        });
-      }),
-      player.stream.completed.listen((done) {
-        if (!done || !started) return;
-        // Ending well before the credits means the connection dropped: carry on from here.
-        final left = player.state.duration - player.state.position;
-        if (player.state.duration > Duration.zero && left > const Duration(minutes: 3)) {
-          return reconnect();
-        }
-        save(finished: true);
-        // The sleep timer set for the end of this episode: it stops here, with no next one.
-        if (sleepAtEnd) return sleptAtEnd();
-        // The countdown may have begun at the credits already.
-        if (nextHref != null) {
-          if (countdown == null) beginCountdown();
-        } else {
-          setState(() => ended = true);
-        }
-      }),
-      // The picture's enhancement suits its height, known once the picture is.
-      player.stream.height.listen((_) {
-        if (!mounted) return;
-        unawaited(applyEnhance());
-        fitPhone();
-      }),
-      player.stream.tracks.listen((_) async {
-        if (!mounted) return;
-        setState(() {});
-        await readAddedTracks();
-        if (!mounted) return;
-        // The file's own subtitles are known now: C pressed before there were any goes on.
-        if (started && chosen == null && subtitlesAsked && subtitlesOnOffer) toggleSubtitles();
-      }),
-      // Before the film starts, media_kit's own word on it; once it plays, [checkStall]'s.
-      player.stream.buffering.listen((b) {
-        if (!started) onBuffering(b);
-      }),
-      player.stream.position.listen((_) => timeMoved()),
       SystemMedia.shared.commands.listen((c) {
         if (newest) onSystemCommand(c);
       }),
@@ -1749,8 +1859,11 @@ class WatchPageState extends State<WatchPage> {
   // only a few lines (signs, songs, another language), so either showed nothing at the start
   // until subtitles were turned off and on again, which took the add-on's. They come last, and
   // a picture one is drawn by mpv itself ([pick]).
+  // Subtitles start off with every film, whatever was chosen before (asked 16 Dec): only one
+  // chosen in this film is put back, in its language, after a move to another copy.
   void restoreSubtitles() {
-    final language = subtitlesOn ? prefs.get<String>('subLang') : '';
+    final current = chosen;
+    final language = current == null ? '' : current.lang;
     var wanted = chosen;
     if (wanted != null && wanted.id.startsWith('track:') && chosenIn != stream?.url) {
       wanted = fileTrackIn(language, full: true);
@@ -2455,9 +2568,32 @@ class WatchPageState extends State<WatchPage> {
       final now = player.state.position;
       if (now > Duration.zero && (!wasNoSeek || now > startAt)) startAt = now;
     }
+    // Mid-film, where two engines fit (twoPlayers), the copy taking over opens in a second one,
+    // unseen and silent, while the film plays on in this one; it takes over only once it plays
+    // (swapTo). Where they don't, the picture playing now is held, still, over the player while
+    // the next copy opens in its place (frozen): never a black screen between them. It goes once
+    // that copy's own picture moves (timeMoved).
+    final standby = switching && await twoPlayers();
+    if (run != loads || !mounted) return;
+    final into = standby ? Engine(prefs) : engine;
+    if (standby) {
+      // Its own wait (playsOn) decides; the copy before is still playing meanwhile.
+      stall?.cancel();
+      await into.start();
+      await into.firstFill(slow: Engine.slowFor(need, comes));
+      await into.set('mute', 'yes');
+    }
+    if (!standby && switching && run == loads) {
+      try {
+        final still = await player.screenshot();
+        if (still != null && run == loads && mounted) frozen.value = still;
+      } on Object {
+        // No still to hold (a picture drawn straight to the screen): the switch goes on.
+      }
+    }
     handedAddress = address;
     handedHeaders = headers;
-    await engine.open(
+    await into.open(
       address,
       current.live ? Duration.zero : startAt,
       // Mid-film, to the exact moment: the keyframe before it would show seconds again.
@@ -2471,8 +2607,17 @@ class WatchPageState extends State<WatchPage> {
       quickLook: !lookFully.contains(current.url) && quickLookFits(current),
       // Another copy asked for meanwhile (a quick skip): this one isn't opened after all.
       still: () => run == loads && mounted,
-      handing: () => handedOver = run,
+      handing: standby ? null : () => handedOver = run,
     );
+    if (standby) {
+      final plays = run == loads && mounted && await playsOn(into, run);
+      if (!plays || run != loads || !mounted) {
+        unawaited(into.dispose());
+        if (run == loads && mounted) stayOn(current);
+        return;
+      }
+      await swapTo(into);
+    }
     if (run != loads || !mounted) return;
     handedOver = run;
     health.step('mpv');
@@ -2689,6 +2834,24 @@ class WatchPageState extends State<WatchPage> {
     final run = loads;
     Future<void>.delayed(const Duration(seconds: 2), () => checkQuickLook(run));
     setState(() => started = true);
+    // Development only: a switch to the next copy a moment in, with a picture every quarter second
+    // through it, to see that the screen never goes black (WATCHER_SWITCH, seconds).
+    final switchIn = int.tryParse(Platform.environment['WATCHER_SWITCH'] ?? '');
+    if (shots.isNotEmpty && switchIn != null && !_switchTried && order.length > 1) {
+      _switchTried = true;
+      Future<void>.delayed(Duration(seconds: switchIn), () async {
+        if (!mounted) return;
+        moveTo((at + 1) % order.length);
+        for (var i = 0; i < 60 && mounted; i++) {
+          await saveShot('switch-${i.toString().padLeft(2, '0')}');
+          debugPrint(
+            'watcher-switch $i: started $started, engine ${identityHashCode(engine)}, '
+            'at ${player.state.position.inMilliseconds}, frozen ${frozen.value != null}',
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+      });
+    }
     keepingUp.started();
     // The first picture is told by the first frame or the film's time moving (timeMoved), not
     // by its length being known.
@@ -3416,6 +3579,15 @@ class WatchPageState extends State<WatchPage> {
     autoQuality = false;
     setState(() => tab = '');
     if (i == at && started && !broken.contains(stream?.url)) return;
+    // Chosen by hand, a copy gets a real try, however it did before: what was held against it
+    // this film (it failed, didn't answer, didn't get ready for a switch) is forgotten.
+    final url = order[i].url;
+    broken.remove(url);
+    notReady.remove(url);
+    stuckCopies.remove(url);
+    answered.remove(url);
+    checks.remove(url);
+    app.tester.forget([url]);
     moveTo(i);
   }
 
@@ -5300,6 +5472,10 @@ class WatchPageState extends State<WatchPage> {
     healthRead.dispose();
     stallTimer?.cancel();
     stalled.dispose();
+    for (final s in _engineSubs) {
+      unawaited(s.cancel());
+    }
+    frozen.dispose();
     // Subtitles synced to this film, written for the player: no longer needed.
     for (final path in syncedFiles) {
       unawaited(File(path).delete().then((_) {}, onError: (Object _) {}));
@@ -5729,11 +5905,23 @@ class _Picture extends StatelessWidget {
         return Transform(
           alignment: Alignment.center,
           transform: Matrix4.identity()..scaleByDouble(x, y, 1, 1),
-          child: Video(
-            controller: page.engine.video,
-            controls: NoVideoControls,
-            fit: fit,
-            subtitleViewConfiguration: const SubtitleViewConfiguration(visible: false),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Video(
+                controller: page.engine.video,
+                controls: NoVideoControls,
+                fit: fit,
+                subtitleViewConfiguration: const SubtitleViewConfiguration(visible: false),
+              ),
+              // The last picture of the copy before, held over a switch (frozen).
+              ValueListenableBuilder<Uint8List?>(
+                valueListenable: page.frozen,
+                builder: (_, still, _) => still == null
+                    ? const SizedBox.shrink()
+                    : Image.memory(still, fit: fit, gaplessPlayback: true),
+              ),
+            ],
           ),
         );
       },
