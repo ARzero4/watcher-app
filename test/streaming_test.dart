@@ -371,10 +371,13 @@ void main() {
       String? start(double speed) => bestFor(copies, startSpeed(speed), 100)?.url.split('/').last;
       // 2 MB/s measured: the 2 MB/s copy would only just fit; 60% of it is 1.2, so 1080p.
       expect(start(2e6), '1080p');
-      // Past 25 Mbps (3.125 MB/s) only half: 3.4 MB/s gives 1.7, short of the 2 MB/s 4K copy;
-      // 4.1 MB/s gives 2.05, enough.
-      expect(start(3.4e6), '1080p');
-      expect(start(4.1e6), '2160p');
+      // Past 25 Mbps (3.125 MB/s) only half of what's above it: 3.2 MB/s gives 1.91, short of
+      // the 2 MB/s 4K copy; 3.4 MB/s gives 2.01, enough. Never less room on a faster line.
+      expect(start(3.2e6), '1080p');
+      expect(start(3.4e6), '2160p');
+      for (var mbs = 0.5; mbs < 10; mbs += 0.1) {
+        expect(startSpeed(mbs * 1e6 + 1e5), greaterThan(startSpeed(mbs * 1e6)));
+      }
       // 1.5 MB/s: 60% is 0.9, short of the 1 MB/s copy; 1.7 MB/s: 1.02, enough.
       expect(start(1.5e6), '720p');
       expect(start(1.7e6), '1080p');

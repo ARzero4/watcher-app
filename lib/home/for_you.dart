@@ -4,6 +4,7 @@
 import 'dart:math';
 
 import '../data/catalogue.dart';
+import '../data/coming.dart' show releaseOf;
 import '../data/store.dart';
 
 // The title watched most lately, by the newest place saved for it or one of its episodes. A
@@ -99,8 +100,9 @@ List<Title> alike(
 }
 
 // The titles that came on the newest day the catalogue has, most popular first; none while every
-// title still carries the day the dates began.
-List<Title> newest(List<Title> rows, {int most = 7}) {
+// title still carries the day the dates began. Only titles out already, with something to play: a
+// film announced but not released yet came into the catalogue too, and isn't new to watch.
+List<Title> newest(List<Title> rows, {int most = 7, DateTime? now}) {
   int? first, last;
   for (final m in rows) {
     final d = m.added;
@@ -109,7 +111,17 @@ List<Title> newest(List<Title> rows, {int most = 7}) {
     if (last == null || d > last) last = d;
   }
   if (first == null || last == null || last == first) return const [];
-  final fresh = rows.where((m) => m.added == last && m.poster != null && !m.folder).toList()
-    ..sort((a, b) => a.rank.compareTo(b.rank));
+  final fresh =
+      rows
+          .where(
+            (m) =>
+                m.added == last &&
+                m.poster != null &&
+                !m.folder &&
+                !m.noSource &&
+                releaseOf(m, const [], now: now).out,
+          )
+          .toList()
+        ..sort((a, b) => a.rank.compareTo(b.rank));
   return fresh.take(most).toList();
 }

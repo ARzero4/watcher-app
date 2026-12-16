@@ -578,6 +578,12 @@ class FastLane {
           _Host._opening.remove(account);
         }
       }
+      // The host's own 10 s start now: the wait for room was the account's, not the host's (it
+      // left a working debrid host as little as a second, and the copy was skipped as not
+      // answering).
+      clock
+        ..reset()
+        ..start();
     }
     // Counted for its debrid account while it waits for the host's answer (up to 10 s), so
     // checks meanwhile don't take the account past its most. Once answered, the film's first
@@ -2111,8 +2117,9 @@ class _Source extends _Film {
   // Whether a film from [h] opens in order: a host that holds the total rather than each
   // connection (more connections there only share it out, and the bytes the player waits on get
   // a fifth of it), one known to bring less than the film needs ([need], bytes a second), or one
-  // nothing is known of yet (not a debrid service's, whose few connections add up). A host whose
-  // connections add up (R2) opens with its parts all at once.
+  // nothing is known of yet (not a debrid service's, whose few connections add up): pixeldrain,
+  // the most common host, holds the total per address and refuses a parallel first open. A host
+  // whose connections add up (R2) opens with its parts all at once once that's known.
   static bool inOrder(_Host h, int? need) {
     if (!FastLane.openInOrder) return false;
     if (h.capsEach == false) return true;

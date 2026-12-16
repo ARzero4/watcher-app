@@ -77,6 +77,8 @@ const _stalledWithOthers = Duration(seconds: 8);
 // later, before the film has started, still moves on to the next copy.
 const _quickLook = Duration(milliseconds: 1500);
 const _torrentStalled = Duration(seconds: 60); // peers take a while to find
+// How long a torrent may take to open while a web copy that answered is still left to try.
+const _torrentOpensIn = Duration(seconds: 15);
 // A copy taking over mid-film: the one before was playing, so it isn't waited for long. Past
 // this, the film goes back to the one before (nextCopyAfter), and this one isn't tried again.
 const _switchStalled = Duration(seconds: 8);
@@ -84,6 +86,19 @@ const _switchStalled = Duration(seconds: 8);
 // a little longer, as the helper opens it afresh.
 const _torrentSwitchStalled = Duration(seconds: 15);
 const _errorGrace = Duration(milliseconds: 1500);
+
+// What mpv writes as an error that says nothing of whether the film opens: a setting it didn't
+// take, or an extra file (a sound or subtitle file beside the film) it couldn't open. Until
+// 1.0.29 two of these, written at every copy opened, read as the copy failing, and nearly every
+// web copy was left after 1.5 s (the start log: 17 in a row in one play).
+bool harmlessError(String message) {
+  final m = message.toLowerCase();
+  return m.contains('option') ||
+      m.contains('external file') ||
+      m.contains("cannot open file ''") ||
+      m.trim() == 'failed to open .';
+}
+
 // The controls go this long after the last move: longer on a TV, read from across the room.
 const _hideAfter = Duration(seconds: 3);
 const _hideAfterTv = Duration(milliseconds: 4500);
@@ -361,7 +376,8 @@ class WatchPageState extends State<WatchPage> {
 
   // Two engines at once, for a switch with no break (load): not on a TV or a box short of memory,
   // whose decoders may not run two films, nor on a phone drawing straight to the screen.
-  Future<bool> twoPlayers() async => !onTv && !engine.direct && !await Engine.lowMemory();
+  Future<bool> twoPlayers() async =>
+      !onTv && !engine.direct && !Decoders.drawDirect(prefs) && !await Engine.lowMemory();
 
   // Whether the copy opened in [e] (unseen, silent) plays: its picture drawn and its time moving,
   // within [_takesOverIn]. Null-safe against another copy asked for meanwhile ([run]).
@@ -397,7 +413,9 @@ class WatchPageState extends State<WatchPage> {
     // to find its place after the swap (which held the picture still for over a second).
     await next.player.pause();
     await next.set('hr-seek', 'yes');
-    final meet = before.player.state.position + _swapLead;
+    // Paused, the film is met where it stands, not a moment on.
+    final meet =
+        before.player.state.position + (before.player.state.playing ? _swapLead : Duration.zero);
     await next.player.seek(meet);
     final ready = Stopwatch()..start();
     while (ready.elapsed < const Duration(seconds: 3) &&
@@ -412,6 +430,8 @@ class WatchPageState extends State<WatchPage> {
       await Future<void>.delayed(const Duration(milliseconds: 20));
     }
     final was = before.player.state;
+    // The one before goes quiet first: the two are never heard together.
+    await before.set('mute', 'yes');
     unawaited(next.resumed());
     await next.player.setRate(was.rate);
     await next.set('mute', 'no');
@@ -431,14 +451,32 @@ class WatchPageState extends State<WatchPage> {
   // playing, and the other isn't tried again.
   void stayOn(s.Stream failed) {
     notReady.add(failed.url);
+    // Nothing of the failed copy goes on: its torrent's watch (which would judge the copy playing
+    // by the failed torrent's speed, and later leave it as "too slow"), its torrent, and what the
+    // copy playing had before the load is put back.
+    torrentTimer?.cancel();
+    torrentWatch = null;
     final back = order.indexWhere((x) => x.url == playedUrl);
+    if (failed.kind == 'torrent' && (back < 0 || order[back].kind != 'torrent')) stopTorrent();
+    final was = _before;
+    if (was != null) {
+      handedAddress = was.address;
+      handedHeaders = was.headers ?? const {};
+      throughLane = was.lane;
+      laneBefore = was.laneBefore;
+      laneSince = was.laneSince;
+    }
     handedOver = loads;
     setState(() {
       if (back >= 0) at = back;
       started = true;
       switchingCopy = false;
     });
+    restoreSubtitles();
   }
+
+  ({String? address, Map<String, String>? headers, bool lane, int laneBefore, DateTime laneSince})?
+  _before;
 
   // The load whose time [timeMoved] first heard before it started, and that time.
   int _heardLoad = -1;
@@ -919,7 +957,9 @@ class WatchPageState extends State<WatchPage> {
       warm: true,
       file: target.fileIdx,
       minutes: minutes,
-      at: player.state.position + const Duration(seconds: 8),
+      // As far on as the film will be once the peek is done (it waits 15 s): a stretch the film
+      // has passed by then proves nothing.
+      at: player.state.position + const Duration(seconds: 25),
     );
     final need = needFor(StreamInfo.of(target), minutes);
     if (health == null || health.peers <= 0 || need == null) return false;
@@ -1335,16 +1375,27 @@ class WatchPageState extends State<WatchPage> {
         }),
         // An error can arrive after the next stream has begun, so it counts only if nothing
         // has started a moment later.
-        e.player.stream.error.listen((_) {
+        e.player.stream.error.listen((message) {
           // Only once this copy was handed to the engine: until then, an error is the last copy's,
-          // still closing.
-          if (started || answer == null || errorCheck?.isActive == true || handedOver != loads) {
+          // still closing. Not mpv's word on a setting or an extra file (harmless).
+          if (started ||
+              answer == null ||
+              errorCheck?.isActive == true ||
+              handedOver != loads ||
+              harmlessError(message)) {
             return;
           }
           // Only for the copy that was opening: another one opened since gets its own chance.
+          // It fails only if by then it opened nothing at all: one whose length is known is
+          // there, and on its way (a copy through the fast lane takes a few seconds to its first
+          // picture, and was being left for any message mpv wrote meanwhile).
           final run = loads;
           errorCheck = Timer(_errorGrace, () {
-            if (run == loads && !started && mounted && stream != null) {
+            if (run == loads &&
+                !started &&
+                mounted &&
+                stream != null &&
+                player.state.duration <= Duration.zero) {
               skipStream('It wouldn’t play');
             }
           });
@@ -1628,7 +1679,8 @@ class WatchPageState extends State<WatchPage> {
     });
   }
 
-  late final hiddenPicture = HiddenPicture(engine.read, engine.set);
+  // Through closures, so it reaches the engine playing now, after a swap too (swapTo).
+  late final hiddenPicture = HiddenPicture((n) => engine.read(n), (n, v) => engine.set(n, v));
 
   void onShown() => unawaited(hiddenPicture.show());
 
@@ -2109,7 +2161,9 @@ class WatchPageState extends State<WatchPage> {
       final lane = await Lane.shared.open(
         x.url,
         x.headers,
-        known: s.laneKnows(heardFrom[x.url] ?? app.tester.of(x.url)?.answer),
+        // Only a check from a moment ago: with a size known the lane asks the host nothing, and
+        // an older one (kept up to 10 minutes) let a link dead since win the race unasked.
+        known: s.laneKnows(freshAnswer(x)),
         resume: resume,
         need: unknown ? needFor(StreamInfo.of(x), viewing.minutes)?.round() : null,
       );
@@ -2301,6 +2355,14 @@ class WatchPageState extends State<WatchPage> {
     torrentTimer?.cancel();
     torrentWatch = null;
     final run = ++loads;
+    // What the copy playing had, put back if the one opened beside it doesn't play (stayOn).
+    _before = (
+      address: handedAddress,
+      headers: handedHeaders,
+      lane: throughLane,
+      laneBefore: laneBefore,
+      laneSince: laneSince,
+    );
     // A copy taking over from one that played: that one plays on while this one opens.
     final switching = playedOnce, wasNoSeek = noSeek;
     switchingCopy = switching;
@@ -2362,13 +2424,37 @@ class WatchPageState extends State<WatchPage> {
       final helper = await Torrents.shared;
       // The film's length lets the helper size how far ahead it reads.
       final minutes = viewing.minutes;
-      final opened = await helper?.open(
+      final opening = helper?.open(
         current.url,
         file: current.fileIdx,
         minutes: minutes,
-        // Where it resumes comes with its start and end.
-        at: startAt,
+        // Where it resumes comes with its start and end. Mid-film, where the film is now, the
+        // copy before having played on since the switch began.
+        at: switching ? player.state.position : startAt,
       );
+      // With a web copy that answered still to try, a torrent gets [_torrentOpensIn] to open,
+      // not the helper's own minute and more (40 s and more a torrent in the start log, one
+      // after another). One that opens later all the same is let go.
+      final webLeft = order
+          .skip(at + 1)
+          .any((x) => x.kind != 'torrent' && !broken.contains(x.url) && answered[x.url] != false);
+      final opened = opening == null
+          ? null
+          : !webLeft
+          ? await opening
+          : await opening.timeout(
+              _torrentOpensIn,
+              onTimeout: () {
+                unawaited(
+                  opening
+                      .then((late) {
+                        if (late != null && helper != null) return helper.stopPlaying(late);
+                      })
+                      .catchError((Object _) {}),
+                );
+                return null;
+              },
+            );
       if (run != loads || !mounted) {
         // Opened for a load no longer wanted: the helper stops fetching and sharing it, unless
         // the copy wanted now is this same torrent (its own load has it).
@@ -2426,13 +2512,20 @@ class WatchPageState extends State<WatchPage> {
             (url: x.url, headers: x.headers),
       ];
       opening = true;
+      // Not mid-film: a copy left before this one (it wouldn't start) stops fetching now, rather
+      // than sharing the line, and a host's few connections, with this one's opening.
+      if (!switching) {
+        for (final left in {handedAddress, pendingLane}) {
+          if (left != null && left != current.url) Lane.shared.discard(left);
+        }
+      }
       // One request opens the copy and checks it: the lane asks for its first part, and the
       // answer says whether it's there, its size and whether it sends parts.
       final lane = await Lane.shared.open(
         address,
         headers,
         mirrors: mirrors,
-        known: s.laneKnows(heardFrom[current.url] ?? app.tester.of(current.url)?.answer),
+        known: s.laneKnows(freshAnswer(current)),
         // Where the film resumes, so that stretch comes with the start.
         resume: resumeFraction,
         // What the copy needs a second: a host too slow for it opens in order (FastLane).
@@ -2520,14 +2613,14 @@ class WatchPageState extends State<WatchPage> {
         if (!started && mounted) skipStream('It took too long to start');
       },
     );
-    // A slow start isn't waited out when a tested copy is faster (switchIfSlow).
-    Timer(slowStart, () => switchIfSlow(run));
+    // A slow start isn't waited out when a tested copy is faster (switchIfSlow). Not mid-film:
+    // the copy before plays on meanwhile, and the one taking over has been proven already.
+    if (!switching) Timer(slowStart, () => switchIfSlow(run));
     // A new copy opens with no subtitle of ours in the player, and mpv draws none of its own
     // until a picture subtitle is chosen in it ([pick]): left on after one, mpv drew the next
     // copy's default track while the menu said Off.
     inPlayer = null;
     addedTracks = const {};
-    unawaited(mpvDrawsSubtitles(false));
     // What was heard belongs to the copy it came from: another may be another cut.
     heardSound.clear();
     syncedId = null;
@@ -2576,6 +2669,14 @@ class WatchPageState extends State<WatchPage> {
     final standby = switching && await twoPlayers();
     if (run != loads || !mounted) return;
     final into = standby ? Engine(prefs) : engine;
+    // The engine the copy opens in draws none of mpv's own subtitles until one is chosen in it
+    // ([pick]): left on, mpv drew a copy's default track while the menu said Off. Opened beside
+    // the film, the film's own (a picture track chosen in it) stay as they are meanwhile.
+    if (standby) {
+      await into.set('sub-visibility', 'no');
+    } else {
+      unawaited(mpvDrawsSubtitles(false));
+    }
     if (standby) {
       // Its own wait (playsOn) decides; the copy before is still playing meanwhile.
       stall?.cancel();
@@ -2613,6 +2714,7 @@ class WatchPageState extends State<WatchPage> {
       final plays = run == loads && mounted && await playsOn(into, run);
       if (!plays || run != loads || !mounted) {
         unawaited(into.dispose());
+        if (address != current.url) Lane.shared.discard(address);
         if (run == loads && mounted) stayOn(current);
         return;
       }
@@ -3368,7 +3470,27 @@ class WatchPageState extends State<WatchPage> {
   );
 
   // Gives up on this stream.
+  // What a copy's host said within the last minute, for the lane to open it on without asking
+  // again: from the race at this Play, or a test a moment ago. Null for anything older.
+  HostAnswer? freshAnswer(s.Stream x) {
+    final raced = heardFrom[x.url];
+    final v = app.tester.of(x.url);
+    final recent = v != null && DateTime.now().difference(v.at) < const Duration(minutes: 1);
+    return recent ? (v.answer ?? raced) : null;
+  }
+
   void skipStream(String why) {
+    // Mid-film, the copy taking over failed before it took over: the film goes on as it is,
+    // rather than the copy playing being opened again in its place (a freeze and a reload).
+    final failing = stream;
+    if (switchingCopy &&
+        handedOver != loads &&
+        failing != null &&
+        playedUrl != null &&
+        failing.url != playedUrl) {
+      debugPrint('watcher-start switch called off: $why');
+      return stayOn(failing);
+    }
     debugPrint('watcher-start passed over: $why');
     final over = stream;
     if (over != null && _passedOver.length < 20) {
@@ -3545,23 +3667,33 @@ class WatchPageState extends State<WatchPage> {
     if (speed == null || speed <= 0 || minutes == null || minutes <= 0) return null;
     final wanted = viewing;
     final binge = params['binge'];
+    final w = weighing ?? Weighing(verdictOf: app.tester.of, hosts: app.hosts);
+    // Not one known dead, not on its debrid service yet, a cinema recording, or Dolby Vision with
+    // no HDR10 to fall back on (green and purple in this player): the start is the copy most
+    // likely to play, not the biggest that fits.
     var copies = [
       for (final x in ranked)
-        if (x.kind != 'torrent' && x.addon != 'This device')
+        if (x.kind != 'torrent' && x.addon != 'This device' && !w.dead(x) && !Tester.uncached(x))
           if (StreamInfo.of(x) case final info
-              when (decodes?.call(info) ?? true) && heardWell(info, wanted))
+              when (decodes?.call(info) ?? true) &&
+                  heardWell(info, wanted) &&
+                  !info.camera &&
+                  !info.dolbyVisionOnly)
             (x, info),
     ];
     if (binge != null && copies.any((c) => c.$1.bingeGroup == binge)) {
       copies = copies.where((c) => c.$1.bingeGroup == binge).toList();
     }
-    // With room to spare (startSpeed): not a copy that only just fits the line's best.
+    // With room to spare (startSpeed): not a copy that only just fits the line's best. No
+    // sharper than the screen shows (on a computer too), where there are others: Auto moves up
+    // later if a sharper one is worth it.
+    final screen = viewing.screen, most = sharpest;
     return bestFor(
       copies,
       startSpeed(speed),
       minutes,
-      most: sharpest,
-      hostOf: (weighing ?? Weighing(verdictOf: app.tester.of, hosts: app.hosts)).hostSpeed,
+      most: most == null ? screen : (screen == null ? most : min(most, screen)),
+      hostOf: w.hostSpeed,
     );
   }
 

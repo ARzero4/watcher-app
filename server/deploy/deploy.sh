@@ -166,11 +166,36 @@ if ! grep -q '^WATCHER_SKIP_MARKERS=' "$HOME_DIR/api.env"; then
   echo 'added the skip-time marker'
 fi
 # This VPS's own public addresses, which add-ons may not lead the service to (src/hosts.js): a
-# container reaching them arrives from inside. Added once (IPv6 by its /64); delete the line and
-# deploy again after the addresses change, or edit it.
+# container reaching them arrives from inside. Added once (IPv6 by its /64), from the machine's own
+# interfaces; delete the line and deploy again after the addresses change, or edit it. It must
+# list the server's current public IP: an api.env brought from another server keeps that one's,
+# and on a host whose public IP isn't on its interfaces (Oracle Cloud maps it to a private address
+# at the network's edge) only the private address is found, so add the public IP by hand.
+# WATCHER_PUBLIC_IP, when given (deploy.ps1 -PublicIp, the environment, or a line in api.env), is
+# included with what the interfaces show. A line already there is never changed.
 if ! grep -q '^WATCHER_OWN_ADDRESSES=' "$HOME_DIR/api.env"; then
-  OWN=$(ip -o addr show scope global 2>/dev/null |
-    awk '{ split($4, a, "/"); if ($3 == "inet6") print a[1] "/64"; else if ($3 == "inet") print a[1] }' | sort -u | paste -sd, -)
+  DETECTED=$(ip -o addr show scope global 2>/dev/null |
+    awk '{ split($4, a, "/"); if ($3 == "inet6") print a[1] "/64"; else if ($3 == "inet") print a[1] }' | sort -u)
+  PUBLIC_IP=${WATCHER_PUBLIC_IP:-$(sed -n 's/^WATCHER_PUBLIC_IP=//p' "$HOME_DIR/api.env" | tail -1)}
+  PUBLIC_IP=$(printf '%s' "$PUBLIC_IP" | tr -d '[:space:]')
+  # An address and nothing else (digits, hex, dots and colons): it's written into api.env.
+  if [ -n "$PUBLIC_IP" ] && ! [[ $PUBLIC_IP =~ ^[0-9A-Fa-f.:]+$ ]]; then
+    echo "WARNING: WATCHER_PUBLIC_IP '$PUBLIC_IP' isn't an IP address; left out"
+    PUBLIC_IP=''
+  fi
+  # Every address the interfaces show is private (10/8, 172.16/12, 192.168/16; an IPv6 global
+  # one is public): the public IP is mapped at the network's edge (Oracle Cloud), so it isn't
+  # among them.
+  SEEN=$(printf '%s\n' "$DETECTED" | paste -sd, -)
+  if [ -n "$DETECTED" ] &&
+    ! printf '%s\n' "$DETECTED" | grep -qvE '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)'; then
+    if [ -n "$PUBLIC_IP" ]; then
+      echo "WARNING: this VPS's interfaces show only private addresses ($SEEN); the public IP given ($PUBLIC_IP) is included"
+    else
+      echo "WARNING: this VPS's interfaces show only private addresses ($SEEN); its public IP must be added to WATCHER_OWN_ADDRESSES in api.env by hand (or delete that line and deploy again with deploy.ps1 -PublicIp)"
+    fi
+  fi
+  OWN=$(printf '%s\n%s\n' "$DETECTED" "$PUBLIC_IP" | sed '/^$/d' | sort -u | paste -sd, -)
   if [ -n "$OWN" ]; then
     echo "WATCHER_OWN_ADDRESSES=$OWN" >> "$HOME_DIR/api.env"
     echo "added this VPS's own addresses for the add-on checks: $OWN"

@@ -443,10 +443,26 @@ class OnHome extends InheritedWidget {
   bool updateShouldNotify(OnHome old) => false;
 }
 
-// A card's poster: its picture, or its name set in type until the catalogue has one.
+// A card's poster: its picture over its name set in type, so a picture that's slow to come, or
+// never does (a link the catalogue has whose image is gone), leaves the name on a black card
+// rather than an empty frame; with no picture at all, the name alone.
 Widget posterOf(data.Title m, int pixels, {bool hover = false, bool eager = false}) =>
     m.poster != null
-    ? Picture(url: posterUrl(m.poster!, pixels), aspect: 2 / 3, decodeWidth: pixels, eager: eager)
+    ? AspectRatio(
+        aspectRatio: 2 / 3,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Intertitle(movie: m, hover: hover),
+            Picture(
+              url: posterUrl(m.poster!, pixels),
+              aspect: 2 / 3,
+              decodeWidth: pixels,
+              eager: eager,
+            ),
+          ],
+        ),
+      )
     : Intertitle(movie: m, hover: hover);
 
 // A poster pointed at: 3% larger, with a 1 point ring of the page's white at 40%.

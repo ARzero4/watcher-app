@@ -494,7 +494,9 @@ class Engine {
   }) async {
     if (disposed || !still()) return;
     await set('demuxer-lavf-analyzeduration', quickLook ? '1' : '0');
-    await set('demuxer-lavf-probesize', quickLook ? '${1024 * 1024}' : '0');
+    // FFmpeg's own 5 MB when not looking quickly: 0 isn't a size this mpv takes ("must be >= 32"),
+    // and its complaint, at every copy opened, read as the copy failing (watch_page.dart).
+    await set('demuxer-lavf-probesize', quickLook ? '${1024 * 1024}' : '5000000');
     lookedQuickly = quickLook;
     await _applyLanguages();
     await _store(lane: lane, live: live, bytes: bytes);
@@ -508,16 +510,17 @@ class Engine {
       // all ten, so a ten-bit copy tries that first.
       await set('hwdec', tenBit ? 'mediacodec-copy,mediacodec' : 'mediacodec,mediacodec-copy');
     }
-    // A saved HLS or DASH stream can keep its sound in a file of its own. Android's libmpv reads
-    // an empty value as one file named "", which fails, so there the list is cleared instead.
-    if (audio == null && Platform.isAndroid) {
+    // A saved HLS or DASH stream can keep its sound in a file of its own. mpv reads an empty
+    // value as one file named "", which fails ("Cannot open file ''", at every copy opened, read
+    // as the copy failing), so with none the list is cleared instead, everywhere.
+    if (audio == null) {
       try {
         await native.command(['change-list', 'audio-files', 'clr', '']);
       } on Exception {
         // Nothing to clear.
       }
     } else {
-      await set('audio-files', audio ?? '');
+      await set('audio-files', audio);
     }
     // An add-on's request headers, each added on its own, so a value with a comma in it stays one
     // header. (Through the fast lane there are none here: the lane sends them.)
@@ -553,7 +556,17 @@ class Engine {
     handing?.call();
     // The start goes with the film, not as a setting beforehand: opening a second stream closes
     // the first, and closing clears that setting, so a new copy started from the beginning.
-    await player.open(Media(url, start: at == Duration.zero ? null : at));
+    // The add-on's headers go with the film too: media_kit clears mpv's own as the copy before
+    // closes (its unload hook), and puts back only those given here, so a copy opened again in
+    // the same engine (a phone or a TV switching, a link asked for afresh) kept none and was
+    // refused.
+    await player.open(
+      Media(
+        url,
+        start: at == Duration.zero ? null : at,
+        httpHeaders: headers.isEmpty ? null : headers,
+      ),
+    );
     if (disposed) return;
     await player.setRate(prefs.number('speed'));
   }

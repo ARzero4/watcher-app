@@ -33,6 +33,7 @@ import 'player/subtitles_apart.dart' show findSubtitles;
 import 'player/hosts.dart';
 import 'player/net_speed.dart';
 import 'player/prefs.dart';
+import 'player/mini_player.dart' show MiniPlayer;
 import 'player/skip_store.dart';
 import 'player/start_log.dart';
 import 'player/sound_order.dart';
@@ -51,8 +52,13 @@ bool fetchAloneAllowed({
 
 class App {
   App._(this.api, this.store, this.imageCache, this.databasePath, this.file) {
-    // The stars hold still while a film plays (design/stars.dart).
-    StarClock.shared.holdWhilePlaying(playersOpen);
+    // The stars hold still while a film fills the window (design/stars.dart); one in the mini
+    // player leaves the pages as they always are.
+    StarClock.shared.holdWhilePlaying(filmsInFront);
+    void count() =>
+        filmsInFront.value = max(0, playersOpen.value - (MiniPlayer.shared.docked != null ? 1 : 0));
+    playersOpen.addListener(count);
+    MiniPlayer.shared.addListener(count);
   }
 
   // An app over these, for tests of what it does with them.
@@ -332,6 +338,9 @@ class App {
   // page opened (main.dart), or when Watcher goes to the background, but never mid-page (it
   // redraws the page) or while a film plays (the player reads it for episodes and skip times).
   final playersOpen = ValueNotifier<int>(0);
+  // Of those, the ones filling the window, not in the mini player: the pages under a film in the
+  // mini player go on as they always do (asked 16 Dec).
+  final filmsInFront = ValueNotifier<int>(0);
 
   // Signing out from Settings: what's waiting goes to the account first, then the service lets
   // this device's sign-in go, and the app shows the sign-in page (main.dart listens). Downloaded

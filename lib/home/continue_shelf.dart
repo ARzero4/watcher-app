@@ -120,7 +120,7 @@ void askContinueAhead({DateTime? now}) {
   final was = _continueAskedAt;
   if (was != null && at.difference(was) < StreamsAhead.keep) return;
   try {
-    if (app.offline.value || app.playersOpen.value > 0 || meteredNow()) return;
+    if (app.offline.value || app.filmsInFront.value > 0 || meteredNow()) return;
     final wanted = [
       for (final p in app.store.continueWatching)
         if (titleOfPlace(p) case final m? when !m.folder && !m.noSource && waitingOut(p, m)) (p, m),

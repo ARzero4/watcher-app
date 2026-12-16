@@ -3323,3 +3323,37 @@ Found while testing 1.0.26 (16 Dec, lane_start_test):
 - Subtitles start off with every film; one chosen in a film is kept across its copy switches.
 - A copy chosen by hand is tried whatever was held against it this film.
 - The Quality menu's "Picture size of this copy" is gone.
+
+## Decided 17 Dec, for 1.0.29 (from the device start log and a four-part player audit)
+
+- The start log on the owner's PC showed nearly every web copy left as "It wouldn't play" 1.5 s
+  in: engine.open set demuxer-lavf-probesize=0 (mpv wants >= 32) and audio-files='' (opens a
+  file named ""), and the error listener took any error as the copy failing. Now: FFmpeg's 5 MB
+  probe, the audio list cleared everywhere, harmless messages ignored (harmlessError), and a copy
+  fails on an error only if its length isn't known by the grace.
+- Start pick (autoStart, speedStart): not dead, uncached, cams or Dolby Vision only; no sharper
+  than the screen. Torrents +80 in the score, uncached +250. A read under 512 KB gives no speed.
+  startSpeed is smooth past 25 Mbps (half of what's above it).
+- Lane: the host's 10 s start after the wait for debrid room; hosts not known yet open in
+  parallel; a check older than a minute isn't reused as a known size (it let dead links win).
+- A failed switch stays on the copy playing (skipStream → stayOn), and stayOn puts back what
+  that copy had (lane address, torrent watch stopped, subtitles); no slow-start move mid-film;
+  the standby engine draws no subtitles of its own; HiddenPicture follows the engine; no second
+  engine where pictures draw straight to the screen; a paused swap isn't moved 2 s on; the old
+  engine is muted before the new one is heard.
+- A copy left at the start stops fetching before the next opens; add-on headers go with the
+  Media so a reopen in the same engine keeps them.
+- Home/UI: New on Watcher only titles out; shelves move under the mini player, stars and lists
+  too (filmsInFront); shelves start a step past the window's edge; posters over their title
+  card; the hero fades to nothing at its foot; the header's links anchored in the middle;
+  filters an icon in the search box.
+
+## Planned next (from the audit, not built)
+
+- Torrents: the stall and slow-start guards before helper.open; ~15 s to open when web copies
+  remain; remember a dead magnet; torrentWorks proving the stretch the film will reach.
+- Lane: a dead host mid-film answered with an error rather than dropped 206s; 403 after a
+  redirect retried from the host's own address; keepOnly sparing switch warms; stopOpening for
+  race losers; the race's lane open reused by load.
+- Picking: per-host speed only from tests run alone; GoodCopies by how long the copy itself
+  played; the landed host as the race's key.

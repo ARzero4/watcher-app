@@ -9,7 +9,7 @@ param([switch]$Status)
 $ErrorActionPreference = 'Stop'
 
 $App = Split-Path -Parent $PSScriptRoot
-$Host_ = 'root@72.60.205.15'
+$Host_ = 'root@vps'
 $Ssh = @('-i', "$HOME\.ssh\mwk_admin_ed25519", '-o', 'IdentitiesOnly=yes', '-o', 'ServerAliveInterval=30')
 
 $report = @'

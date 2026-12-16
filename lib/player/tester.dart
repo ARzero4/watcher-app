@@ -1279,8 +1279,10 @@ Duration _readFor(int bytes, double? need) {
 }
 
 // Bytes a second over the whole read, from its first byte; null for too little to tell.
+// Under half a megabyte a read comes in one burst and says nothing of the speed (a 64 KB read at
+// Play looked tens of megabytes a second, and overwrote a real, slower test).
 double? _rateOf(_Timed t) {
-  if (t.bytes < 64 * 1024) return null;
+  if (t.bytes < 512 * 1024) return null;
   return t.bytes / max(t.took.inMicroseconds, 1000) * 1e6;
 }
 

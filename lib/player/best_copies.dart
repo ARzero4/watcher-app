@@ -84,15 +84,22 @@ int _measuredScore(Stream s, Verdict? v, {double? need, HostRecord? host, bool t
       score -= 10;
     }
   }
-  // A torrent: more people sharing it, faster and steadier.
+  // A torrent: more people sharing it, faster and steadier; but slower to start than any web
+  // copy that answers (it finds its peers first: 40 s and more in the start log), so after them.
   final peers = v?.peers;
-  if (s.kind == 'torrent' && peers != null && peers > 0) {
-    score += peers < 3
-        ? 40
-        : peers < 10
-        ? -10
-        : -30;
+  if (s.kind == 'torrent') {
+    score += 80;
+    if (peers != null && peers > 0) {
+      score += peers < 3
+          ? 40
+          : peers < 10
+          ? -10
+          : -30;
+    }
   }
+  // Not on its debrid service yet: opening it has the service fetch it, and it doesn't play
+  // until that's done. Last, unless chosen by hand.
+  if (Tester.uncached(s)) score += 250;
   return score;
 }
 
@@ -266,13 +273,19 @@ class Weighing {
     if (speed == null || speed <= 0 || minutes == null || minutes <= 0) return null;
     var copies = [
       for (final s in ranked)
-        if (s.kind != 'torrent' && s.addon != 'This device' && s.playsHere && !dead(s))
-          if (StreamInfo.of(s) case final i when suits(i)) (s, i),
+        if (s.kind != 'torrent' &&
+            s.addon != 'This device' &&
+            s.playsHere &&
+            !dead(s) &&
+            !Tester.uncached(s))
+          if (StreamInfo.of(s) case final i when suits(i) && !i.camera && !i.dolbyVisionOnly)
+            (s, i),
     ];
     if (binge != null && copies.any((c) => c.$1.bingeGroup == binge)) {
       copies = copies.where((c) => c.$1.bingeGroup == binge).toList();
     }
-    return bestFor(copies, startSpeed(speed), minutes, hostOf: hostSpeed);
+    // As the player's autoStart: likely to play, no sharper than the screen.
+    return bestFor(copies, startSpeed(speed), minutes, most: viewing.screen, hostOf: hostSpeed);
   }
 
   // The copies Play starts on when none is known to start well ([startOn]): light ones, so the

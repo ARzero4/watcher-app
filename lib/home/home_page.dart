@@ -521,28 +521,35 @@ class HeroBand extends StatelessWidget {
     final share =
         (heroWordsEnd(size.width, g, width) + bleed.left) / (size.width + bleed.horizontal);
     final open = onOpen;
-    Widget layers(BuildContext _, bool _) => Stack(
-      fit: StackFit.expand,
-      children: [
-        picture,
-        // The header's words over its top, and the fade into the shelves at its foot.
-        const DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Color.fromRGBO(0, 0, 0, 0.6),
-                Color(0x00000000),
-                Color(0x00000000),
-                Tone.screen,
-              ],
-              stops: [0, 0.24, 0.55, 1],
+    // The fade into the shelves at its foot takes the picture and its shade away to nothing,
+    // rather than painting black over them: the shelves' coloured trail behind the page shows
+    // through as it goes, where a black foot met it in a hard line.
+    Widget layers(BuildContext _, bool _) => ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (box) => const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Color(0xFF000000), Color(0xFF000000), Color(0x00000000)],
+        stops: [0, 0.55, 1],
+      ).createShader(box),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          picture,
+          // The header's words over its top.
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color.fromRGBO(0, 0, 0, 0.6), Color(0x00000000)],
+                stops: [0, 0.24],
+              ),
             ),
           ),
-        ),
-        DecoratedBox(decoration: BoxDecoration(gradient: heroShade(share))),
-      ],
+          DecoratedBox(decoration: BoxDecoration(gradient: heroShade(share))),
+        ],
+      ),
     );
     final shaded = open == null
         ? layers(context, false)

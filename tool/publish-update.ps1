@@ -16,7 +16,7 @@
 param([string]$Notes = '', [string[]]$Skip = @())
 $ErrorActionPreference = 'Stop'
 
-$Host_ = 'root@72.60.205.15'
+$Host_ = 'root@vps'
 $Key = "$HOME\.ssh\mwk_admin_ed25519"
 $Ssh = @('-i', $Key, '-o', 'IdentitiesOnly=yes', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=10')
 $Root = Split-Path -Parent $PSScriptRoot

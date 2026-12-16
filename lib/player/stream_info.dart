@@ -360,8 +360,13 @@ const heavyShare = 0.5;
 // The speed a film's first copy is chosen by: [startShare] of the measured one ([heavyShare] on a
 // line past [heavyFrom]), as bestFor (which keeps a fifth spare itself) is given it scaled so a
 // copy fits only within that share.
+// Past [heavyFrom] only the speed above it is taken at [heavyShare], so a faster line never
+// gives less room than a slower one.
 double startSpeed(double measured) =>
-    measured * (measured > heavyFrom ? heavyShare : startShare) / 0.8;
+    (measured <= heavyFrom
+        ? measured * startShare
+        : heavyFrom * startShare + (measured - heavyFrom) * heavyShare) /
+    0.8;
 
 // Whether a copy needing [need] bytes a second plays from a host known to bring [speed]: its
 // bitrate within the host's speed over [hostMargin].

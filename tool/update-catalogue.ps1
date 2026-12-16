@@ -36,7 +36,7 @@ $ErrorActionPreference = 'Stop'
 $App = Split-Path -Parent $PSScriptRoot
 $Site = Join-Path (Split-Path -Parent $App) 'Watcher'
 $Dist = Join-Path $App 'dist'
-$Host_ = 'root@72.60.205.15'
+$Host_ = 'root@vps'
 $Key = "$HOME\.ssh\mwk_admin_ed25519"
 $Ssh = @('-i', $Key, '-o', 'IdentitiesOnly=yes', '-o', 'ServerAliveInterval=30')
 

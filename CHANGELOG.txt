@@ -3,6 +3,23 @@ What's new in Watcher
 Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
 
 
+1.0.29  (17 December)
+
+- Most web copies play again: Watcher was mistaking two harmless player messages for a failure
+  and skipping nearly every web copy after a second and a half.
+- Starts on a copy likely to play: no sharper than your screen, never a cinema recording, a
+  Dolby Vision file this player can't show, or a debrid copy not ready yet. Torrents come after
+  web copies that answer.
+- Debrid copies are no longer skipped while the account's connections are busy, and a host seen
+  for the first time opens at full speed.
+- A switch to another copy that fails leaves the film playing as it was, with its subtitles.
+- Home: the shelves fill the screen edge to edge and keep moving with a film in the mini player,
+  a missing poster shows the title, the picture at the top fades into the shelves, and New on
+  Watcher has only titles that are out.
+- The top bar stays in the same place on every page, and filters are a small icon in the search
+  box.
+
+
 1.0.28  (16 December)
 
 - No black screen when Watcher moves to another copy: on computers and phones the new copy gets

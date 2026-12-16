@@ -4,6 +4,9 @@
 #                    served one, even though the VPS's daily build publishes the catalogue
 #   ... -AllowSmaller  publish that catalogue even when it fails the guard against the one served
 #                    (publish-catalogue.sh's catalogue_check)
+#   ... -PublicIp 203.0.113.7  the server's public IP, for deploy.sh to include in
+#                    WATCHER_OWN_ADDRESSES when it writes that line (only when api.env has none);
+#                    needed where the public IP isn't on the server's own interfaces (Oracle Cloud)
 #
 # deploy.sh runs on the VPS on its own (setsid), not over this connection, so a dropped connection
 # or Ctrl+C here never stops it half-way: this follows its log (/opt/watcher/deploy.log), again
@@ -13,10 +16,19 @@
 # the VPS publishes a newer catalogue every day than this PC has, so a deploy leaves the
 # catalogue alone unless -Catalogue is given. Without that build, the catalogue goes when it
 # differs, as before. Either way deploy.sh swaps it in under the VPS's publish.lock.
-param([switch]$Catalogue, [switch]$AllowSmaller)
+param([switch]$Catalogue, [switch]$AllowSmaller, [string]$PublicIp = '')
 $ErrorActionPreference = 'Stop'
 
-$Host_ = 'root@72.60.205.15'
+# An address, nothing else: it goes into a shell line on the server.
+if ($PublicIp) {
+  $parsed = $null
+  if (-not [System.Net.IPAddress]::TryParse($PublicIp, [ref]$parsed)) {
+    throw "-PublicIp: '$PublicIp' isn't an IP address."
+  }
+  $PublicIp = $parsed.ToString()
+}
+
+$Host_ = 'root@vps'
 $Key = "$HOME\.ssh\mwk_admin_ed25519"
 $TunnelKey = "$HOME\.ssh\watcher_tunnel_ed25519"
 $Server = Split-Path -Parent $PSScriptRoot
@@ -139,7 +151,7 @@ cd /opt/watcher
 umask 077
 tar -xzOf /root/watcher-upload/service.tgz ./deploy/deploy.sh | tr -d '\r' > deploy-run.sh
 rm -f deploy.status deploy.status.next
-export WATCHER_IMAGE_TAG='$Tag' WATCHER_BUILD='$Build' ALLOW_SMALLER='$Allow'
+export WATCHER_IMAGE_TAG='$Tag' WATCHER_BUILD='$Build' ALLOW_SMALLER='$Allow' WATCHER_PUBLIC_IP='$PublicIp'
 setsid nohup bash -c 'bash /opt/watcher/deploy-run.sh; echo `$? > /opt/watcher/deploy.status.next; mv -f /opt/watcher/deploy.status.next /opt/watcher/deploy.status; rm -f /opt/watcher/deploy.pid' > deploy.log 2>&1 < /dev/null &
 echo `$! > deploy.pid
 echo `$!

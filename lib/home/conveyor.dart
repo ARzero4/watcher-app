@@ -76,11 +76,19 @@ double shelfFadeFrom(Size window, {bool bleed = false}) =>
 // card on the headings' left edge whichever way the shelf moves. One moving left starts there;
 // one moving right starts from the window's right side, a part of a card's step in from it, so
 // that one of its cards still lands on that edge.
+//
+// Home's shelves ([bleed]) run to the window's very edges: their first card starts a step before
+// that place, past the edge, so the cards always reach both edges as they move, rather than
+// leaving the margin empty at the start, and at the end each card goes from (up to 160 points on
+// a wide screen once the shelves moved into the page's middle column). A card still comes to
+// rest on the headings' edge, a step on.
 double shelfLead(double width, int direction, {bool bleed = false}) {
   final g = shelfMargin(width, bleed: bleed);
-  if (direction > 0) return g;
   final w = cardWidth(width);
-  return (width - w - g) % (w + _gap);
+  final step = w + _gap;
+  final at = direction > 0 ? g : (width - w - g) % step;
+  if (!bleed || at <= 0) return at;
+  return at - step * (at / step).ceil();
 }
 
 // How tall a shelf stands, for its trail to sit behind it: heading, card, and their spacing.
@@ -515,8 +523,9 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     restore();
   }
 
-  // A film playing in the mini player over Home: the shelves stand still under it.
-  bool get paused => MiniPlayer.shared.docked != null || hidden;
+  // Watcher out of sight (minimised, another app in front): nothing to draw. A film in the mini
+  // player over Home doesn't stop them: the shelves move on under it (asked 16 Dec).
+  bool get paused => hidden;
 
   // The shelf's list changed (Home's own shelves made again, a title with no source left out or
   // one back), or a title was kept off it (Not for me): the shelf takes it in as it is.
@@ -679,7 +688,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
     } else {
       widget.trail.slide(-widget.direction * (offset.value - drawnAt));
     }
-    // Held under the mini player, its trail drawn: a change wakes it (wake).
+    // Out of sight, its trail drawn: coming back wakes it (wake).
     if (paused) {
       ticker.stop();
       return;

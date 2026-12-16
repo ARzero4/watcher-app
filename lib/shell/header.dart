@@ -250,18 +250,23 @@ class Header extends StatelessWidget {
           height: band,
           // On a big screen the wordmark, the links and the icons sit together in the middle,
           // easy to find from across a room; on a smaller one they spread to both edges.
+          // The links in the very middle, the wordmark against them on the left and the tools on
+          // the right: whatever a page adds (a Filter button, the Back arrow) grows away from them,
+          // so nothing moves between pages. (Centred as one group, a page's Filter button moved
+          // the wordmark and links about 55 points.)
           child: width >= centredFrom
-              ? Center(
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      mark,
-                      const SizedBox(width: Space.s10),
-                      nav,
-                      const SizedBox(width: Space.s10),
-                      tools,
-                    ],
-                  ),
+              ? Row(
+                  children: [
+                    Expanded(
+                      child: Align(alignment: Alignment.centerRight, child: mark),
+                    ),
+                    const SizedBox(width: Space.s10),
+                    nav,
+                    const SizedBox(width: Space.s10),
+                    Expanded(
+                      child: Align(alignment: Alignment.centerLeft, child: tools),
+                    ),
+                  ],
                 )
               : Row(
                   children: [
@@ -375,18 +380,8 @@ class _TvBar extends StatelessWidget {
               Wordmark(size: TypeSize.fs28, pointer: pointer, onTap: () => router.go('/')),
               const SizedBox(width: Space.s6),
               if (search) ...[
+                // Its filters are an icon inside the box (SearchBox).
                 Expanded(child: SearchBox(router: router)),
-                // Not while the list's own toolbar has one (filter_sheet.dart's filtersOnPage).
-                if (filtersOnPage.value == 0) ...[
-                  const SizedBox(width: Space.s2),
-                  FilterButton(
-                    label: 'Filter',
-                    keepRoom: true,
-                    height: 40,
-                    count: _chosenFilters(router, chips: false),
-                    onTap: () => _openFilters(context, router),
-                  ),
-                ],
               ] else ...[
                 Flexible(
                   child: SingleChildScrollView(
@@ -605,20 +600,9 @@ class _PhoneBarState extends State<_PhoneBar> {
         children: [
           _IconTap(icon: Icons.arrow_back, label: 'Close search', onTap: closeSearch),
           const SizedBox(width: Space.s1),
+          // Its filters are an icon inside the box (SearchBox).
           Expanded(child: SearchBox(router: router, phone: true)),
           const SizedBox(width: Space.s1),
-          // Not while the list's own toolbar has one (filter_sheet.dart's filtersOnPage).
-          ListenableBuilder(
-            listenable: Listenable.merge([app.library, app.store, filtersOnPage]),
-            builder: (context, _) => filtersOnPage.value > 0
-                ? const SizedBox.shrink()
-                : _IconTap(
-                    icon: Icons.tune,
-                    label: 'Filter',
-                    count: _chosenFilters(router),
-                    onTap: () => _openFilters(context, router),
-                  ),
-          ),
           const WindowButtons(),
         ],
       );
@@ -1063,15 +1047,8 @@ class _Tools extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([app.library, app.store, _unfinished, filtersOnPage]),
+    listenable: _unfinished,
     builder: (context, _) {
-      // Not while the list's own toolbar has a Filter (filter_sheet.dart's filtersOnPage).
-      final listing = browsePaths.contains(router.path) && filtersOnPage.value == 0;
-      final place = ListPlace(router);
-      final rows = app.library.rows;
-      final view = rows == null || !listing
-          ? null
-          : browse(place.kind, place.params, app.store, rows, app.library.version);
       final width = MediaQuery.sizeOf(context).width;
       return Row(
         mainAxisSize: MainAxisSize.min,
@@ -1082,20 +1059,8 @@ class _Tools extends StatelessWidget {
               child: SearchBox(router: router),
             ),
           ),
-          // Only where there's a list for it to filter; Ctrl+F and the Menu key still open it.
-          if (listing) ...[
-            const SizedBox(width: Space.s2),
-            FilterButton(
-              label: 'Filter',
-              keepRoom: true,
-              height: 40,
-              count: view?.chosen ?? 0,
-              onTap: () {
-                app.library.load(app.store.region);
-                showFilters(context, router);
-              },
-            ),
-          ],
+          // The filters are an icon inside the box (SearchBox); Ctrl+F and the Menu key still
+          // open them.
           const SizedBox(width: Space.s3),
           _IconTap(
             icon: router.path == '/downloads' ? Icons.download : Icons.download_outlined,
@@ -1227,6 +1192,24 @@ RecentSearches get _searches {
     return app.searches;
   } on Error {
     return _ownSearches;
+  }
+}
+
+// What changes the filters' count: the catalogue and the store. None for a box shown on its own
+// (in a test), with no app around it, where nothing is chosen.
+List<Listenable> get _filterNews {
+  try {
+    return [app.library, app.store];
+  } on Error {
+    return const [];
+  }
+}
+
+int _filtersChosen(AppRouter router) {
+  try {
+    return _chosenFilters(router, chips: false);
+  } on Error {
+    return 0;
   }
 }
 
@@ -1544,7 +1527,9 @@ class _SearchBoxState extends State<SearchBox> {
                   Padding(
                     padding: EdgeInsets.only(
                       left: 37,
-                      right: widget.phone || text.text.isNotEmpty ? _clearWidth : Space.s3,
+                      right:
+                          _filterWidth +
+                          (widget.phone || text.text.isNotEmpty ? _clearWidth : Space.s1),
                     ),
                     child: ArrowsLeave(
                       child: Focus(
@@ -1568,6 +1553,21 @@ class _SearchBoxState extends State<SearchBox> {
                           ),
                         ),
                       ),
+                    ),
+                  ),
+                  // The filters, as a small icon at the box's end (no button of their own beside
+                  // it), lit with a dot while any is chosen. Not while the list's own toolbar has
+                  // a Filter (filter_sheet.dart's filtersOnPage).
+                  Positioned(
+                    right: text.text.isNotEmpty ? _clearWidth : 0,
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge([..._filterNews, filtersOnPage]),
+                      builder: (context, _) => filtersOnPage.value > 0
+                          ? const SizedBox(width: _filterWidth)
+                          : _FilterIcon(
+                              chosen: _filtersChosen(widget.router),
+                              onTap: () => _openFilters(context, widget.router),
+                            ),
                     ),
                   ),
                   // An × to empty the box, on every screen.
@@ -1601,6 +1601,43 @@ class _SearchBoxState extends State<SearchBox> {
 // The search box's ×, as wide as a finger's target on a touch screen, so it never grows over
 // the end of the words.
 double get _clearWidth => bigTargets ? touchTarget : 40;
+
+// The filter icon inside the search box, and its room.
+const _filterWidth = 36.0;
+
+class _FilterIcon extends StatelessWidget {
+  const _FilterIcon({required this.chosen, required this.onTap});
+
+  final int chosen;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Tap(
+    onTap: onTap,
+    label: chosen > 0 ? 'Filter, $chosen chosen' : 'Filter',
+    builder: (_, hover) => SizedBox(
+      width: _filterWidth,
+      height: 38,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Icon(Icons.tune, size: 18, color: hover || chosen > 0 ? Tone.print : Tone.silver),
+          if (chosen > 0)
+            const Positioned(
+              top: 9,
+              right: 7,
+              child: SizedBox.square(
+                dimension: 6,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(color: Tone.print, shape: BoxShape.circle),
+                ),
+              ),
+            ),
+        ],
+      ),
+    ),
+  );
+}
 
 // The panel under the search box: recent searches, or titles and genres the words match.
 class _Suggestions extends StatelessWidget {

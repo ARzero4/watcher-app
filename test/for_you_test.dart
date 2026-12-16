@@ -14,6 +14,7 @@ Title t(
   String? language,
   int rank = 0,
   int? added,
+  String? released,
 }) => Title(
   slug: slug,
   title: slug,
@@ -28,6 +29,7 @@ Title t(
   language: language,
   rank: rank,
   added: added,
+  record: released == null ? null : {'released': released},
 );
 
 void main() {
@@ -93,5 +95,16 @@ void main() {
     final rows = [t('old', added: 100), t('new', added: 101, rank: 3), t('newer', added: 101)];
     expect(newest(rows).map((m) => m.slug), ['newer', 'new']);
     expect(newest([t('a', added: 100), t('b', added: 100)]), isEmpty);
+  });
+
+  test('New on Watcher leaves out a title not released yet', () {
+    final now = DateTime(2026, 12, 16);
+    final rows = [
+      t('old', added: 100),
+      t('out', added: 101, released: '2026-12-10'),
+      t('coming', added: 101, released: '2027-03-01'),
+      t('today', added: 101, released: '2026-12-16'),
+    ];
+    expect(newest(rows, now: now).map((m) => m.slug).toSet(), {'out', 'today'});
   });
 }
