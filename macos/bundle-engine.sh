@@ -54,9 +54,25 @@ if [ -f "$ENGINE" ]; then
   chmod u+w "$mpv_bin"
   # Keep the name media_kit_video was linked against, so it finds ours in the same place.
   install_name_tool -id "$mpv_id" "$mpv_bin"
+  # The app's own program links media_kit's frameworks too (CocoaPods adds every pod framework to
+  # it), so those it names stay; only the ones nothing but media_kit's libmpv needed go. Ours has
+  # all of them built in, and macOS's two-level names keep each library on its own copies.
+  app_deps=" "
+  for exe in "$APP/Contents/MacOS/"*; do
+    file "$exe" | grep -q 'Mach-O' || continue
+    while read -r dep _; do
+      case "$dep" in
+        @rpath/*.framework/*) name="${dep#@rpath/}"; app_deps="$app_deps${name%%.framework/*} " ;;
+      esac
+    done < <(otool -L "$exe" | tail -n +2)
+  done
   for name in $old_deps; do
-    echo "Removing media_kit's $name.framework (our engine has it built in)"
-    rm -rf "$FW/$name.framework"
+    if [[ "$app_deps" == *" $name "* ]]; then
+      echo "Keeping media_kit's $name.framework (the app's program links it)"
+    else
+      echo "Removing media_kit's $name.framework (our engine has it built in)"
+      rm -rf "$FW/$name.framework"
+    fi
   done
   echo "Engine: $ENGINE -> $mpv_bin ($mpv_id)"
   # Nothing left in the bundle may point at a framework we just removed.
