@@ -272,7 +272,7 @@ jobs:
           name: engine-macos-x86_64
           path: engine/out/macos/x86_64
       - name: Join the two engines into one universal libmpv
-        run: bash engine/macos/build.sh merge
+        run: bash engine/macos/merge.sh
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10-16 (no tags)
         with:
           toolchain: stable
