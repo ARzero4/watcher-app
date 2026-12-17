@@ -23,6 +23,14 @@ const _languages = {
   'eng': 'eng,en',
   'tam': 'tam,ta',
   'tel': 'tel,te',
+  'mal': 'mal,ml',
+  'kan': 'kan,kn',
+  'ben': 'ben,bn',
+  'mar': 'mar,mr',
+  'guj': 'guj,gu',
+  'pan': 'pan,pa',
+  'urd': 'urd,ur',
+  'ori': 'ori,ory,or',
   'spa': 'spa,es',
   'fra': 'fra,fre,fr',
   'deu': 'deu,ger,de',
@@ -249,6 +257,7 @@ class Engine {
   }
 
   Future<void> applySound() async {
+    _followLayout();
     for (final e in audioOptions(prefs.surround).entries) {
       await set(e.key, e.value);
     }
@@ -578,7 +587,7 @@ class Engine {
   Future<void> _setFilters() async {
     _boostDb = boostDb(volume);
     final boost = boostFilter(volume);
-    final rest = [...soundFilters(prefs.soundStyle), ?boost];
+    final rest = [...soundFilters(prefs.soundStyle, centre: _twoSpeakers ? _layout : null), ?boost];
     if (prefs.surround != Surround.receiver) {
       await set('af', ['@listen:lavfi=[ebur128=metadata=1]', ...rest].join(','));
       listening = (await read('af')).contains('listen');
@@ -590,6 +599,27 @@ class Engine {
 
   // The loudness meter is in the sound's filters.
   bool listening = false;
+
+  // The film's sound layout as decoded ("5.1(side)", "stereo"), followed so Clearer voices can mix
+  // a centre channel's dialogue forward (prefs.dart's centreMix); the filters are set again when
+  // it changes, as a new copy or sound track opens.
+  String? _layout;
+  StreamSubscription<AudioParams>? _layoutWatch;
+
+  void _followLayout() {
+    _layoutWatch ??= player.stream.audioParams.listen((p) {
+      final layout = p.channels;
+      if (layout == null || layout == _layout) return;
+      _layout = layout;
+      if (!disposed && prefs.soundStyle == 'voices') unawaited(_setFilters());
+    });
+  }
+
+  // The sound ends on two speakers (or headphones): chosen so, or a phone's. Speakers set to 5.1
+  // or 7.1, a receiver, or a computer left to choose keep every channel.
+  bool get _twoSpeakers =>
+      prefs.surround == Surround.stereo ||
+      (prefs.surround == Surround.automatic && PlayerPrefs.phoneSpeakers);
 
   // Said as JSON ({"lavfi.r128.M": "-23.4", ...}) or as key=value pairs, by engine version.
   static final _loudness = RegExp(r'lavfi\.r128\.M"?\s*[:=]\s*"?(-?[\d.]+|-inf)');
@@ -612,6 +642,7 @@ class Engine {
 
   Future<void> dispose() {
     disposed = true;
+    unawaited(_layoutWatch?.cancel());
     // The device's volume stops being followed now (on Linux a pactl left running).
     device.stop();
     return player.dispose();

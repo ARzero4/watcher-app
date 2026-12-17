@@ -319,6 +319,47 @@ class Weighing {
   }
 }
 
+// The torrents in [ranked], put in the order a film starts on them: first those the measured
+// [speed] carries at 1080p or lighter and without Dolby Vision, then sharper ones it carries,
+// then those it doesn't carry or that few share (under [fewSeeders]), each group in [ranked]'s
+// order. Web copies keep their places; the torrents fill the torrents' places. A 4K Dolby Vision
+// torrent took a minute to its first picture in the start log where a 1080p one takes seconds;
+// Auto moves up once the film plays.
+List<Stream> lighterTorrents(
+  List<Stream> ranked, {
+  double? speed,
+  int? minutes,
+  int fewSeeders = 3,
+}) {
+  final slots = <int>[];
+  final torrents = <Stream>[];
+  for (final (i, x) in ranked.indexed) {
+    if (x.kind != 'torrent') continue;
+    slots.add(i);
+    torrents.add(x);
+  }
+  if (torrents.length < 2) return ranked;
+  int group(Stream x) {
+    final i = StreamInfo.of(x);
+    final seeders = i.seeders;
+    final need = needFor(i, minutes);
+    final carried = need == null || speed == null || speed <= 0 || playsAt(need, speed);
+    if ((seeders != null && seeders < fewSeeders) || !carried) return 2;
+    return (i.height ?? 1080) > 1080 || i.dolbyVision ? 1 : 0;
+  }
+
+  final sorted = [...torrents.indexed]
+    ..sort((a, b) {
+      final g = group(a.$2).compareTo(group(b.$2));
+      return g != 0 ? g : a.$1.compareTo(b.$1);
+    });
+  final out = [...ranked];
+  for (final (k, slot) in slots.indexed) {
+    out[slot] = sorted[k].$2;
+  }
+  return out;
+}
+
 // The picture size Play starts on, of [heights] on offer: [small] where it's offered, else the
 // lightest above it, else the sharpest below. Null with none.
 int? startHeight(Iterable<int> heights, {int small = 720}) {
@@ -520,14 +561,17 @@ const slowStart = Duration(seconds: 4);
 // The copy to move to when [opening] hasn't started after [slowStart]: one tested and found
 // good, faster than what's known of the one opening (by half again), whose first byte came
 // quickly. [others] are in the player's order; [left] are copies already left for a slow start,
-// never gone back to, so the film never goes round in a circle. Null to keep waiting.
+// never gone back to, so the film never goes round in a circle. [speedNow]: how fast the one
+// opening is coming in, as the player reads it. Null to keep waiting.
 Stream? fasterStart(
   List<Stream> others,
   Stream opening,
   Weighing w, {
   Set<String> left = const {},
+  double? speedNow,
 }) {
-  final now = w.verdict(opening)?.speed;
+  // How fast the copy opening is coming now, when the player has read it; else its test's.
+  final now = speedNow ?? w.verdict(opening)?.speed;
   for (final s in others) {
     if (s == opening || left.contains(s.url) || s.kind == 'torrent') continue;
     if (s.addon == 'This device' || !s.playsHere) continue;

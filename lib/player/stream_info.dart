@@ -102,6 +102,8 @@ const languageLabels = <String, String>{
   'mar': 'Marathi',
   'pan': 'Punjabi',
   'urd': 'Urdu',
+  'guj': 'Gujarati',
+  'ori': 'Odia',
   'jpn': 'Japanese',
   'kor': 'Korean',
   'zho': 'Chinese',

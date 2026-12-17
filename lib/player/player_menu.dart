@@ -23,6 +23,7 @@ import 'engine.dart' show OutsidePlayer;
 import 'lane_worker.dart';
 import 'menu_parts.dart';
 import 'prefs.dart';
+import 'sound_order.dart' show nativeNames, soundCode;
 import 'stream_info.dart';
 import 'streams.dart';
 import 'together.dart';
@@ -36,7 +37,6 @@ const _titles = {
   'stream': 'Quality',
   'episodes': 'Episodes',
   'sleep': 'Sleep timer',
-  'marks': 'Skip times',
   'subtitles': 'Subtitles',
   'versions': 'Version',
   'sublang': 'Subtitle language',
@@ -57,7 +57,6 @@ const menuParent = {
   'stream': 'main',
   'episodes': 'main',
   'sleep': 'main',
-  'marks': 'main',
   'subtitles': 'main',
   'picture': 'main',
   'sound': 'main',
@@ -90,11 +89,12 @@ const playerKeys = [
   ('M', 'Mute'),
   ('P', 'Mini player'),
   ('Left, Right', 'Skip back or forward; held, further the longer'),
-  ('J and L', 'Skip 10 seconds'),
+  ('J and L', 'Skip by the length set in Settings (10 seconds at first)'),
   ('Shift + Left, Right', 'Skip 3 seconds'),
   ('Ctrl + Left, Right', 'Skip 1 minute'),
   ('Page Up, Page Down', 'Previous or next chapter'),
   ('0 to 9', 'Jump to that tenth of the film'),
+  (', and .', 'One frame back or forward, while paused'),
   ('Home, End', 'Start or end'),
   ('Up, Down', 'Volume'),
   ('[ and ], < and >', 'Slower or faster'),
@@ -123,10 +123,17 @@ String? _detail(List<String> parts) => parts.isEmpty ? null : parts.join(', ');
 // says nothing to most people, so it shows only to tell two otherwise alike tracks apart.
 String _audioLabel(dynamic t) {
   final words = [
-    t.title ?? (t.language == null ? null : languageName(t.language as String)),
+    t.title ?? (t.language == null ? null : _languageWithScript(t.language as String)),
     speakersName(t.channelscount as int?, t.channels as String?),
   ].nonNulls.join(', ');
   return words.isEmpty ? 'Track ${t.id}' : words;
+}
+
+// "Tamil (தமிழ்)": an Indian language also in its own script.
+String _languageWithScript(String language) {
+  final name = languageName(language);
+  final own = nativeNames[soundCode(language)];
+  return own == null ? name : '$name ($own)';
 }
 
 class PlayerMenu extends StatefulWidget {
@@ -280,7 +287,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
             onTap: () => open('stream'),
           ),
         if (page.seasons.isNotEmpty) MenuRow(label: 'Episodes', onTap: () => open('episodes')),
-        if (page.printable != null) MenuRow(label: 'Skip times', onTap: () => open('marks')),
         const MenuLine(),
         MenuRow(label: 'Picture', onTap: () => open('picture')),
         MenuRow(label: 'Sound', value: soundStyles[p.soundStyle], onTap: () => open('sound')),
@@ -484,36 +490,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  // Marking this episode's intro and credits by hand, for series with no skip times: the
-  // marks go to every device (skip_store.dart's report).
-  Widget get marksList => _Pad(
-    children: [
-      Text(
-        page.markNote.isNotEmpty
-            ? page.markNote
-            : 'Press as the intro starts, then as it ends. Watcher also finds intros by itself '
-                  'once two episodes of a season have played.',
-        style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.45),
-      ),
-      Row(
-        children: [
-          Expanded(
-            child: MenuButton(
-              label: 'Intro starts now',
-              on: page.introStartMark != null,
-              onTap: page.markIntroStart,
-            ),
-          ),
-          const SizedBox(width: Space.s2),
-          Expanded(
-            child: MenuButton(label: 'Intro ends now', onTap: page.markIntroEnd),
-          ),
-        ],
-      ),
-      MenuButton(label: 'Credits start now', onTap: page.markCreditsStart),
-    ],
-  );
-
   // The subtitle language page of a short screen: choosing one goes back to the settings.
   Widget get languageList => languages(false);
 
@@ -646,7 +622,11 @@ class _PlayerMenuState extends State<PlayerMenu> {
       min: 60,
       max: 250,
       step: 10,
-      onChange: (v) => change({'subSize': v.round()}),
+      onChange: (v) {
+        change({'subSize': v.round()});
+        // Subtitles mpv draws (picture and styled ones) at the same size.
+        unawaited(page.engine.set('sub-scale', '${v.round() / 100}'));
+      },
       show: (v) => '${v.round()}%',
     ),
     MenuSlider(
@@ -665,6 +645,22 @@ class _PlayerMenuState extends State<PlayerMenu> {
       onChange: (b) => change({'subBack': b}),
       show: (b) => const {'none': 'None', 'soft': 'Soft', 'solid': 'Solid'}[b]!,
     ),
+    MenuSegments<String>(
+      label: 'Colour',
+      value: prefs.get<String>('subTint'),
+      options: const ['white', 'yellow'],
+      onChange: (c) => change({'subTint': c}),
+      show: (c) => const {'white': 'White', 'yellow': 'Yellow'}[c]!,
+    ),
+    // Only without a background, which is edge enough.
+    if (prefs.get<String>('subBack') == 'none')
+      MenuSegments<String>(
+        label: 'Edge',
+        value: prefs.get<String>('subEdge'),
+        options: const ['shadow', 'outline'],
+        onChange: (e) => change({'subEdge': e}),
+        show: (e) => const {'shadow': 'Shadow', 'outline': 'Outline'}[e]!,
+      ),
   ];
 
   // The picture's shape (fit and ratio, as one list, as the A key goes through it), its
@@ -1009,7 +1005,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
     'audio' => audioList,
     'stream' => streamList,
     'episodes' => episodeList,
-    'marks' => marksList,
     'sleep' => Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

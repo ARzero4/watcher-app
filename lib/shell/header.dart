@@ -313,12 +313,8 @@ class Header extends StatelessWidget {
     final bar = AnimatedContainer(
       duration: _duration,
       curve: ease,
-      decoration: BoxDecoration(
-        color: raised ? Tone.surface1Glass : const Color(0x00000000),
-        boxShadow: raised
-            ? const [BoxShadow(color: Tone.edgeSide, offset: Offset(0, 1))]
-            : const [],
-      ),
+      // No line along its foot: over a picture it showed as a pale stripe across the screen.
+      decoration: BoxDecoration(color: raised ? Tone.surface1Glass : const Color(0x00000000)),
       // Empty parts of the header move the window.
       child: Stack(
         children: [
@@ -356,12 +352,7 @@ class _TvBar extends StatelessWidget {
         duration: _duration,
         curve: ease,
         height: tvHeaderHeight,
-        decoration: BoxDecoration(
-          color: raised ? Tone.surface1Glass : const Color(0x00000000),
-          boxShadow: raised
-              ? const [BoxShadow(color: Tone.edgeSide, offset: Offset(0, 1))]
-              : const [],
-        ),
+        decoration: BoxDecoration(color: raised ? Tone.surface1Glass : const Color(0x00000000)),
         child: ListenableBuilder(
           listenable: Listenable.merge([app.library, app.store, _unfinished, filtersOnPage]),
           // The wordmark, the links and the icons together in the middle of the screen, while
@@ -473,7 +464,8 @@ bool get phoneSideways {
 
 // Home and a title page open with a picture, which runs up under a phone's bar and the status
 // bar. The bar is see-through over it until the page scrolls on.
-bool pictureOnTop(String path) => path == '/' || path.startsWith('/title/');
+bool pictureOnTop(String path) =>
+    path == '/' || path.startsWith('/title/') || path.startsWith('/franchise/');
 
 // The room a phone's bar takes at the top of the screen: the status bar and the bar, the same
 // on every page.

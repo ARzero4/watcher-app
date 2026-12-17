@@ -5,7 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/player/engine.dart';
-import 'package:watcher/player/watch_page.dart' show clockText, loadingCircle;
+import 'package:watcher/player/watch_page.dart' show clockText, loadingCircle, pinchZoom;
 
 void main() {
   test('the clock tells the time played, the time left at the speed playing, or the end', () {
@@ -23,6 +23,14 @@ void main() {
     // Nothing known of the length yet; a live stream says only how far it's played.
     expect(clockText('left', at: 0, length: 0), '');
     expect(clockText('ends', at: 90, length: 0), '1:30');
+  });
+
+  test('a pinch zooms the picture from half to three times, 100% caught near it', () {
+    expect(pinchZoom(1, 1.5), 1.5);
+    expect(pinchZoom(1.5, 2), 3.0);
+    expect(pinchZoom(1, 0.2), 0.5);
+    expect(pinchZoom(1.5, 0.68), 1.0);
+    expect(pinchZoom(1, 1.234), 1.23);
   });
 
   test('during a copy switch the circle waits for the old copy to go or stop', () {

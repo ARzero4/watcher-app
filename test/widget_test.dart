@@ -115,6 +115,11 @@ void main() {
     expect(search('kayamat se kayamat tak', all), [qayamat]);
     expect(search('pyary', all), [pyari]);
     expect(loose('quick'), loose('kuik'));
+    expect(loose('coffee with karan'), loose('koffee with karan'));
+    expect(loose('cinema'), isNot(loose('kinema')));
+    // The c of ch isn't a k: Chhaava and Chava, not Kavanagh.
+    expect(loose('chhaava'), loose('chava'));
+    expect(loose('chava'), isNot(loose('kava')));
   });
 
   test('folding and filing match the site', () {

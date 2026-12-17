@@ -1,6 +1,5 @@
-// Franchise folders: one folder's films in the order they came out, and every folder.
-import 'dart:math';
-
+// Franchise folders: one folder's films in the order they came out, under the same hero as a
+// title page's (title_hero.dart), and every folder.
 import 'package:material_ui/material_ui.dart';
 
 import '../app.dart';
@@ -8,16 +7,22 @@ import '../data/catalogue.dart' as data;
 import '../data/hidden.dart' show HiddenTitles;
 import '../design/picture.dart';
 import '../design/tokens.dart';
-import '../home/widgets.dart' show MoreText;
+import '../home/home_page.dart' show heroFactsColor;
+import '../home/widgets.dart' show FilmTitle, MoreText, heroTitleMost, pageTakesFocus;
+import '../shell/header.dart' show phoneBarSpace;
 import '../shell/router.dart';
+import '../title/title_hero.dart';
+import '../title/title_menu.dart';
 import 'browse_page.dart';
 import 'list_toolbar.dart';
 
 class FranchisePage extends StatefulWidget {
-  const FranchisePage({super.key, required this.id, required this.router});
+  const FranchisePage({super.key, required this.id, required this.router, this.top = 0});
 
   final String id;
   final AppRouter router;
+  // How far above the page the window starts: the header, which the picture runs behind.
+  final double top;
 
   @override
   State<FranchisePage> createState() => _FranchisePageState();
@@ -84,59 +89,72 @@ class _FranchisePageState extends State<FranchisePage> {
         ),
       );
     }
-    final saved = app.store.list.contains(f.slug);
-    final width = MediaQuery.sizeOf(context).width;
-    final phone = width <= phoneWidth;
-    final line = Intro(
-      '${films.length} film${films.length == 1 ? '' : 's'}, in the order they came out.',
+    final size = MediaQuery.sizeOf(context);
+    final phone = phoneLayout(size);
+    final count =
+        '${films.length} film${films.length == 1 ? '' : 's'}, in the order they came out.';
+    final quiet = textStyle(
+      size: phone ? TypeSize.fs15 : TypeSize.fs17,
+      color: heroFactsColor,
+      height: 1.5,
     );
-    // The folder's own words, when the catalogue has them (TMDB's collection's): a phone shows
-    // the first few lines, and the rest on "More".
-    final overview = f.overview;
-    final words = overview == null
-        ? null
-        : phone
-        ? MoreText(overview, style: textStyle(size: TypeSize.fs17, height: 1.55))
-        : Text(overview, style: textStyle(size: TypeSize.fs17, height: 1.55));
-    return SliverMainAxisGroup(
-      slivers: [
-        if (f.backdrop != null) SliverToBoxAdapter(child: _Backdrop(f.backdrop!)),
-        SliverToBoxAdapter(
-          child: PageHeading(
-            title: f.name,
-            phoneTitle: true,
-            bottom: Space.s5,
-            intro: words == null
-                ? line
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      words,
-                      const SizedBox(height: Space.s4),
-                      line,
-                    ],
-                  ),
-          ),
-        ),
-        // One row under the summary: the folder in My list or not, and List | Posters.
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: EdgeInsets.only(bottom: phone ? Space.s5 : Space.s6),
-            child: ListToolbar(
-              tools: [
-                ToolButton(
-                  label: 'My list',
-                  icon: saved ? Icons.bookmark : Icons.bookmark_border,
-                  withIcon: true,
-                  on: saved,
-                  onTap: () => app.store.toggleList(f.slug),
+    // Its name, how many films, the folder's own words (TMDB's collection's) when the catalogue
+    // has them, the first few lines with the rest on "More", and My list: a title page's words.
+    final words = ListenableBuilder(
+      listenable: app.store,
+      builder: (context, _) {
+        final saved = app.store.list.contains(f.slug);
+        final list = describe(TitleDo.myList, on: saved);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            FilmTitle(f.name, most: heroTitleMost(f.name.length)),
+            SizedBox(height: phone ? Space.s2 : Space.s3),
+            Text(count, style: quiet),
+            if (f.overview case final overview?) ...[
+              SizedBox(height: phone ? Space.s3 : Space.s4),
+              MoreText(overview, style: quiet),
+            ],
+            SizedBox(height: phone ? Space.s4 : Space.s5),
+            TitleActionRow(
+              heading: f.name,
+              autofocus: pageTakesFocus,
+              actions: [
+                TitleAction(
+                  what: TitleDo.myList,
+                  label: list.label,
+                  tip: list.tip,
+                  icon: list.icon,
+                  toggled: list.toggled,
+                  lit: saved,
+                  act: () => app.store.toggleList(f.slug),
                 ),
-                if (films.isNotEmpty) viewTool(context),
               ],
             ),
-          ),
+          ],
+        );
+      },
+    );
+    final picture = folderPicture(context, f);
+    return SliverMainAxisGroup(
+      slivers: [
+        SliverToBoxAdapter(
+          child: phone
+              ? PhoneTitleHero(picture: picture, words: words, barSpace: phoneBarSpace(context))
+              : TitleHero(picture: picture, words: words, top: widget.top),
         ),
+        // List | Posters, over the films.
+        if (films.isNotEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.only(
+                top: phone ? Space.s6 : Space.s4,
+                bottom: phone ? Space.s5 : Space.s6,
+              ),
+              child: ListToolbar(tools: [viewTool(context)]),
+            ),
+          ),
         IndexSliver(
           movies: films,
           kind: 'movies',
@@ -149,37 +167,32 @@ class _FranchisePageState extends State<FranchisePage> {
   }
 }
 
-// A folder's wide picture above its name, within the page's margins and at most 960 wide. Asked
-// for at TMDB's address, which the picture loader turns into Watcher's own picture service's.
-class _Backdrop extends StatelessWidget {
-  const _Backdrop(this.path);
-
-  final String path;
-
-  static const _widest = 960.0;
-
-  @override
-  Widget build(BuildContext context) {
-    final width = MediaQuery.sizeOf(context).width;
-    final g = gutter(width);
-    final shown = min(width - 2 * g, _widest);
-    final pixels = (shown * MediaQuery.devicePixelRatioOf(context)).round();
-    return Padding(
-      padding: EdgeInsets.fromLTRB(g, Space.s8, g, 0),
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: SizedBox(
-          width: shown,
-          child: Picture(
-            url: data.imageUrl(path, pixels > 780 ? 1280 : 780),
-            aspect: 16 / 9,
-            decodeWidth: pixels,
-            eager: true,
-          ),
-        ),
+// The picture behind a folder's words: its backdrop, else its poster blurred, else none.
+Widget? folderPicture(BuildContext context, data.Franchise f) {
+  final pixels = (MediaQuery.sizeOf(context).width * MediaQuery.devicePixelRatioOf(context))
+      .round();
+  if (f.backdrop case final backdrop?) {
+    return Picture(
+      url: data.imageUrl(backdrop, pixels > 780 ? 1280 : 780),
+      aspect: 16 / 9,
+      decodeWidth: pixels,
+      eager: true,
+      fill: true,
+      alignment: const Alignment(0, -0.3),
+    );
+  }
+  if (f.poster case final poster?) {
+    return BlurredPoster(
+      child: Picture(
+        url: data.posterUrl(poster, 342),
+        aspect: 2 / 3,
+        decodeWidth: 200,
+        eager: true,
+        fill: true,
       ),
     );
   }
+  return null;
 }
 
 // Every franchise folder, most popular in this country first: the Franchises shelf's whole list.

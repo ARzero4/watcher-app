@@ -662,7 +662,8 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
   }
 
   void tick(Duration now) {
-    final dt = min(64, (now - last).inMilliseconds);
+    // In milliseconds, to the microsecond: whole ones move it unevenly at 120 Hz and up.
+    final dt = min(64.0, (now - last).inMicroseconds / 1000);
     last = now;
     if (!mounted) return;
     if (items.isEmpty || hidden) {
@@ -733,7 +734,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
   }
 
   // Held still: after a moment nothing is drawn until the shelf can move again (wake).
-  void rest(int dt) {
+  void rest(double dt) {
     still += dt / 1000;
     if (still > _settle) ticker.stop();
   }
@@ -890,8 +891,39 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
   // Whether it last said it had anything to show.
   bool? told;
 
+  // Each card's own part, built once and kept while its size stays the same: a card sliding in
+  // or out rebuilds only that card, not every poster on the shelf (a hitch every few seconds on
+  // a slow box). Its taps and hover read the shelf as it is when they come.
+  final _built = <int, (double, bool, Widget)>{};
+
+  Widget cardOf(_Card card, double w, bool soon) {
+    if (_built[card.id] case (final at, final s, final kept) when at == w && s == soon) return kept;
+    final made = RepaintBoundary(
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onFocusChange: (on) {
+          if (on) reveal(card);
+        },
+        child: PosterCard(
+          movie: card.movie,
+          width: w,
+          caption: soon ? releaseCaption(card.movie) : null,
+          onTap: () => widget.onOpen(card.movie),
+          onHover: onCardHover,
+        ),
+      ),
+    );
+    _built[card.id] = (w, soon, made);
+    return made;
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_built.length > items.length) {
+      final shown = {for (final c in items) c.id};
+      _built.removeWhere((id, _) => !shown.contains(id));
+    }
     if (widget.onShown case final onShown? when told != items.isNotEmpty) {
       told = items.isNotEmpty;
       final now = told!;
@@ -967,22 +999,7 @@ class _ConveyorState extends State<Conveyor> with SingleTickerProviderStateMixin
                                   left: xOf(i, width, side),
                                   top: Space.s2,
                                   width: w,
-                                  child: RepaintBoundary(
-                                    child: Focus(
-                                      canRequestFocus: false,
-                                      skipTraversal: true,
-                                      onFocusChange: (on) {
-                                        if (on) reveal(card);
-                                      },
-                                      child: PosterCard(
-                                        movie: card.movie,
-                                        width: w,
-                                        caption: soon ? releaseCaption(card.movie) : null,
-                                        onTap: () => widget.onOpen(card.movie),
-                                        onHover: onCardHover,
-                                      ),
-                                    ),
-                                  ),
+                                  child: cardOf(card, w, soon),
                                 ),
                             ],
                           ),

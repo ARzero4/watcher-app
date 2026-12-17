@@ -34,7 +34,7 @@ import '../shell/router.dart';
 import '../shell/window_bar.dart';
 import '../title/title_page.dart' show NotFoundPage, formatClock;
 import 'audio.dart';
-import 'best_copies.dart' show GoodCopies, Weighing, fasterStart, slowStart;
+import 'best_copies.dart' show GoodCopies, Weighing, fasterStart, lighterTorrents, slowStart;
 import 'bottom_tools.dart';
 import 'decoders.dart';
 import 'engine.dart';
@@ -86,6 +86,24 @@ const _switchStalled = Duration(seconds: 8);
 // a little longer, as the helper opens it afresh.
 const _torrentSwitchStalled = Duration(seconds: 15);
 const _errorGrace = Duration(milliseconds: 1500);
+// A torrent opening with another torrent after it to try (and being asked after meanwhile:
+// peekTorrentsAhead): given this long, not the helper's 40 s for a description and more.
+const _torrentOpensBeside = Duration(seconds: 20);
+// After a failure, the next web copies asked at once (screenNext), and how long the copy next in
+// line waits on its own read before opening anyway.
+const _screenMost = 4;
+const _zoomLeast = 0.5, _zoomMost = 3.0;
+
+// The zoom a pinch comes to: the zoom it began at times how far the fingers spread, from half to
+// three times, in whole percents, near 100% caught at 100%.
+double pinchZoom(double from, double scale) {
+  final z = (from * scale).clamp(_zoomLeast, _zoomMost);
+  return (z - 1).abs() < 0.05 ? 1.0 : (z * 100).round() / 100;
+}
+
+// How long the copy opening has to show a picture before other hosts are asked (raceSlowHost).
+const _slowHostAfter = Duration(seconds: 8);
+const _screenWait = Duration(seconds: 3);
 
 // What mpv writes as an error that says nothing of whether the film opens: a setting it didn't
 // take, or an extra file (a sound or subtitle file beside the film) it couldn't open. Until
@@ -106,6 +124,27 @@ const _upNextSeconds = 10;
 const _noticeFor = Duration(seconds: 5);
 const _osdFor = Duration(milliseconds: 1200);
 const _subtitleBacks = {'none': null, 'soft': Color.fromRGBO(0, 0, 0, 0.55), 'solid': Tone.screen};
+const _subtitleTints = {'white': Color(0xFFFFFFFF), 'yellow': Color(0xFFFFE14D)};
+
+// A hard black edge all round a subtitle's letters, as thick as a fifteenth of their size (at
+// least 1.5 px): eight shadows, one each way.
+List<Shadow> subtitleOutline(double fontSize) {
+  final w = max(1.5, fontSize / 15);
+  return [
+    for (final (x, y) in const [
+      (-1, -1),
+      (0, -1),
+      (1, -1),
+      (-1, 0),
+      (1, 0),
+      (-1, 1),
+      (0, 1),
+      (1, 1),
+    ])
+      Shadow(offset: Offset(x * w, y * w), color: Tone.screen),
+  ];
+}
+
 const _swipeSeconds = 90; // a swipe across the whole picture
 const _dragStart = 16.0; // how far a finger moves before a drag counts
 
@@ -1323,9 +1362,9 @@ class WatchPageState extends State<WatchPage> {
       case MediaKey.previous:
         toEpisode(false);
       case MediaKey.forward:
-        skipBy(skipSeconds);
+        skipBy(prefs.skipSeconds);
       case MediaKey.rewind:
-        skipBy(-skipSeconds);
+        skipBy(-prefs.skipSeconds);
       case MediaKey.seek:
         if (c.position != null) seekTo(c.position!);
     }
@@ -1376,6 +1415,9 @@ class WatchPageState extends State<WatchPage> {
         // An error can arrive after the next stream has begun, so it counts only if nothing
         // has started a moment later.
         e.player.stream.error.listen((message) {
+          // Kept for the start log: what mpv said of the copy opening, so a copy passed over says
+          // why (an expired link, a web page in the film's place, a format it can't read).
+          if (!started && handedOver == loads && !harmlessError(message)) noteError(message);
           // Only once this copy was handed to the engine: until then, an error is the last copy's,
           // still closing. Not mpv's word on a setting or an extra file (harmless).
           if (started ||
@@ -1529,6 +1571,9 @@ class WatchPageState extends State<WatchPage> {
             prefs.number('speed') != 1)) {
       prefs.set({'fit': 'auto', 'aspect': '', 'speed': 1.0});
     }
+    // A boost past 100% is for the film it was turned up for (a quiet one): the next starts at
+    // 100%, not at a blast.
+    if (!binge && prefs.number('appVolume') > 1) prefs.set({'appVolume': 1.0});
     // The first player in the full window: one in the mini player doesn't count, so a film
     // started while another is in the box opens as any film does.
     final first = _full == 0;
@@ -1612,6 +1657,7 @@ class WatchPageState extends State<WatchPage> {
   bool onBack() {
     // In the mini player, Back belongs to the pages.
     if (widget.mini) return false;
+    if (cancelSeekRun()) return true;
     if (countdown != null) {
       stayHere();
       return true;
@@ -1728,7 +1774,7 @@ class WatchPageState extends State<WatchPage> {
     final run = tapRun;
     final going = run != null && run.forward == forward;
     final from = going ? run.from : player.state.position;
-    final total = (going ? run.total : 0) + skipSeconds;
+    final total = (going ? run.total : 0) + prefs.skipSeconds;
     setState(() {
       tapRun = (forward: forward, total: total, from: from);
       taps++;
@@ -1760,8 +1806,8 @@ class WatchPageState extends State<WatchPage> {
     unawaited(player.setRate(prefs.number('speed')));
   }
 
-  // One finger seeks, or sets the volume or brightness; two fingers do nothing (the picture stays
-  // at its own size). A second finger landing starts a new gesture, so each kind starts afresh.
+  // One finger seeks, or sets the volume or brightness; two fingers pinch the picture larger or
+  // smaller (zoom). A second finger landing starts a new gesture, so each kind starts afresh.
   void onDragStart(ScaleStartDetails e) {
     // From the screen's edges, a swipe is the system's (the notification shade, going back), not
     // brightness or volume.
@@ -1780,6 +1826,7 @@ class WatchPageState extends State<WatchPage> {
     // The finger left after two stays still until it's lifted too.
     if (dragging != 'pinch') dragging = '';
     dragTo = null;
+    zoomBase = zoom.value;
   }
 
   void onScaleEnd(ScaleEndDetails e) {
@@ -1789,11 +1836,21 @@ class WatchPageState extends State<WatchPage> {
   }
 
   void onScaleUpdate(ScaleUpdateDetails e) {
-    if (e.pointerCount >= 2) {
-      dragging = 'pinch';
-      return;
-    }
+    if (e.pointerCount >= 2) return pinch(e.scale);
     if (dragging != 'pinch') onDragUpdate(e.localFocalPoint);
+  }
+
+  // The picture's zoom, pinched: from half its size to three times it, about its middle, near
+  // 100% caught at 100%. For this film only: the next one opens at its own size.
+  final zoom = ValueNotifier<double>(1);
+  double zoomBase = 1;
+
+  void pinch(double scale) {
+    dragging = 'pinch';
+    final next = pinchZoom(zoomBase, scale);
+    if (next == zoom.value) return;
+    zoom.value = next;
+    flash('Zoom ${(next * 100).round()}%');
   }
 
   void onDragUpdate(Offset at) {
@@ -1977,9 +2034,27 @@ class WatchPageState extends State<WatchPage> {
       !pictureTrack(t) &&
       !RegExp(r'\b(forced|signs?|songs?)\b', caseSensitive: false).hasMatch(t.title ?? '');
 
+  // A styled text track (ASS or SSA, as most anime's are): its fonts, colours, signs and placing
+  // are lost as plain text, so on a computer mpv draws it itself (libass, with the computer's
+  // fonts). Not yet on a phone or TV, whose mpv has no fonts of its own to find.
+  static bool styledTrack(SubtitleTrack t) =>
+      onComputer && const {'ass', 'ssa'}.contains((t.codec ?? '').toLowerCase());
+
+  // Whether mpv draws the subtitle chosen (a picture track, or a styled one on a computer), and
+  // the player's own text is left out.
+  bool get mpvDrawsChosen {
+    final id = chosen?.id;
+    if (id == null || !id.startsWith('track:')) return false;
+    final track = player.state.tracks.subtitle.where((t) => t.id == id.substring(6)).firstOrNull;
+    return track != null && (pictureTrack(track) || styledTrack(track));
+  }
+
   // The player draws subtitles from their text; mpv draws them itself only for a picture
-  // subtitle, which has none.
-  Future<void> mpvDrawsSubtitles(bool on) => engine.set('sub-visibility', on ? 'yes' : 'no');
+  // subtitle, which has none, and a styled one on a computer (styledTrack), at the size chosen.
+  Future<void> mpvDrawsSubtitles(bool on) async {
+    if (on) await engine.set('sub-scale', '${prefs.number('subSize') / 100}');
+    await engine.set('sub-visibility', on ? 'yes' : 'no');
+  }
 
   // Subtitles' "Show subtitles" switch. On brings back the language last chosen (English at
   // first), or the first language there is when that one isn't offered.
@@ -2068,6 +2143,16 @@ class WatchPageState extends State<WatchPage> {
       }
       // Copies on hosts that failed twice in a row lately go after the rest.
       ranked = app.hosts.order(ranked, (x) => x.url);
+      // Torrents lightest first, after a copy chosen to start on (lighterTorrents).
+      final keep = start == null ? 0 : 1;
+      ranked = [
+        ...ranked.take(keep),
+        ...lighterTorrents(
+          ranked.skip(keep).toList(),
+          speed: viewing.speed,
+          minutes: viewing.minutes,
+        ),
+      ];
     }
     // The downloaded copy stays first whatever the ranking thinks of it, unless another stream
     // was picked by hand.
@@ -2355,6 +2440,8 @@ class WatchPageState extends State<WatchPage> {
     torrentTimer?.cancel();
     torrentWatch = null;
     final run = ++loads;
+    _errors.clear();
+    _torrentWhy = null;
     // What the copy playing had, put back if the one opened beside it doesn't play (stayOn).
     _before = (
       address: handedAddress,
@@ -2391,11 +2478,33 @@ class WatchPageState extends State<WatchPage> {
         passOver(current);
         continue;
       }
+      // After a copy failed to start, the next web copies are asked at once (screenNext), and
+      // this one opens only once its own read says the host is there.
+      if (screenAhead && !switching) {
+        screenNext();
+        final screen = _screens[current.url];
+        if (screen != null) {
+          final v = await screen.timeout(_screenWait, onTimeout: () => Verdict(at: DateTime.now()));
+          if (run != loads || !mounted) return;
+          if (v.alive == false) {
+            notePassedOver(current, 'The host isn’t answering');
+            passOver(current);
+            continue;
+          }
+        }
+      }
       // A copy found dead in the last few minutes (by its check, a test, or a torrent no one
       // shares) is passed over at once; one found to answer opens at once, with no check of its
       // own (the fast lane's opening request is its check).
       final known = app.tester.of(current.url);
       if (known?.dead ?? false) {
+        notePassedOver(current, 'A check found it gone');
+        passOver(current);
+        continue;
+      }
+      // A torrent asked after while the one before opened, and no one shares it.
+      if (current.kind == 'torrent' && nobodyShares(current)) {
+        notePassedOver(current, 'No one is sharing the torrent');
         passOver(current);
         continue;
       }
@@ -2424,7 +2533,7 @@ class WatchPageState extends State<WatchPage> {
       final helper = await Torrents.shared;
       // The film's length lets the helper size how far ahead it reads.
       final minutes = viewing.minutes;
-      final opening = helper?.open(
+      final Future<TorrentOpen?>? opening = helper?.tryOpen(
         current.url,
         file: current.fileIdx,
         minutes: minutes,
@@ -2432,29 +2541,53 @@ class WatchPageState extends State<WatchPage> {
         // copy before having played on since the switch began.
         at: switching ? player.state.position : startAt,
       );
+      // The next torrents in line are asked after meanwhile, so one no one shares is passed
+      // over at once, and the helper has the next one's description ready (peekTorrentsAhead).
+      if (helper != null && !switching) peekTorrentsAhead(current, helper);
       // With a web copy that answered still to try, a torrent gets [_torrentOpensIn] to open,
       // not the helper's own minute and more (40 s and more a torrent in the start log, one
-      // after another). One that opens later all the same is let go.
+      // after another); with another torrent still to try, [_torrentOpensBeside]. One that
+      // opens later all the same is let go.
       final webLeft = order
           .skip(at + 1)
           .any((x) => x.kind != 'torrent' && !broken.contains(x.url) && answered[x.url] != false);
-      final opened = opening == null
+      final torrentLeft = order
+          .skip(at + 1)
+          .any((x) => x.kind == 'torrent' && !broken.contains(x.url) && !nobodyShares(x));
+      final limit = webLeft
+          ? _torrentOpensIn
+          : torrentLeft
+          ? _torrentOpensBeside
+          : null;
+      final result = opening == null
           ? null
-          : !webLeft
+          : limit == null
           ? await opening
           : await opening.timeout(
-              _torrentOpensIn,
+              limit,
               onTimeout: () {
+                _torrentWhy = 'not open after ${limit.inSeconds} s';
                 unawaited(
                   opening
                       .then((late) {
-                        if (late != null && helper != null) return helper.stopPlaying(late);
+                        final address = late?.address;
+                        if (address != null && helper != null) return helper.stopPlaying(address);
                       })
                       .catchError((Object _) {}),
                 );
                 return null;
               },
             );
+      final opened = result?.address;
+      if (result != null && opened == null) {
+        _torrentWhy = result.lasting
+            ? 'gone, or not from an approved source'
+            : result.tooSlow
+            ? 'too slow to describe or start'
+            : 'the helper didn’t open it';
+      } else if (opening == null) {
+        _torrentWhy = 'the torrent helper isn’t running';
+      }
       if (run != loads || !mounted) {
         // Opened for a load no longer wanted: the helper stops fetching and sharing it, unless
         // the copy wanted now is this same torrent (its own load has it).
@@ -2616,6 +2749,9 @@ class WatchPageState extends State<WatchPage> {
     // A slow start isn't waited out when a tested copy is faster (switchIfSlow). Not mid-film:
     // the copy before plays on meanwhile, and the one taking over has been proven already.
     if (!switching) Timer(slowStart, () => switchIfSlow(run));
+    // Still no picture a few seconds on, and slower than the film needs: other hosts are asked
+    // (raceSlowHost).
+    if (!switching) Timer(_slowHostAfter, () => unawaited(raceSlowHost(run)));
     // A new copy opens with no subtitle of ours in the player, and mpv draws none of its own
     // until a picture subtitle is chosen in it ([pick]): left on after one, mpv drew the next
     // copy's default track while the menu said Off.
@@ -2884,10 +3020,18 @@ class WatchPageState extends State<WatchPage> {
   // "Switching…" rather than the loading circle over it.
   bool switchingCopy = false;
 
-  // The loading circle while a copy opens (see loadingCircle).
+  // The loading circle while a copy opens (see loadingCircle), and after it has said its length
+  // until its first picture: a slow copy can take half a minute more to draw it, and its sound
+  // isn't playing yet, so the stall watch can't tell it's held (a black screen with no circle).
   bool get loadingShown =>
       !filmMoving &&
-      loadingCircle(started: started, failed: failed, oldPlaying: oldPlaying, oldHeld: oldHeld);
+      loadingCircle(
+        started: started,
+        failed: failed,
+        oldPlaying: oldPlaying,
+        oldHeld: oldHeld,
+        pictured: pictureIn != null || pictureShown,
+      );
 
   // The copy before, still playing while another opens, has stopped moving (checkStall).
   bool oldHeld = false;
@@ -3226,6 +3370,17 @@ class WatchPageState extends State<WatchPage> {
     return to < Duration.zero ? Duration.zero : (end > Duration.zero && to > end ? end : to);
   }
 
+  // Back while a skip is being held or is about to land: called off, and the film stays where it
+  // was (as on Apple TV). True if there was one.
+  bool cancelSeekRun() {
+    if (seekRun == null) return false;
+    seekRunTimer?.cancel();
+    seekRun = null;
+    hideGhost();
+    flash('Stayed at ${formatClock(player.state.position.inSeconds)}');
+    return true;
+  }
+
   void endSeekRun() {
     seekRunTimer?.cancel();
     final r = seekRun;
@@ -3330,6 +3485,41 @@ class WatchPageState extends State<WatchPage> {
   bool _startKept = false;
   final _passedOver = <Map<String, Object?>>[];
 
+  // What mpv said of the copy opening (the last few messages, each cut short), and why a torrent
+  // didn't open as the helper put it: written with the copy when it's passed over, then cleared.
+  final _errors = <String>[];
+  String? _torrentWhy;
+
+  void noteError(String message) {
+    final text = message.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (text.isEmpty || _errors.contains(text)) return;
+    _errors.add(text.length > 200 ? '${text.substring(0, 200)}…' : text);
+    if (_errors.length > 3) _errors.removeAt(0);
+  }
+
+  // A copy passed over, kept for the start log with what is known of why: mpv's words, the
+  // host's answer (its status and the kind of thing it sent), or the torrent helper's reason.
+  void notePassedOver(s.Stream x, String why) {
+    if (_passedOver.length >= 20) return;
+    final heard = heardFrom[x.url] ?? app.tester.of(x.url)?.answer;
+    _passedOver.add({
+      'why': why,
+      'addon': x.addon,
+      'kind': x.kind,
+      'quality': StreamInfo.of(x).quality,
+      'host': hostOnly(x.url),
+      'after': startClock.elapsedMilliseconds,
+      if (_errors.isNotEmpty) 'error': _errors.join(' | '),
+      'status': ?heard?.status,
+      if (heard?.type case final type? when type.isNotEmpty) 'type': type,
+      if (heard?.timedOut ?? false) 'timedOut': true,
+      if (heard?.unreachable ?? false) 'unreachable': true,
+      'torrent': ?_torrentWhy,
+    });
+    _errors.clear();
+    _torrentWhy = null;
+  }
+
   void keepStart(String outcome) {
     if (_startKept) return;
     _startKept = true;
@@ -3358,6 +3548,12 @@ class WatchPageState extends State<WatchPage> {
           'lane': throughLane,
         },
         'speed': app.netSpeed.value?.round(),
+        // How fast this copy came in, and how fast it needs to (bytes a second): a slow host
+        // shows here, not in the connection's speed above.
+        if (arriving > 0) 'arriving': arriving.round(),
+        'need': ?neededSpeed?.round(),
+        if (outcome != 'played' && _errors.isNotEmpty) 'error': _errors.join(' | '),
+        if (outcome != 'played') 'torrent': ?_torrentWhy,
         'passedOver': _passedOver,
       }),
     );
@@ -3479,6 +3675,83 @@ class WatchPageState extends State<WatchPage> {
     return recent ? (v.answer ?? raced) : null;
   }
 
+  // The next torrents in line, asked after while one opens (two at a time, without fetching any
+  // of the film: [Torrents.peek]). The helper keeps each a couple of minutes, its description
+  // and peers ready for the open that follows. Never where data costs.
+  final torrentPeeks = <String, TorrentHealth?>{};
+  final _peeking = <String>{};
+
+  void peekTorrentsAhead(s.Stream opening, Torrents helper) {
+    if (meteredNow()) return;
+    final next = [
+      for (final x in order.skip(at + 1))
+        if (x.kind == 'torrent' && x.url != opening.url && !broken.contains(x.url)) x,
+    ].take(2);
+    for (final x in next) {
+      if (!_peeking.add(x.url)) continue;
+      unawaited(
+        helper
+            .peek(x.url, wait: 10, file: x.fileIdx, minutes: viewing.minutes)
+            .then((h) => torrentPeeks[x.url] = h, onError: (Object _) => null),
+      );
+    }
+  }
+
+  // A torrent the helper joined for a while (peekTorrentsAhead) and heard of no one sharing.
+  bool nobodyShares(s.Stream x) {
+    final h = torrentPeeks[x.url];
+    return h != null && h.live && h.peers == 0 && h.seen == 0 && h.connecting == 0;
+  }
+
+  // Once a copy has failed to start, the web copies next in line are asked at once for a first
+  // read (64 KB each, [_screenMost] at a time, two at most from one host and one from a debrid
+  // account), so a dead one is passed over in the time of one read rather than opened in turn
+  // (1.5 s and more each: 17 in a row in one play in the start log). Not before a failure: at
+  // Play the race has asked the best few already, and reads beside the opening share its line.
+  final _screens = <String, Future<Verdict>>{};
+  bool screenAhead = false;
+
+  void screenNext() {
+    final perSource = <String, int>{};
+    var running = 0;
+    for (final x in order.skip(at)) {
+      if (running >= _screenMost) break;
+      if (broken.contains(x.url) || x.kind != 'file' || x.live || !x.url.startsWith('http')) {
+        continue;
+      }
+      if (!Tester.testable(x) || Tester.uncached(x) || app.tester.of(x.url) != null) continue;
+      final account = debridOf(x.url);
+      final key = account ?? checkKey(x.url) ?? Hosts.hostOf(x.url) ?? x.url;
+      final most = account != null ? 1 : 2;
+      if ((perSource[key] ?? 0) >= most) continue;
+      perSource[key] = (perSource[key] ?? 0) + 1;
+      running++;
+      _screens[x.url] ??= screenOne(x);
+    }
+  }
+
+  Future<Verdict> screenOne(s.Stream x) async {
+    final got = await roomFor(x.url, 1, wait: const Duration(seconds: 3));
+    if (got == null) return Verdict(at: DateTime.now());
+    Verdict v;
+    try {
+      v = await quickRead(x, bytes: 64 * 1024, limit: _screenWait);
+    } finally {
+      roomBack(x.url, got);
+    }
+    // A short clip in the film's place is an add-on saying no.
+    if (placeholder(v.bytes, StreamInfo.of(x).bytes)) {
+      v = Verdict(at: DateTime.now(), alive: false, answer: v.answer);
+    }
+    if (!mounted) return v;
+    app.tester.raced(x, v);
+    final a = v.answer;
+    if (a != null) heardFrom[x.url] = a;
+    final alive = v.alive;
+    if (alive != null) setState(() => answered[x.url] = alive);
+    return v;
+  }
+
   void skipStream(String why) {
     // Mid-film, the copy taking over failed before it took over: the film goes on as it is,
     // rather than the copy playing being opened again in its place (a freeze and a reload).
@@ -3493,16 +3766,8 @@ class WatchPageState extends State<WatchPage> {
     }
     debugPrint('watcher-start passed over: $why');
     final over = stream;
-    if (over != null && _passedOver.length < 20) {
-      _passedOver.add({
-        'why': why,
-        'addon': over.addon,
-        'kind': over.kind,
-        'quality': StreamInfo.of(over).quality,
-        'host': hostOnly(over.url),
-        'after': startClock.elapsedMilliseconds,
-      });
-    }
+    if (over != null) notePassedOver(over, why);
+    if (!playedOnce) screenAhead = true;
     keepPlace();
     final current = stream;
     if (current != null) {
@@ -3529,9 +3794,11 @@ class WatchPageState extends State<WatchPage> {
   // and faster, the film moves to it before it begins, rather than waiting out the stall. The
   // slow one goes just after it, in case the faster one doesn't play after all. A copy chosen by
   // hand, or on this device, is waited for as before.
-  void switchIfSlow(int run) {
+  void switchIfSlow(int run, {double? speedNow}) {
     final current = stream;
-    if (!mounted || run != loads || started || current == null || !autoQuality) return;
+    if (!mounted || run != loads || current == null || !autoQuality) return;
+    // Its length known isn't a start: until its first picture, it can still be left.
+    if (started && (pictureIn != null || pictureShown)) return;
     if (current.addon == 'This device' || s.streamKey(current.url) == params['pick']) return;
     if (leftSlow.length >= 2) return;
     final weighing = Weighing.here(widget.slug, ep, viewing: viewing);
@@ -3539,7 +3806,7 @@ class WatchPageState extends State<WatchPage> {
       for (final x in order)
         if (x != current && !broken.contains(x.url) && answered[x.url] != false) x,
     ];
-    final target = fasterStart(others, current, weighing, left: leftSlow);
+    final target = fasterStart(others, current, weighing, left: leftSlow, speedNow: speedNow);
     if (target == null) return;
     leftSlow.add(current.url);
     setState(() {
@@ -3552,6 +3819,55 @@ class WatchPageState extends State<WatchPage> {
       at = order.indexOf(target);
     });
     unawaited(load());
+  }
+
+  // The copy opening has shown no picture [_slowHostAfter] on, and comes slower than it needs
+  // (or nothing has come yet): the next web copies on two other hosts each get a read of their
+  // own (1 MB), and the film moves to one found faster (switchIfSlow). A slow host held one film
+  // 39 s between its length and its first picture in the start log. Nothing is read before:
+  // until then the copy opening has the line to itself.
+  Future<void> raceSlowHost(int run) async {
+    final current = stream;
+    if (!mounted || run != loads || current == null || !autoQuality) return;
+    if (pictureIn != null || pictureShown || meteredNow()) return;
+    final need = neededSpeed ?? needFor(StreamInfo.of(current), viewing.minutes);
+    if (need != null && arriving >= need * hostMargin) return;
+    String keyOf(s.Stream x) => debridOf(x.url) ?? checkKey(x.url) ?? Hosts.hostOf(x.url) ?? x.url;
+    final seen = {keyOf(current)};
+    final others = <s.Stream>[];
+    for (final x in order.skip(at + 1)) {
+      if (others.length >= 2) break;
+      if (broken.contains(x.url) || answered[x.url] == false || leftSlow.contains(x.url)) continue;
+      if (x.kind != 'file' || x.live || !x.url.startsWith('http')) continue;
+      if (!Tester.testable(x) || Tester.uncached(x) || app.tester.of(x.url)?.speed != null) {
+        continue;
+      }
+      if (seen.add(keyOf(x))) others.add(x);
+    }
+    if (others.isNotEmpty) {
+      await Future.wait([
+        for (final x in others)
+          () async {
+            final got = await roomFor(x.url, 1, wait: const Duration(seconds: 2));
+            if (got == null) return;
+            try {
+              final v = await quickRead(
+                x,
+                limit: const Duration(seconds: 4),
+                need: needFor(StreamInfo.of(x), viewing.minutes),
+              );
+              if (!mounted) return;
+              app.tester.raced(x, v);
+              final a = v.answer;
+              if (a != null) heardFrom[x.url] = a;
+            } finally {
+              roomBack(x.url, got);
+            }
+          }(),
+      ]);
+    }
+    if (!mounted || run != loads || pictureIn != null || pictureShown) return;
+    switchIfSlow(run, speedNow: arriving > 0 ? arriving : null);
   }
 
   // A stream that stopped mid-film opens again where it was; after a few drops in a row the
@@ -4230,7 +4546,7 @@ class WatchPageState extends State<WatchPage> {
       final track = player.state.tracks.subtitle.where((t) => t.id == id).firstOrNull;
       // Gone with the copy it was in.
       if (track == null) return setState(() => chosen = null);
-      unawaited(mpvDrawsSubtitles(pictureTrack(track)));
+      unawaited(mpvDrawsSubtitles(pictureTrack(track) || styledTrack(track)));
       chosenIn = stream?.url;
       final language = track.language;
       if (language != null && language.isNotEmpty) prefs.set({'subLang': language});
@@ -4680,42 +4996,6 @@ class WatchPageState extends State<WatchPage> {
     if (mounted && mine != null && mine.season == season && mine.episode == episode) {
       setState(() => listed = listedTimes());
     }
-  }
-
-  // Marked by hand in the menu (Skip times): where the intro starts, then where it ends, and
-  // where the credits start.
-  double? introStartMark;
-  String markNote = '';
-
-  void markIntroStart() {
-    introStartMark = player.state.position.inMilliseconds / 1000;
-    setState(() => markNote = 'Intro starts at ${formatClock(introStartMark!.round())}');
-  }
-
-  void markIntroEnd() {
-    final who = printable, start = introStartMark;
-    final end = player.state.position.inMilliseconds / 1000;
-    if (who == null) return;
-    if (start == null || end - start < 5) {
-      setState(() => markNote = 'Mark where the intro starts first');
-      return;
-    }
-    reportFound(who.imdb, who.season, who.episode, 1, intro: (start, end), method: 'hand');
-    introStartMark = null;
-    final said = 'Intro marked, ${formatClock(start.round())} to ${formatClock(end.round())}';
-    setState(() => markNote = said);
-    flash(said);
-  }
-
-  void markCreditsStart() {
-    final who = printable;
-    if (who == null) return;
-    final start = player.state.position.inMilliseconds / 1000;
-    final length = player.state.duration.inMilliseconds / 1000;
-    reportFound(who.imdb, who.season, who.episode, 1, credits: (start, length), method: 'hand');
-    final said = 'Credits marked from ${formatClock(start.round())}';
-    setState(() => markNote = said);
-    flash(said);
   }
 
   // --- Subtitles synced by ear (subtitle_sync.dart) ---
@@ -5262,7 +5542,7 @@ class WatchPageState extends State<WatchPage> {
         ? 60
         : keys.isShiftPressed
         ? 3
-        : skipSeconds;
+        : prefs.skipSeconds;
     // A controller's Up and Down work as a TV remote's, on every device: the menu, and the time.
     // Its right stick has the volume.
     final tvKeys = onTv || fromPad(e);
@@ -5352,7 +5632,9 @@ class WatchPageState extends State<WatchPage> {
       // A step back: out of "Next episode starts in" (staying), out of the menu; then the first
       // press pauses a playing film and the next leaves the player (fullscreen with it), so one
       // pressed once too often only pauses.
-      if (countdown != null) {
+      if (cancelSeekRun()) {
+        // A skip being held or made is called off: the film stays where it was.
+      } else if (countdown != null) {
         stayHere();
       } else if (tab.isNotEmpty) {
         setState(() => tab = menuParent[tab] ?? '');
@@ -5375,8 +5657,11 @@ class WatchPageState extends State<WatchPage> {
       final Map<String, VoidCallback> actions = {
         ' ': togglePlay,
         'k': togglePlay,
-        'j': () => skipBy(-10),
-        'l': () => skipBy(10),
+        'j': () => skipBy(-prefs.skipSeconds),
+        'l': () => skipBy(prefs.skipSeconds),
+        // One frame at a time, paused (as YouTube and mpv).
+        ',': () => frameStep(false),
+        '.': () => frameStep(true),
         '<': () => stepSpeed(-1),
         '>': () => stepSpeed(1),
         'c': toggleSubtitles,
@@ -5408,6 +5693,14 @@ class WatchPageState extends State<WatchPage> {
       action();
     }
     return KeyEventResult.handled;
+  }
+
+  // One frame back or forward: the film pauses first (said to a room, as any pause is), and mpv
+  // shows the frame next to the one showing. Not on a stream that can't skip.
+  void frameStep(bool forward) {
+    if (!started || noSeek) return;
+    if (playing) unawaited(togglePlay());
+    unawaited(engine.native.command([forward ? 'frame-step' : 'frame-back-step']));
   }
 
   // The keys that work in the menu as well as on the film.
@@ -5466,6 +5759,8 @@ class WatchPageState extends State<WatchPage> {
   void sizeSubtitles(int by) {
     final size = (prefs.number('subSize') + by).clamp(60, 250).round();
     prefs.set({'subSize': size});
+    // Subtitles mpv draws (picture and styled ones) at the same size.
+    unawaited(engine.set('sub-scale', '${size / 100}'));
     flash('Subtitle size $size%');
   }
 
@@ -5598,6 +5893,7 @@ class WatchPageState extends State<WatchPage> {
     SystemMedia.shared.ducked.removeListener(onDucked);
     if (Live.shared.player == this) Live.shared.player = null;
     save();
+    zoom.dispose();
     feedHealth();
     prefs.flush();
     unawaited(app.flushSync());
@@ -5742,7 +6038,7 @@ class WatchPageState extends State<WatchPage> {
   Widget picture(Size size) => KeyedSubtree(
     key: pictureKey,
     child: ListenableBuilder(
-      listenable: prefs,
+      listenable: Listenable.merge([prefs, zoom]),
       builder: (_, _) => _Picture(page: this, size: size),
     ),
   );
@@ -5886,6 +6182,12 @@ class WatchPageState extends State<WatchPage> {
                     onLongPressStart: (_) => onHoldStart(),
                     onLongPressEnd: (_) => onHoldEnd(),
                     onLongPressCancel: onHoldEnd,
+                    // Two fingers on a computer's touchscreen pinch even before the app has
+                    // switched to touch (it does on the first touch, under this gesture).
+                    onScaleStart: (_) => zoomBase = zoom.value,
+                    onScaleUpdate: (e) {
+                      if (e.pointerCount >= 2) pinch(e.scale);
+                    },
                   ),
                 ListenableBuilder(
                   listenable: prefs,
@@ -6029,6 +6331,7 @@ class _Picture extends StatelessWidget {
           'fill' => BoxFit.fill,
           _ => BoxFit.contain,
         };
+        final zoom = page.zoom.value;
         final (x, y) = pictureScale(
           aspect: p.get<String>('aspect'),
           width: (v.dw ?? 0).toDouble(),
@@ -6036,7 +6339,7 @@ class _Picture extends StatelessWidget {
         );
         return Transform(
           alignment: Alignment.center,
-          transform: Matrix4.identity()..scaleByDouble(x, y, 1, 1),
+          transform: Matrix4.identity()..scaleByDouble(x * zoom, y * zoom, 1, 1),
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -6072,8 +6375,9 @@ class _Subtitles extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = page.prefs;
-    const color = Color(0xFFFFFFFF);
+    final color = _subtitleTints[p.get<String>('subTint')] ?? const Color(0xFFFFFFFF);
     final back = _subtitleBacks[p.get<String>('subBack')];
+    final outline = p.get<String>('subEdge') == 'outline';
     final fontSize =
         (small
             ? (size.width / 360 * 12).clamp(11.0, 17.0)
@@ -6086,11 +6390,17 @@ class _Subtitles extends StatelessWidget {
         builder: (_, snapshot) {
           final lines = snapshot.data ?? const [];
           final first = lines.firstOrNull ?? '';
-          if (first.isEmpty || page.chosen == null) return const SizedBox.shrink();
+          if (first.isEmpty || page.chosen == null || page.mpvDrawsChosen) {
+            return const SizedBox.shrink();
+          }
           TextStyle look(double size) =>
               textStyle(size: size, weight: 500, color: color, height: 1.3).copyWith(
                 backgroundColor: back,
-                shadows: back == null ? const [Shadow(blurRadius: 4, color: Tone.screen)] : null,
+                shadows: back != null
+                    ? null
+                    : outline
+                    ? subtitleOutline(size)
+                    : const [Shadow(blurRadius: 4, color: Tone.screen)],
               );
           // Above the controls while they show, so a line paused on to read isn't under them.
           final lift = !small && p.number('subLine') > 50 && (page.shown || !page.playing)
@@ -6374,9 +6684,9 @@ class _BottomBar extends StatelessWidget {
                     for (final back in const [true, false])
                       _Tool(
                         icon: Icons.replay,
-                        label: '${back ? 'Back' : 'Forward'} $skipSeconds seconds',
-                        onTap: () => page.skipBy((back ? -1 : 1) * skipSeconds),
-                        child: _SkipIcon(by: skipSeconds, back: back),
+                        label: '${back ? 'Back' : 'Forward'} ${page.prefs.skipSeconds} seconds',
+                        onTap: () => page.skipBy((back ? -1 : 1) * page.prefs.skipSeconds),
+                        child: _SkipIcon(by: page.prefs.skipSeconds, back: back),
                       ),
                   ],
                   if (fit.next)
@@ -6519,13 +6829,15 @@ class _Health extends StatelessWidget {
 // The loading circle while a copy opens: not over the one before while it still plays on (a
 // copy switch, said by a small "Switching…" instead), only once that one is gone (the engine has
 // the new copy) or has stopped moving ([oldHeld]), when the viewer is really waiting. Once a copy
-// plays, the circle goes by its time moving instead (checkStall).
+// plays, the circle goes by its time moving instead (checkStall), but not before its first
+// picture ([pictured]): a copy that has said its length can take half a minute more to draw it.
 bool loadingCircle({
   required bool started,
   required bool failed,
   required bool oldPlaying,
   required bool oldHeld,
-}) => !started && !failed && (!oldPlaying || oldHeld);
+  bool pictured = true,
+}) => !failed && (!started ? (!oldPlaying || oldHeld) : !pictured && !oldPlaying);
 
 String clockText(
   String mode, {
@@ -7270,7 +7582,7 @@ class _SeekBarState extends State<_SeekBar> {
   double wheel = 0;
 
   // A still from the film over the time, where the point is in what's already loaded.
-  Widget? still(PlayerState state, double at, double width) {
+  Widget? still(PlayerState state, double at, double width, {double lift = 0}) {
     final preview = widget.page.preview;
     if (preview == null) return null;
     final time = state.duration * at;
@@ -7279,7 +7591,7 @@ class _SeekBarState extends State<_SeekBar> {
     preview.want(time);
     return Positioned(
       left: (hover! - 80).clamp(0, width - 160),
-      top: -30 - 96,
+      top: -30 - 96 - lift,
       child: ValueListenableBuilder(
         valueListenable: preview.shown,
         builder: (_, shown, _) {
@@ -7305,6 +7617,19 @@ class _SeekBarState extends State<_SeekBar> {
         },
       ),
     );
+  }
+
+  // The name of the chapter at [part] of the line (a film of [total] ms), when the copy names its
+  // chapters; null between none, or for one with no name.
+  String? chapterAt(int total, double part) {
+    final list = widget.page.chapterList;
+    if (list.isEmpty || total <= 0) return null;
+    final at = total / 1000 * part.clamp(0.0, 1.0);
+    String? name;
+    for (final c in list) {
+      if (c.start <= at) name = c.title.trim();
+    }
+    return name == null || name.isEmpty ? null : name;
   }
 
   // Under touch there's no pointer to rest on the bar, so the time shows while a finger drags it.
@@ -7363,7 +7688,7 @@ class _SeekBarState extends State<_SeekBar> {
             GestureBinding.instance.pointerSignalResolver.register(e, (event) {
               wheel += (event as PointerScrollEvent).scrollDelta.dy;
               if (wheel.abs() < 100) return;
-              page.skipBy((wheel.sign > 0 ? -1 : 1) * skipSeconds);
+              page.skipBy((wheel.sign > 0 ? -1 : 1) * page.prefs.skipSeconds);
               wheel = 0;
               page.reveal();
             });
@@ -7425,7 +7750,37 @@ class _SeekBarState extends State<_SeekBar> {
                           : Stack(
                               clipBehavior: Clip.none,
                               children: [
-                                ?still(state, (hover! / width).clamp(0.0, 1.0), width),
+                                ?still(
+                                  state,
+                                  (hover! / width).clamp(0.0, 1.0),
+                                  width,
+                                  lift: chapterAt(total, hover! / width) == null ? 0 : 24,
+                                ),
+                                // The chapter under the pointer, by name, over its time.
+                                if (chapterAt(total, hover! / width) case final name?)
+                                  Positioned(
+                                    left: (hover! - 120).clamp(0, max(0.0, width - 240)),
+                                    width: min(240.0, width),
+                                    top: -54,
+                                    child: Center(
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 3,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: const Color.fromRGBO(0, 0, 0, 0.8),
+                                          borderRadius: BorderRadius.circular(4),
+                                        ),
+                                        child: Text(
+                                          name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: textStyle(size: TypeSize.fs13, height: 1.2),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 Positioned(
                                   left: (hover! - 28).clamp(0, width - 56),
                                   top: -30,

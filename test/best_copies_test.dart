@@ -415,6 +415,39 @@ void main() {
       // Nothing tested: wait, as before.
       expect(fasterStart(others, opening, weighing({})), isNull);
     });
+
+    test('weighs the copy opening by how fast it is coming in, when the player has read it', () {
+      final opening = copy('https://a.example/1', '1080p Hindi', bytes: 4 * _gb);
+      final quick = copy('https://b.example/2', '1080p Hindi', bytes: 4 * _gb);
+      // Its test said fast, but it's coming in at a trickle now: the faster one is taken.
+      final w = weighing({opening.url: fast(), quick.url: fast()});
+      expect(fasterStart([quick], opening, w), isNull);
+      expect(fasterStart([quick], opening, w, speedNow: 2e5), quick);
+      // Coming in near as fast as the other: kept.
+      expect(fasterStart([quick], opening, w, speedNow: 8e6), isNull);
+    });
+  });
+
+  group('torrents at Play', () {
+    Stream torrent(String id, String name, {int? bytes}) =>
+        copy('magnet:?xt=urn:btih:$id', name, kind: 'torrent', bytes: bytes);
+
+    test('lightest that the speed carries first, web copies in their places', () {
+      final web = copy('https://a.example/1', '1080p Hindi', bytes: 4 * _gb);
+      final big = torrent('a', '2160p DV Remux 👤 80', bytes: 60 * _gb);
+      final hdr = torrent('b', '2160p HDR 👤 50', bytes: 20 * _gb);
+      final small = torrent('c', '1080p x264 👤 40', bytes: 3 * _gb);
+      final few = torrent('d', '720p 👤 1', bytes: 1 * _gb);
+      final ranked = [big, web, hdr, few, small];
+      // 3 MB a second: the 20 GB 4K one (2.8 MB a second) doesn't fit, the 60 GB one either.
+      expect(lighterTorrents(ranked, speed: 3e6, minutes: 120), [small, web, big, hdr, few]);
+      // A fast line carries every one: 1080p first, then the sharper ones, few seeders last.
+      expect(lighterTorrents(ranked, speed: 50e6, minutes: 120), [small, web, big, hdr, few]);
+      // No speed known: only picture and seeders count.
+      expect(lighterTorrents(ranked, minutes: 120), [small, web, big, hdr, few]);
+      // One torrent, or none: as it was.
+      expect(lighterTorrents([web, big], speed: 1e6, minutes: 120), [web, big]);
+    });
   });
 
   group('tested before Play', () {

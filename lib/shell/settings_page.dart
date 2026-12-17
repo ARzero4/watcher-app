@@ -34,7 +34,8 @@ import '../main.dart' show tvOverscan;
 import '../player/join_room.dart' show showJoinRoom;
 import '../player/net_speed.dart' show dataSaverOn, network;
 import '../player/player_menu.dart' show LastInput;
-import '../player/prefs.dart' show PlayerPrefs, introChoices;
+import '../player/prefs.dart' show PlayerPrefs, introChoices, skipChoices;
+import '../player/sound_order.dart' show soundFirstChoices;
 import 'account_card.dart';
 import 'controls_page.dart' show controlsHere, controlsSummary;
 import 'licences_page.dart';
@@ -636,6 +637,32 @@ List<Widget> watchingRows(BuildContext context, SettingsData d) {
         choices: introChoices,
         chosen: prefs.intros,
         onChoose: (v) => prefs.set({'intros': v}),
+      ),
+    ),
+    SettingsRow(
+      icon: Icons.forward_10,
+      title: 'Skip by',
+      value: skipChoices[prefs.skipSeconds],
+      onTap: () => showChoices<int>(
+        context,
+        title: 'Skip by',
+        lede: 'How far a double tap, the arrow keys and a remote’s Left and Right skip.',
+        choices: skipChoices,
+        chosen: prefs.skipSeconds,
+        onChoose: (v) => prefs.set({'skipBy': v}),
+      ),
+    ),
+    SettingsRow(
+      icon: Icons.record_voice_over_outlined,
+      title: 'Sound language first',
+      value: soundFirstChoices[prefs.get<String>('soundFirst')] ?? soundFirstChoices['hin'],
+      onTap: () => showChoices<String>(
+        context,
+        title: 'Sound language first',
+        lede: 'Copies and sound tracks in this language come first, then Hindi, then English.',
+        choices: soundFirstChoices,
+        chosen: prefs.get<String>('soundFirst'),
+        onChoose: (v) => prefs.set({'soundFirst': v}),
       ),
     ),
     if (onComputer)

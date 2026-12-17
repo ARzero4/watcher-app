@@ -14,7 +14,7 @@ import 'sound_order.dart';
 const pictureDefaults = <String, Object>{'fit': 'auto', 'aspect': '', 'brightness': 1.0};
 
 // Settings no longer offered (9 Dec's options sweep), dropped from what's saved: the picture
-// turned or flipped, contrast, colour and gamma, Skip by (10 s now), the switch for syncing
+// turned or flipped, contrast, colour and gamma, Skip by (now 'skipBy', in Settings), the switch for syncing
 // subtitles by ear (always on), the subtitles' colour (white), loading ahead while paused (the
 // lane decides by the network), and the old volume and boost. The equaliser, Clearer voices and
 // Night mode become one Sound style; the two intro switches one choice ([PlayerPrefs.migrate]).
@@ -46,9 +46,9 @@ const retiredPrefs = {
   'miniOnTop',
 };
 
-// How far a key, a double tap, the media keys or a remote skip: fixed, as double taps add up and
-// held keys go further the longer they're held.
-const skipSeconds = 10;
+// How far a key, a double tap, the media keys or a remote skip (prefs 'skipBy', chosen in the
+// app's Settings): double taps add up and held keys go further the longer they're held.
+const skipChoices = {5: '5 seconds', 10: '10 seconds', 15: '15 seconds', 30: '30 seconds'};
 
 // The sound styles (prefs 'soundStyle'), in the menu's order, with their names.
 const soundStyles = {
@@ -77,6 +77,10 @@ const _defaults = <String, Object>{
   'soundStyle': 'normal',
   'subSize': 100,
   'subBack': 'soft',
+  // The subtitles' colour, 'white' or 'yellow', and their edge where there's no background:
+  // a soft 'shadow' or a hard 'outline' (which reads over snow and white walls).
+  'subTint': 'white',
+  'subEdge': 'shadow',
   'subLine': 88,
   // Subtitles start off with every film (watch_page.dart's restoreSubtitles); turned on, they come
   // in the language last chosen, English until another is.
@@ -84,10 +88,15 @@ const _defaults = <String, Object>{
   'subLang': 'eng',
 
   'audioLang': 'hin',
+  // The sound language copies are looked for in first, before Hindi and English: one of
+  // sound_order.dart's soundFirstChoices. Shown in the app's Settings.
+  'soundFirst': 'hin',
   'surround': 'automatic',
   'delays': <String, double>{},
   // How far each press of the subtitle timing's − and + moves it, in seconds (player_menu.dart).
   'subStep': 0.1,
+  // How far a skip goes, in seconds: one of [skipChoices]. Shown in the app's Settings.
+  'skipBy': 10,
   // Per title (by its address): whether subtitles show, and the sound track chosen.
   'subtitlesFor': <String, bool>{},
   'soundsFor': <String, Map<String, String>>{},
@@ -141,6 +150,7 @@ class PlayerPrefs extends ChangeNotifier {
         _chosen[e.key] = e.value;
       }
       values.addAll(_chosen);
+      _followSoundFirst();
       // Written again without the settings no longer offered, once.
       if (saved.keys.any(retiredPrefs.contains)) save();
     } on FileSystemException {
@@ -204,6 +214,16 @@ class PlayerPrefs extends ChangeNotifier {
   String get soundStyle {
     final style = values['soundStyle'];
     return soundStyles.containsKey(style) ? style as String : 'normal';
+  }
+
+  void _followSoundFirst() {
+    final first = values['soundFirst'];
+    soundFirst = soundFirstChoices.containsKey(first) ? first! as String : 'hin';
+  }
+
+  int get skipSeconds {
+    final by = (values['skipBy'] as num).toInt();
+    return skipChoices.containsKey(by) ? by : 10;
   }
 
   String get intros {
@@ -272,6 +292,7 @@ class PlayerPrefs extends ChangeNotifier {
       };
     }
     values.addAll(patch);
+    if (patch.containsKey('soundFirst')) _followSoundFirst();
     for (final e in patch.entries) {
       // Set back to the default, a setting follows the default again.
       if (_defaults.containsKey(e.key) && jsonEncode(e.value) == jsonEncode(_defaults[e.key])) {
@@ -367,6 +388,22 @@ String bestFit({
   return lost <= fillsWithin ? 'cover' : 'contain';
 }
 
+// Two speakers' mix of a sound layout with a centre channel, the dialogue's (mpv's names:
+// "5.1", "5.1(side)", "7.1"), weighted for speech: the centre whole, the front sides at half, the
+// surrounds and the low channel a little. Null for a layout without a centre, or one not known.
+String? centreMix(String? layout) {
+  final (left, right) = switch (layout) {
+    '5.1' => (['BL'], ['BR']),
+    '5.1(side)' => (['SL'], ['SR']),
+    '7.1' || '7.1(wide)' => (['SL', 'BL'], ['SR', 'BR']),
+    _ => (null, null),
+  };
+  if (left == null || right == null) return null;
+  String side(String front, List<String> surrounds) =>
+      '$front=0.5*$front+1.0*FC+${[for (final s in surrounds) '0.35*$s'].join('+')}+0.2*LFE';
+  return 'pan=stereo|${side('FL', left)}|${side('FR', right)}';
+}
+
 // The old equaliser's presets, by their saved bands (60, 230, 910, 3600 and 14000 Hz), for
 // [PlayerPrefs.migrate]: Flat became Normal, the others the style of their name.
 const _eqPresets = {
@@ -376,8 +413,14 @@ const _eqPresets = {
   'night': [-6, -2, 2, 2, -2],
 };
 
-// mpv's sound filters for a style; empty for Normal.
-List<String> soundFilters(String style) => switch (style) {
+// mpv's sound filters for a style; empty for Normal. [centre]: Clearer voices on a film whose
+// sound has a centre channel (5.1, 7.1), mixed down to two speakers here: the centre, where the
+// dialogue is, comes through at full weight and the rest under it (centreMix), rather than the
+// usual downmix, which buries the voices under the music and effects.
+List<String> soundFilters(String style, {String? centre}) => switch (style) {
+  'voices' when centreMix(centre) != null => [
+    'lavfi=[${centreMix(centre)},equalizer=f=120:t=o:w=1:g=-3,alimiter=limit=0.97]',
+  ],
   // Clearer voices: the band speech carries lifted, rumble lowered.
   'voices' => const [
     'lavfi=[equalizer=f=2500:t=o:w=1.2:g=5,equalizer=f=1000:t=o:w=1:g=2,'

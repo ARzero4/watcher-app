@@ -6,6 +6,7 @@ import 'package:watcher/access/access_screen.dart';
 import 'package:watcher/data/catalogue.dart' as data;
 import 'package:watcher/home/conveyor.dart';
 import 'package:watcher/home/shelves.dart';
+import 'package:watcher/home/widgets.dart' show PosterCard;
 import 'package:watcher/shell/router.dart';
 
 data.Title film(int i) => data.Title(
@@ -266,6 +267,32 @@ void main() {
     await tester.pumpWidget(page(['a', 'c']));
     await tester.pump(const Duration(milliseconds: 16));
     expect(ways().keys, ['a', 'c']);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a card sliding out rebuilds no other card on the shelf', (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(40, trail));
+    await tester.pump(const Duration(milliseconds: 16));
+    Map<String, PosterCard> cards() => {
+      for (final c in tester.widgetList<PosterCard>(find.byType(PosterCard))) c.movie.slug: c,
+    };
+    final before = cards();
+    // Moving at its own speed until a card has gone and another come.
+    for (var n = 0; n < 200 && cards().keys.toSet().containsAll(before.keys); n++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    final after = cards();
+    final kept = before.keys.where(after.containsKey).toList();
+    expect(kept.length, lessThan(before.length));
+    expect(kept, isNotEmpty);
+    for (final slug in kept) {
+      expect(identical(before[slug], after[slug]), isTrue, reason: slug);
+    }
     await tester.pumpWidget(const SizedBox());
   });
 

@@ -11,7 +11,8 @@ import 'package:watcher/player/player_menu.dart' show addPicked;
 import 'package:watcher/player/prefs.dart';
 import 'package:watcher/player/stream_info.dart';
 import 'package:watcher/player/streams.dart';
-import 'package:watcher/player/watch_page.dart' show WatchPageState, nextCopyAfter, swipeChanges;
+import 'package:watcher/player/watch_page.dart'
+    show WatchPageState, nextCopyAfter, subtitleOutline, swipeChanges;
 
 Stream stream(
   String url, {
@@ -413,6 +414,42 @@ void main() {
     expect(soundFilters('voices').single, contains('f=2500'));
     expect(soundFilters('music').single, startsWith('lavfi=[equalizer=f=60'));
     expect(soundStyles.values, ['Normal', 'Clearer voices', 'Night', 'Music']);
+  });
+
+  test('Clearer voices on 5.1 and 7.1 brings the centre channel forward', () {
+    expect(
+      centreMix('5.1'),
+      'pan=stereo|FL=0.5*FL+1.0*FC+0.35*BL+0.2*LFE|FR=0.5*FR+1.0*FC+0.35*BR+0.2*LFE',
+    );
+    expect(centreMix('5.1(side)'), contains('0.35*SL'));
+    expect(centreMix('7.1'), contains('0.35*SL+0.35*BL'));
+    expect(centreMix('stereo'), isNull);
+    expect(centreMix(null), isNull);
+    final five = soundFilters('voices', centre: '5.1').single;
+    expect(five, startsWith('lavfi=[pan=stereo|'));
+    expect(five, endsWith('alimiter=limit=0.97]'));
+    // Stereo, or speakers that keep every channel: the usual lift of speech's band.
+    expect(soundFilters('voices', centre: 'stereo').single, contains('f=2500'));
+    expect(soundFilters('night', centre: '5.1').single, contains('acompressor'));
+  });
+
+  test('subtitles outlined all round, thicker as they grow', () {
+    final small = subtitleOutline(12);
+    expect(small, hasLength(8));
+    expect(small.map((s) => s.offset.dx.abs()).reduce((a, b) => a > b ? a : b), 1.5);
+    expect(subtitleOutline(60).first.offset.dx, -4);
+  });
+
+  test('skip length: one of the choices, 10 s at first', () {
+    final dir = Directory.systemTemp.createTempSync('skip');
+    final p = PlayerPrefs(File('${dir.path}/player.json'));
+    expect(p.skipSeconds, 10);
+    p.set({'skipBy': 30});
+    expect(p.skipSeconds, 30);
+    p.set({'skipBy': 7});
+    expect(p.skipSeconds, 10);
+    p.flush();
+    dir.deleteSync(recursive: true);
   });
 
   test('the best fit fills a screen of nearly the same shape and shows the rest whole', () {

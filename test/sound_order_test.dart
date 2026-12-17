@@ -18,6 +18,20 @@ void main() {
   test('Hindi then English; an anime Japanese, then Hindi, then English', () {
     expect(soundOrder(), ['hin', 'eng']);
     expect(soundOrder(anime: true), ['jpn', 'hin', 'eng']);
+    // A language chosen to come first, then Hindi and English as before.
+    final dir = Directory.systemTemp.createTempSync('first');
+    final p = PlayerPrefs(File('${dir.path}/player.json'));
+    p.set({'soundFirst': 'tam'});
+    expect(soundOrder(), ['tam', 'hin', 'eng']);
+    expect(soundOrder(anime: true), ['jpn', 'tam', 'hin', 'eng']);
+    p.set({'soundFirst': 'eng'});
+    expect(soundOrder(), ['eng', 'hin']);
+    p.set({'soundFirst': 'hin'});
+    expect(soundOrder(), ['hin', 'eng']);
+    p.flush();
+    dir.deleteSync(recursive: true);
+    expect(soundCode('Malayalam'), 'mal');
+    expect(soundCode('or'), 'ori');
   });
 
   test('a language written any way is one language', () {

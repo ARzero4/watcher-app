@@ -279,4 +279,41 @@ void main() {
     await pumpEvents();
     expect(page.mini, isFalse);
   });
+
+  test('a copy that said its length but has no picture yet keeps the circle', () {
+    // Its length known (started), nothing drawn and no sound yet: still waiting, not black.
+    expect(
+      loadingCircle(
+        started: true,
+        failed: false,
+        oldPlaying: false,
+        oldHeld: false,
+        pictured: false,
+      ),
+      isTrue,
+    );
+    // Its first picture drawn: the circle goes by its time moving from here.
+    expect(loadingCircle(started: true, failed: false, oldPlaying: false, oldHeld: false), isFalse);
+    // Failed, or the copy before still playing on over it: no circle.
+    expect(
+      loadingCircle(
+        started: true,
+        failed: true,
+        oldPlaying: false,
+        oldHeld: false,
+        pictured: false,
+      ),
+      isFalse,
+    );
+    expect(
+      loadingCircle(
+        started: true,
+        failed: false,
+        oldPlaying: true,
+        oldHeld: false,
+        pictured: false,
+      ),
+      isFalse,
+    );
+  });
 }

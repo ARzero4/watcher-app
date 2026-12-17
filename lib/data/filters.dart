@@ -792,7 +792,8 @@ int _apart(String a, String b, int limit) {
 // Hindi, Urdu and other names are written in English in many ways: Bulbul or Bulbbul, Pyar or
 // Pyaar, Dhoom or Dhum, Khiladi or Kiladi. Matched loosely, a letter doubled counts once, ee is
 // i and oo is u, w is v, ph is f, an h after a consonant is left out, z is j (Zindagi, Jindagi),
-// q and ck are k (Qayamat, Kayamat), x is ks, and a y ending a word is i (Pyari, Pyary).
+// q, ck and a c said as k are k (Qayamat, Kayamat; Koffee, Coffee), x is ks, and a y ending a
+// word is i (Pyari, Pyary).
 String loose(String folded) {
   final s = folded
       .replaceAll('ph', 'f')
@@ -804,11 +805,15 @@ String loose(String folded) {
       .replaceAll('q', 'k')
       .replaceAll('x', 'ks')
       .replaceAll(_endY, 'i')
+      .replaceAll(_hardC, 'k')
       .replaceAllMapped(_softH, (m) => m[1]!);
   return s.replaceAllMapped(_doubled, (m) => m[1]!);
 }
 
-final _softH = RegExp('([bcdgjkpst])h');
+// One h or more (Chhaava, Chaava).
+final _softH = RegExp('([bcdgjkpst])h+');
+// A c said as k: not before e, i or y, nor the c of ch (Chhaava, not Kavanagh).
+final _hardC = RegExp('c(?![eiyh])');
 final _endY = RegExp('y(?![a-z])');
 final _doubled = RegExp(r'(.)\1+');
 // The other spellings with each one's spaces taken out, line by line.

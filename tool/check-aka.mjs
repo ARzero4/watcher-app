@@ -21,19 +21,20 @@ const wordGap = /[^\p{L}\p{N}]+/gu
 const words = (s) => s.split(wordGap).filter(Boolean)
 
 const oldLoose = (s) => s.replaceAll('ph', 'f').replaceAll('ee', 'i').replaceAll('oo', 'u').replaceAll('w', 'v')
+  .replaceAll('z', 'j').replaceAll('ck', 'k').replaceAll('q', 'k').replaceAll('x', 'ks').replace(/y(?![a-z])/g, 'i')
   .replace(/([bcdgjkpst])h/g, '$1').replace(/(.)\1+/g, '$1')
 const newLoose = (s) => s.replaceAll('ph', 'f').replaceAll('ee', 'i').replaceAll('oo', 'u').replaceAll('w', 'v')
   .replaceAll('z', 'j').replaceAll('ck', 'k').replaceAll('q', 'k').replaceAll('x', 'ks').replace(/y(?![a-z])/g, 'i')
-  .replace(/([bcdgjkpst])h/g, '$1').replace(/(.)\1+/g, '$1')
+  .replace(/c(?![eiyh])/g, 'k').replace(/([bcdgjkpst])h+/g, '$1').replace(/(.)\1+/g, '$1')
 const joinLines = (s) => s.split('\n').map((l) => l.replace(wordGap, '')).join('\n')
 
 const db = new DatabaseSync(dbFile, { readOnly: true })
 const titles = []
 const byImdb = new Map()
 // A format 2 catalogue keeps each record packed with its dictionary (tool/build-db.mjs).
-const words = db.prepare("SELECT value FROM meta WHERE key = 'words'").get()?.value
-const dictionary = words == null ? null : Buffer.from(words, 'utf8')
-const body = words == null ? 'record' : 'packed'
+const packWords = db.prepare("SELECT value FROM meta WHERE key = 'words'").get()?.value
+const dictionary = packWords == null ? null : Buffer.from(packWords, 'utf8')
+const body = packWords == null ? 'record' : 'packed'
 const recordOf = (v) => JSON.parse(dictionary ? inflateSync(v, { dictionary }).toString() : v)
 for (const r of db.prepare(`SELECT t.at, t.slug, t.title, t.year, t.credit, d.${body} AS record FROM titles t LEFT JOIN details d ON d.slug = t.slug ORDER BY t.at`).all()) {
   const imdb = r.record ? recordOf(r.record).tconst : null

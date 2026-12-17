@@ -947,7 +947,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       return BrowsePage(key: ValueKey(router.path), kind: parts[1], router: router);
     }
     if (parts.length == 3 && parts[1] == 'franchise') {
-      return FranchisePage(key: ValueKey(router.path), id: parts[2], router: router);
+      return FranchisePage(key: ValueKey(router.path), id: parts[2], router: router, top: top);
     }
     if (parts.length == 3 && parts[1] == 'person') {
       final fold = Uri.decodeComponent(parts[2]);
