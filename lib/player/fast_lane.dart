@@ -3937,7 +3937,7 @@ class _DiskParts {
         if (dir == null || parts.slots <= 0) return null;
         await dir.create(recursive: true);
         // No more than the room on the device allows; too little for a store is none.
-        parts.slots = await parts._fit(dir, parts.slots);
+        parts.slots = await parts._fit(dir, parts.slots, holding: false);
         parts._dir = dir;
         if (parts.slots < 8) {
           parts.slots = 0;
@@ -3974,12 +3974,14 @@ class _DiskParts {
   int _sinceLooked = 0;
 
   // The most slots the room left on the device allows, up to [wanted]: half of what's free past
-  // FastLane.spare, counting what this store holds already. As many as wanted when it can't be
-  // told.
-  Future<int> _fit(Directory dir, int wanted) async {
+  // FastLane.spare, counting what this store holds already ([holding]; not as the file opens,
+  // when the parts given slots meanwhile are on no disk yet, so counting them gave one too many).
+  // As many as wanted when it can't be told.
+  Future<int> _fit(Directory dir, int wanted, {bool holding = true}) async {
     final free = await FastLane.freeSpace(dir).catchError((Object _) => null);
     if (free == null) return wanted;
-    final room = (free - FastLane.spare) ~/ 2 + _partIn.length * FastLane.part;
+    final held = holding ? _partIn.length * FastLane.part : 0;
+    final room = (free - FastLane.spare) ~/ 2 + held;
     return max(0, min(wanted, room ~/ FastLane.part));
   }
 

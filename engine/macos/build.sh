@@ -228,6 +228,20 @@ grep '^Requires\|^Libs' "$PREFIX/lib/pkgconfig/libcurl.pc"
 # (macos-cocoa-cb) stays off, as media_kit draws through the render API. gl-cocoa is what the
 # render API and VideoToolbox interop need.
 fetch mpv "$MPV" https://github.com/mpv-player/mpv
+# mpv 0.42's view.swift names MetalLayer, which is only compiled with Vulkan (MoltenVK), so a
+# Swift build without Vulkan fails. The check is only for a Vulkan window: kept behind mpv's own
+# HAVE_VULKAN, as its other optional parts are. Fails loudly if a new mpv moves the line.
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path('video/out/mac/view.swift')
+t = p.read_text()
+a = '''        if let metalLayer = layer as? MetalLayer {
+            return !metalLayer.isOpaque
+        }
+'''
+assert t.count(a) == 1, 'view.swift changed: check the MetalLayer patch in engine/macos/build.sh'
+p.write_text(t.replace(a, '#if HAVE_VULKAN\n' + a + '#endif\n'))
+PY
 meson setup build --prefix "$PREFIX" --buildtype release --libdir lib \
   -Dlibmpv=true -Dcplayer=false -Dgpl=false -Dlua=disabled -Djavascript=disabled -Dlibcurl=enabled \
   -Dvulkan=disabled -Dshaderc=disabled -Dspirv-cross=disabled \
