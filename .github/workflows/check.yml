@@ -1,6 +1,8 @@
-# Checks every push and pull request: the app (flutter analyze, flutter test against a local copy
-# of the service), the service's own tests, and the torrent helper (cargo test, RustSec advisories).
-# The release workflow calls this file too (workflow_call) and builds nothing until it passes.
+# Checks the app (flutter analyze, flutter test against a local copy of the service), the
+# service's own tests, and the torrent helper (cargo test, RustSec advisories). Only for releases:
+# the release workflow calls this file (workflow_call) and builds nothing until it passes. Not on
+# every push (the tests are run on the PC before pushing, and each run here took about 25 Linux
+# minutes of the account's monthly allowance); by hand from the Actions tab when wanted.
 #
 # This workflow never sees a secret. Its caches (Flutter SDK, pub, cargo) are never restored by
 # the release workflow, which builds without caches, so nothing written here can reach a release.
@@ -11,9 +13,6 @@
 name: Check
 
 on:
-  push:
-    branches: ['**']
-  pull_request:
   workflow_dispatch:
   workflow_call:
 
