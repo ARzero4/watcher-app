@@ -473,7 +473,9 @@ void main() {
       final (_, rest) = await readSome(lane, 200 * 1024 * 1024, 1024 * 1024);
       expect(rest.sublist(0, 64), filmBytes(200 * 1024 * 1024, 200 * 1024 * 1024 + 64));
       expect(host.forbidden, greaterThan(0));
-      expect(host.redirects, lessThanOrEqualTo(1 + host.forbidden));
+      // Each refusal sends the lane back once; parts already on their way to the host's own
+      // address meanwhile are each sent on too (on a slower computer, a few of them).
+      expect(host.redirects, lessThanOrEqualTo(1 + host.forbidden + FastLane.mostAtOnce));
     }, timeout: const Timeout(Duration(seconds: 30)));
   });
 

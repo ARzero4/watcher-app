@@ -33,6 +33,11 @@ on:
         description: Publish a release to ARzero4/watcher-releases
         type: boolean
         default: false
+      platforms:
+        description: What to build (Mac only saves the Windows and Linux runners' minutes)
+        type: choice
+        options: [all, macos]
+        default: all
 
 permissions:
   contents: read
@@ -77,6 +82,7 @@ jobs:
 
   engine-windows:
     name: Engine (Windows)
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -99,6 +105,7 @@ jobs:
 
   engine-linux:
     name: Engine (Linux)
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -155,6 +162,7 @@ jobs:
 
   windows:
     name: Windows app (unsigned)
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all'
     needs: [check, version, engine-windows]
     runs-on: windows-2022
     timeout-minutes: 90
@@ -204,6 +212,7 @@ jobs:
 
   linux:
     name: Linux app
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all'
     needs: [check, version, engine-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -284,7 +293,9 @@ jobs:
           tar -czf "$RUNNER_TEMP/watcher-macos-unsigned.tar.gz" \
             build/macos/Build/Products/Release/Watcher.app \
             engine/out/macos/libmpv.2.dylib \
-            torrent/target/universal/watcher-torrent
+            engine/out/macos/arm64/libmpv.2.dylib \
+            torrent/target/universal/watcher-torrent \
+            torrent/target/aarch64-apple-darwin/release/watcher-torrent
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-macos
@@ -297,6 +308,7 @@ jobs:
 
   sign-windows:
     name: Windows (package and sign)
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all'
     needs: [version, windows]
     runs-on: windows-2022
     timeout-minutes: 30
@@ -427,17 +439,23 @@ jobs:
       - name: No certificate
         if: env.HAS_CERT != 'true'
         run: echo "::warning::MAC_CERT_P12 is not set, so the Mac build is signed ad hoc only."
-      - name: Package the disk image (puts in the engine and helper, then signs)
+      # Two disk images from the one build: universal (Apple silicon and Intel), and Apple silicon
+      # only, about half the size (tool/package-macos.sh's WATCHER_MAC_ARCH).
+      - name: Package the disk images (put in the engine and helper, then sign)
         env:
           WATCHER_REQUIRE_ENGINE: '1'
-        run: bash tool/package-macos.sh build/macos/Build/Products/Release/Watcher.app
+        run: |
+          bash tool/package-macos.sh build/macos/Build/Products/Release/Watcher.app
+          WATCHER_MAC_ARCH=arm64 bash tool/package-macos.sh build/macos/Build/Products/Release/Watcher.app
       - name: Remove the temporary keychain
         if: always() && env.WATCHER_KEYCHAIN != ''
         run: security delete-keychain "$WATCHER_KEYCHAIN"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app-macos
-          path: dist/macos/Watcher.dmg
+          path: |
+            dist/macos/Watcher.dmg
+            dist/macos/Watcher-arm64.dmg
           if-no-files-found: error
 
   # ---------------------------------------------------------------- publish

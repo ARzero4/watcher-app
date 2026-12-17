@@ -2767,7 +2767,7 @@ test('the hourly tidy-up prunes old activity, stale torrents waiting, and the ol
 
 test('a deploy leaves the VPS’s catalogue alone, and swaps one in under its lock', () => {
   const ps = serverFile('deploy/deploy.ps1')
-  assert.match(ps, /^param\(\[switch\]\$Catalogue, \[switch\]\$AllowSmaller\)$/m)
+  assert.match(ps, /^param\(\[switch\]\$Catalogue, \[switch\]\$AllowSmaller, \[string\]\$PublicIp = ''\)$/m)
   // deploy.sh runs on its own on the VPS, and this follows its log and reads how it ended.
   assert.match(ps, /setsid nohup bash -c 'bash \/opt\/watcher\/deploy-run\.sh; echo `\$\? > \/opt\/watcher\/deploy\.status\.next/)
   assert.match(ps, /tail -n \+\$\(\$Seen \+ 1\) --pid=\$RemotePid -f \/opt\/watcher\/deploy\.log/)

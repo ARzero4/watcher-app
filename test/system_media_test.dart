@@ -1,5 +1,5 @@
 // What the system's media controls are told, and what their presses become.
-import 'dart:io' show pid;
+import 'dart:io' show Platform, pid;
 
 import 'package:dbus/dbus.dart';
 import 'package:flutter/services.dart';
@@ -44,66 +44,71 @@ void main() {
     expect(playing.sameAs(const NowPlaying(title: 'Heat', playing: true)), isFalse);
   });
 
-  test('on Windows and Android the controls are a channel both ways', () async {
-    // This test runs on a computer, so the channel is the one used there.
-    const channel = MethodChannel('watcher/media');
-    final sent = <MethodCall>[];
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
-      channel,
-      (call) async {
-        sent.add(call);
-        return null;
-      },
-    );
-    addTearDown(
-      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(channel, null),
-    );
-    final media = SystemMedia.shared;
-    const now = NowPlaying(title: 'Heat', subtitle: '1995', playing: true);
-    await media.show(now);
-    await media.show(now);
-    expect(sent.map((c) => c.method), ['show']);
-    expect((sent.single.arguments as Map)['title'], 'Heat');
-    // A seek is told at once, not up to 10 s later.
-    await media.show(
-      const NowPlaying(
-        title: 'Heat',
-        subtitle: '1995',
-        playing: true,
-        position: Duration(minutes: 30),
-      ),
-    );
-    expect(sent.map((c) => c.method), ['show', 'show']);
-    sent.removeLast();
+  test(
+    'on Windows and Android the controls are a channel both ways',
+    // On Linux they go over D-Bus (MPRIS) instead, tested below.
+    skip: Platform.isLinux ? 'Linux uses MPRIS, not the channel' : null,
+    () async {
+      // This test runs on a computer, so the channel is the one used there.
+      const channel = MethodChannel('watcher/media');
+      final sent = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        (call) async {
+          sent.add(call);
+          return null;
+        },
+      );
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null),
+      );
+      final media = SystemMedia.shared;
+      const now = NowPlaying(title: 'Heat', subtitle: '1995', playing: true);
+      await media.show(now);
+      await media.show(now);
+      expect(sent.map((c) => c.method), ['show']);
+      expect((sent.single.arguments as Map)['title'], 'Heat');
+      // A seek is told at once, not up to 10 s later.
+      await media.show(
+        const NowPlaying(
+          title: 'Heat',
+          subtitle: '1995',
+          playing: true,
+          position: Duration(minutes: 30),
+        ),
+      );
+      expect(sent.map((c) => c.method), ['show', 'show']);
+      sent.removeLast();
 
-    final heard = <MediaKey>[];
-    final sub = media.commands.listen((c) => heard.add(c.key));
-    var out = 0;
-    final outSub = media.headphonesOut.listen((_) => out++);
-    Future<void> press(String method, [Object? args]) =>
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.handlePlatformMessage(
-          'watcher/media',
-          const StandardMethodCodec().encodeMethodCall(MethodCall(method, args)),
-          (_) {},
-        );
-    // Android 7: quieter while another app's short sound plays, and back after.
-    await press('duck', true);
-    expect(media.ducked.value, isTrue);
-    await press('duck', false);
-    expect(media.ducked.value, isFalse);
-    await press('command', {'key': 'pause'});
-    await press('command', {'key': 'next'});
-    await press('headphonesOut');
-    await Future<void>.delayed(Duration.zero);
-    expect(heard, [MediaKey.pause, MediaKey.next]);
-    expect(out, 1);
+      final heard = <MediaKey>[];
+      final sub = media.commands.listen((c) => heard.add(c.key));
+      var out = 0;
+      final outSub = media.headphonesOut.listen((_) => out++);
+      Future<void> press(String method, [Object? args]) =>
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.handlePlatformMessage(
+            'watcher/media',
+            const StandardMethodCodec().encodeMethodCall(MethodCall(method, args)),
+            (_) {},
+          );
+      // Android 7: quieter while another app's short sound plays, and back after.
+      await press('duck', true);
+      expect(media.ducked.value, isTrue);
+      await press('duck', false);
+      expect(media.ducked.value, isFalse);
+      await press('command', {'key': 'pause'});
+      await press('command', {'key': 'next'});
+      await press('headphonesOut');
+      await Future<void>.delayed(Duration.zero);
+      expect(heard, [MediaKey.pause, MediaKey.next]);
+      expect(out, 1);
 
-    await media.clear();
-    expect(sent.last.method, 'clear');
-    await sub.cancel();
-    await outSub.cancel();
-  });
+      await media.clear();
+      expect(sent.last.method, 'clear');
+      await sub.cancel();
+      await outSub.cancel();
+    },
+  );
 
   test('Linux: a bus that fails is closed, and not tried again at every update', () async {
     final buses = <_FakeBus>[];

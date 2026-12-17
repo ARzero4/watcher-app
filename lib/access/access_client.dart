@@ -83,7 +83,12 @@ class SecureVault implements DeviceVault {
   SecureVault({DeviceVault? fallback})
     : _fallback = fallback ?? (Platform.isLinux ? FileVault.standard() : null);
 
-  static const _storage = FlutterSecureStorage();
+  // On a Mac, the login keychain (as Watcher's Mac app is signed without an Apple Developer
+  // profile, which the newer data-protection keychain asks for: there, saving the sign-in failed
+  // and every start asked for it again). Plan F17.
+  static const _storage = FlutterSecureStorage(
+    mOptions: MacOsOptions(usesDataProtectionKeychain: false),
+  );
   static const _key = 'watcher-renewal';
   final DeviceVault? _fallback;
 

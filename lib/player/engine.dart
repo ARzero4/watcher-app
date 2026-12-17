@@ -140,10 +140,10 @@ class Engine {
   bool _chipDecodes = false;
   // Whether a phone's chip was asked to decode (not an emulator's processor).
   bool get chipAsked => _chipDecodes || direct;
-  // Our own Windows and Linux engines read the web through libcurl (engine/), and can speak
-  // HTTP/3. Android's own engine (engine/android) has no libcurl, and the Mac's isn't built yet:
-  // those read it through FFmpeg's own.
-  static final _curl = Platform.isWindows || Platform.isLinux;
+  // Our own Windows, Linux and Mac engines read the web through libcurl (engine/), and can speak
+  // HTTP/3. Android's own engine (engine/android) has no libcurl: it reads it through FFmpeg's
+  // own. (The Mac app always carries ours: tool/package-macos.sh refuses to package without it.)
+  static final _curl = Platform.isWindows || Platform.isLinux || Platform.isMacOS;
   static final _http3 = _curl;
 
   Future<void> start() async {
