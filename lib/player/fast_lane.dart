@@ -4031,10 +4031,7 @@ class _DiskParts {
   // Keeps part [k]; true once it's written. [at] is where the player reads, to choose which part
   // makes room: none does when every part kept is nearer the player than this one.
   Future<bool> keep(int k, Uint8List data, {int? at}) {
-    // Not before the file is open: until then [slots] is the most wanted, not what the room left
-    // on the device allows (_fit), and parts given slots past that were kept all the same (11
-    // where there was room for 10, on a slower computer).
-    if (_closed || !ready || slots <= 0) return Future.value(false);
+    if (_closed || slots <= 0) return Future.value(false);
     if (_slotOf.containsKey(k)) return Future.value(true);
     // Being written already.
     if (_partIn.values.contains(k)) return Future.value(false);
@@ -4067,6 +4064,10 @@ class _DiskParts {
     return _then<bool>((file) async {
           try {
             if (FastLane.breakStore) throw const FileSystemException('No room');
+            // Given a slot before the file opened, when [slots] was still the most wanted rather than
+            // what the room left on the device allows (_fit): past that, not written (11 parts
+            // were kept where there was room for 10, on a slower computer).
+            if (slot >= slots) return false;
             await file.setPosition(slot * FastLane.part);
             await file.writeFrom(data);
           } on Object {

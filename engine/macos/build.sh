@@ -223,14 +223,16 @@ grep -q '#define USE_NGTCP2 1' build/lib/curl_config.h
 grep -q '#define USE_APPLE_SECTRUST 1' build/lib/curl_config.h
 grep '^Requires\|^Libs' "$PREFIX/lib/pkgconfig/libcurl.pc"
 
-# mpv: libmpv only, no GPL parts, no Swift (the Swift code is for mpv's own window, which
-# media_kit doesn't use). gl-cocoa is what the render API and VideoToolbox interop need.
+# mpv: libmpv only, no GPL parts. Swift on: since 0.40 mpv's Cocoa parts (the clipboard, the app
+# bridge) include its Swift header, so a Cocoa build without Swift fails. mpv's own window
+# (macos-cocoa-cb) stays off, as media_kit draws through the render API. gl-cocoa is what the
+# render API and VideoToolbox interop need.
 fetch mpv "$MPV" https://github.com/mpv-player/mpv
 meson setup build --prefix "$PREFIX" --buildtype release --libdir lib \
   -Dlibmpv=true -Dcplayer=false -Dgpl=false -Dlua=disabled -Djavascript=disabled -Dlibcurl=enabled \
   -Dvulkan=disabled -Dshaderc=disabled -Dspirv-cross=disabled \
   -Dcocoa=enabled -Dgl=enabled -Dgl-cocoa=enabled -Dvideotoolbox-gl=enabled -Dvideotoolbox-pl=disabled \
-  -Dswift-build=disabled -Dmacos-cocoa-cb=disabled -Dmacos-media-player=disabled -Dmacos-touchbar=disabled \
+  -Dswift-build=enabled -Dmacos-cocoa-cb=disabled -Dmacos-media-player=disabled -Dmacos-touchbar=disabled \
   -Dcoreaudio=enabled -Daudiounit=disabled -Davfoundation=disabled \
   -Dlibarchive=disabled -Drubberband=disabled -Djpeg=disabled -Dlcms2=disabled -Duchardet=disabled \
   -Dzimg=disabled -Dlibbluray=disabled -Ddvdnav=disabled -Dcdda=disabled -Dsdl2-audio=disabled \
