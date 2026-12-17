@@ -146,9 +146,18 @@ jobs:
         with:
           path: engine/out/macos/${{ matrix.arch }}
           key: engine-macos-${{ matrix.arch }}-${{ hashFiles('engine/macos/build.sh') }}
+      # meson and ninja from PyPI rather than Homebrew: on the Intel runner Homebrew has no ready
+      # packages (Tier 3), so it built Python from source for 40 minutes and then failed to link
+      # it. The small tools only when the image lacks them.
       - if: steps.cache.outputs.cache-hit != 'true'
         name: Install build tools
-        run: brew install meson ninja nasm pkgconf cmake
+        run: |
+          pipx install meson
+          pipx install ninja
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          command -v nasm >/dev/null || brew install nasm
+          command -v pkg-config >/dev/null || brew install pkgconf
+          command -v cmake >/dev/null || brew install cmake
       - if: steps.cache.outputs.cache-hit != 'true'
         name: Build libmpv for ${{ matrix.arch }}
         run: bash engine/macos/build.sh
