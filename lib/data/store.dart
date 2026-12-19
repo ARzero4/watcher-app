@@ -9,6 +9,7 @@
 // format, which takes only time, duration and updated for each entry.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -119,6 +120,7 @@ class Store extends ChangeNotifier {
     }
     if (data['unsent'] case final bool u) unsent = unsent || u;
     if (data['owner'] case final String o) owner ??= o;
+    if (!mine && data['out'] == true) signedOut = true;
     if (data['finishedSince'] case final num at) finishedSince = at.toInt();
     if (data['parked'] case final Map p) {
       parked = {
@@ -157,6 +159,10 @@ class Store extends ChangeNotifier {
   String region = 'IN';
   // The account this copy belongs to, so another person signing in here starts afresh.
   String? owner;
+  // The owner signed out here (or the service refused this device), and no one has signed in
+  // since: Android's daily look for new episodes, run with no screen (episode_check.dart), tells
+  // nothing for an account no longer here.
+  bool signedOut = false;
   // When this device first kept the time a finished title reached. A marker with no time from
   // before then may be a finished title or a cleared one: they can't be told apart, so it still
   // counts as watched. One from after is only cleared. Set at the first start that keeps times,
@@ -203,15 +209,36 @@ class Store extends ChangeNotifier {
     _writing ??= _drain();
   }
 
-  String _json() => jsonEncode({
+  Map<String, Object?> get _saved => {
     'progress': progress,
     'list': list,
     'region': region,
     'unsent': unsent,
     'owner': owner,
+    if (signedOut) 'out': true,
     'finishedSince': finishedSince,
     if (parked.isNotEmpty) 'parked': parked,
-  });
+  };
+
+  String _json() => jsonEncode(_saved);
+
+  // From how many entries the text is made in a thread of its own: a long history, encoded on
+  // the drawing thread every few seconds while a film plays, would cost a phone or TV frames.
+  @visibleForTesting
+  static int large = 1000;
+
+  int get _entries =>
+      progress.length +
+      list.length +
+      parked.values.fold(0, (n, p) => n + ((p['progress'] as Map?)?.length ?? 0));
+
+  // The text to write. Sent to the other thread as a copy, taken now, so changes made while it's
+  // encoded go in the next write.
+  Future<String> _text() async {
+    if (_entries < large) return _json();
+    final data = _saved;
+    return Isolate.run(() => jsonEncode(data));
+  }
 
   // A write that fails (a full disk, a file another program holds) is tried again by itself,
   // a little later each time up to [retryMost], so a change isn't left only in memory until the
@@ -221,7 +248,7 @@ class Store extends ChangeNotifier {
     try {
       while (_dirty) {
         _dirty = false;
-        if (await writeSafelyAsync(file, _json())) {
+        if (await writeSafelyAsync(file, await _text())) {
           wait = retryFirst;
           continue;
         }
@@ -258,6 +285,10 @@ class Store extends ChangeNotifier {
   // that one changed here and never sent is put aside for it, and what this one left here
   // unsent before comes back, to be sent now.
   void belongTo(String? username) {
+    if (username != null && signedOut) {
+      signedOut = false;
+      if (username == owner) return _write();
+    }
     if (username == null || username == owner) return;
     if (owner != null) {
       if (unsent) {
@@ -284,6 +315,13 @@ class Store extends ChangeNotifier {
     version++;
     shape++;
     notifyListeners();
+  }
+
+  // Signed out here, or refused: kept on disk for the look with no screen (signedOut).
+  void leave() {
+    if (signedOut) return;
+    signedOut = true;
+    _write();
   }
 
   Map<String, dynamic> toSync() => {'progress': progress, 'list': list, 'region': region};
@@ -661,10 +699,8 @@ class Store extends ChangeNotifier {
     } else if (time > 10) {
       // The film saved last, still part way: only its place moves, and no list changes.
       final again = key == _lastSaved && resumeOf(key) != null;
-      progress = {
-        ...progress,
-        key: {'time': time, 'duration': duration, 'updated': _now},
-      };
+      // In place: copying the whole history every few seconds would cost the drawing thread.
+      progress[key] = {'time': time, 'duration': duration, 'updated': _now};
       _lastSaved = key;
       return _save(urgent: false, quiet: again);
     } else {

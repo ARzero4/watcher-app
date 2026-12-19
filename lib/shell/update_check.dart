@@ -18,7 +18,7 @@ import '../design/tokens.dart' show handheld;
 
 /// This build's version. The fallback must equal pubspec.yaml's version, which a test checks;
 /// release builds may pass `--dart-define=WATCHER_VERSION=x.y.z`.
-const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.30');
+const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.32');
 
 // Watcher's own certificate, which signs every Windows file it ships. An update signed by
 // anything else isn't run.
@@ -98,7 +98,9 @@ class Updater {
     Directory? folder,
     this.every = const Duration(hours: 6),
     Future<String?> Function()? ownKind,
-  }) : kind = kind ?? packageKind(),
+    DateTime Function()? clock,
+  }) : now = clock ?? DateTime.now,
+       kind = kind ?? packageKind(),
        _ownKind = ownKind ?? (Platform.isAndroid ? androidAbiKind : null),
        _install = install ?? installPackage,
        _folder = folder; // ignore: prefer_initializing_formals
@@ -113,7 +115,12 @@ class Updater {
   Future<String?>? _own;
   final Install _install;
   final Duration every;
+  final DateTime Function() now;
   Directory? _folder;
+  // A failed download or install, and how many in a row: the update is tried again by itself
+  // only after a wait, longer after each failure (retryWait), not at every return to the app.
+  DateTime? _failedAt;
+  int _failures = 0;
   Timer? _timer;
   Future<void>? _checking, _fetching;
 
@@ -150,6 +157,7 @@ class Updater {
       return;
     }
     _laterStatus = null;
+    _failed();
     state.value = state.value.copy(
       stage: UpdateStage.failed,
       message: switch (status) {
@@ -196,10 +204,27 @@ class Updater {
       if (now.update == null) await _clearOld();
       return;
     }
+    final same = now.update?.version == found.version;
     // Found already, and fetched or on its way: nothing new to do.
-    if (now.update?.version == found.version && now.stage != UpdateStage.failed) return;
-    state.value = UpdateState(UpdateStage.found, found);
+    if (same && now.stage != UpdateStage.failed) return;
+    // Failed: left as it is (a tap tries again) until its wait is over.
+    final failedAt = _failedAt;
+    if (same && failedAt != null && this.now().difference(failedAt) < retryWait(_failures)) return;
+    // "Not now" still stands for the same version.
+    state.value = UpdateState(UpdateStage.found, found, 0, '', same && now.hidden);
     if (mayFetchAlone()) unawaited(download());
+  }
+
+  // How long after [failures] failures in a row the update is tried again by itself: half an
+  // hour, then twice as long each time, up to a day.
+  static Duration retryWait(int failures) {
+    final wait = Duration(minutes: 30 << (failures - 1).clamp(0, 6));
+    return wait < const Duration(days: 1) ? wait : const Duration(days: 1);
+  }
+
+  void _failed() {
+    _failedAt = now();
+    _failures++;
   }
 
   Future<String?> _ownPackage() => _own ??= () async {
@@ -275,8 +300,12 @@ class Updater {
           if (!whole) await part.delete();
         }
         if (!whole) {
+          // Told once for each whole percent, not for each piece of the download as it comes:
+          // every change redraws whatever shows it.
           await source.fetch(found.file.name, part, (have) {
-            state.value = state.value.copy(progress: have / found.file.size);
+            final share = have / found.file.size;
+            if ((share * 100).floor() == (state.value.progress * 100).floor()) return;
+            state.value = state.value.copy(progress: share);
           });
           if (!await _whole(part, found.file)) {
             await part.delete();
@@ -286,8 +315,11 @@ class Updater {
         await part.rename(file.path);
       }
       state.value = state.value.copy(stage: UpdateStage.ready, progress: 1, message: '');
+      _failedAt = null;
+      _failures = 0;
       if (_laterStatus case (final status, final message)) installStatus(status, message);
     } on Object catch (e) {
+      _failed();
       state.value = state.value.copy(
         stage: UpdateStage.failed,
         message: e is FormatException
@@ -362,6 +394,7 @@ class Updater {
       );
     }
     if (said == null) return;
+    if (!said.waiting) _failed();
     state.value = state.value.copy(
       stage: said.waiting ? UpdateStage.waiting : UpdateStage.failed,
       message: said.message,
@@ -470,7 +503,14 @@ Future<Installed?> installPackage(File package) async {
   return const Installed('This system can’t update itself.');
 }
 
-String _quoted(String s) => "'${s.replaceAll("'", "''")}'";
+String _quoted(String s) => psQuoted(s);
+
+/// [s] as a PowerShell string taken as it is. PowerShell ends a single-quoted string at any of
+/// its five single quotes, the typewriter one and the curly ones (‘ ’ ‚ ‛) a user name or folder
+/// may hold, and each is written twice to stand for itself. Nothing else is special inside one.
+@visibleForTesting
+String psQuoted(String s) =>
+    "'${s.replaceAllMapped(RegExp('[\'\u2018\u2019\u201A\u201B]'), (m) => '${m[0]}${m[0]}')}'";
 
 /// Whether Windows found a file signed by Watcher and untouched since. Watcher's certificate is
 /// its own, not one Windows trusts, so an intact file says UnknownError (its chain ends in a root
@@ -573,7 +613,7 @@ Future<Installed?> _installWindows(File package) async {
   final result = await Process.run('powershell', [
     '-NoProfile',
     '-Command',
-    'Remove-Item -Recurse -Force -ErrorAction SilentlyContinue ${_quoted(unpacked)}; '
+    'Remove-Item -LiteralPath ${_quoted(unpacked)} -Recurse -Force -ErrorAction SilentlyContinue; '
         'Expand-Archive -LiteralPath ${_quoted(package.path)} -DestinationPath ${_quoted(unpacked)} -Force',
   ]);
   final source = Directory('$unpacked\\Watcher');

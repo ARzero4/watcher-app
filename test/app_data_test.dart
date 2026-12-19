@@ -159,6 +159,32 @@ void main() {
     },
   );
 
+  test('signed out or refused, nothing more is read, sent or tried again', () async {
+    final file = CatalogueFile(api, '${dir.path}/none.db');
+    final app = appWith(file)..fetchAloneForTests = () => false;
+    app.belongTo('sam');
+    await app.pullSync();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(asked, contains('GET /v1/sync'));
+    // The service refused this device: the session is gone, and main.dart stops the sync.
+    api.session = null;
+    app.stopSync();
+    expect(app.store.signedOut, isTrue, reason: 'kept for the phone’s look with no screen');
+    asked.clear();
+    app.store.toggleList('heat');
+    await app.pullSync();
+    await app.flushSync();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(asked, isEmpty);
+    // Signed in again: as before.
+    api.session = 's';
+    app.belongTo('sam');
+    expect(app.store.signedOut, isFalse);
+    await app.pullSync();
+    expect(asked, contains('GET /v1/sync'));
+    app.stopSync();
+  });
+
   test('a country changed on the other device ranks the lists for it at once', () async {
     final path = '${dir.path}/watcher.db';
     final db = sqlite3.open(path)

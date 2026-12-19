@@ -7,7 +7,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-import 'safe_write.dart';
+import 'save_later.dart';
 
 class SeriesAlerts extends ChangeNotifier {
   SeriesAlerts();
@@ -16,6 +16,11 @@ class SeriesAlerts extends ChangeNotifier {
   static final shared = SeriesAlerts();
 
   File? _file;
+  // Written a moment after the last change, away from the screen's thread (save_later.dart).
+  late final _saver = SaveLater(
+    null,
+    () => {'on': on, 'followed': followed.toList(), 'muted': muted.toList()},
+  );
   // Off in Settings: nothing is told.
   bool on = true;
   // Followed with Notify, beyond what's followed by itself.
@@ -26,6 +31,7 @@ class SeriesAlerts extends ChangeNotifier {
   void open(File file) {
     if (_file != null) return;
     _file = file;
+    _saver.file = file;
     _read(file);
   }
 
@@ -34,6 +40,8 @@ class SeriesAlerts extends ChangeNotifier {
   void reload({bool empty = false}) {
     final file = _file;
     if (file == null) return;
+    // Anything waiting was the last account's, written before its files were put aside.
+    _saver.drop();
     on = true;
     followed = {};
     muted = {};
@@ -72,13 +80,10 @@ class SeriesAlerts extends ChangeNotifier {
   }
 
   void _changed() {
-    final file = _file;
-    if (file != null) {
-      writeSafely(
-        file,
-        jsonEncode({'on': on, 'followed': followed.toList(), 'muted': muted.toList()}),
-      );
-    }
+    _saver.soon();
     notifyListeners();
   }
+
+  // Anything waiting, written now: done once it's on the disk.
+  Future<void> flush() => _saver.flush();
 }

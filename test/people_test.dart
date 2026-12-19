@@ -200,6 +200,24 @@ void main() {
     expect(creditHits('christopher nolan'), isEmpty);
   });
 
+  // Typed over before its answer came, a search's people don't build the page again: only the
+  // latest one's do. The earlier answer is kept for the words typed back to it.
+  test('only the latest search\'s people tick the page', () async {
+    People.of(use(build()));
+    final ticked = creditSearches.value;
+    expect(creditHits('nolan'), isNull);
+    expect(creditHits('caine'), isNull);
+    // Not asked again meanwhile, which would make it the latest.
+    await Future.doWhile(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      return creditSearches.value == ticked;
+    }).timeout(const Duration(seconds: 10));
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    expect(creditSearches.value, ticked + 1);
+    expect(creditHits('caine'), isNotEmpty);
+    expect(creditHits('nolan'), isNotEmpty);
+  });
+
   test('search finds people by any word of the name, most titles first', () async {
     final path = build();
     final p = People.of(use(path));

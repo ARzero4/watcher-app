@@ -49,6 +49,7 @@ import 'title/title_page.dart';
 import 'data/catalogue_file.dart' show newerCatalogueNeedsApp;
 import 'data/filters.dart' show browsePaths, phoneAddress;
 import 'data/hidden.dart';
+import 'data/save_later.dart';
 import 'data/dub_names.dart' show catalogueSource;
 import 'data/people.dart' show peopleSource;
 import 'design/tap.dart' show TouchWatch, bigTargets, touchDevice, typingInBox;
@@ -111,6 +112,7 @@ Future<void> main(List<String> args) async {
   // Closing or updating asks first while downloads run or a film is in the small window.
   QuitGuard.watch();
   await saveBeforeClosing(_closingSave);
+  WidgetsBinding.instance.addObserver(_Lifecycle());
   runApp(const Watcher());
   // What's no longer needed on this device goes, a minute on (data/tidy.dart).
   unawaited(app.tidySoon());
@@ -127,10 +129,62 @@ Future<void> _startAndroid() async {
   if (Platform.isAndroid && shots.isNotEmpty) await Directory(shots).create(recursive: true);
 }
 
-// A TV box with little memory keeps fewer pictures decoded: Flutter's usual 100 MB is a tenth of
-// all it has. One scrolled back to is decoded again from the copy saved on the device.
+// A phone or TV box with little memory keeps fewer pictures decoded: Flutter's usual 100 MB is a
+// tenth of all a 1 GB box has. 2 GB or less keeps 48 MB, 4 GB or less 80 MB (a device says a
+// little under its size, so the steps are set a little over). One scrolled back to is decoded
+// again from the copy saved on the device.
 Future<void> _pictureMemory() async {
-  if (await Engine.lowMemory()) PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
+  if (await Engine.lowMemory()) lowMemory = true;
+  final bytes = lowMemory ? 1 << 30 : await _memoryTotal();
+  if (bytes == null) return;
+  const gb = 1 << 30;
+  final most = bytes <= 2.5 * gb
+      ? 48 << 20
+      : bytes <= 4.5 * gb
+      ? 80 << 20
+      : null;
+  if (most != null) PaintingBinding.instance.imageCache.maximumSizeBytes = most;
+}
+
+// The device's memory in bytes, on Android (where Engine.lowMemory reads it too); null elsewhere
+// or when it can't be told.
+Future<int?> _memoryTotal() async {
+  if (!Platform.isAndroid) return null;
+  try {
+    final info = await File('/proc/meminfo').readAsString();
+    final kb = int.tryParse(RegExp(r'MemTotal:\s+(\d+)').firstMatch(info)?[1] ?? '');
+    return kb == null || kb <= 0 ? null : kb * 1024;
+  } on Object {
+    return null;
+  }
+}
+
+// Heard by the whole app, signed in or not: what's waiting to be saved is written as Watcher goes
+// to the background (save_later.dart), and pictures decoded for the pages are let go after a
+// minute there, so Android isn't pushed to close it for its memory. (Low memory itself already
+// empties the decoded pictures: Flutter's PaintingBinding.handleMemoryPressure.)
+class _Lifecycle with WidgetsBindingObserver {
+  Timer? _away;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.hidden || AppLifecycleState.paused || AppLifecycleState.detached:
+        // After every other observer has had it (the shell keeps its place first). Written on
+        // this thread: nothing is drawn now, and Android may end the app at any moment.
+        scheduleMicrotask(SaveLater.flushAllNow);
+        if (handheld || onTv) {
+          _away ??= Timer(const Duration(minutes: 1), () {
+            PaintingBinding.instance.imageCache.clear();
+          });
+        }
+      case AppLifecycleState.resumed:
+        _away?.cancel();
+        _away = null;
+      case AppLifecycleState.inactive:
+        break;
+    }
+  }
 }
 
 // Set by the pages while they show: keeps the section open now and how far down it is.
@@ -138,6 +192,8 @@ void Function()? _keepPlace;
 
 Future<void> _closingSave() async {
   _keepPlace?.call();
+  // The page's place, searches and the like, waiting to be written (save_later.dart).
+  SaveLater.flushAllNow();
   app.playerPrefs.flush();
   app.downloads.flushList();
   unawaited(app.flushSync());
@@ -257,7 +313,7 @@ class Gate extends StatefulWidget {
   State<Gate> createState() => _GateState();
 }
 
-class _GateState extends State<Gate> {
+class _GateState extends State<Gate> with WidgetsBindingObserver {
   // Set only by a development build, to view pages without an account.
   static const preview = bool.fromEnvironment('WATCHER_PREVIEW');
 
@@ -284,12 +340,25 @@ class _GateState extends State<Gate> {
     }
     app.signOuts.addListener(signedOut);
     app.api.refusal.addListener(refused);
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  // Back to the app after a while away (a phone in a pocket, a laptop asleep), its timers held
+  // up meanwhile: a session that has run out, or is about to, is renewed now rather than when
+  // the late timer gets round to it.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || stage != Stage.ready) return;
+    final ends = app.api.expires;
+    if (ends == null || DateTime.now().isBefore(ends.subtract(const Duration(minutes: 2)))) return;
+    renewNow();
   }
 
   @override
   void dispose() {
     app.signOuts.removeListener(signedOut);
     app.api.refusal.removeListener(refused);
+    WidgetsBinding.instance.removeObserver(this);
     renewal?.cancel();
     super.dispose();
   }
@@ -431,21 +500,24 @@ class _GateState extends State<Gate> {
 
   void scheduleRenewal() {
     renewal?.cancel();
-    renewal = Timer(app.api.renewIn, () async {
-      final answer = await app.api.renew();
-      if (!mounted) return;
-      if (answer.ok && app.offline.value) {
-        app.offline.value = false;
-        unawaited(app.pullSync());
-        unawaited(app.lookForCatalogue());
-      }
-      if (answer.ok || answer.passing) return scheduleRenewal();
-      app.stopSync();
+    renewal = Timer(app.api.renewIn, renewNow);
+  }
+
+  Future<void> renewNow() async {
+    renewal?.cancel();
+    final answer = await app.api.renew();
+    if (!mounted) return;
+    if (answer.ok && app.offline.value) {
       app.offline.value = false;
-      setState(() {
-        notice = answer.http == 401 ? 'Please sign in again.' : answer.message;
-        stage = Stage.signIn;
-      });
+      unawaited(app.pullSync());
+      unawaited(app.lookForCatalogue());
+    }
+    if (answer.ok || answer.passing) return scheduleRenewal();
+    app.stopSync();
+    app.offline.value = false;
+    setState(() {
+      notice = answer.http == 401 ? 'Please sign in again.' : answer.message;
+      stage = Stage.signIn;
     });
   }
 
@@ -490,8 +562,21 @@ class _GateState extends State<Gate> {
     Stage.ready => Shell(pointer: pointer),
   };
 
+  // Android's Back on the start, offline or catalogue screens puts Watcher in the background, as
+  // Home does, rather than closing it (which would end its downloads). The sign-in screen steps
+  // back through its own steps first and then does the same (access_screen.dart); once signed
+  // in, the shell takes Back itself.
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => PopScope(
+    canPop: !Platform.isAndroid,
+    onPopInvokedWithResult: (didPop, _) {
+      if (didPop || stage == Stage.ready || stage == Stage.signIn) return;
+      unawaited(AndroidHost.toBack());
+    },
+    child: gated(context),
+  );
+
+  Widget gated(BuildContext context) => Scaffold(
     backgroundColor: Tone.screen,
     // A phone keeps clear of notches, the status bar and the gesture bar. Once signed in the
     // shell does that itself, as the player fills the whole screen.
@@ -577,9 +662,13 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   }
 
   late Uri at = router.here;
+  // How far down a list was as its address was rewritten for a phone's width (browsing).
+  double? keepAcross;
   // The address of the page the scroll view is showing now.
   Uri? built;
   bool raised = false;
+  // The wait after which a card opened from no longer takes the remote's focus back (onRoute).
+  Timer? refocusEnds;
   // The pages' frame, under the header: what a focused item is kept clear of the bars in.
   final frame = GlobalKey();
   // The header's real height, once it has been laid out, for each of its layouts apart (the
@@ -608,8 +697,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     }
     // Back to a page a card was opened from: on a TV, the remote's focus goes back to that card.
     refocusCard.value = cardsOpened[router.here.toString()];
-    // Only as the page first shows: a card that comes along later doesn't take it.
-    Timer(const Duration(seconds: 1), () => refocusCard.value = null);
+    // Only as the page first shows: a card that comes along later doesn't take it. One wait at a
+    // time, so a quick Back, open, Back doesn't have the first page's wait clear the second's.
+    refocusEnds?.cancel();
+    refocusEnds = Timer(const Duration(seconds: 1), () => refocusCard.value = null);
     at = router.here;
     // The player in the full window draws its own window buttons; the mini player sits over
     // the pages, which have theirs.
@@ -621,10 +712,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // Titles hidden while they were on screen go now, as the page, or its results for a changed
     // search or filter, are built afresh (data/hidden.dart).
     HiddenTitles.shared.settle();
-    // New results and new filters start at the top.
+    // New results and new filters start at the top; the same list at a phone's width, where it
+    // was (browsing).
     if (router.refined) {
+      final kept = keepAcross;
+      keepAcross = null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (scroll.hasClients) scroll.jumpTo(0);
+        if (!scroll.hasClients) return;
+        scroll.jumpTo(kept == null ? 0 : kept.clamp(0, scroll.position.maxScrollExtent));
       });
       return;
     }
@@ -874,6 +969,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    refocusEnds?.cancel();
     HardwareKeyboard.instance.removeHandler(onKey);
     FocusManager.instance.removeListener(onFocus);
     if (scrollInstead == stepPage) scrollInstead = null;
@@ -1257,7 +1353,12 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     router.rewrite = phone ? phoneAddress : null;
     if (phone && phoneAddress(router.here) != router.here) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && narrow) router.go(phoneAddress(router.here).toString(), replace: true);
+        if (!mounted || !narrow) return;
+        // The same list at a phone's width (a tablet turned upright): it stays where it was
+        // scrolled to rather than starting at the top as a new search does.
+        if (scroll.hasClients && built == router.here) keepAcross = scroll.offset;
+        router.go(phoneAddress(router.here).toString(), replace: true);
+        if (router.here == at) keepAcross = null;
       });
     }
     // A phone's bar is a known height on each page, so a page never starts beneath the last

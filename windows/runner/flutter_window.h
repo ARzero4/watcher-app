@@ -47,6 +47,12 @@ class FlutterWindow : public Win32Window {
   void SetMode(Mode mode, int pip_width, int pip_height);
   Mode mode_ = Mode::kNormal;
   WINDOWPLACEMENT before_{};
+
+  // Windows signing out, shutting down or restarting (or an installer closing Watcher): the
+  // window is closed as its close button would, so what the account hasn't got is saved, and
+  // this waits for that a few seconds at most, as Windows ends the process once it returns.
+  void SaveBeforeSessionEnds(HWND window);
+  bool session_ending_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

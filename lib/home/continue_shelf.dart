@@ -144,42 +144,46 @@ class ContinueShelf extends StatelessWidget {
   // Its colour trail, shown under the page with the moving shelves' (MovingShelves, Trailed).
   final Trail? trail;
 
-  Widget card(BuildContext context, Map<String, dynamic> place, data.Title m, double w) => Stack(
-    children: [
-      PosterCard(
-        movie: m,
-        width: w,
-        progress: placePart(place),
-        caption: placeLine(place),
-        inContinue: true,
-        onTap: () => router.go(placeHref(place)),
-      ),
-      // Not on a TV, phone or tablet, where it would always show: Remove is in its options there.
-      if (!onTv && !handheld && !phoneLayout(MediaQuery.sizeOf(context)))
-        Positioned(
-          top: Space.s1,
-          right: Space.s1,
-          // Not while a poster's options are open: it would show through beside them.
-          child: ValueListenableBuilder<bool>(
-            valueListenable: posterOptionsOpen,
-            builder: (context, open, button) => open ? const SizedBox(width: 28) : button!,
-            child: Tap(
-              label: 'Remove ${m.title} from Continue watching',
-              onTap: () => removeFromContinue(context, m),
-              builder: (_, hover) => Container(
-                width: 28,
-                height: 28,
-                decoration: BoxDecoration(
-                  color: hover ? Tone.surface3 : const Color(0xB3000000),
-                  shape: BoxShape.circle,
+  Widget card(BuildContext context, Map<String, dynamic> place, data.Title m, double w) {
+    // A computer's touch screen in use: a circle a finger can hit, in a 48-point target (Tap).
+    final remove = touchOf(context) ? 36.0 : 28.0;
+    return Stack(
+      children: [
+        PosterCard(
+          movie: m,
+          width: w,
+          progress: placePart(place),
+          caption: placeLine(place),
+          inContinue: true,
+          onTap: () => router.go(placeHref(place)),
+        ),
+        // Not on a TV, phone or tablet, where it would always show: Remove is in its options there.
+        if (!onTv && !handheld && !phoneLayout(MediaQuery.sizeOf(context)))
+          Positioned(
+            top: Space.s1,
+            right: Space.s1,
+            // Not while a poster's options are open: it would show through beside them.
+            child: ValueListenableBuilder<bool>(
+              valueListenable: posterOptionsOpen,
+              builder: (context, open, button) => open ? SizedBox(width: remove) : button!,
+              child: Tap(
+                label: 'Remove ${m.title} from Continue watching',
+                onTap: () => removeFromContinue(context, m),
+                builder: (_, hover) => Container(
+                  width: remove,
+                  height: remove,
+                  decoration: BoxDecoration(
+                    color: hover ? Tone.surface3 : const Color(0xB3000000),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(Icons.close, size: remove * 4 / 7, color: Tone.print),
                 ),
-                child: const Icon(Icons.close, size: 16, color: Tone.print),
               ),
             ),
           ),
-        ),
-    ],
-  );
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -215,6 +219,8 @@ class ContinueShelf extends StatelessWidget {
     ];
     // See all's target is taller than the heading's line on a touch screen: the gap under it is
     // that much less, so the cards sit as far under the words as on every other shelf.
+    // Built again as a computer's touch screen comes into use, or goes (bigTargets).
+    touchOf(context);
     final over = more && bigTargets
         ? max(
             0.0,
@@ -224,7 +230,7 @@ class ContinueShelf extends StatelessWidget {
     return StillTrail(
       trail: trail,
       movies: [for (final (_, m) in shown) m],
-      pixels: (w * MediaQuery.devicePixelRatioOf(context)).round(),
+      pixels: posterPixels(w, MediaQuery.devicePixelRatioOf(context)),
       builder: (context, keyOf) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [

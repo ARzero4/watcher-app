@@ -25,6 +25,10 @@ import 'new_episodes.dart';
 import 'notify_ask.dart';
 import 'watch_next.dart';
 
+// The daily job's own entry point when Watcher isn't running (EpisodeJob.kt), exported so it's
+// built into the app with everything else.
+export 'episode_check.dart' show episodeCheck;
+
 const _channel = MethodChannel('watcher/android');
 const _installs = MethodChannel('watcher/install');
 
@@ -249,18 +253,19 @@ abstract final class AndroidHost {
   // -1 hands the screen back to the system's own brightness.
   static Future<void> setBrightness(double value) => _call<void>('setBrightness', {'value': value});
 
-  // On a TV, the screen switched to a refresh rate the film's frames fit (24 Hz for a film at 24
-  // frames a second), as the TV's own setting for matching the content's frame rate allows
-  // (Android 11 on). True when the screen fits the film now, or will once it has switched; the
-  // switch can leave the screen black for a moment. Nothing on a phone. [clearFrameRate] hands
-  // the screen back to the mode the system chooses.
+  // The screen switched to a refresh rate the film's frames fit (24 Hz on a TV, 120 rather than
+  // 90 on a phone, for a film at 24 frames a second), as the device's own setting for matching
+  // the content's frame rate allows (Android 11 on). True when the screen fits the film now, or
+  // will once it has switched; on a TV the switch can leave the screen black for a moment.
+  // [clearFrameRate] hands the screen back to the system's mode. Outside a film the app asks for
+  // no rate of its own.
   static Future<bool> matchFrameRate(double fps) async {
-    if (!onTv || !fps.isFinite || fps <= 0) return false;
+    if (!Platform.isAndroid || !fps.isFinite || fps <= 0) return false;
     return await _call<bool>('matchFrameRate', {'fps': fps}) ?? false;
   }
 
   static Future<void> clearFrameRate() async {
-    if (!onTv) return;
+    if (!Platform.isAndroid) return;
     await _call<void>('clearFrameRate');
   }
 
@@ -378,19 +383,25 @@ abstract final class AndroidHost {
     Listenable catalogueChanged, {
     required Future<void> Function() refresh,
     Listenable? signOuts,
+    bool Function()? signedIn,
   }) {
     if (!Platform.isAndroid || onTv) return;
+    bool still() => signedIn?.call() ?? true;
     // Signed in (again): the job is wanted if the alerts are on.
     _episodeJob(SeriesAlerts.shared.on);
     if (_watchingEpisodes) return;
     _watchingEpisodes = true;
-    SeriesAlerts.shared.addListener(() => _episodeJob(SeriesAlerts.shared.on));
+    // Alerts turned on while signed out wait for the next sign-in.
+    SeriesAlerts.shared.addListener(() => _episodeJob(SeriesAlerts.shared.on && still()));
+    // Signed out, or this device refused (App.stopSync): no daily look until someone signs in.
     signOuts?.addListener(() => _episodeJob(false));
     final alerts = _episodeAlerts = NewEpisodeAlerts(
       File('${store.file.parent.path}/episode-alerts.json'),
     );
     void look() {
       if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) return;
+      // Nothing is told for an account gone from here (the job may still wake before it's let go).
+      if (!still()) return;
       final EpisodeNote? note;
       try {
         note = alerts.look(store, catalogue());
@@ -408,6 +419,7 @@ abstract final class AndroidHost {
 
     catalogueChanged.addListener(look);
     _onCheckEpisodes = () async {
+      if (!still()) return;
       try {
         await refresh().timeout(const Duration(minutes: 2));
       } on Object {

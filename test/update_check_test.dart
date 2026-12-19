@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -91,6 +92,26 @@ class _Slow implements UpdateSource {
   @override
   Future<void> fetch(String name, File to, void Function(int have) progress) =>
       inner.fetch(name, to, progress);
+}
+
+/// The service, telling each byte of the package as it arrives.
+class _Pieces implements UpdateSource {
+  _Pieces(this.inner);
+
+  final FakeService inner;
+  int told = 0;
+
+  @override
+  Future<Map<String, dynamic>?> latest() => inner.latest();
+
+  @override
+  Future<void> fetch(String name, File to, void Function(int have) progress) async {
+    to.writeAsBytesSync(inner.bytes);
+    for (var have = 1; have <= inner.bytes.length; have++) {
+      told++;
+      progress(have);
+    }
+  }
 }
 
 void main() {
@@ -202,6 +223,64 @@ void main() {
     expect(u.state.value.stage, UpdateStage.ready);
     await u.install();
     expect(installed, hasLength(1));
+  });
+
+  test('a download is told once for each whole percent, not for each piece', () async {
+    var told = 0;
+    service.bytes = List.generate(20000, (i) => i % 251);
+    final pieces = _Pieces(service);
+    final v = Updater(
+      source: pieces,
+      current: '1.0.1',
+      kind: 'android',
+      folder: Directory('${dir.path}/pieces'),
+      install: (file) async => null,
+    )..mayFetchAlone = () => false;
+    v.state.addListener(() => told++);
+    await v.check();
+    await v.download();
+    expect(v.state.value.stage, UpdateStage.ready);
+    expect(pieces.told, 20000);
+    expect(told, lessThanOrEqualTo(103));
+  });
+
+  test('a failed update keeps "Not now", and is tried again only after a wait', () async {
+    var clock = DateTime(2026, 12, 19, 12);
+    service.damaged = true;
+    final u = Updater(
+      source: service,
+      current: '1.0.1',
+      kind: 'android',
+      folder: Directory('${dir.path}/updates'),
+      install: (file) async => null,
+      clock: () => clock,
+    );
+    await u.check();
+    await u.download();
+    expect(u.state.value.stage, UpdateStage.failed);
+    u.dismiss();
+    expect(service.fetches, 1);
+    // Back in the app a minute on: left as it is.
+    clock = clock.add(const Duration(minutes: 1));
+    await u.check();
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(service.fetches, 1);
+    expect(u.state.value.stage, UpdateStage.failed);
+    expect(u.state.value.hidden, isTrue);
+    // After its wait: fetched again, still hidden.
+    clock = clock.add(const Duration(minutes: 30));
+    await u.check();
+    await u.download();
+    expect(service.fetches, 2);
+    expect(u.state.value.hidden, isTrue);
+    // Failed twice: the next wait is longer.
+    clock = clock.add(const Duration(minutes: 31));
+    await u.check();
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(service.fetches, 2);
+    expect(Updater.retryWait(1), const Duration(minutes: 30));
+    expect(Updater.retryWait(2), const Duration(hours: 1));
+    expect(Updater.retryWait(20), const Duration(days: 1));
   });
 
   test('an unzipped copy swaps its files in, keeping the old ones aside until it restarts', () {
@@ -444,5 +523,24 @@ void main() {
     // Release builds may pass it in with --dart-define; tests run without it, so this guards
     // the fallback against pubspec.yaml moving on without it.
     expect(appVersion, version);
+  });
+
+  test('PowerShell quoting holds every kind of single quote a path may have', () async {
+    expect(psQuoted(r'C:\Users\Ana\x'), r"'C:\Users\Ana\x'");
+    expect(psQuoted("O'Neil"), "'O''Neil'");
+    for (final q in ['\u2018', '\u2019', '\u201A', '\u201B']) {
+      expect(psQuoted('a${q}b'), "'a$q${q}b'");
+    }
+    // Dollar signs and backticks mean nothing inside single quotes, and are left as they are.
+    expect(psQuoted(r'a$b`c'), r"'a$b`c'");
+    if (!Platform.isWindows) return;
+    // PowerShell itself reads each back as it was.
+    const odd = "C:\\Users\\Ana O'Neil \u2018x\u2019 \u201Ay\u201B \$env:TEMP `n [1]";
+    final said = await Process.run('powershell', [
+      '-NoProfile',
+      '-Command',
+      '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Write-Output ${psQuoted(odd)}',
+    ], stdoutEncoding: const Utf8Codec());
+    expect((said.stdout as String).trim(), odd);
   });
 }

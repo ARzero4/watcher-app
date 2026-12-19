@@ -181,17 +181,7 @@ Widget? folderPicture(BuildContext context, data.Franchise f) {
       alignment: const Alignment(0, -0.3),
     );
   }
-  if (f.poster case final poster?) {
-    return BlurredPoster(
-      child: Picture(
-        url: data.posterUrl(poster, 342),
-        aspect: 2 / 3,
-        decodeWidth: 200,
-        eager: true,
-        fill: true,
-      ),
-    );
-  }
+  if (f.poster case final poster?) return BlurredPoster(url: data.posterUrl(poster, 342));
   return null;
 }
 

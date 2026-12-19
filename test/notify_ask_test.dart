@@ -15,8 +15,9 @@ class FakeAndroid {
   int asks = 0;
   int opened = 0;
 
-  NotifyAsk ask(File memory, {bool offered = true}) => NotifyAsk(
+  NotifyAsk ask(File memory, {bool offered = true, DateTime Function()? clock}) => NotifyAsk(
     memory: () async => memory,
+    clock: clock,
     state: () async => (on: on, canAsk: canAsk),
     ask: () async {
       asks++;
@@ -186,5 +187,52 @@ void main() {
     android.on = true;
     await ask.refresh();
     expect(ask.offLine, isFalse);
+  });
+
+  testWidgets('Not now holds for a month, then the sheet may come once more; Allow never does', (
+    tester,
+  ) async {
+    var now = DateTime(2026, 12, 1);
+    final android = FakeAndroid();
+    final ask = android.ask(memory, clock: () => now);
+    await show(tester, ask, NotifyWhy.series);
+    await tester.tap(find.text('do it'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Not now'));
+    await tester.pumpAndSettle();
+    now = now.add(const Duration(days: 29));
+    await tester.tap(find.text('do it'));
+    await tester.pumpAndSettle();
+    expect(find.text('Not now'), findsNothing);
+    // Read from the file at a new start too.
+    now = now.add(const Duration(days: 2));
+    await show(tester, android.ask(memory, clock: () => now), NotifyWhy.series);
+    await tester.tap(find.text('do it'));
+    await tester.pumpAndSettle();
+    expect(find.text('Not now'), findsOneWidget);
+    await tester.tap(find.text('Allow'));
+    await tester.pumpAndSettle(const Duration(seconds: 2));
+    expect(android.asks, 1);
+    // Android remembers its own answer: Watcher's sheet doesn't come again, a year on either.
+    now = now.add(const Duration(days: 365));
+    await show(tester, android.ask(memory, clock: () => now), NotifyWhy.series);
+    await tester.tap(find.text('do it'));
+    await tester.pumpAndSettle();
+    expect(find.text('Allow'), findsNothing);
+  });
+
+  testWidgets('a file from before Not now was told apart counts as Not now, by its date', (
+    tester,
+  ) async {
+    memory.writeAsStringSync('2026-10-01T10:00:00.000\n');
+    final android = FakeAndroid();
+    await show(tester, android.ask(memory, clock: () => DateTime(2026, 10, 20)), NotifyWhy.series);
+    await tester.tap(find.text('do it'));
+    await tester.pumpAndSettle();
+    expect(find.text('Allow'), findsNothing);
+    await show(tester, android.ask(memory, clock: () => DateTime(2026, 11, 5)), NotifyWhy.series);
+    await tester.tap(find.text('do it'));
+    await tester.pumpAndSettle();
+    expect(find.text('Allow'), findsOneWidget);
   });
 }

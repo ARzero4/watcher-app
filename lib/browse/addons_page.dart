@@ -297,20 +297,26 @@ class _PasteState extends State<_Paste> {
     child: Material(
       type: MaterialType.transparency,
       child: ArrowsLeave(
-        child: TextField(
-          controller: widget.controller,
+        // On a TV the keyboard waits for OK, so the remote can move past the box.
+        child: OkToType(
           focusNode: focus,
-          autocorrect: false,
-          enableSuggestions: false,
-          onSubmitted: (_) => widget.onSubmit(),
-          cursorColor: Tone.print,
-          cursorWidth: 1,
-          style: textStyle(size: TypeSize.fs15, height: 1.3),
-          decoration: InputDecoration(
-            isCollapsed: true,
-            border: InputBorder.none,
-            hintText: 'https://…/manifest.json',
-            hintStyle: textStyle(size: TypeSize.fs15, height: 1.3, color: Tone.silver),
+          builder: (focus, readOnly) => TextField(
+            controller: widget.controller,
+            focusNode: focus,
+            readOnly: readOnly,
+            showCursor: true,
+            autocorrect: false,
+            enableSuggestions: false,
+            onSubmitted: (_) => widget.onSubmit(),
+            cursorColor: Tone.print,
+            cursorWidth: 1,
+            style: textStyle(size: TypeSize.fs15, height: 1.3),
+            decoration: InputDecoration(
+              isCollapsed: true,
+              border: InputBorder.none,
+              hintText: 'https://…/manifest.json',
+              hintStyle: textStyle(size: TypeSize.fs15, height: 1.3, color: Tone.silver),
+            ),
           ),
         ),
       ),

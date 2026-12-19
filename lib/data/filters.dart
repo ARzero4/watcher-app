@@ -1,7 +1,10 @@
 // The filter menu on All, Movies, Series and Anime, as src/lib/filters.js and browse.js. Every
 // choice lives in the address, so the back button works.
+import 'dart:async';
 import 'dart:isolate';
 import 'dart:math';
+
+import 'package:flutter/foundation.dart' show ValueNotifier;
 
 import 'catalogue.dart';
 import 'dub_names.dart';
@@ -9,6 +12,7 @@ import 'library.dart';
 import 'names.dart';
 import 'people.dart';
 import 'store.dart';
+import 'themes.dart';
 
 const _genreLabels = {
   'Film-Noir': 'Film noir',
@@ -473,6 +477,11 @@ Set<String>? keywordTitles(String keyword) {
     _keywordsFrom = c;
   }
   if (_keywords.containsKey(k)) return _keywords[k];
+  // From the index of every keyword (themes.dart) once it's here, at once; while it's on its
+  // way, waited for rather than read twice. Without one, read from the details themselves.
+  final index = themeIndex();
+  if (index != null) return _keywords[k] = index.slugsWith(k);
+  if (themeIndexLoading) return null;
   _keywords[k] = null;
   _slugsAway(c.path, k).then(
     (found) {
@@ -535,51 +544,135 @@ void _readPool(List<Title> pool, Store store) {
 // the same choices: the last answer is kept for those.
 Object? _facetsKey;
 List<Facet> _facetsLast = const [];
+// The counts behind the last answer, and the list, kind and store they were of ([_baseOf]).
+Object? _countedBase;
+Map<String, Map<String, int>> _countedLast = const {};
+
+Object _baseOf(String kind, List<Title> pool, Store store) =>
+    (kind, identityHashCode(pool), pool.length, identityHashCode(store), store.shape);
+
+Object _keyOf(String kind, FilterState state, List<Title> pool, Store store) => (
+  _baseOf(kind, pool, store),
+  [for (final e in state.entries) '${e.key}=${e.value.join(',')}'].join('&'),
+);
 
 List<Facet> facets(String kind, FilterState state, List<Title> pool, Store store) {
-  final key = (
-    kind,
-    [for (final e in state.entries) '${e.key}=${e.value.join(',')}'].join('&'),
-    identityHashCode(pool),
-    pool.length,
-    identityHashCode(store),
-    store.shape,
-  );
-  if (key == _facetsKey) return _facetsLast;
-  final answer = _facets(kind, state, pool, store);
-  _facetsKey = key;
-  return _facetsLast = answer;
+  final key = _keyOf(kind, state, pool, store);
+  if (key == _facetsKey) {
+    // Back to what's counted (a chip undone quickly): a count still going for the other choice
+    // is dropped, or finishing it would put that choice's counts back up.
+    _countTurn++;
+    _countingKey = null;
+    return _facetsLast;
+  }
+  final counter = _Counter(kind, state, pool, store);
+  pool.forEach(counter.take);
+  return _keep(key, _baseOf(kind, pool, store), kind, state, pool, store, counter.counts);
 }
 
-List<Facet> _facets(String kind, FilterState state, List<Title> pool, Store store) {
-  final active = _activeFilters(kind, state);
-  _readPool(pool, store);
-  final shown = [
-    for (final g in groups)
-      if (g.when == null || g.when!(kind, state)) g,
-  ];
-  final live = [
-    for (final g in groups)
-      if (active[g.key]!.isNotEmpty) g,
-  ];
-  final years = yearsOf(active);
-  // One pass over the list: a title that passes every choice counts for every group; one that
-  // fails a single group's choice counts for that group only, as its options are counted against
-  // the other choices; one that fails two counts for none. The years are the decade group's.
-  final counts = {for (final g in shown) g.key: <String, int>{}};
-  for (final m in pool) {
+List<Facet> _keep(
+  Object key,
+  Object base,
+  String kind,
+  FilterState state,
+  List<Title> pool,
+  Store store,
+  Map<String, Map<String, int>> counts,
+) {
+  _facetsKey = key;
+  _countedBase = base;
+  _countedLast = counts;
+  return _facetsLast = _assemble(kind, state, pool, store, counts);
+}
+
+// Ticks when counts worked out a piece at a time ([facetsSoon]) are ready.
+final facetsCounted = ValueNotifier<int>(0);
+var _countTurn = 0;
+Object? _countingKey;
+
+// The same for the filter panel, which a chip's press builds again: a big catalogue is counted
+// afresh a piece at a time between frames, as [searchAhead] does, rather than in one long pass
+// on the drawing thread that held up the press. Until it's done the choices show at once with
+// the counts before them, and [facetsCounted] ticks for the panel to be built with the new ones.
+// A small list, or one with nothing counted before (the panel opening), is counted at once.
+List<Facet> facetsSoon(String kind, FilterState state, List<Title> pool, Store store) {
+  final key = _keyOf(kind, state, pool, store);
+  if (key == _facetsKey) return _facetsLast;
+  final base = _baseOf(kind, pool, store);
+  final shown = {for (final g in _shownGroups(kind, state)) g.key};
+  final before = _countedLast;
+  if (pool.length < aheadFrom ||
+      base != _countedBase ||
+      shown.length != before.length ||
+      !before.keys.every(shown.contains)) {
+    _countTurn++;
+    _countingKey = null;
+    return facets(kind, state, pool, store);
+  }
+  if (key != _countingKey) {
+    _countingKey = key;
+    final turn = ++_countTurn;
+    final counter = _Counter(kind, state, pool, store);
+    unawaited(() async {
+      final clock = Stopwatch()..start();
+      for (var i = 0; i < pool.length; i++) {
+        counter.take(pool[i]);
+        if ((i & 63) == 63 && clock.elapsedMicroseconds > 3000) {
+          await Future<void>.delayed(Duration.zero);
+          if (turn != _countTurn) return;
+          clock.reset();
+        }
+      }
+      if (turn != _countTurn) return;
+      _countingKey = null;
+      _keep(key, base, kind, state, pool, store, counter.counts);
+      facetsCounted.value++;
+    }());
+  }
+  return _assemble(kind, state, pool, store, before);
+}
+
+List<Group> _shownGroups(String kind, FilterState state) => [
+  for (final g in groups)
+    if (g.when == null || g.when!(kind, state)) g,
+];
+
+// One pass over the list, a title at a time: a title that passes every choice counts for every
+// group; one that fails a single group's choice counts for that group only, as its options are
+// counted against the other choices; one that fails two counts for none. The years are the
+// decade group's.
+class _Counter {
+  _Counter(String kind, FilterState state, List<Title> pool, this.store)
+    : active = _activeFilters(kind, state) {
+    _readPool(pool, store);
+    shown = _shownGroups(kind, state);
+    live = [
+      for (final g in groups)
+        if (active[g.key]!.isNotEmpty) g,
+    ];
+    years = yearsOf(active);
+    counts = {for (final g in shown) g.key: <String, int>{}};
+  }
+
+  final Store store;
+  final FilterState active;
+  late final List<Group> shown;
+  late final List<Group> live;
+  late final ({int? from, int? to})? years;
+  late final Map<String, Map<String, int>> counts;
+
+  void take(Title m) {
     String? failed;
     var fails = 0;
-    if (years != null && !_inYears(m, years)) {
+    if (years != null && !_inYears(m, years!)) {
       failed = 'decade';
       fails = 1;
     }
     for (final g in live) {
       if (_matches(m, g, active[g.key]!, store)) continue;
       failed = g.key;
-      if (++fails > 1) break;
+      if (++fails > 1) return;
     }
-    if (fails > 1) continue;
     for (final g in shown) {
       if (failed != null && g.key != failed) continue;
       final c = counts[g.key]!;
@@ -588,12 +681,24 @@ List<Facet> _facets(String kind, FilterState state, List<Title> pool, Store stor
       }
     }
   }
+}
+
+List<Facet> _assemble(
+  String kind,
+  FilterState state,
+  List<Title> pool,
+  Store store,
+  Map<String, Map<String, int>> counts,
+) {
+  final active = _activeFilters(kind, state);
+  _readPool(pool, store);
+  final years = yearsOf(active);
   return [
-    for (final g in shown)
+    for (final g in _shownGroups(kind, state))
       () {
         final chosen = active[g.key]!.toSet();
         final total = _totals[g.key]!;
-        final count = counts[g.key]!;
+        final count = counts[g.key] ?? const {};
         final options =
             (_labels[g.key] ??= g.labels(pool)).entries
                 .map((e) => Option(e.key, e.value, count[e.key] ?? 0, total[e.key] ?? 0))
@@ -750,26 +855,50 @@ String? _otherNumber(String w) {
 }
 
 // For a search that found nothing: the title whose name is nearest the words typed, by a few
-// letters, the most popular first. Null when none is near enough.
+// letters, the most popular first. Null when none is near enough. The last answer is kept, and
+// [searchAhead] works it out ahead, a piece at a time, for a search that finds nothing.
 String? didYouMean(String query, List<Title> list) {
-  final q = fold(query.trim());
-  if (q.length < 3) return null;
-  final most = q.length <= 5 ? 1 : (q.length <= 10 ? 2 : 3);
+  final key = _meantKey(query, list);
+  if (key == _meantFor) return _meant;
+  final near = _Nearest(query);
+  if (near.q.length >= 3) {
+    for (final m in list) {
+      near.take(m);
+    }
+  }
+  _meantFor = key;
+  return _meant = near.best?.title;
+}
+
+(String, int, int) _meantKey(String query, List<Title> list) =>
+    (query.trim(), identityHashCode(list), list.length);
+(String, int, int)? _meantFor;
+String? _meant;
+
+// The nearest name so far, as titles are taken one by one in the list's order.
+class _Nearest {
+  _Nearest(String query) : q = fold(query.trim()) {
+    most = q.length <= 5 ? 1 : (q.length <= 10 ? 2 : 3);
+    bestApart = most + 1;
+  }
+
+  final String q;
+  late final int most;
+  late int bestApart;
   Title? best;
-  var bestApart = most + 1;
-  for (final m in list) {
-    if (m.folder) continue;
+
+  void take(Title m) {
+    if (m.folder) return;
     final name = m.fold;
-    if ((name.length - q.length).abs() > most) continue;
+    if ((name.length - q.length).abs() > most) return;
     final apart = _apart(name, q, bestApart);
-    if (apart < bestApart || (apart == bestApart && best != null && m.rank < best.rank)) {
+    if (apart < bestApart || (apart == bestApart && best != null && m.rank < best!.rank)) {
       if (apart <= most) {
         best = m;
         bestApart = apart;
       }
     }
   }
-  return best?.title;
 }
 
 // How many letters apart two words are (edits), stopping early past [limit].
@@ -906,17 +1035,259 @@ List<Title> bestMatches(String query, List<Title> list, int most) {
 }
 
 List<Title> _search(String query, List<Title> list) {
-  final q = fold(query.trim());
-  if (q.isEmpty) return list;
-  final words = q.split(_wordGap).where((w) => w.isNotEmpty).toList();
-  final looseWords = {for (final w in words) w: loose(w)};
-  // A sequel's number either way ("Rocky 2" finds Rocky II), whole words only.
-  final numbers = {
-    for (final w in words)
-      if (_otherNumber(w) case final other?)
-        w: RegExp(r'(^|[^\p{L}\p{N}])' + other + r'($|[^\p{L}\p{N}])', unicode: true),
-  };
-  bool has(Title m, String w) =>
+  final match = _Match(query);
+  if (match.q.isEmpty) return list;
+  final found = list.where(match.has).toList();
+  if (!match.forgiving(found)) return found;
+  return list.where(match.near).toList();
+}
+
+// Works out a search ahead, as the typing pauses, a piece of the catalogue at a time with the
+// screen drawn between pieces, so a phone or TV doesn't freeze while it looks through 80,000
+// titles; the answer is kept, and the page's [search] (and the header's [bestMatches]) take it
+// from there, the same as they'd have found. [rows]: every title, as the header suggests from;
+// [kind]: the page's kind, whose titles the page searches. When the page's search finds nothing,
+// [didYouMean] is worked out the same way. Null when there's nothing to do ahead (a short list,
+// or answers already kept); a newer search stops an older one. Done once kept, or stopped.
+Future<void>? searchAhead(String query, List<Title> rows, String kind) {
+  if (rows.length < aheadFrom || fold(query.trim()).isEmpty) return null;
+  final pool = _poolOf(rows, kindTypes[kind]);
+  (String, int, int) key(List<Title> list) => (query.trim(), identityHashCode(list), list.length);
+  final todo = [
+    for (final list in identical(pool, rows) ? [rows] : [rows, pool])
+      if (!_searched.containsKey(key(list))) list,
+  ];
+  final meant = _searched[key(pool)]?.isEmpty ?? false;
+  final byName = _searched[key(pool)];
+  // The index is started now, if it isn't yet, for the themes of this search and the next.
+  themeIndex();
+  final themes = _themesApply(query);
+  final themed =
+      !themes || (byName != null && _themedKept.containsKey(_themedKeyOf(query, pool, byName)));
+  if (todo.isEmpty && themed && (!meant || _meantKey(query, rows) == _meantFor)) return null;
+  final turn = ++_aheadTurn;
+  return () async {
+    var none = meant;
+    var found = byName;
+    for (final list in todo) {
+      final some = await _searchInPieces(query, list, turn);
+      if (some == null) return;
+      if (_searched.length >= 6) _searched.remove(_searched.keys.first);
+      _searched[key(list)] = some;
+      if (identical(list, pool)) {
+        none = some.isEmpty;
+        found = some;
+      }
+    }
+    // The titles about a theme the words name, the same way.
+    if (themes && found != null && !await _themedInPieces(query, pool, found, turn)) return;
+    if (!none || _meantKey(query, rows) == _meantFor) return;
+    final near = _Nearest(query);
+    if (near.q.length >= 3 && !await _inPieces(rows, near.take, turn)) return;
+    _meantFor = _meantKey(query, rows);
+    _meant = near.best?.title;
+  }();
+}
+
+// From how many titles a search is worked out ahead in pieces; a test's few aren't.
+var aheadFrom = 3000;
+var _aheadTurn = 0;
+
+Future<List<Title>?> _searchInPieces(String query, List<Title> list, int turn) async {
+  final match = _Match(query);
+  final found = <Title>[];
+  if (!await _inPieces(list, (m) {
+    if (match.has(m)) found.add(m);
+  }, turn)) {
+    return null;
+  }
+  if (!match.forgiving(found)) return found;
+  final near = <Title>[];
+  if (!await _inPieces(list, (m) {
+    if (match.near(m)) near.add(m);
+  }, turn)) {
+    return null;
+  }
+  return near;
+}
+
+// Each title in order, handing the screen its turn every few milliseconds. False when a newer
+// search took over.
+Future<bool> _inPieces(List<Title> list, void Function(Title) each, int turn) =>
+    _stepsInPieces(list.length, (i) => each(list[i]), turn);
+
+Future<bool> _stepsInPieces(int count, void Function(int) each, int turn) async {
+  final clock = Stopwatch()..start();
+  for (var i = 0; i < count; i++) {
+    each(i);
+    if ((i & 63) == 63 && clock.elapsedMicroseconds > 4000) {
+      await Future<void>.delayed(Duration.zero);
+      if (turn != _aheadTurn) return false;
+      clock.reset();
+    }
+  }
+  return turn == _aheadTurn;
+}
+
+// The catalogue's genres, each with its label ("Sci-Fi", "Science fiction"), for a search
+// naming one (themes.dart).
+List<(String, String)> _genreNames() {
+  final c = catalogueSource?.call();
+  if (c == null || c.closed) return const [];
+  if (identical(c, _genresFrom)) return _genreList;
+  _genresFrom = c;
+  return _genreList = [
+    for (final g in c.genres)
+      if (!_notGenres.contains(g)) (g, genreLabel(g)),
+  ];
+}
+
+Object? _genresFrom;
+List<(String, String)> _genreList = const [];
+
+// The themes each search names, and the titles of each list they bring, kept for the last few
+// as the searches are: the page and the search ahead ask the same. Keyed by the index too, so
+// they're worked out again once it's here.
+final _themeSearches = <Object, List<SearchTheme>>{};
+final _themedKept = <Object, List<(Title, String)>>{};
+
+// The index as it is: asked for, it's started by the search box, a search worked out ahead and
+// a keyword's list, not by every list drawn (a page with a search in its address shows themes
+// once one of those has started it).
+ThemeIndex? get _themesNow => themeIndex(start: false);
+
+// Whether a search could name a theme at all: a catalogue to go by and letters enough.
+bool _themesApply(String q) =>
+    (_themesNow != null || _genreNames().isNotEmpty) && ThemeSearch(q, null, const []).worth;
+
+Object _themeKeyOf(String q) =>
+    (q.trim().toLowerCase(), _themesNow, identityHashCode(_genreNames()));
+
+// Themes only half named (every word somewhere in a keyword) count when the search finds few
+// titles by name: "apocalyptic" brings post-apocalyptic films, "dark knight" doesn't bring
+// keywords with "dark" in them.
+const _fewByName = 5;
+
+Object _themedKeyOf(String q, List<Title> pool, List<Title> byName) =>
+    (_themeKeyOf(q), identityHashCode(pool), pool.length, byName.length < _fewByName);
+
+void _keepIn<T>(Map<Object, T> kept, Object key, T value) {
+  if (kept.length >= 8) kept.remove(kept.keys.first);
+  kept[key] = value;
+}
+
+List<SearchTheme> _counted(List<SearchTheme> all, List<Title> byName) => byName.length < _fewByName
+    ? all
+    : [
+        for (final t in all)
+          if (t.strong) t,
+      ];
+
+List<SearchTheme> _themesOf(String q) {
+  final key = _themeKeyOf(q);
+  if (_themeSearches[key] case final kept?) return kept;
+  final s = ThemeSearch(q, _themesNow, _genreNames());
+  for (var k = 0; k < s.keywordCount; k++) {
+    s.take(k);
+  }
+  final themes = s.themes();
+  _keepIn(_themeSearches, key, themes);
+  return themes;
+}
+
+// The titles of [pool] about a theme the search names, in the pool's order, with why each came
+// up; [byName] are those it finds by name, which decide how loosely themes count.
+List<(Title, String)> _themedTitles(String q, List<Title> pool, List<Title> byName) {
+  final key = _themedKeyOf(q, pool, byName);
+  if (_themedKept[key] case final kept?) return kept;
+  final themes = _counted(_themesOf(q), byName);
+  final found = <(Title, String)>[];
+  if (themes.isNotEmpty) {
+    final scan = _ThemedScan(themes, _themesNow);
+    pool.forEach(scan.take);
+    found.addAll(scan.found);
+  }
+  _keepIn(_themedKept, key, found);
+  return found;
+}
+
+// The same a piece at a time, for searchAhead. False when a newer search took over.
+Future<bool> _themedInPieces(String q, List<Title> pool, List<Title> byName, int turn) async {
+  final key = _themedKeyOf(q, pool, byName);
+  if (_themedKept.containsKey(key)) return true;
+  final themeKey = _themeKeyOf(q);
+  var all = _themeSearches[themeKey];
+  if (all == null) {
+    final s = ThemeSearch(q, _themesNow, _genreNames());
+    if (!await _stepsInPieces(s.keywordCount, s.take, turn)) return false;
+    _keepIn(_themeSearches, themeKey, all = s.themes());
+  }
+  final themes = _counted(all, byName);
+  final scan = themes.isEmpty ? null : _ThemedScan(themes, _themesNow);
+  if (scan != null && !await _inPieces(pool, scan.take, turn)) return false;
+  _keepIn(_themedKept, key, scan?.found ?? const <(Title, String)>[]);
+  return true;
+}
+
+// Each title against the themes, a title at a time: its keywords (by slug), its genres, or its
+// type. The first theme it's about says why it came up.
+class _ThemedScan {
+  _ThemedScan(this.themes, ThemeIndex? index) {
+    for (final (i, t) in themes.indexed) {
+      for (final k in t.keywords) {
+        for (final slug in index!.slugsOf(k)) {
+          bySlug.putIfAbsent(slug, () => i);
+        }
+      }
+    }
+  }
+
+  final List<SearchTheme> themes;
+  final bySlug = <String, int>{};
+  final found = <(Title, String)>[];
+  late final bool _others = themes.any((t) => t.genres.isNotEmpty || t.type != null);
+
+  void take(Title m) {
+    if (m.folder) return;
+    var best = bySlug[m.slug];
+    if (_others) {
+      for (var i = 0; i < (best ?? themes.length); i++) {
+        final t = themes[i];
+        if ((t.type != null && m.type == t.type) ||
+            (t.genres.isNotEmpty && t.genres.every(m.genres.contains))) {
+          best = i;
+          break;
+        }
+      }
+    }
+    if (best != null) found.add((m, themes[best].why));
+  }
+}
+
+// Whether a search may still gain titles, through people or themes, that are on their way: a
+// page waits for them before it says nothing was found.
+bool searchPending(String query) => creditsPending(query) || themesPending(query);
+
+// What a search asks of each title: every word somewhere in it ([has]), or, when that finds
+// nothing, a longer word with one letter wrong forgiven ([near]).
+class _Match {
+  _Match(String query) : q = fold(query.trim()) {
+    words = q.split(_wordGap).where((w) => w.isNotEmpty).toList();
+    looseWords = {for (final w in words) w: loose(w)};
+    // A sequel's number either way ("Rocky 2" finds Rocky II), whole words only.
+    numbers = {
+      for (final w in words)
+        if (_otherNumber(w) case final other?)
+          w: RegExp(r'(^|[^\p{L}\p{N}])' + other + r'($|[^\p{L}\p{N}])', unicode: true),
+    };
+  }
+
+  final String q;
+  late final List<String> words;
+  late final Map<String, String> looseWords;
+  late final Map<String, RegExp> numbers;
+
+  bool _hasWord(Title m, String w) =>
       m.fold.contains(w) ||
       // Little words ("the", "a", "and") are matched in names of titles, not of people.
       (!_little.contains(w) && m.credits.contains(w)) ||
@@ -929,23 +1300,28 @@ List<Title> _search(String query, List<Title> list) {
       (m.aka.isNotEmpty && (m.aka.contains(w) || _spellings(m).akaJoined.contains(w))) ||
       // Spelt another way: from three letters, so short words don't match everything.
       (w.length >= 3 && !_little.contains(w) && _hasLoose(m, looseWords[w]!));
-  final found = list.where((m) {
+
+  bool has(Title m) {
     // Only marks, such as "&": matched as typed.
     if (words.isEmpty) return m.fold.contains(q) || m.credits.contains(q);
-    return words.every((w) => has(m, w));
-  }).toList();
-  if (found.isNotEmpty || words.isEmpty || !words.any((w) => w.length >= 5)) return found;
+    return words.every((w) => _hasWord(m, w));
+  }
+
   // Nothing at all: one letter wrong, missing or extra in a longer word ("bulbull") is forgiven.
+  bool forgiving(List<Title> found) =>
+      found.isEmpty && words.isNotEmpty && words.any((w) => w.length >= 5);
+
   // Each title's words and their loose spellings are worked out once and kept, as the other
   // spellings are: over the whole catalogue, working them out at every search froze the page.
   // The loose ones, the slow part, come with the catalogue, worked out away from the screen
   // (spellingsOf).
-  bool near(Title m, String w) =>
-      has(m, w) ||
+  bool _nearWord(Title m, String w) =>
+      _hasWord(m, w) ||
       (w.length >= 5 &&
           (_wordsOf(m).any((t) => _oneApart(t, w)) ||
               _looseWordsOf(m).any((t) => _oneApart(t, looseWords[w]!))));
-  return list.where((m) => words.every((w) => near(m, w))).toList();
+
+  bool near(Title m) => words.every((w) => _nearWord(m, w));
 }
 
 final _titleWords = Expando<List<String>>();
@@ -1122,7 +1498,25 @@ _Found _found(String kind, String q, String sort, List<Title> rows) {
       : dubbedTitles(q, pool, [...byName, ...credited]);
   // Both leave why each came up in creditedWhy.
   final why = q.trim().isEmpty ? const <String, String>{} : Map<String, String>.of(creditedWhy);
-  final found = credited.isEmpty && dubbed.isEmpty ? byName : [...byName, ...dubbed, ...credited];
+  // Then those about a theme the words name ("time travel", "sci fi"), last, each once.
+  final themed = <Title>[];
+  final about = q.trim().isEmpty || !_themesApply(q)
+      ? const <(Title, String)>[]
+      : _themedTitles(q, pool, byName);
+  if (about.isNotEmpty) {
+    final already = {
+      for (final list in [byName, dubbed, credited])
+        for (final m in list) m.slug,
+    };
+    for (final (m, reason) in about) {
+      if (already.contains(m.slug)) continue;
+      themed.add(m);
+      why.putIfAbsent(m.slug, () => reason);
+    }
+  }
+  final found = credited.isEmpty && dubbed.isEmpty && themed.isEmpty
+      ? byName
+      : [...byName, ...dubbed, ...credited, ...themed];
   final by = _sorts.firstWhere((s) => s.value == sort).compare;
   final tie = _sorts.firstWhere((s) => s.value == 'title').compare;
   // A search in the usual order puts names that answer it first, popular first within each.
@@ -1132,6 +1526,7 @@ _Found _found(String kind, String q, String sort, List<Title> rows) {
           for (final m in byName) m: searchTier(m, q),
           for (final m in dubbed) m: 1 << 19,
           for (final m in credited) m: 1 << 20,
+          for (final m in themed) m: 1 << 21,
         };
   final sorted = [...found]
     ..sort((a, b) {

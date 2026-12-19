@@ -9,6 +9,7 @@ import 'dart:isolate';
 
 import 'package:flutter/foundation.dart' show Listenable;
 
+import '../design/tokens.dart' show lowMemory, onTv;
 import 'fast_lane.dart';
 import 'hosts.dart';
 import 'probe.dart';
@@ -84,9 +85,12 @@ class Lane {
         calls.close();
         _lost();
       });
+      // A TV or a device short of memory holds fewer parts (FastLane.small), here too, for
+      // [flatOut].
+      FastLane.small = onTv || lowMemory;
       final isolate = await Isolate.spawn(
         _run,
-        [calls.sendPort, folder?.path, _network],
+        [calls.sendPort, folder?.path, _network, FastLane.small],
         debugName: 'fast lane',
         errorsAreFatal: false,
         onExit: heard.sendPort,
@@ -105,6 +109,9 @@ class Lane {
       return null;
     }
   }
+
+  // Whether the device moved from one network to another since the lane began.
+  static bool _moved(String? before, String now) => before != null && before != now;
 
   Isolate? _isolate;
 
@@ -385,10 +392,12 @@ class Lane {
   // The network the device is on (NetworkNow.key): the lane takes up what it learned of hosts on
   // it before, kept on this device (FastLane.setNetwork). Said once the lane is running, and
   // whenever it changes.
+  // A move from one network to another closes the lane's connections (FastLane.networkMoved).
   void onNetwork(String key) {
     if (key == _network) return;
+    final moved = _moved(_network, key);
     _network = key;
-    if (_worker != null) _tell('network', [key]);
+    if (_worker != null) _tell('network', [key, moved]);
   }
 
   String? _network;
@@ -494,6 +503,7 @@ Future<Object?> _do(FastLane lane, String method, List<Object?> a) async {
     case 'rules':
       lane.setRules(full: a[0] as bool, ahead: a[1] as bool);
     case 'network':
+      if (a.length > 1 && a[1] == true) FastLane.networkMoved();
       await FastLane.setNetwork(a[0] as String);
     case 'warm':
       try {
@@ -540,6 +550,7 @@ void _run(List<Object?> start) {
   FastLane.diskFolder = () async => folder == null ? null : Directory(folder);
   final network = start[2] as String?;
   if (network != null) unawaited(FastLane.setNetwork(network));
+  FastLane.small = start.length > 3 && start[3] == true;
   final lane = FastLane.shared;
   final calls = ReceivePort();
   reply.send(calls.sendPort);

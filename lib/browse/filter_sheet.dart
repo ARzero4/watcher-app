@@ -98,12 +98,20 @@ Future<void> showFilters(BuildContext context, AppRouter router) {
         animation: curved,
         builder: (_, sheet) => Stack(
           children: [
+            // The page under the panel dimmed and softly blurred. Only dimmed on a phone, a TV
+            // or a box short of memory, a little more instead: a blur of the whole screen is
+            // worked out again at every frame anything under it moves (Home's shelves).
             Positioned.fill(
               child: IgnorePointer(
-                child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 4 * curved.value, sigmaY: 4 * curved.value),
-                  child: ColoredBox(color: Tone.veil.withValues(alpha: 0.6 * curved.value)),
-                ),
+                child: lowPower
+                    ? ColoredBox(color: Tone.veil.withValues(alpha: 0.75 * curved.value))
+                    : BackdropFilter(
+                        filter: ui.ImageFilter.blur(
+                          sigmaX: 4 * curved.value,
+                          sigmaY: 4 * curved.value,
+                        ),
+                        child: ColoredBox(color: Tone.veil.withValues(alpha: 0.6 * curved.value)),
+                      ),
               ),
             ),
             FractionalTranslation(
@@ -151,7 +159,14 @@ class _Sheet extends StatelessWidget {
           ],
         ),
         child: ListenableBuilder(
-          listenable: Listenable.merge([router, app.library, app.store, filtersOnPage]),
+          // facetsCounted: the counts a big catalogue is counted for after a pick.
+          listenable: Listenable.merge([
+            router,
+            app.library,
+            app.store,
+            filtersOnPage,
+            facetsCounted,
+          ]),
           builder: (context, _) => FilterPanel(router: router, phone: phone),
         ),
       ),
@@ -198,7 +213,7 @@ class FilterPanel extends StatelessWidget {
     final facetList = found == null
         ? const <Facet>[]
         : [
-            for (final f in facets(kind, state, found, store))
+            for (final f in facetsSoon(kind, state, found, store))
               if (!chip || f.group.key != 'type') f,
           ];
     final sorts = found == null ? const <Sort>[] : sortChoices;
@@ -300,31 +315,42 @@ class FilterPanel extends StatelessWidget {
           ),
           Flexible(
             fit: phone ? FlexFit.loose : FlexFit.tight,
-            child: ShaderMask(
-              shaderCallback: (r) => LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: const [
-                  Color(0x00000000),
-                  Color(0xFF000000),
-                  Color(0xFF000000),
-                  Color(0x00000000),
-                ],
-                stops: [0, 20 / r.height, 1 - 20 / r.height, 1],
-              ).createShader(r),
-              blendMode: BlendMode.dstIn,
-              child: _Scrolled(
-                padding: const EdgeInsets.fromLTRB(Space.s6, 0, Space.s6, Space.s6),
-                child: _OpensFocused(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      for (final (i, s) in sections.indexed)
-                        if (i == 0) s else ...[Container(height: 1, color: Tone.rule), s],
-                    ],
+            // Its top and foot fade into the panel: the panel's own colour painted over the
+            // filters there, rather than the list masked out of a layer of its own.
+            child: Stack(
+              children: [
+                _Scrolled(
+                  padding: const EdgeInsets.fromLTRB(Space.s6, 0, Space.s6, Space.s6),
+                  child: _OpensFocused(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final (i, s) in sections.indexed)
+                          if (i == 0) s else ...[Container(height: 1, color: Tone.rule), s],
+                      ],
+                    ),
                   ),
                 ),
-              ),
+                for (final top in [true, false])
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: top ? 0 : null,
+                    bottom: top ? null : 0,
+                    height: 20,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: top ? Alignment.topCenter : Alignment.bottomCenter,
+                            end: top ? Alignment.bottomCenter : Alignment.topCenter,
+                            colors: [Tone.surface2, Tone.surface2.withValues(alpha: 0)],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
           ),
           Container(
@@ -559,22 +585,28 @@ class _Box extends StatelessWidget {
       child: Material(
         type: MaterialType.transparency,
         child: ArrowsLeave(
-          child: TextField(
-            controller: controller,
+          // On a TV the keyboard waits for OK, so the remote can move past the box.
+          child: OkToType(
             focusNode: focus,
-            onChanged: onChanged,
-            keyboardType: year ? TextInputType.number : null,
-            inputFormatters: year
-                ? [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(4)]
-                : null,
-            cursorColor: Tone.print,
-            cursorWidth: 1,
-            style: style,
-            decoration: InputDecoration(
-              isCollapsed: true,
-              border: InputBorder.none,
-              hintText: hint,
-              hintStyle: style.copyWith(color: Tone.silver),
+            builder: (focus, readOnly) => TextField(
+              controller: controller,
+              focusNode: focus,
+              readOnly: readOnly,
+              showCursor: true,
+              onChanged: onChanged,
+              keyboardType: year ? TextInputType.number : null,
+              inputFormatters: year
+                  ? [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(4)]
+                  : null,
+              cursorColor: Tone.print,
+              cursorWidth: 1,
+              style: style,
+              decoration: InputDecoration(
+                isCollapsed: true,
+                border: InputBorder.none,
+                hintText: hint,
+                hintStyle: style.copyWith(color: Tone.silver),
+              ),
             ),
           ),
         ),
@@ -778,7 +810,11 @@ class _ChipsState extends State<_Chips> {
                   label: '+${count(hidden)} more',
                   on: false,
                   quiet: true,
-                  onTap: () => setState(() => limit += _step),
+                  // Its place taken by the chips it stood for, the focus goes to the first.
+                  onTap: () {
+                    focusNearOnceGone();
+                    setState(() => limit += _step);
+                  },
                 ),
             ],
           ),

@@ -98,10 +98,12 @@ class _CodeFieldState extends State<CodeField> {
     final code = widget.controller.text;
     return LayoutBuilder(
       builder: (_, box) {
-        // Four boxes and three dashes across the column, never wider than looks right.
+        // Four boxes and three dashes across the column, never wider than looks right. On a
+        // narrow phone at its largest display size even the smallest boxes don't fit: the row is
+        // drawn smaller as a whole then, rather than running off the screen.
         final gap = box.maxWidth < 380 ? Space.s1 : Space.s2;
         final dash = box.maxWidth < 380 ? 8.0 : 12.0;
-        final boxWidth = ((box.maxWidth - 3 * (dash + 2 * gap)) / 4).clamp(56.0, 104.0);
+        final boxWidth = ((box.maxWidth - 3 * (dash + 2 * gap)) / 4).clamp(48.0, 104.0);
         final letter = (boxWidth / 3.4).clamp(18.0, 32.0);
         return Stack(
           children: [
@@ -132,28 +134,32 @@ class _CodeFieldState extends State<CodeField> {
             ),
             IgnorePointer(
               child: ExcludeSemantics(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (var g = 0; g < 4; g++) ...[
-                      if (g > 0)
-                        Padding(
-                          padding: EdgeInsets.symmetric(horizontal: gap),
-                          child: Container(width: dash, height: 2, color: Tone.ruleStrong),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var g = 0; g < 4; g++) ...[
+                        if (g > 0)
+                          Padding(
+                            padding: EdgeInsets.symmetric(horizontal: gap),
+                            child: Container(width: dash, height: 2, color: Tone.ruleStrong),
+                          ),
+                        _Group(
+                          width: boxWidth,
+                          letter: letter,
+                          text: code.length > g * 4
+                              ? code.substring(g * 4, (g * 4 + 4).clamp(0, code.length))
+                              : '',
+                          // The box the next character goes in, while the field has focus.
+                          current:
+                              focus.hasFocus &&
+                              (code.length ~/ 4 == g || (code.length == codeLength && g == 3)),
                         ),
-                      _Group(
-                        width: boxWidth,
-                        letter: letter,
-                        text: code.length > g * 4
-                            ? code.substring(g * 4, (g * 4 + 4).clamp(0, code.length))
-                            : '',
-                        // The box the next character goes in, while the field has focus.
-                        current:
-                            focus.hasFocus &&
-                            (code.length ~/ 4 == g || (code.length == codeLength && g == 3)),
-                      ),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
               ),
             ),

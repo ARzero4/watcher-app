@@ -443,11 +443,23 @@ class OnHome extends InheritedWidget {
   bool updateShouldNotify(OnHome old) => false;
 }
 
+// The width in pixels a poster is decoded at for a card [width] points across on a screen of
+// [ratio] pixels a point, rounded up to a step of 64: a computer's window dragged wider changes
+// the cards' width at every frame, and each new width decoded every poster again. The card and
+// its shelf's trail ask for the same, so each poster is decoded once for both.
+int posterPixels(double width, double ratio) => max(64, (width * ratio / 64).ceil() * 64);
+
 // A card's poster: its picture over its name set in type, so a picture that's slow to come, or
 // never does (a link the catalogue has whose image is gone), leaves the name on a black card
-// rather than an empty frame; with no picture at all, the name alone.
-Widget posterOf(data.Title m, int pixels, {bool hover = false, bool eager = false}) =>
-    m.poster != null
+// rather than an empty frame; with no picture at all, the name alone. [fade]: it fades in as it
+// arrives (not on a moving shelf, Picture.fade).
+Widget posterOf(
+  data.Title m,
+  int pixels, {
+  bool hover = false,
+  bool eager = false,
+  bool fade = true,
+}) => m.poster != null
     ? AspectRatio(
         aspectRatio: 2 / 3,
         child: Stack(
@@ -459,6 +471,7 @@ Widget posterOf(data.Title m, int pixels, {bool hover = false, bool eager = fals
               aspect: 2 / 3,
               decodeWidth: pixels,
               eager: eager,
+              fade: fade,
             ),
           ],
         ),
@@ -499,8 +512,11 @@ class PosterCard extends StatefulWidget {
     this.options = true,
     this.caption,
     this.inContinue = false,
+    this.fade = true,
   });
 
+  // Its poster fades in as it arrives: not on a moving shelf (Picture.fade).
+  final bool fade;
   final data.Title movie;
   // A card in Continue watching, whose options keep Remove and Mark as watched.
   final bool inContinue;
@@ -535,7 +551,7 @@ class _PosterCardState extends State<PosterCard> {
     final m = widget.movie;
     // About to be shown: checked for a source if it's due (data/source_checks.dart).
     SourceChecks.shared.seen(m.slug);
-    final pixels = (widget.width * MediaQuery.devicePixelRatioOf(context)).round();
+    final pixels = posterPixels(widget.width, MediaQuery.devicePixelRatioOf(context));
     return Tap(
       onTap: () {
         noteCardOpened(context, m.slug);
@@ -568,7 +584,7 @@ class _PosterCardState extends State<PosterCard> {
           // On a computer the poster the pointer is on grows a little, with a soft ring.
           PosterLift(
             on: hover && !onTv && !handheld,
-            child: posterOf(m, pixels, hover: hover),
+            child: posterOf(m, pixels, hover: hover, fade: widget.fade),
           ),
           if (widget.progress != null) ...[
             const SizedBox(height: Space.s2),

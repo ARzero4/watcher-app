@@ -21,7 +21,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../access/access_client.dart' show Answer;
-import 'safe_write.dart';
+import 'save_later.dart';
 
 // Sends the slugs to the service.
 typedef SourceAsk = Future<Answer> Function(List<String> slugs);
@@ -75,12 +75,20 @@ class SourceChecks {
   Timer? _timer;
   DateTime _notBefore = DateTime(2000);
   bool _sending = false;
-  Timer? _saving;
+  // Written half a minute after the last result came, and as the app goes to the background
+  // (save_later.dart): shelves bring titles in all the time, and the file is large.
+  late final _saver = SaveLater(
+    null,
+    _toSave,
+    wait: const Duration(seconds: 30),
+    size: () => _known.length,
+  );
 
   // The results kept on this device, read once at the start.
   void open(File file) {
     if (_file != null) return;
     _file = file;
+    _saver.file = file;
     try {
       final saved = jsonDecode(file.readAsStringSync());
       if (saved is Map<String, dynamic>) {
@@ -101,6 +109,13 @@ class SourceChecks {
   void begin(SourceAsk ask) {
     _ask = ask;
     if (_shown.isNotEmpty || _hidden.isNotEmpty) _soon();
+  }
+
+  // Signed out, or refused: nothing is asked until [begin] again. What came into view stays.
+  void stop() {
+    _timer?.cancel();
+    _timer = null;
+    _ask = null;
   }
 
   // Whether [slug] came into view in the last [onScreenFor]: a check that hides it then waits for
@@ -234,6 +249,10 @@ class SourceChecks {
     if (_shown.isNotEmpty || _hidden.isNotEmpty) _soon();
   }
 
+  // What the service said of some titles, as [send] takes it.
+  @visibleForTesting
+  void take(Object? titles) => _take(titles);
+
   void _take(Object? titles) {
     if (titles is! Map) return;
     final now = _clock();
@@ -256,35 +275,42 @@ class SourceChecks {
         changed = true;
       }
     }
-    if (changed) _saveSoon();
+    if (changed) _saver.soon();
   }
 
-  void _saveSoon() {
-    if (_file == null || (_saving?.isActive ?? false)) return;
-    _saving = Timer(const Duration(seconds: 5), save);
-  }
-
-  // Kept on the device, the newest [_kept].
-  @visibleForTesting
-  void save() {
-    final file = _file;
-    if (file == null) return;
+  // What's kept on the device: the newest [_kept], as a copy taken now, so the text can be made
+  // away from the screen's thread.
+  Map<String, List<int>> _toSave() {
     if (_known.length > _kept) {
       final oldest = _known.entries.toList()..sort((a, b) => a.value[1].compareTo(b.value[1]));
       for (final e in oldest.take(_known.length - _kept)) {
         _known.remove(e.key);
       }
     }
-    writeSafely(file, jsonEncode(_known));
+    return {
+      for (final e in _known.entries) e.key: [...e.value],
+    };
   }
+
+  // Written now, on this thread.
+  @visibleForTesting
+  void save() {
+    _saver
+      ..soon()
+      ..flushNow();
+  }
+
+  // Anything waiting, written now away from the screen's thread: done once it's on the disk.
+  Future<void> flush() => _saver.flush();
 
   // For tests: back to nothing known or asked.
   @visibleForTesting
   void reset() {
     _timer?.cancel();
-    _saving?.cancel();
+    _saver
+      ..drop()
+      ..file = null;
     _timer = null;
-    _saving = null;
     _ask = null;
     _file = null;
     _goneUntil = null;

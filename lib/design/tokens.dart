@@ -98,6 +98,13 @@ bool get onComputer => !Platform.isAndroid;
 // A phone or a tablet, not a TV.
 bool handheld = false;
 
+// A device whose graphics chip and memory can't carry a computer's effects every frame: an Android
+// phone, tablet or TV (lowMemory, set at start, marks boxes with little memory). Blurs over moving
+// things, full-screen masks, long trails and the like are left out or made lighter there.
+bool get lowPower => Platform.isAndroid || lowMemory;
+// Set at start from Engine.lowMemory (under about 1.5 GB of memory).
+bool lowMemory = false;
+
 // Whether Watcher tells of new episodes here: only on an Android phone or tablet, where its daily
 // job runs (android/host.dart), never on a TV or a computer. Notify on a series and Settings' New
 // episodes show only then.

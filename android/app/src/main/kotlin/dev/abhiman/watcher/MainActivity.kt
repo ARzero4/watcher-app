@@ -447,6 +447,7 @@ class MainActivity : FlutterActivity() {
         }
         downloadButtons = null
         EpisodeJob.look = null
+        hearScreenOff(false)
         // The player went with Dart: its files are let go.
         for (id in files.keys.toList()) closeFile(id)
         fileWaiting = null
@@ -591,6 +592,12 @@ class MainActivity : FlutterActivity() {
             .currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
 
+    // Flutter's last page popped (SystemNavigator.pop, as back on a screen with nothing behind
+    // it does, the start and sign-in screens included) leaves Watcher in the background, as
+    // back on Home does ("toBack"), rather than ending the activity: downloads running in Dart
+    // carry on, and coming back finds Watcher as it was.
+    override fun popSystemNavigator(): Boolean = moveTaskToBack(true)
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         heard(intent)
@@ -697,9 +704,10 @@ class MainActivity : FlutterActivity() {
     // Whether Watcher asked the screen for a mode of its own, for a film's frame rate.
     private var modeAsked = false
 
-    // A TV's screen switched to a refresh rate the film's frames divide into evenly (24 Hz for a
+    // The screen switched to a refresh rate the film's frames divide into evenly (24 Hz for a
     // film at 24 frames a second, 50 for 25), so no frame shows longer than the others and pans
-    // don't judder. Only as the TV's own setting for matching the content's frame rate allows
+    // don't judder: a TV's lowest such rate, a phone or tablet's highest (120 Hz for 24 fps
+    // rather than 48), so the controls over the film stay smooth. Only as the TV's own setting for matching the content's frame rate allows
     // (Android 12 on): never, only where the switch is seamless, or always. A screen already at a
     // rate that fits (120 Hz for 24) is left as it is, without the moment of black a switch
     // costs. Only the refresh rate changes, never the resolution. True when the screen fits the
@@ -733,11 +741,15 @@ class MainActivity : FlutterActivity() {
                         fits(it.refreshRate, fps) &&
                         (!seamlessOnly || seamless.any { r -> kotlin.math.abs(r - it.refreshRate) < 0.01f })
                 }
-                // The closest fit (23.976 Hz before 24 for a film at 23.976), then the lowest rate.
-                .minWithOrNull(compareBy({ miss(it.refreshRate, fps) }, { it.refreshRate }))
+                // The closest fit (23.976 Hz before 24 for a film at 23.976), then the lowest rate
+                // on a TV, the highest on a phone.
+                .minWithOrNull(
+                    compareBy({ miss(it.refreshRate, fps) }, { if (isTv()) it.refreshRate else -it.refreshRate }),
+                )
                 ?: return false
             val attributes = window.attributes
             attributes.preferredDisplayModeId = best.modeId
+            attributes.preferredRefreshRate = best.refreshRate
             window.attributes = attributes
             modeAsked = true
             true
@@ -754,13 +766,16 @@ class MainActivity : FlutterActivity() {
 
     private fun fits(rate: Float, fps: Double) = rate / fps >= 0.99 && miss(rate, fps) < 0.002
 
-    // The screen back at the mode the system chooses, once the player closes.
+    // Once the player closes: the screen back at the mode the system chooses. The app never asks
+    // for a rate of its own outside a film: held at a phone's fastest (120 Hz), Home's moving
+    // shelves had twice the frames to draw and the phone dropped them, the cards jumping.
     private fun clearFrameRate() {
         if (!modeAsked) return
         modeAsked = false
         try {
             val attributes = window.attributes
             attributes.preferredDisplayModeId = 0
+            attributes.preferredRefreshRate = 0f
             window.attributes = attributes
         } catch (e: Exception) {
             // The window has gone with the activity.
@@ -1281,6 +1296,56 @@ class MainActivity : FlutterActivity() {
     override fun onPictureInPictureModeChanged(inPip: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(inPip, newConfig)
         channel?.invokeMethod("pip", inPip)
+        hearScreenOff(inPip)
+    }
+
+    // A phone locked, or its screen turned off, with the film in its small window: the film is
+    // paused, as the lock screen's own Pause would, unless the viewer chose to keep its sound
+    // playing (MediaControls). Heard as the screen goes off, and checked again as Android stops
+    // the activity, which it does as the phone locks.
+    private var screenOff: BroadcastReceiver? = null
+
+    private fun hearScreenOff(inPip: Boolean) {
+        if (inPip && screenOff == null) {
+            val heard = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    if (intent.action == Intent.ACTION_SCREEN_OFF) pauseIfLocked()
+                }
+            }
+            try {
+                val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+                if (Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(heard, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    registerReceiver(heard, filter)
+                }
+                screenOff = heard
+            } catch (e: Exception) {
+                // Checked in onStop alone.
+            }
+        } else if (!inPip) {
+            screenOff?.let {
+                try {
+                    unregisterReceiver(it)
+                } catch (e: Exception) {
+                    // Already gone.
+                }
+            }
+            screenOff = null
+        }
+    }
+
+    private fun pauseIfLocked() {
+        if (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode || isTv()) return
+        val power = getSystemService(POWER_SERVICE) as android.os.PowerManager
+        val keyguard = getSystemService(KEYGUARD_SERVICE) as android.app.KeyguardManager
+        if (power.isInteractive && !keyguard.isKeyguardLocked) return
+        media?.pauseUnlessKept()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        pauseIfLocked()
     }
 
     private fun brightness(): Double {

@@ -292,23 +292,29 @@ Map<String, CreditHit>? creditHits(String query) {
   final words = _searchWords(query);
   if (words.isEmpty) return const {};
   final key = '${identityHashCode(p.db)}|${words.join(' ')}';
-  if (_creditHits.containsKey(key)) return _creditHits[key];
+  if (_creditHits[key] case final found?) return found;
+  // The search waited for now: one typed over before its answer came needn't build the page again.
+  _creditLatest = key;
+  if (_creditHits.containsKey(key)) return null;
   if (_creditHits.length > 40) _creditHits.clear();
   _creditHits[key] = null;
   final path = p.path;
   Isolate.run(() => creditHitsIn(path, words)).then(
     (found) {
+      // Kept all the same, for the words typed back to it.
       _creditHits[key] = found;
-      creditSearches.value++;
+      if (key == _creditLatest) creditSearches.value++;
     },
     onError: (Object _) {
       _creditHits[key] = const {};
       // A page waiting on creditsPending says what it has, rather than wait for good.
-      creditSearches.value++;
+      if (key == _creditLatest) creditSearches.value++;
     },
   );
   return null;
 }
+
+String? _creditLatest;
 
 // Whether the titles found through people for this search are still being looked for: a page
 // waits for them before it says nothing was found.

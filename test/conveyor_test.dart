@@ -1,10 +1,15 @@
+import 'dart:math';
+
 // A moving shelf can be pushed by hand, forwards and back, without losing or repeating titles.
+import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/access/access_screen.dart';
 import 'package:watcher/data/catalogue.dart' as data;
+import 'package:watcher/design/tap.dart' show touchDevice;
 import 'package:watcher/home/conveyor.dart';
+import 'package:watcher/home/poster_options.dart' show posterOptionsOpen;
 import 'package:watcher/home/shelves.dart';
 import 'package:watcher/home/widgets.dart' show PosterCard;
 import 'package:watcher/shell/router.dart';
@@ -22,7 +27,13 @@ data.Title film(int i) => data.Title(
   poster: null,
 );
 
-Widget shelfOf(int count, Trail trail, {ValueChanged<data.Title>? onOpen}) => MaterialApp(
+Widget shelfOf(
+  int count,
+  Trail trail, {
+  ValueChanged<data.Title>? onOpen,
+  bool bleed = false,
+  int direction = 1,
+}) => MaterialApp(
   home: Scaffold(
     body: SingleChildScrollView(
       child: Conveyor(
@@ -32,7 +43,8 @@ Widget shelfOf(int count, Trail trail, {ValueChanged<data.Title>? onOpen}) => Ma
           rows: [for (var i = 0; i < count; i++) film(i)],
         ),
         seen: {},
-        direction: 1,
+        direction: direction,
+        bleed: bleed,
         trail: trail,
         onOpen: onOpen ?? (_) {},
         onHead: null,
@@ -270,6 +282,77 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('a card glides at an even pace, also as cards go out and come in', (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(40, trail));
+    // Up to speed first (it eases in).
+    for (var i = 0; i < 60; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    // Followed frame by frame across several cards leaving: never a jump, never a stop.
+    final steps = <double>[];
+    for (final name in ['Film 2', 'Film 3', 'Film 4']) {
+      final card = find.text(name);
+      if (card.evaluate().isEmpty) continue;
+      var x = tester.getTopLeft(card.last).dx;
+      for (var i = 0; i < 400; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        if (card.evaluate().isEmpty) break;
+        final now = tester.getTopLeft(card.last).dx;
+        steps.add(now - x);
+        x = now;
+      }
+    }
+    expect(steps.length, greaterThan(300));
+    // 26 px a second at 16 ms a frame: about 0.42 px, every frame, the same way.
+    final pace = steps.map((s) => s.abs()).reduce(max);
+    expect(pace, lessThan(1.0), reason: 'largest step ${steps.map((s) => s.abs()).reduce(max)}');
+    expect(steps.where((s) => s == 0).length, lessThan(steps.length ~/ 20), reason: 'stood still');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  // Home's shelves reach out to the window's edges, their first card's lead before 0: a card going
+  // out once jumped every card on by that lead.
+  for (final direction in [1, -1]) {
+    testWidgets('an edge-to-edge shelf glides on as a card goes out (direction $direction)', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final trail = Trail();
+      addTearDown(trail.dispose);
+      await tester.pumpWidget(shelfOf(40, trail, bleed: true, direction: direction));
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      // Every card on the shelf, frame by frame, by its title: none ever leaps.
+      Map<String, double> places() => {
+        for (final e in find.byType(PosterCard).evaluate())
+          (e.widget as PosterCard).movie.slug: tester.getTopLeft(find.byWidget(e.widget)).dx,
+      };
+      final steps = <double>[];
+      var was = places();
+      // Long enough for two cards to go out.
+      for (var i = 0; i < 1000; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        final now = places();
+        for (final slug in now.keys) {
+          if (was[slug] case final x?) steps.add(now[slug]! - x);
+        }
+        was = now;
+      }
+      expect(steps.length, greaterThan(5000));
+      final largest = steps.map((s) => s.abs()).reduce(max);
+      expect(largest, lessThan(1.0), reason: 'largest step $largest');
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
   testWidgets('a card sliding out rebuilds no other card on the shelf', (tester) async {
     tester.view.physicalSize = const Size(1280, 720);
     tester.view.devicePixelRatio = 1;
@@ -483,6 +566,150 @@ void main() {
       expect(shownTitles(tester).intersection(left), hasLength(greaterThan(left.length - 2)));
       await tester.pumpWidget(const SizedBox());
     });
+  });
+
+  // The left edge of a card now on the shelf, by its title.
+  double leftOf(WidgetTester tester, String title) => tester.getTopLeft(find.text(title).first).dx;
+
+  Future<void> run(WidgetTester tester, int frames) async {
+    for (var i = 0; i < frames; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+  }
+
+  testWidgets('a finger scrolling the page past a shelf lets it go on; a tap holds it', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    // A phone: nothing hovers.
+    touchDevice.value = true;
+    addTearDown(() => touchDevice.value = false);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(40, trail));
+    await run(tester, 40);
+    final title = shownTitles(tester).first;
+    final finger = await tester.startGesture(
+      tester.getCenter(find.byType(Conveyor)),
+      kind: PointerDeviceKind.touch,
+    );
+    // Down, perhaps a tap: held.
+    var x = leftOf(tester, title);
+    await run(tester, 20);
+    expect(leftOf(tester, title), x, reason: 'a finger resting holds it');
+    // Off upright past the slop: scrolling the page, so it goes on, the finger still down.
+    await finger.moveBy(const Offset(0, 40));
+    await run(tester, 40);
+    expect(leftOf(tester, title), lessThan(x), reason: 'a page scroll lets it go');
+    // Lifted: no rest after a scroll.
+    await finger.up();
+    x = leftOf(tester, title);
+    await run(tester, 20);
+    expect(leftOf(tester, title), lessThan(x), reason: 'no rest after a scroll');
+    // A tap: it rests a moment after the finger lifts.
+    await tester.tapAt(tester.getCenter(find.byType(Conveyor)), kind: PointerDeviceKind.touch);
+    x = leftOf(tester, title);
+    await run(tester, 20);
+    expect(leftOf(tester, title), x, reason: 'resting after a tap');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('after standing still a shelf comes back up to speed gently', (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(40, trail));
+    await run(tester, 60);
+    final title = shownTitles(tester).first;
+    var x = leftOf(tester, title);
+    await run(tester, 6);
+    final full = x - leftOf(tester, title);
+    expect(full, greaterThan(0));
+    posterOptionsOpen.value = true;
+    await run(tester, 10);
+    posterOptionsOpen.value = false;
+    await tester.pump();
+    x = leftOf(tester, title);
+    await run(tester, 6);
+    final first = x - leftOf(tester, title);
+    expect(first, lessThan(full * 0.5), reason: 'not straight back to full speed');
+    await run(tester, 30);
+    x = leftOf(tester, title);
+    await run(tester, 6);
+    expect(x - leftOf(tester, title), closeTo(full, 0.5), reason: 'back to its own speed');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'the trail is drawn at most every 300 ms, and while dragged only as its band runs out',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final trail = Trail();
+      addTearDown(trail.dispose);
+      await tester.pumpWidget(shelfOf(200, trail));
+      await run(tester, 2);
+      var draws = trail.draws;
+      expect(draws, greaterThan(0));
+      // Dragged a little way past a card's edge: the old trail slides, nothing is drawn.
+      final finger = await tester.startGesture(
+        tester.getCenter(find.byType(Conveyor)),
+        kind: PointerDeviceKind.touch,
+      );
+      for (var i = 1; i <= 5; i++) {
+        await finger.moveBy(const Offset(-12, 0), timeStamp: Duration(milliseconds: 16 * i));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(trail.draws, draws, reason: 'not for a short drag');
+      // Dragged along many cards: drawn again only as its band runs out, not at every card.
+      for (var i = 6; i <= 35; i++) {
+        await finger.moveBy(const Offset(-60, 0), timeStamp: Duration(milliseconds: 16 * i));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      final dragged = trail.draws - draws;
+      expect(dragged, inInclusiveRange(1, 15), reason: 'a band at a time over 1800 px');
+      // Let go fast: it flings on, then is drawn once it's come to rest.
+      draws = trail.draws;
+      await finger.up(timeStamp: const Duration(milliseconds: 16 * 36));
+      await run(tester, 200);
+      expect(trail.draws, greaterThan(draws), reason: 'drawn after');
+      // A card coming every few frames (a sideways wheel): drawn as the band runs out, not at
+      // every card, and never slid past its room.
+      draws = trail.draws;
+      final wheel = TestPointer(9, PointerDeviceKind.mouse)
+        ..hover(tester.getCenter(find.byType(Conveyor)));
+      for (var i = 0; i < 60; i++) {
+        await tester.sendEventToBinding(wheel.scroll(const Offset(40, 0)));
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(trail.shift.value.abs(), lessThanOrEqualTo(trail.room), reason: 'bare at $i');
+      }
+      expect(trail.draws - draws, inInclusiveRange(2, 15), reason: 'about a second of cards');
+      // Faster than a card a frame: drawn as often as it must be, the band never outrun.
+      for (var i = 0; i < 30; i++) {
+        await tester.sendEventToBinding(wheel.scroll(const Offset(200, 0)));
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(trail.shift.value.abs(), lessThanOrEqualTo(trail.room), reason: 'bare at $i');
+      }
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets("a moving shelf is counted as moving, and let go when it goes", (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    await tester.pumpWidget(shelfOf(40, trail));
+    await run(tester, 30);
+    expect(shelvesPacing, 1);
+    await tester.pumpWidget(const SizedBox());
+    expect(shelvesPacing, 0);
   });
 
   for (final keep in [true, false]) {

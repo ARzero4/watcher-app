@@ -868,9 +868,10 @@ class Tester extends ChangeNotifier {
 
   final Hosts? hosts;
   // Torrents are looked at by the helper (Torrents.peek), the first [peeks] of them side by
-  // side; none, where there's no helper.
+  // side; none, where there's no helper. Three on a phone or TV, where each swarm joined at once
+  // takes its share of a small processor, memory and radio.
   final Future<TorrentHealth?> Function(String url)? peek;
-  static const peeks = 6;
+  static int get peeks => Platform.isAndroid ? 3 : 6;
   final DateTime Function() now;
   final Future<Verdict> Function(TestOrder) _run;
   final _verdicts = <String, Verdict>{};

@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../android/host.dart';
 import '../design/stars.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
@@ -433,11 +434,12 @@ class _AccessScreenState extends State<AccessScreen> {
       ),
     );
     // Back: Escape, a remote's Back or a controller's B a step back; Android's Back too, through
-    // the route. On signing in, nothing to go back to, and Android's Back leaves as before.
+    // the route. On signing in, nothing to go back to: Android's Back puts Watcher in the
+    // background, as Home does, rather than closing it and ending its downloads.
     return PopScope(
-      canPop: mode == Mode.signIn,
+      canPop: mode == Mode.signIn && !Platform.isAndroid,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) back();
+        if (!didPop && !back() && Platform.isAndroid) unawaited(AndroidHost.toBack());
       },
       child: Focus(
         canRequestFocus: false,
@@ -1014,6 +1016,17 @@ class _Quiet extends StatelessWidget {
   final String label;
   final VoidCallback onTap;
 
+  Widget get link => Padding(
+    padding: const EdgeInsets.symmetric(vertical: Space.s1),
+    child: Text(
+      label,
+      style: textStyle(
+        size: TypeSize.fs15,
+        weight: 500,
+      ).copyWith(decoration: TextDecoration.underline, decorationColor: Tone.ruleStrong),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) => MouseRegion(
     cursor: SystemMouseCursors.click,
@@ -1021,16 +1034,10 @@ class _Quiet extends StatelessWidget {
       onTap: onTap,
       child: GestureDetector(
         onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: Space.s1),
-          child: Text(
-            label,
-            style: textStyle(
-              size: TypeSize.fs15,
-              weight: 500,
-            ).copyWith(decoration: TextDecoration.underline, decorationColor: Tone.ruleStrong),
-          ),
-        ),
+        // The whole target takes a finger's press, not only the words.
+        behavior: HitTestBehavior.opaque,
+        // A line of words is too small a target for a finger: 48 points round it on a phone.
+        child: bigTargets ? MinTarget(child: link) : link,
       ),
     ),
   );

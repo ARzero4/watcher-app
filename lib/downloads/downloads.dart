@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../data/safe_write.dart' show diskFull, writeSafely;
+import '../data/save_later.dart';
 import '../player/decoders.dart' show Decoders;
 import '../player/fast_lane.dart' show debridHost;
 import '../player/hosts.dart' show Hosts;
@@ -576,8 +577,14 @@ class _Saved {
     if (_failed case final text?) now(text);
   }
 
-  void soon(String text) {
+  // Counts the writes made at once: taken before text made away from the screen's thread, so a
+  // write at once made meanwhile isn't overtaken by the older text ([soon]'s [since]).
+  int get turn => _turn;
+  bool get writing => _writing;
+
+  void soon(String text, {int? since}) {
     if (_writing || text == _text) return;
+    if (since != null && since != _turn) return;
     _writing = true;
     final turn = _turn;
     // Not the .new that a write at once uses, which this could otherwise write into midway.
@@ -1024,9 +1031,118 @@ class Downloads extends ChangeNotifier {
   // Why everything was paused when it wasn't the viewer's doing (Android ended the downloads' time
   // in the background), shown on the Downloads page until they're resumed.
   String held = '';
-  // The network Android says the device is on, 'none' when there's none (setConnection); never
-  // said anywhere else.
+  // The network Android says the device is on, 'none' when there's none (setConnection). On a
+  // computer, 'none' once a download failed for no reason the host gave and [reachable] found no
+  // network, and 'up' again once it does, so retries aren't used up while a laptop sleeps or its
+  // Wi-Fi is down.
   String _connection = '';
+
+  // A computer's check that the network is there at all (app.dart sets it; tests and Android
+  // leave it null): true when the service or the download's own host takes a connection.
+  Future<bool> Function(Uri? download)? reachable;
+  Timer? _probing;
+  bool _probeBusy = false;
+  Uri? _probeAt;
+
+  // A download failed with no reason from the host: on a computer, the network is looked at, and
+  // without one everything waits for it (setConnection), its try given back.
+  void _lookAtConnection(Download d) {
+    final ask = reachable;
+    if (ask == null || Platform.isAndroid || !online) return;
+    final at = Uri.tryParse(d.url);
+    _probeAt = at != null && at.hasAuthority ? at : _probeAt;
+    unawaited(() async {
+      bool up;
+      try {
+        up = await ask(_probeAt);
+      } on Object {
+        up = true;
+      }
+      if (up || !online) return;
+      setConnection('none');
+      _probeUntilBack();
+    }());
+  }
+
+  // Watcher itself can't reach its service (app.dart's offline): on a computer, the network is
+  // looked at, as for a failed download; back in reach, downloads go again.
+  void serviceReached(bool reached) {
+    if (reachable == null || Platform.isAndroid) return;
+    if (reached) {
+      _probing?.cancel();
+      _probing = null;
+      if (!online) setConnection('up');
+      return;
+    }
+    if (!online) return;
+    // Only once a download's own host is known to knock on as well: with only Watcher's service
+    // to ask, the service being down (or blocked) would stop downloads whose hosts still answer.
+    if (_probeAt == null) return;
+    final ask = reachable!;
+    unawaited(() async {
+      bool up;
+      try {
+        up = await ask(_probeAt);
+      } on Object {
+        up = true;
+      }
+      if (up || !online) return;
+      setConnection('none');
+      _probeUntilBack();
+    }());
+  }
+
+  // Every 15 seconds until the network answers again.
+  void _probeUntilBack() {
+    final ask = reachable;
+    if (ask == null) return;
+    _probing ??= Timer.periodic(const Duration(seconds: 15), (_) async {
+      if (_probeBusy) return;
+      _probeBusy = true;
+      try {
+        if (!await ask(_probeAt)) return;
+      } on Object {
+        return;
+      } finally {
+        _probeBusy = false;
+      }
+      _probing?.cancel();
+      _probing = null;
+      setConnection('up');
+    });
+  }
+
+  // For the Downloads page, so it isn't built whole every second while films download: [shape]
+  // changes when what's listed, or how (a state, an error, the connection), changes; [moved] at
+  // every change, the progress included, for the parts of rows that show it.
+  final shape = ValueNotifier<int>(0);
+  final moved = ValueNotifier<int>(0);
+  int _shapeWas = 0;
+
+  int _shapeNow() => Object.hash(
+    Object.hashAll([
+      for (final d in items)
+        Object.hash(d.id, d.state, d.error, d.cause, d.label, d.title, d.file, d.finding),
+    ]),
+    items.length,
+    held,
+    online,
+    mayDownload,
+    vpnMetered,
+    folder,
+    mobileData,
+  );
+
+  @override
+  void notifyListeners() {
+    final now = _shapeNow();
+    if (now != _shapeWas) {
+      _shapeWas = now;
+      shape.value++;
+    }
+    moved.value++;
+    super.notifyListeners();
+  }
 
   // How long a failed download waits before it's tried again by itself, the first, second and
   // third time. A link that stopped working, a refusal, a full disk or a changed film isn't.
@@ -1166,21 +1282,47 @@ class Downloads extends ChangeNotifier {
   // A download that failed this soon before the connection went is taken to have failed for that.
   static const _droppedWithin = Duration(minutes: 1);
 
-  // A full disk or a locked file leaves the list in memory: downloads carry on regardless.
+  // A full disk or a locked file leaves the list in memory: downloads carry on regardless, and
+  // the write is tried again by itself (SaveLater). Written a moment after a change, away from
+  // the screen's thread (made in a thread of its own when the list is long), once however many
+  // changes came meanwhile; at once as the app goes to the background (main.dart, as every
+  // SaveLater is) and as it closes ([flushList]).
   void save() {
-    if (!_unread) _saved.now(_listText());
+    if (!_unread) _list.soon();
   }
 
-  late final _saved = _Saved(file);
+  late final _list = SaveLater(
+    file,
+    _listData,
+    restart: false,
+    // A long list, or one with many parts, is made into text in a thread of its own.
+    size: () => items.length >= 30 ? _largeList : items.fold(0, (n, d) => n + d.parts.length),
+    large: _largeList,
+  );
+  static const _largeList = 400;
 
-  // As the app closes: a write of the list that failed is tried once more.
-  void flushList() => _saved.flush();
+  // As the app closes: whatever is waiting is written now.
+  void flushList() => _list.flushNow();
 
-  String _listText() => jsonEncode({
+  @visibleForTesting
+  Future<void> flushListSoon() => _list.flush();
+
+  Map<String, Object?> _listData() => {
     'items': items.map((d) => d.toJson()).toList(),
     'settings': {'folder': folder, 'mobileData': mobileData.name},
     'held': held,
-  });
+  };
+
+  // The progress saved every few seconds, the same way, only when some download moved on.
+  int? _progressMark;
+
+  void _saveProgress() {
+    if (_unread) return;
+    final mark = Object.hash(items.length, Object.hashAll([for (final d in items) d.received]));
+    if (mark == _progressMark) return;
+    _progressMark = mark;
+    _list.soon();
+  }
 
   void setSettings({String? folder, MobileData? mobileData}) {
     if (folder != null && folder != this.folder) {
@@ -1970,7 +2112,7 @@ class Downloads extends ChangeNotifier {
     }
     // The progress, every few seconds, away from the screen's thread and only when it changed.
     if (++_ticks % 5 == 0) {
-      if (!_unread) _saved.soon(_listText());
+      _saveProgress();
       for (final job in _jobs.values) {
         for (final (span, note) in job.tracks) {
           note.soon(jsonEncode(span.toJson()));
@@ -2137,6 +2279,7 @@ class Downloads extends ChangeNotifier {
           ..error = '';
       } else if (d.cause.isEmpty) {
         _tryLater(d);
+        _lookAtConnection(d);
       }
     } finally {
       // A paused torrent stays with the helper, to carry on; a finished or failed one goes.
@@ -3376,6 +3519,7 @@ class Downloads extends ChangeNotifier {
   void dispose() {
     _ticker.cancel();
     _rereading?.cancel();
+    _probing?.cancel();
     for (final t in _retries.values) {
       t.cancel();
     }
@@ -3383,8 +3527,10 @@ class Downloads extends ChangeNotifier {
       job.stop();
     }
     save();
-    // Gone: nothing is tried again.
-    _saved._written();
+    // Written now, and then let go: nothing is tried again.
+    _list
+      ..flushNow()
+      ..file = null;
     super.dispose();
   }
 }

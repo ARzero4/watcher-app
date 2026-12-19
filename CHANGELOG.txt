@@ -3,6 +3,47 @@ What's new in Watcher
 Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
 
 
+1.0.32  (19 December)
+
+- Search finds films by what they're about: type time travel, sci fi, post apocalyptic, zombie or
+  heist and the matching films come up after any titles by that name.
+- Home's shelves glide without jumping: cards no longer leap ahead each time one slides out, the
+  glow behind them no longer changes all at once, and the shelves' ends fade cleanly with no
+  stripes.
+- No more thin line under the picture at the top of Home while scrolling.
+- Phones choose their own refresh rate again outside films, as before 1.0.31.
+- Player: skipping no longer brings up the controls, pausing stops the next-episode countdown,
+  Back leaves a playing film on older TV boxes, arrow keys no longer skip twice, and zoom resets
+  in the small window.
+- TV: a clear focus ring, search no longer traps the remote, the keyboard opens only when you
+  press OK on a box, and season lists open on screen.
+- Smoother on phones: saving while you watch, the downloads list, filters, title pages and picture
+  loading no longer hold up the screen.
+- Signing out stops all background work, including new-episode alerts; a failed update no longer
+  downloads again each time and Not now sticks; posters come back after a session lapses.
+
+
+1.0.31  (18 December)
+
+- Home's shelves glide on phones: a finger scrolling the page no longer stops them, they ease
+  back to speed, and Home works out its own shelves without freezing the screen. Phones run at
+  their screen's full refresh rate.
+- Films match the screen's frame rate on phones and tablets too (120 Hz for a 24 fps film), and
+  go back to full rate after.
+- The player's controls hide by themselves a few seconds after a film starts, also when you
+  haven't touched anything, and no longer pop up when Watcher moves to another copy.
+- Lighter on phones and TVs: no blur behind the top bar on Android, lighter shelf trails, saving
+  and search off the screen's thread, less memory on TV boxes.
+- Player: recovers at once from Wi-Fi to mobile data, Blu-ray subtitles that can't show on a
+  phone fall back to text ones, copy switches no longer stall on TVs, a film in the small window
+  pauses when the phone is locked, and Clearer voices no longer clicks.
+- New-episode alerts arrive with Watcher closed, for episodes in the catalogue on the phone.
+- On a computer: downloads wait out lost Wi-Fi instead of giving up, settings are saved when
+  Windows shuts down, and touchscreens get finger-sized buttons.
+- Settings lists scroll on phones with large text, and Back on the start screens no longer
+  closes Watcher.
+
+
 1.0.30  (17 December)
 
 - Films start sooner and rarely sit on a black screen: when a copy fails, the next ones are

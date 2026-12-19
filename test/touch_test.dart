@@ -248,8 +248,18 @@ void main() {
     expect(tester.getSize(find.byKey(const Key('wide'))).width, 800);
 
     bigTargets = false;
+    touchDevice.value = false;
     await tester.pumpWidget(_frame(_hoverable()));
     expect(find.byType(MinTarget), findsNothing, reason: 'desktops are unchanged');
+    // A computer's touch screen in use: a finger's targets there too, and back off with the
+    // mouse.
+    if (Platform.isAndroid || Platform.isIOS) return;
+    touchDevice.value = true;
+    await tester.pump();
+    expect(find.byType(MinTarget), findsOneWidget, reason: 'a touch laptop under touch');
+    touchDevice.value = false;
+    await tester.pump();
+    expect(find.byType(MinTarget), findsNothing, reason: 'the mouse back');
   });
 
   testWidgets('back closes a dialog, then an open menu, then goes back, then leaves', (

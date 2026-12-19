@@ -1,9 +1,9 @@
 // Notifications on an Android phone or tablet (a TV doesn't show Watcher's), asked for only right
 // after something that needs them: Notify on a series, or a download. Never
 // at the start or in the background. Watcher first says why in a short sheet: Allow brings
-// Android's own question, Not now leaves it. Asked once on this device whatever the answer; after
-// that, Settings shows a line while they're off, which opens Android's page for them. Following
-// and downloading work the same either way.
+// Android's own question (and Android remembers its answer), Not now leaves it for a month, after
+// which the sheet may come once more. Meanwhile Settings shows a line while they're off, which
+// opens Android's page for them. Following and downloading work the same either way.
 import 'dart:async';
 import 'dart:io';
 
@@ -30,7 +30,9 @@ class NotifyAsk {
     Future<String?> Function()? ask,
     Future<bool> Function()? openSettings,
     bool Function()? offered,
-  }) : _memory = memory ?? _kept,
+    DateTime Function()? clock,
+  }) : _clock = clock ?? DateTime.now,
+       _memory = memory ?? _kept,
        _state = state ?? AndroidHost.notifications,
        _ask = ask ?? AndroidHost.askNotifications,
        _open = openSettings ?? AndroidHost.notificationSettings,
@@ -46,6 +48,10 @@ class NotifyAsk {
   final Future<String?> Function() _ask;
   final Future<bool> Function() _open;
   final bool Function() _offered;
+  final DateTime Function() _clock;
+
+  // How long Not now holds before the sheet may come again.
+  static const notNowFor = Duration(days: 30);
 
   // False while Android says Watcher's notifications don't show; true until known.
   final on = ValueNotifier<bool>(true);
@@ -72,19 +78,38 @@ class NotifyAsk {
 
   bool? _asked;
 
+  // When Not now was answered, while it holds: the sheet may come again once it's [notNowFor]
+  // old. A file from before Not now was told apart (only a date) counts as one.
+  DateTime? _notNowAt;
+
   Future<bool> asked() async {
-    if (_asked case final known?) return known;
+    if (_asked case final known?) {
+      if (!known) return false;
+      final at = _notNowAt;
+      return at == null || _clock().difference(at) < notNowFor;
+    }
     try {
-      return _asked = (await _memory()).existsSync();
+      final file = await _memory();
+      if (!file.existsSync()) return _asked = false;
+      final said = file.readAsStringSync().trim();
+      _asked = true;
+      if (!said.startsWith('allow')) {
+        _notNowAt = DateTime.tryParse(said.replaceFirst('later ', '')) ?? DateTime(2000);
+      }
+      return await asked();
     } on Object {
       return _asked = false;
     }
   }
 
-  Future<void> _remember() async {
+  Future<void> _remember({required bool allowed}) async {
+    final now = _clock();
     _asked = true;
+    _notNowAt = allowed ? null : now;
     try {
-      (await _memory()).writeAsStringSync('${DateTime.now().toIso8601String()}\n');
+      (await _memory()).writeAsStringSync(
+        '${allowed ? 'allow' : 'later'} ${now.toIso8601String()}\n',
+      );
     } on Object {
       // Remembered until Watcher closes.
     }
@@ -106,7 +131,7 @@ class NotifyAsk {
       on.value = now.on;
       if (now.on || !now.canAsk || await asked() || !context.mounted) return;
       final allow = await showNotifyWhy(context, why);
-      await _remember();
+      await _remember(allowed: allow == true);
       if (allow == true) unawaited(_askAndroid());
     } finally {
       _busy = false;

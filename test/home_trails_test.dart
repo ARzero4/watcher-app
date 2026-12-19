@@ -12,7 +12,7 @@ import 'package:watcher/design/tokens.dart';
 import 'package:watcher/home/conveyor.dart';
 import 'package:watcher/home/home_page.dart' show homeShelves;
 import 'package:watcher/home/shelves.dart';
-import 'package:watcher/home/widgets.dart' show PosterCard;
+import 'package:watcher/home/widgets.dart' show PosterCard, posterPixels;
 import 'package:watcher/player/mini_player.dart';
 import 'package:watcher/shell/router.dart';
 
@@ -174,7 +174,7 @@ void main() {
       tester,
     ) async {
       await sized(tester, size);
-      posters(0, 200, cardWidth(size.width).round());
+      posters(0, 200, posterPixels(cardWidth(size.width), 1));
       posters(500, 505, stillWidth.round());
       final shelves = home();
       await tester.pumpWidget(page(shelves, watching: films(500, 5)));
@@ -219,7 +219,7 @@ void main() {
     tester,
   ) async {
     await sized(tester, const Size(1366, 2400));
-    final px = cardWidth(1366).round();
+    final px = posterPixels(cardWidth(1366), 1);
     final later = Completer<void>();
     // Your own shelves' posters still on their way; the catalogue's already decoded.
     posters(0, 60, px, later: later);
@@ -234,7 +234,8 @@ void main() {
     );
     await frames(tester);
     later.complete();
-    await frames(tester);
+    // A trail is drawn again at most every 300 ms (conveyor.dart's _redrawEvery).
+    await frames(tester, 25);
     for (final id in ['like', 'new', 'popular', 'drama', 'comedy']) {
       final c = tester.widget<Conveyor>(conveyorOf(id));
       drawnAt(tester, c.trail, conveyorOf(id), id);

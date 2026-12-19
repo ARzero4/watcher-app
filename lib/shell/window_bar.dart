@@ -256,6 +256,7 @@ class WindowMemory with WindowListener {
     if (Platform.isWindows) {
       _screen.setMethodCallHandler((call) async {
         if (call.method == 'changed') memory.later();
+        if (call.method == 'sessionEnding') _endSession();
       });
     }
   }
@@ -352,6 +353,19 @@ final appClosing = ValueNotifier<bool>(false);
 Future<bool> Function()? mayClose;
 Future<void> Function()? whenClosed;
 
+// Windows is signing out or shutting down (the runner says so just before it closes the window):
+// nobody is there to answer "This stops a download", and no update is installed now, so the
+// close goes straight to saving.
+bool sessionEnding = false;
+// Done once it is: a close waiting on the question (asked before the session began to end) goes
+// on to saving without its answer, as nobody will give one.
+final _sessionEnds = Completer<bool>();
+
+void _endSession() {
+  sessionEnding = true;
+  if (!_sessionEnds.isCompleted) _sessionEnds.complete(true);
+}
+
 Future<void> saveBeforeClosing(Future<void> Function() save) async {
   if (!_ownButtons && !Platform.isMacOS) return;
   await windowManager.setPreventClose(true);
@@ -368,10 +382,10 @@ class _SaveOnClose with WindowListener {
   Future<void> onWindowClose() async {
     if (closing) return;
     closing = true;
-    if (mayClose case final ask?) {
+    if (mayClose case final ask? when !sessionEnding) {
       var go = true;
       try {
-        go = await ask();
+        go = await Future.any([ask(), _sessionEnds.future]);
       } on Object {
         // Closed as asked.
       }
@@ -397,7 +411,7 @@ class _SaveOnClose with WindowListener {
       // Closed anyway: the change goes with the next start.
     }
     try {
-      await whenClosed?.call();
+      if (!sessionEnding) await whenClosed?.call();
     } on Object {
       // Nothing to install, or it couldn't start: Watcher closes as usual.
     }

@@ -328,6 +328,32 @@ class Catalogue {
     }
   }
 
+  // Every title's details as text, by slug, unpacked one at a time: for reading the whole
+  // catalogue once on another thread (themes.dart's index). One that can't be read is passed by.
+  // Read a row at a time, not all at once: the details of every title are a large part of the
+  // file, too much to hold together on a phone.
+  Iterable<(String, String)> records() sync* {
+    final statement = db.prepare(
+      packed ? 'SELECT slug, packed AS record FROM details' : 'SELECT slug, record FROM details',
+    );
+    try {
+      final rows = statement.selectCursor();
+      while (rows.moveNext()) {
+        final r = rows.current;
+        final value = r['record'];
+        final String text;
+        try {
+          text = value is Uint8List ? unpack(value, _words) : value as String;
+        } on Object {
+          continue;
+        }
+        yield (r['slug'] as String, text);
+      }
+    } finally {
+      statement.close();
+    }
+  }
+
   String? _meta(String key) {
     final found = db.select('SELECT value FROM meta WHERE key = ?', [key]);
     return found.isEmpty ? null : found.first['value'] as String?;

@@ -73,8 +73,12 @@ class _DownloadsPageState extends State<DownloadsPage> {
   Widget build(BuildContext context) {
     final d = widget.downloads ?? app.downloads;
     final router = widget.router;
+    // Built again when what's listed changes, not every second a download moves: the parts that
+    // show progress follow it themselves (Downloads.moved).
     return ListenableBuilder(
-      listenable: d,
+      listenable: widget.downloads == null
+          ? Listenable.merge([d.shape, app.store, app.catalogueChanged])
+          : d.shape,
       builder: (context, _) {
         final width = MediaQuery.sizeOf(context).width;
         final g = gutter(width);
@@ -86,7 +90,6 @@ class _DownloadsPageState extends State<DownloadsPage> {
         final watched = widget.downloads == null
             ? d.watched(app.store.finished)
             : const <Download>[];
-        final summary = downloadsSummary(d);
         // "All" only when there's more than one to act on. Anything stopped is started again
         // first; once all are going, they can all be paused.
         final many = going.length > 1;
@@ -162,15 +165,21 @@ class _DownloadsPageState extends State<DownloadsPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                PageHeading(
-                  title: 'Downloads',
-                  aside: phone || d.items.isEmpty ? null : summary,
-                  bottom: d.items.isEmpty ? Space.s8 : Space.s6,
-                  intro: phone && d.items.isNotEmpty
-                      ? Intro([summary, held].where((s) => s.isNotEmpty).join('. '))
-                      : held.isEmpty
-                      ? null
-                      : Intro(held),
+                ListenableBuilder(
+                  listenable: d.moved,
+                  builder: (context, _) {
+                    final summary = downloadsSummary(d);
+                    return PageHeading(
+                      title: 'Downloads',
+                      aside: phone || d.items.isEmpty ? null : summary,
+                      bottom: d.items.isEmpty ? Space.s8 : Space.s6,
+                      intro: phone && d.items.isNotEmpty
+                          ? Intro([summary, held].where((s) => s.isNotEmpty).join('. '))
+                          : held.isEmpty
+                          ? null
+                          : Intro(held),
+                    );
+                  },
                 ),
                 if (d.items.isEmpty)
                   Padding(
@@ -363,25 +372,51 @@ class _ShowState extends State<_Show> {
     final movie = widget.movie;
     final downloads = widget.downloads;
     final narrow = phoneLayout(MediaQuery.sizeOf(context));
-    final running = items.where((d) => d.state == DownloadState.downloading).length;
-    final size = items.fold(0, (n, d) => n + (d.total > 0 ? d.total : d.received));
     final seasons = <int, List<Download>>{};
     for (final d in items) {
       seasons.putIfAbsent(_number(d).$1, () => []).add(d);
     }
     final bySeason = seasons.length > 1 || (movie?.seasons ?? 1) > 1;
-    final finished = items.where((d) => d.state == DownloadState.done).length;
-    final summary = [
-      _count(items.length, 'episode'),
-      if (finished > 0 && finished < items.length) '$finished done',
-      if (size > 0) bytes(size),
-      if (running > 0) '$running downloading',
-    ].join(', ');
-    // Together, the episodes' progress so far.
-    final share = items.isEmpty
-        ? 0.0
-        : items.fold(0.0, (n, d) => n + (d.state == DownloadState.done ? 1 : d.progress)) /
-              items.length;
+    // The line under the show's name and its bar, following the episodes' progress by
+    // themselves (Downloads.moved) rather than the whole show built again each second.
+    Widget progress(BuildContext context, Widget? _) {
+      final running = items.where((d) => d.state == DownloadState.downloading).length;
+      final size = items.fold(0, (n, d) => n + (d.total > 0 ? d.total : d.received));
+      final finished = items.where((d) => d.state == DownloadState.done).length;
+      final summary = [
+        _count(items.length, 'episode'),
+        if (finished > 0 && finished < items.length) '$finished done',
+        if (size > 0) bytes(size),
+        if (running > 0) '$running downloading',
+      ].join(', ');
+      // Together, the episodes' progress so far.
+      final share = items.isEmpty
+          ? 0.0
+          : items.fold(0.0, (n, d) => n + (d.state == DownloadState.done ? 1 : d.progress)) /
+                items.length;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            summary,
+            style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
+          ),
+          if (finished < items.length)
+            Padding(
+              padding: const EdgeInsets.only(top: Space.s2),
+              child: SizedBox(
+                height: 4,
+                child: LinearProgressIndicator(
+                  value: share,
+                  backgroundColor: Tone.rule,
+                  color: Tone.print,
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
     // Pausing and resuming are the page's (Pause all, Resume all) or each episode's; the show
     // keeps Remove all behind its "⋯", where a swipe on a phone also does it.
     final more = IconBox(
@@ -431,22 +466,7 @@ class _ShowState extends State<_Show> {
                     ],
                   ),
                 ),
-                Text(
-                  summary,
-                  style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.4),
-                ),
-                if (finished < items.length)
-                  Padding(
-                    padding: const EdgeInsets.only(top: Space.s2),
-                    child: SizedBox(
-                      height: 4,
-                      child: LinearProgressIndicator(
-                        value: share,
-                        backgroundColor: Tone.rule,
-                        color: Tone.print,
-                      ),
-                    ),
-                  ),
+                ListenableBuilder(listenable: downloads.moved, builder: progress),
               ],
             ),
           ),
@@ -551,8 +571,8 @@ Future<bool?> _askRemove(
   builder: (context) => Center(
     child: Container(
       width: 400,
-      margin: const EdgeInsets.symmetric(horizontal: Space.s4),
-      padding: const EdgeInsets.all(Space.s6),
+      margin: const EdgeInsets.all(Space.s4),
+      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: Tone.surface2,
         borderRadius: BorderRadius.circular(8),
@@ -560,48 +580,53 @@ Future<bool?> _askRemove(
       ),
       child: Material(
         type: MaterialType.transparency,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(question, style: textStyle(size: TypeSize.fs21, weight: 600)),
-            const SizedBox(height: Space.s3),
-            Text(
-              !done
-                  ? 'What has downloaded so far is deleted.'
-                  : !keep
-                  ? (many
-                        ? 'The episodes are deleted from this device.'
-                        : 'It’s deleted from this device.')
-                  : many
-                  ? 'You can keep the files in their folders, or delete them from this device.'
-                  : 'You can keep the file in its folder, or delete it from this device.',
-              style: textStyle(color: Tone.silver),
-            ),
-            const SizedBox(height: Space.s6),
-            DialogButtons(
-              children: [
-                // On a TV, the remote starts on the choice that changes nothing.
-                _FocusFirst(
-                  child: DialogButton(label: 'Cancel', onTap: () => Navigator.of(context).pop()),
-                ),
-                if (keep)
-                  DialogButton(
-                    label: many ? 'Keep the files' : 'Keep the file',
-                    onTap: () => Navigator.of(context).pop(false),
+        // Scrolls when it's taller than the screen: a phone held sideways with large text had the
+        // buttons run off its bottom.
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(Space.s6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(question, style: textStyle(size: TypeSize.fs21, weight: 600)),
+              const SizedBox(height: Space.s3),
+              Text(
+                !done
+                    ? 'What has downloaded so far is deleted.'
+                    : !keep
+                    ? (many
+                          ? 'The episodes are deleted from this device.'
+                          : 'It’s deleted from this device.')
+                    : many
+                    ? 'You can keep the files in their folders, or delete them from this device.'
+                    : 'You can keep the file in its folder, or delete it from this device.',
+                style: textStyle(color: Tone.silver),
+              ),
+              const SizedBox(height: Space.s6),
+              DialogButtons(
+                children: [
+                  // On a TV, the remote starts on the choice that changes nothing.
+                  _FocusFirst(
+                    child: DialogButton(label: 'Cancel', onTap: () => Navigator.of(context).pop()),
                   ),
-                DialogButton(
-                  label: !keep
-                      ? 'Remove'
-                      : many
-                      ? 'Delete the files'
-                      : 'Delete the file',
-                  primary: true,
-                  onTap: () => Navigator.of(context).pop(true),
-                ),
-              ],
-            ),
-          ],
+                  if (keep)
+                    DialogButton(
+                      label: many ? 'Keep the files' : 'Keep the file',
+                      onTap: () => Navigator.of(context).pop(false),
+                    ),
+                  DialogButton(
+                    label: !keep
+                        ? 'Remove'
+                        : many
+                        ? 'Delete the files'
+                        : 'Delete the file',
+                    primary: true,
+                    onTap: () => Navigator.of(context).pop(true),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     ),
@@ -921,7 +946,8 @@ class _Row extends StatelessWidget {
     void play() => router.go(watchHref(d.slug, d.ep));
     // Under its season's heading, the season needn't be said again.
     final episode = d.label.replaceFirst(RegExp(r'^Season \d+, episode'), 'Episode');
-    final status = switch (d.state) {
+    // What it's doing, and its bar: followed as it moves (Downloads.moved), not with the row.
+    String status() => switch (d.state) {
       // Under "Downloaded", the size is all that's left to say.
       DownloadState.done => bytes(d.total),
       DownloadState.failed => d.error,
@@ -967,17 +993,25 @@ class _Row extends StatelessWidget {
           ),
         ],
         const SizedBox(height: Space.s2),
-        if (!done && d.state != DownloadState.failed)
-          Padding(
-            padding: const EdgeInsets.only(bottom: Space.s2),
-            child: _Bar(item: d),
-          ),
-        Text(
-          status,
-          style: textStyle(
-            size: TypeSize.fs13,
-            color: d.state == DownloadState.failed ? Tone.print : Tone.silver,
-            height: 1.4,
+        ListenableBuilder(
+          listenable: downloads.moved,
+          builder: (context, _) => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (!done && d.state != DownloadState.failed)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: Space.s2),
+                  child: _Bar(item: d),
+                ),
+              Text(
+                status(),
+                style: textStyle(
+                  size: TypeSize.fs13,
+                  color: d.state == DownloadState.failed ? Tone.print : Tone.silver,
+                  height: 1.4,
+                ),
+              ),
+            ],
           ),
         ),
       ],

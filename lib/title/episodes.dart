@@ -355,9 +355,13 @@ class _Row extends StatelessWidget {
         style: textStyle(color: Tone.silver),
       ),
     );
+    // Decoded at the size it's shown on this screen: 300 pixels was a blur on a sharp phone (128
+    // points at 3x is 384) and twice what a TV at 1x needs.
+    final stillWidth = narrow ? 112.0 : 128.0;
+    final stillPixels = (stillWidth * MediaQuery.devicePixelRatioOf(context)).round();
     final still = pictured
         ? SizedBox(
-            width: narrow ? 112 : 128,
+            width: stillWidth,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(4),
               child: Stack(
@@ -367,7 +371,11 @@ class _Row extends StatelessWidget {
                           aspectRatio: 16 / 9,
                           child: ColoredBox(color: Tone.rule),
                         )
-                      : Picture(url: '$_stills${e.still}.jpg', aspect: 16 / 9, decodeWidth: 300),
+                      : Picture(
+                          url: '$_stills${e.still}.jpg',
+                          aspect: 16 / 9,
+                          decodeWidth: stillPixels,
+                        ),
                   // How far it was watched, as Continue watching shows it.
                   if (watched != null)
                     Positioned(

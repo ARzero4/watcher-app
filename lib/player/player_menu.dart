@@ -152,13 +152,19 @@ class LastInput {
   static bool pointer = false;
   // Mouse buttons and fingers down right now, by pointer, with the device each is on.
   static final _down = <int, int>{};
-  static int get held => _down.length;
+  // Counted only while pointer events still come: a press whose release never arrived (the
+  // app left mid-touch, a window drag Windows took over) stops counting after a while, so it
+  // can't keep the player's controls up for good.
+  static int get held =>
+      DateTime.now().difference(_lastAt) > const Duration(seconds: 20) ? 0 : _down.length;
+  static DateTime _lastAt = DateTime.now();
   static bool _watching = false;
 
   static void watch() {
     if (_watching) return;
     _watching = true;
     GestureBinding.instance.pointerRouter.addGlobalRoute((e) {
+      _lastAt = DateTime.now();
       if (e is PointerDownEvent) {
         pointer = true;
         _down[e.pointer] = e.device;
@@ -625,7 +631,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
       onChange: (v) {
         change({'subSize': v.round()});
         // Subtitles mpv draws (picture and styled ones) at the same size.
-        unawaited(page.engine.set('sub-scale', '${v.round() / 100}'));
+        unawaited(page.scaleMpvSubtitles());
       },
       show: (v) => '${v.round()}%',
     ),
@@ -1072,8 +1078,9 @@ class _PlayerMenuState extends State<PlayerMenu> {
       borderRadius: phone
           ? const BorderRadius.vertical(top: Radius.circular(12))
           : BorderRadius.circular(10),
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+      // A phone's or TV's graphics chip redraws a blur under the panel every frame the film moves:
+      // there the panel is solid instead (lowPower).
+      child: _Frost(
         child: Container(
           width: phone ? phoneWide : menuWidth,
           constraints: BoxConstraints(
@@ -1082,7 +1089,9 @@ class _PlayerMenuState extends State<PlayerMenu> {
                 : (size.height - 120 - clear.vertical).clamp(0, 560),
           ),
           decoration: BoxDecoration(
-            color: const Color.fromRGBO(20, 20, 19, 0.92),
+            color: lowPower
+                ? const Color.fromRGBO(20, 20, 19, 0.97)
+                : const Color.fromRGBO(20, 20, 19, 0.92),
             border: Border.all(color: Tone.edgeTop),
             borderRadius: phone
                 ? const BorderRadius.vertical(top: Radius.circular(12))
@@ -1319,4 +1328,16 @@ class _Field extends StatelessWidget {
       ),
     ),
   );
+}
+
+// The blur behind the menu's panel, only where the graphics chip has room for it every frame.
+class _Frost extends StatelessWidget {
+  const _Frost({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => lowPower
+      ? child
+      : BackdropFilter(filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18), child: child);
 }

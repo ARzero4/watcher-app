@@ -302,9 +302,12 @@ class FastLane {
   // they take the rest of the home's connection; debrid hosts get 4 in all (_Host.ceiling).
   static int get mostAtOnce => !full ? 4 : 8;
   // Parts held in memory ahead of the player, and more while many connections are busy, so they
-  // all have work.
-  static int get ahead => Platform.isAndroid ? 10 : 12;
-  static int get mostAhead => !full ? ahead : (Platform.isAndroid ? 16 : 24);
+  // all have work. Fewer on a TV or a box short of memory ([small]).
+  static int get ahead => small ? 6 : (Platform.isAndroid ? 10 : 12);
+  static int get mostAhead => !full ? ahead : (small ? 8 : (Platform.isAndroid ? 16 : 24));
+  // A TV, or a device with little memory (design/tokens.dart's onTv and lowMemory), told to the
+  // lane's thread as it starts (lane_worker.dart): 12 to 16 MB of parts held there, not 32.
+  static bool small = false;
   // Parts brought in are also kept in a file on this device, up to this much a film, so the
   // player reading the film again (as it does when the audio or subtitle track changes: it goes
   // back to where it is and reads on) gets it from here, not from the host. The player keeps
@@ -413,6 +416,18 @@ class FastLane {
       _clients.remove(key)!.io.close();
       _clientUsed.remove(key);
     }
+  }
+
+  // The device moved to another network (Wi-Fi to mobile data): the connections kept to hosts
+  // went over the one before, and a request on one would wait out its 20 s read limit before
+  // the part was asked again. Every one is closed now, so the parts under way fail at once and
+  // are asked again from where they reached, over new connections.
+  static void networkMoved() {
+    for (final net in _clients.values) {
+      net.io.close(force: true);
+    }
+    _clients.clear();
+    _clientUsed.clear();
   }
 
   // Development only: every host's client counts as last asked for [ago], and they're swept.

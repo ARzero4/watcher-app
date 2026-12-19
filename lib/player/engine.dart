@@ -68,11 +68,13 @@ class Engine {
   // The player's own volume, 0 to 2 (volume_boost.dart).
   double get volume => prefs.number('appVolume').clamp(0.0, boostTop);
 
+  // Each catches anything: media_kit throws an AssertionError (not an Exception) at a player
+  // closed while the call waited its turn.
   Future<void> set(String name, String value) async {
     if (disposed) return;
     try {
       await native.setProperty(name, value);
-    } on Exception {
+    } on Object {
       // A setting this stream or build doesn't have shouldn't stop the film.
     }
   }
@@ -81,8 +83,19 @@ class Engine {
     if (disposed) return '';
     try {
       return await native.getProperty(name);
-    } on Exception {
+    } on Object {
       return '';
+    }
+  }
+
+  // One of mpv's commands; whether it was taken.
+  Future<bool> command(List<String> args) async {
+    if (disposed) return false;
+    try {
+      await native.command(args);
+      return true;
+    } on Object {
+      return false;
     }
   }
 
@@ -104,20 +117,55 @@ class Engine {
   // Android's own TV guidance suggest: generous on a computer, less on a phone, little on a TV,
   // and very little on a box with 1 GB. Under Android's Data Saver, only a little ahead: what's
   // fetched and never watched is data paid for.
+  //
+  // [rate]: the copy's bytes a second, where its size and length are known. A copy whose 30 s
+  // ([aheadSeconds]) don't fit in that store gets a larger one, up to [storeMost] for the device:
+  // a 4K film on a phone otherwise held under ten seconds, and stopped at the first slow moment.
+  // The store is never made smaller than the device's own for a copy of few bytes.
   static (int ahead, int behind) storeFor({
     required bool android,
     required bool tv,
     required bool low,
     bool dataSaver = false,
+    double? rate,
   }) {
-    final (ahead, behind) = low
+    var (ahead, behind) = low
         ? (24, 8)
         : tv
         ? (64, 16)
         : android
         ? (96, 24)
         : (512, 128);
-    return dataSaver ? (min(ahead, 32), min(behind, 8)) : (ahead, behind);
+    if (dataSaver) return (min(ahead, 32), min(behind, 8));
+    if (rate != null && rate > 0) {
+      final want = (rate * aheadSeconds / (1024 * 1024)).ceil();
+      ahead = max(ahead, min(want, storeMost(android: android, tv: tv, low: low)));
+    }
+    return (ahead, behind);
+  }
+
+  // How far ahead of the picture the store aims to hold, in seconds of the copy.
+  static const aheadSeconds = 30;
+
+  // The most a copy's bitrate may raise the store ahead to, in megabytes: a box with little
+  // memory keeps its own, a TV twice its own, a phone 192 MB. A computer's own is ample already.
+  static int storeMost({required bool android, required bool tv, required bool low}) => low
+      ? 24
+      : tv
+      ? 128
+      : android
+      ? 192
+      : 512;
+
+  // On a phone the store fills in bursts, letting the radio rest between them: once full, it's
+  // filled again only when this many seconds are left in it. A third of what it holds, between 10
+  // and 60 s, so a store holding a minute of a small copy isn't run down to its last ten seconds
+  // first, and one holding ten seconds of a 4K copy fills all the time. A computer keeps its store
+  // full (0). [held]: seconds the store holds of the copy, when its bitrate is known.
+  static int refillAt({required bool android, double? held}) {
+    if (!android) return 0;
+    if (held == null || held <= 0) return 10;
+    return (held / 3).round().clamp(10, 60);
   }
 
   // mpv's store on disk only grows (its file space is never reused), so it's used only for a
@@ -173,9 +221,11 @@ class Engine {
     }
     await _store(lane: true, live: false, bytes: null);
     await set('cache-secs', '7200');
-    // A phone fills its store in bursts, letting the radio rest between them; a computer keeps
-    // it full.
-    await set('demuxer-hysteresis-secs', Platform.isAndroid ? '10' : '0');
+    // Another network (Wi-Fi to mobile data, Data Saver turned on): the store is sized again for
+    // the film playing, mid-film too. Not for a player closed while this started: its dispose
+    // has run already, and a listener added after it kept the engine alive for good.
+    if (disposed) return;
+    network.addListener(_networkMoved);
     // The film starts on its first frames; after a pause to load, a few seconds come in before it
     // goes on, so one slow moment is one short wait rather than many stops a second apart.
     await set('cache-pause-initial', 'no');
@@ -289,13 +339,27 @@ class Engine {
   Future<void> applyVolume() async {
     if (disposed) return;
     final muted = prefs.get<bool>('muted');
-    if (!muted && boostDb(volume) != _boostDb) await _setFilters();
+    if (!muted && boostDb(volume) != _boostDb) await _setBoost();
     if (disposed) return;
     await player.setVolume(muted ? 0 : mpvVolumeFor(min(volume, 1.0) * fade * duck));
   }
 
-  // The boost in the filters now, in dB.
+  // The boost in the filters now, in dB, and whether its filter is in them (once there, it stays
+  // for this engine, at 0 dB under 100%, so a step changes only its gain).
   double _boostDb = 0;
+  bool _boostIn = false;
+
+  // The boost moved to the volume now: its gain changed in place where its filter is in the
+  // chain already (one command, no rebuilding the sound's filters, which can click and stall the
+  // sound on a phone at every 5% step); otherwise the filters are set again with it.
+  Future<void> _setBoost() async {
+    final db = boostDb(volume);
+    if (_boostIn && await command(['af-command', 'boost', 'volume', '${db}dB', 'volume'])) {
+      _boostDb = db;
+      return;
+    }
+    await _setFilters();
+  }
 
   // A share of the volume, from 1 down to 0, as the sleep timer fades the sound out before it
   // pauses (watch_page.dart); back to 1 once it has.
@@ -409,32 +473,63 @@ class Engine {
     }
   }
 
+  // How the copy playing was opened, for sizing its store again ([_networkMoved]).
+  ({bool lane, bool live, int? bytes, double? seconds})? _opened;
+  bool _onDisk = false;
+
+  void _networkMoved() {
+    final o = _opened;
+    if (disposed || o == null) return;
+    unawaited(_store(lane: o.lane, live: o.live, bytes: o.bytes, seconds: o.seconds, again: true));
+  }
+
   // One store, sized for this device, in memory or (for a copy read directly that fits) on disk.
-  Future<void> _store({required bool lane, required bool live, required int? bytes}) async {
+  // [seconds]: the copy's length, when known, for its bitrate. [again]: mid-film, for another
+  // network: only its size changes, never where it's kept.
+  Future<void> _store({
+    required bool lane,
+    required bool live,
+    required int? bytes,
+    double? seconds,
+    bool again = false,
+  }) async {
     const mb = 1024 * 1024;
     final low = await lowMemory();
     final saver = network.value.dataSaver;
-    final disk =
-        _cacheDir != null &&
-        !low &&
-        storeOnDisk(lane: lane, live: live, bytes: bytes, dataSaver: saver);
-    await set('cache-on-disk', disk ? 'yes' : 'no');
+    final disk = again
+        ? _onDisk
+        : _cacheDir != null &&
+              !low &&
+              storeOnDisk(lane: lane, live: live, bytes: bytes, dataSaver: saver);
+    if (!again) {
+      _onDisk = disk;
+      await set('cache-on-disk', disk ? 'yes' : 'no');
+    }
     if (disk) {
       // The whole file fits: a quarter as much behind, so going back needs nothing either.
       final most = (Platform.isAndroid ? 512 : 1024) * mb;
       await set('demuxer-max-bytes', '$most');
       await set('demuxer-max-back-bytes', '${most ~/ 4}');
+      await set('demuxer-hysteresis-secs', Platform.isAndroid ? '10' : '0');
       return;
     }
+    final rate = !live && bytes != null && bytes > 0 && seconds != null && seconds > 60
+        ? bytes / seconds
+        : null;
     final (ahead, behind) = storeFor(
       android: Platform.isAndroid,
       tv: onTv,
       low: low,
       dataSaver: saver,
+      rate: rate,
     );
     await set('demuxer-max-bytes', '${ahead * mb}');
     // A live stream keeps little behind it: it grows for as long as it plays.
     await set('demuxer-max-back-bytes', '${(live ? min(behind, 16) : behind) * mb}');
+    await set(
+      'demuxer-hysteresis-secs',
+      '${refillAt(android: Platform.isAndroid, held: rate == null ? null : ahead * mb / rate)}',
+    );
   }
 
   // Plays from `at`, as the next open is the one that reads it. [lane]: it comes through the
@@ -462,6 +557,7 @@ class Engine {
     bool tenBit = false,
     bool quickLook = false,
     bool exact = false,
+    double? seconds,
     bool Function()? still,
     void Function()? handing,
   }) {
@@ -474,6 +570,7 @@ class Engine {
         lane: lane,
         live: live,
         bytes: bytes,
+        seconds: seconds,
         tenBit: tenBit,
         quickLook: quickLook,
         exact: exact,
@@ -495,6 +592,7 @@ class Engine {
     required bool lane,
     required bool live,
     required int? bytes,
+    required double? seconds,
     required bool tenBit,
     required bool quickLook,
     required bool exact,
@@ -508,7 +606,8 @@ class Engine {
     await set('demuxer-lavf-probesize', quickLook ? '${1024 * 1024}' : '5000000');
     lookedQuickly = quickLook;
     await _applyLanguages();
-    await _store(lane: lane, live: live, bytes: bytes);
+    _opened = (lane: lane, live: live, bytes: bytes, seconds: seconds);
+    await _store(lane: lane, live: live, bytes: bytes, seconds: seconds);
     await set('network-timeout', timeoutFor(url));
     // A copy played straight from a secure host tries HTTP/3 first, and HTTP/2 or 1.1 when the
     // host doesn't answer it. Anything through the fast lane (plain http on this device) stays as
@@ -563,42 +662,72 @@ class Engine {
     if (disposed || !still()) return;
     // From here what the player says (its length, an error) is this copy's.
     handing?.call();
+    // Closed while the settings above were made: media_kit's open on a closed player throws.
+    if (disposed) return;
     // The start goes with the film, not as a setting beforehand: opening a second stream closes
     // the first, and closing clears that setting, so a new copy started from the beginning.
     // The add-on's headers go with the film too: media_kit clears mpv's own as the copy before
     // closes (its unload hook), and puts back only those given here, so a copy opened again in
     // the same engine (a phone or a TV switching, a link asked for afresh) kept none and was
     // refused.
-    await player.open(
-      Media(
-        url,
-        start: at == Duration.zero ? null : at,
-        httpHeaders: headers.isEmpty ? null : headers,
-      ),
-    );
-    if (disposed) return;
-    await player.setRate(prefs.number('speed'));
+    try {
+      await player.open(
+        Media(
+          url,
+          start: at == Duration.zero ? null : at,
+          httpHeaders: headers.isEmpty ? null : headers,
+        ),
+      );
+      if (disposed) return;
+      await player.setRate(prefs.number('speed'));
+    } on Object {
+      // Closed while it opened: nothing is left to play it in.
+      if (!disposed) rethrow;
+    }
   }
 
   // The sound's filters: the loudness meter subtitles are synced by (subtitle_sync.dart), which
   // passes the sound through untouched, then the sound style (prefs.dart's soundFilters), so the
   // meter hears the film as made, and last the volume's boost past 100% with its limiter. No meter when the sound goes to a receiver untouched, as no
   // filter sees it then, nor in an engine whose FFmpeg lacks it.
+  //
+  // The meter only while [meter] says it's wanted (a subtitle that can be synced by ear is chosen
+  // and not yet synced): otherwise it would measure every film for nothing.
   Future<void> _setFilters() async {
     _boostDb = boostDb(volume);
-    final boost = boostFilter(volume);
+    final keepBoost = _boostIn || _boostDb > 0;
+    final boost = keepBoost ? boostFilterAt(_boostDb) : null;
     final rest = [...soundFilters(prefs.soundStyle, centre: _twoSpeakers ? _layout : null), ?boost];
-    if (prefs.surround != Surround.receiver) {
+    if (meter && prefs.surround != Surround.receiver) {
       await set('af', ['@listen:lavfi=[ebur128=metadata=1]', ...rest].join(','));
-      listening = (await read('af')).contains('listen');
-      if (listening) return;
+      final now = await read('af');
+      listening = now.contains('listen');
+      if (listening) {
+        _boostIn = keepBoost && now.contains('boost');
+        return;
+      }
     }
     listening = false;
     await set('af', rest.join(','));
+    _boostIn = keepBoost && (await read('af')).contains('boost');
   }
 
   // The loudness meter is in the sound's filters.
   bool listening = false;
+
+  // Whether the meter is wanted (watch_page.dart's wantMeter). Changing it sets the filters
+  // again, once.
+  bool meter = false;
+
+  Future<void> setMeter(bool on) async {
+    if (disposed || on == meter) return;
+    meter = on;
+    await _setFilters();
+  }
+
+  // Whether the meter could be in the filters at all here: not with the sound going to a
+  // receiver untouched. (Whether this engine's FFmpeg has it is known only once it's tried.)
+  bool get meterPossible => prefs.surround != Surround.receiver;
 
   // The film's sound layout as decoded ("5.1(side)", "stereo"), followed so Clearer voices can mix
   // a centre channel's dialogue forward (prefs.dart's centreMix); the filters are set again when
@@ -642,6 +771,7 @@ class Engine {
 
   Future<void> dispose() {
     disposed = true;
+    network.removeListener(_networkMoved);
     unawaited(_layoutWatch?.cancel());
     // The device's volume stops being followed now (on Linux a pactl left running).
     device.stop();

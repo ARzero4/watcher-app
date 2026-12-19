@@ -11,7 +11,7 @@ import '../data/catalogue.dart' as data;
 import '../data/filters.dart';
 import '../data/hidden.dart';
 import '../data/library.dart';
-import '../data/people.dart' show creditSearches, creditsPending;
+import '../data/people.dart' show creditSearches;
 import '../data/source_checks.dart';
 import '../data/view_choice.dart';
 import '../design/empty_state.dart';
@@ -391,7 +391,7 @@ class _BrowsePageState extends State<BrowsePage> {
     if (rows != null && was != null) {
       final params = widget.router.here.queryParameters;
       final now = browse(widget.kind, params, app.store, rows, app.library.version);
-      final waiting = creditsPending(params['q'] ?? '');
+      final waiting = searchPending(params['q'] ?? '');
       // The counts on the type chips and "N of M" follow what was found, not only what shows.
       if (listEquals(now.results, was.results) &&
           listEquals(now.found, was.found) &&
@@ -584,7 +584,7 @@ class _BrowsePageState extends State<BrowsePage> {
 
     final view = browse(widget.kind, params, app.store, rows, app.library.version);
     builtView = view;
-    builtWaiting = creditsPending(q);
+    builtWaiting = searchPending(q);
     final address = '${widget.kind}?$params';
     // Hidden titles this list would offer are asked about again when due (data/source_checks.dart).
     if ((address, app.library.version) != _hiddenFor) {
@@ -633,7 +633,7 @@ class _BrowsePageState extends State<BrowsePage> {
     final list = view.results.take(shown).toList();
     final more = view.results.length > shown;
     // A search that found nothing, once the titles found through people are in too.
-    final nothing = q.isNotEmpty && view.results.isEmpty && !filtered && !creditsPending(q);
+    final nothing = q.isNotEmpty && view.results.isEmpty && !filtered && !searchPending(q);
     final chosen = chosenChips(router: router, kind: widget.kind, view: view);
     final types = widget.kind == 'all' ? typeChips(view, router) : const <Widget>[];
     final sorts = sortChoices;

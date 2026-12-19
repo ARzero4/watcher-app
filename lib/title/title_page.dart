@@ -1,5 +1,6 @@
 // A title page, as src/pages/Title.jsx.
 import 'dart:async';
+import 'dart:isolate';
 import 'dart:math' show max;
 
 import 'package:material_ui/material_ui.dart';
@@ -78,9 +79,13 @@ class _TitlePageState extends State<TitlePage> {
   late final data.Title? movie = app.catalogue.title(widget.slug);
   // Whether the catalogue lists this title's people, to show as links (person_page.dart).
   late final bool linked = hasCredits(widget.slug);
-  late final List<data.Season> seasons = movie?.series == true
-      ? app.catalogue.seasons(widget.slug)
+  // A series' episodes, read away from the screen (a long series' list took a phone's frame as
+  // the page opened): null until they're here, when the words over the picture and the episodes
+  // are built. A film has none to wait for.
+  late List<data.Season>? _seasons = movie?.series == true
+      ? seasonsKept(app.catalogue, widget.slug)
       : const [];
+  List<data.Season> get seasons => _seasons ?? const [];
 
   // A page open a fifth of a second asks for the streams Play would start, so Play needn't wait
   // for them (streams_ahead.dart); a page passed through on the way elsewhere doesn't.
@@ -94,11 +99,25 @@ class _TitlePageState extends State<TitlePage> {
   @override
   void initState() {
     super.initState();
+    if (_seasons == null) {
+      unawaited(
+        seasonsSoon(app.catalogue, widget.slug).then((found) {
+          if (mounted) setState(() => _seasons = found);
+        }),
+      );
+    }
     askAhead = Timer(pageAsksAfter, () {
-      final m = movie;
-      if (!mounted || m == null || app.offline.value || waitingNext != null) return;
-      StreamsAhead.ask(app.api, m, Uri.parse(watchAddress).queryParameters['ep']);
+      // A series asks only once its episodes are read: before, which episode is next (or not out
+      // yet) can't be told, and the streams asked for would be the wrong one's.
+      if (_seasons != null || movie?.series != true) return askStreamsAhead();
+      unawaited(seasonsSoon(app.catalogue, widget.slug).then((_) => askStreamsAhead()));
     });
+  }
+
+  void askStreamsAhead() {
+    final m = movie;
+    if (!mounted || m == null || app.offline.value || waitingNext != null) return;
+    StreamsAhead.ask(app.api, m, Uri.parse(watchAddress).queryParameters['ep']);
   }
 
   @override
@@ -165,7 +184,7 @@ class _TitlePageState extends State<TitlePage> {
         : m.year == null
         ? null
         : '${m.year}';
-    final words = ListenableBuilder(
+    final wordsNow = ListenableBuilder(
       listenable: changes,
       builder: (_, _) => _Words(
         movie: m,
@@ -178,6 +197,9 @@ class _TitlePageState extends State<TitlePage> {
         waiting: waitingNext,
       ),
     );
+    // Play's address and label come from the episodes, so the words wait the moment it takes
+    // for them, and Play is built (and on a TV takes the focus) with the right episode.
+    final words = _seasons == null ? const SizedBox.shrink() : wordsNow;
     final picture = titlePicture(context, m);
     final body = TitleBody(
       overview: m.overview,
@@ -807,4 +829,65 @@ class _Stills extends StatelessWidget {
       );
     },
   );
+}
+
+// Series' episodes read lately, a few, so going back to a page shows them at once: by the
+// catalogue they're from, which a newer one replaces.
+final _seasonsRead = <String, List<data.Season>>{};
+final _seasonsReading = <String, Future<List<data.Season>>>{};
+Object? _seasonsFrom;
+
+String _seasonsKey(data.Catalogue c, String slug) {
+  if (!identical(c, _seasonsFrom)) {
+    _seasonsRead.clear();
+    _seasonsReading.clear();
+    _seasonsFrom = c;
+  }
+  return slug;
+}
+
+// The episodes already read, or null.
+List<data.Season>? seasonsKept(data.Catalogue c, String slug) => _seasonsRead[_seasonsKey(c, slug)];
+
+// The episodes, read from the catalogue's file on another thread: the whole list's JSON is
+// decoded there, not on the drawing thread.
+Future<List<data.Season>> seasonsSoon(data.Catalogue c, String slug) {
+  final key = _seasonsKey(c, slug);
+  if (_seasonsRead[key] case final found?) return Future.value(found);
+  return _seasonsReading[key] ??= () async {
+    List<data.Season> found;
+    try {
+      final path = c.path;
+      found = await _seasonsAway(path, slug);
+    } on Object {
+      // Read here after all, rather than show a series with no episodes.
+      try {
+        found = c.closed ? const [] : c.seasons(slug);
+      } on Object {
+        found = const [];
+      }
+    }
+    if (identical(_seasonsFrom, c)) {
+      _seasonsReading.remove(key);
+      if (_seasonsRead.length >= 8) _seasonsRead.remove(_seasonsRead.keys.first);
+      _seasonsRead[key] = found;
+    }
+    return found;
+  }();
+}
+
+// Top level, so the closure sent to the other thread holds only the path and the slug: made
+// inside seasonsSoon it carried the catalogue (its open database can't be sent), always failed,
+// and the episodes were read here after all.
+Future<List<data.Season>> _seasonsAway(String path, String slug) =>
+    Isolate.run(() => _seasonsIn(path, slug));
+
+// Its own function, so only the path and the slug go to the other thread.
+List<data.Season> _seasonsIn(String path, String slug) {
+  final c = data.Catalogue(path);
+  try {
+    return c.seasons(slug);
+  } finally {
+    c.close();
+  }
 }

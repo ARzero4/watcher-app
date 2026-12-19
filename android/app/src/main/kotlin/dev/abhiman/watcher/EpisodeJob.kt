@@ -14,13 +14,18 @@ import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
+import io.flutter.FlutterInjector
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.dart.DartExecutor
+import io.flutter.plugin.common.MethodChannel
 
-// Once a day, while Watcher is still running in the background, a look for new episodes of the
-// series the viewer follows (lib/android/new_episodes.dart does the looking, in Dart). Android
-// runs it on Wi-Fi or another connection that costs nothing (it may fetch the catalogue's daily
-// patch) and with the battery not low; a run that finds Watcher closed does nothing, and the next
-// start of Watcher looks instead. Nothing is started for it. It's let go when the alerts are
-// turned off or the viewer signs out.
+// Once a day, a look for new episodes of the series the viewer follows. Android runs it on Wi-Fi
+// or another connection that costs nothing and with the battery not low. While Watcher runs, Dart
+// does the looking (lib/android/new_episodes.dart, which may fetch the catalogue's daily patch);
+// when it doesn't (swiped away, after a restart), the job starts an engine of its own with no
+// screen at lib/android/episode_check.dart, which looks at the catalogue already on the phone and
+// fetches nothing. It's let go when the alerts are turned off or the viewer signs out.
 class EpisodeJob : JobService() {
     companion object {
         // 4111 ran on any network, mobile data included: let go for this one.
@@ -98,24 +103,93 @@ class EpisodeJob : JobService() {
         }
     }
 
+    private val main = Handler(Looper.getMainLooper())
+    // The engine started for this run when Watcher wasn't running, and whether the run is over.
+    private var engine: FlutterEngine? = null
+    private var finished = true
+
     override fun onStartJob(params: JobParameters): Boolean {
-        val ask = look ?: return false
-        val main = Handler(Looper.getMainLooper())
-        var finished = false
+        finished = false
         val done = {
-            main.post {
-                if (!finished) {
-                    finished = true
-                    jobFinished(params, false)
-                }
-            }
+            main.post { finish(params, true) }
             Unit
         }
-        main.post { ask(done) }
+        val ask = look
+        if (ask != null) main.post { ask(done) } else main.post { lookAlone(done) }
         // A look that never answers is let go after a few minutes.
         main.postDelayed({ done() }, 3 * 60 * 1000L)
         return true
     }
 
-    override fun onStopJob(params: JobParameters): Boolean = false
+    private fun finish(params: JobParameters, tell: Boolean) {
+        if (finished) return
+        finished = true
+        main.removeCallbacksAndMessages(null)
+        engine?.let {
+            try {
+                it.destroy()
+            } catch (e: Exception) {
+                // Already gone.
+            }
+        }
+        engine = null
+        if (tell) jobFinished(params, false)
+    }
+
+    // Watcher isn't running: Dart's look, in an engine with no screen and no plugins (it needs
+    // none: the files folder is passed to it), which tells what to notify and when it's done.
+    private fun lookAlone(done: () -> Unit) {
+        if (finished) return
+        try {
+            val loader = FlutterInjector.instance().flutterLoader()
+            loader.startInitialization(applicationContext)
+            loader.ensureInitializationCompleteAsync(applicationContext, null, main) {
+                if (finished) return@ensureInitializationCompleteAsync
+                try {
+                    val made = FlutterEngine(applicationContext, null, false)
+                    engine = made
+                    MethodChannel(made.dartExecutor.binaryMessenger, "watcher/episodes")
+                        .setMethodCallHandler { call, result ->
+                            when (call.method) {
+                                "newEpisodes" -> {
+                                    show(
+                                        this,
+                                        call.argument<String>("title") ?: "",
+                                        call.argument<String>("text") ?: "",
+                                        call.argument<String>("place") ?: "",
+                                    )
+                                    result.success(null)
+                                }
+                                "done" -> {
+                                    result.success(null)
+                                    done()
+                                }
+                                else -> result.notImplemented()
+                            }
+                        }
+                    made.dartExecutor.executeDartEntrypoint(
+                        DartExecutor.DartEntrypoint(
+                            loader.findAppBundlePath(),
+                            "package:watcher/android/episode_check.dart",
+                            "episodeCheck",
+                        ),
+                        listOf(filesDir.path),
+                    )
+                } catch (e: Exception) {
+                    Log.w("watcher", "New episodes: no engine ($e)")
+                    done()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("watcher", "New episodes: Flutter didn't start ($e)")
+            done()
+        }
+    }
+
+    // Android stopped the job (the network or battery condition went): the engine goes, and the
+    // look comes at the next run.
+    override fun onStopJob(params: JobParameters): Boolean {
+        finish(params, false)
+        return false
+    }
 }

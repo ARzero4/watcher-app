@@ -338,7 +338,8 @@ void main() {
         expect(picture.top, moreOrLessEquals(0));
         expect(picture.left, moreOrLessEquals(0));
         expect(picture.width, moreOrLessEquals(size.width));
-        expect(picture.height, greaterThanOrEqualTo(heroHeight(size) - 0.5));
+        // Kept 2 short of its fade's foot (no bright line there when scrolled to part of a pixel).
+        expect(picture.height, greaterThanOrEqualTo(heroHeight(size) - 2.5));
         // In the middle of its left half, halfway down (heroWordsAt), never inside the margin.
         final across = size.width - inset.horizontal;
         expect(

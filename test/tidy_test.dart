@@ -168,11 +168,17 @@ void main() {
     put('support/player.json.new', modified: _twoDays);
     put('support/ui.json.new');
     put('cache/watcher-lane/hosts.json.new', modified: _twoDays);
+    put('support/ui.json.saving', modified: _twoDays);
+    put('support/downloads.json.soon', modified: _twoDays);
+    put('support/views.json.saving');
     tidyFiles(places());
     expect(here('support/player.json'), isTrue);
     expect(here('support/player.json.new'), isFalse);
     expect(here('support/ui.json.new'), isTrue);
     expect(here('cache/watcher-lane/hosts.json.new'), isFalse);
+    expect(here('support/ui.json.saving'), isFalse);
+    expect(here('support/downloads.json.soon'), isFalse);
+    expect(here('support/views.json.saving'), isTrue, reason: 'may be a write under way');
   });
 
   test('unfinished parts no download owns go; films and owned parts stay', () {

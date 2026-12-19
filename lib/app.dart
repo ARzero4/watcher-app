@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart' show ValueNotifier, debugPrint, visibleForTesting;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
@@ -59,6 +60,28 @@ class App {
         filmsInFront.value = max(0, playersOpen.value - (MiniPlayer.shared.docked != null ? 1 : 0));
     playersOpen.addListener(count);
     MiniPlayer.shared.addListener(count);
+    // A computer's downloads follow whether Watcher is in reach (Android says so itself).
+    offline.addListener(() {
+      if (!Platform.isAndroid) downloads.serviceReached(!offline.value);
+    });
+  }
+
+  // Whether a computer has a network at all: the service, or the download's own host, takes a
+  // connection within a few seconds. Nothing is sent.
+  static Future<bool> _reachable(Uri? download) async {
+    Future<bool> knock(String host, int port) async {
+      try {
+        final socket = await Socket.connect(host, port, timeout: const Duration(seconds: 5));
+        socket.destroy();
+        return true;
+      } on Object {
+        return false;
+      }
+    }
+
+    if (await knock(Uri.parse(apiAddress).host, 443)) return true;
+    if (download == null || download.host.isEmpty) return false;
+    return knock(download.host, download.port > 0 ? download.port : 443);
   }
 
   // An app over these, for tests of what it does with them.
@@ -182,6 +205,8 @@ class App {
     ..copyFinder = findCopyLike
     // A torrent download says how many peers are sending it.
     ..peersOf = ((address) async => (await (await Torrents.shared)?.health(address))?.peers)
+    // A computer looks at its network when a download fails for no reason the host gave.
+    ..reachable = Platform.isAndroid ? null : _reachable
     // A running download shows how fast the connection can go.
     ..addListener(() => netSpeed.saw(downloads.speed));
   late final PlayerPrefs playerPrefs = PlayerPrefs(File('${store.file.parent.path}/player.json'));
@@ -242,6 +267,10 @@ class App {
   DateTime _pushed = DateTime(2000);
 
   Future<void> pullSync() async {
+    // Signed out, or refused: nothing is read or sent, and nothing set going, until someone signs
+    // in again (belongTo). A start that couldn't reach Watcher has no session yet but is still
+    // signed in on this device (offline).
+    if (_out || (!api.signedIn && !offline.value)) return;
     _pulled = DateTime.now();
     keepMobileDataInStep();
     try {
@@ -268,8 +297,9 @@ class App {
     AndroidHost.watchContinue(
       store,
       _titleOf,
-      signOuts: signOuts,
-      signedIn: () => api.signedIn,
+      signOuts: _gone,
+      // Not after stopSync, which comes before the session itself goes (signOut).
+      signedIn: () => api.signedIn && !_out,
       catalogueChanged: catalogueChanged,
     );
     // And a phone's notifications of new episodes (lib/android/new_episodes.dart).
@@ -278,7 +308,8 @@ class App {
       () => catalogue,
       catalogueChanged,
       refresh: _freshen,
-      signOuts: signOuts,
+      signOuts: _gone,
+      signedIn: () => !_out,
     );
     // Titles with no source, as the service says now (data/hidden.dart): fetched now (and so on
     // coming back to the app, which pulls again), when the live stream says it changed, and
@@ -294,6 +325,7 @@ class App {
     // Coming back to the app takes in what the other device did meanwhile.
     _foreground ??= AppLifecycleListener(
       onResume: () {
+        if (_out) return;
         if (DateTime.now().difference(_pulled) > const Duration(seconds: 30)) {
           unawaited(pullSync());
           updates.again();
@@ -357,13 +389,33 @@ class App {
 
   // The account is gone from here (signed out, or the service refused this device): a send
   // still under way stops at its next step rather than take this account's copy into the next
-  // one's (_send), and nothing is tried again or sent later without a session.
+  // one's (_send), and nothing is tried again or sent later without a session. Every way back to
+  // the sign-in page comes here (signOut, and main.dart's refusals), so the work begun at sign-in
+  // stops too: coming back to the app pulls nothing, no newer catalogue or hidden titles are
+  // looked for, a TV's Continue watching row empties, and a phone's daily look is let go.
   void stopSync() {
     _signIns++;
+    _out = true;
     _retry?.cancel();
+    _retry = null;
     _pending?.cancel();
     _failures = 0;
+    _foreground?.dispose();
+    _foreground = null;
+    _catalogueTimer?.cancel();
+    _catalogueTimer = null;
+    HiddenTitles.shared.stop();
+    SourceChecks.shared.stop();
+    store.leave();
+    _gone.value++;
   }
+
+  // Counts every stopSync, refusals too (signOuts counts only Settings' Sign out): a TV's own
+  // Continue watching row empties, and a phone's daily look is let go.
+  final _gone = ValueNotifier<int>(0);
+
+  // Signed out (stopSync) and no one signed in since (belongTo).
+  bool _out = false;
 
   // Counts sign-outs, so a send begun for one account never carries on into the next.
   int _signIns = 0;
@@ -371,6 +423,7 @@ class App {
   // Signed in as [username]: the list and progress become theirs (Store.belongTo), and so do the
   // files each person keeps on this device (account_files.dart), read again from there.
   void belongTo(String? username) {
+    _out = false;
     final from = store.owner;
     store.belongTo(username);
     if (username == null || from == null || from == username) return;
@@ -448,7 +501,8 @@ class App {
 
   // A send or read that failed is tried again by itself, waiting longer after each failure.
   void _tryAgainLater() {
-    if (_retry?.isActive ?? false) return;
+    // Not for an account gone from here: a 401 would be tried again for ever.
+    if (_out || (_retry?.isActive ?? false)) return;
     final wait = Duration(seconds: min(300, 5 << min(_failures, 6)));
     _failures++;
     _retry = Timer(wait, () async {
@@ -620,7 +674,10 @@ class App {
             d.piecesFolder,
           ],
         }.map(tidyKey).toSet(),
-        oldPictures: Platform.isAndroid ? '${cache.path}/images' : null,
+        // Not when the pictures are kept in the cache folder (a TV, little room left).
+        oldPictures: Platform.isAndroid && !imageCache.path.startsWith(cache.path)
+            ? '${cache.path}/images'
+            : null,
       ),
     );
     // Per-title settings only with the account's list and history here to weigh them against.
@@ -686,21 +743,35 @@ class App {
   }
 
   // Pictures shown are kept, up to 300 MB (150 on phones and TVs) with the oldest going first
-  // (picture.dart). Android may
-  // empty an app's cache folder when space runs low, so there they live with the app's own
-  // files, moved there once.
+  // (picture.dart). Android may empty an app's cache folder when space runs low, so on a phone
+  // they live with the app's own files, moved there once. A TV box, often 8 GB in all with apps
+  // filling it, and any Android device under 2 GB free keeps them in the cache folder instead,
+  // which Android empties when it needs the room: one that went is fetched again when shown.
   static Future<Directory> _pictureFolder(Directory support) async {
     final cached = Directory('${(await getApplicationCacheDirectory()).path}/images');
     if (!Platform.isAndroid) return cached.create(recursive: true);
     final kept = Directory('${support.path}/images');
-    if (!kept.existsSync() && cached.existsSync()) {
+    final tight = await _picturesInCache(support.path);
+    final (from, to) = tight ? (kept, cached) : (cached, kept);
+    if (!to.existsSync() && from.existsSync()) {
       try {
-        await cached.rename(kept.path);
+        await from.rename(to.path);
       } on FileSystemException {
-        // Started afresh; the old ones go with the cache.
+        // Started afresh; the old ones go with the cache, or at the next tidy.
       }
     }
-    return kept.create(recursive: true);
+    return to.create(recursive: true);
+  }
+
+  static Future<bool> _picturesInCache(String folder) async {
+    try {
+      const channel = MethodChannel('watcher/android');
+      if (await channel.invokeMethod<bool>('isTv') ?? false) return true;
+    } on Object {
+      // Not known: by the room left.
+    }
+    final free = await room.freeSpace(folder);
+    return free != null && free < 2 * 1024 * 1024 * 1024;
   }
 
   static Future<App> start() async {

@@ -545,11 +545,15 @@ class RenderSky extends RenderShiftedBox {
     super.detach();
   }
 
-  // Drawn again on a tick or a scroll only while some of it is on screen.
+  // Drawn again on a tick or a scroll only while some of it is on screen. Its place and the
+  // window measured the same way, in the view's own space: the app's size (MediaQuery) is
+  // another under a larger or smaller display size, which left stars on screen standing still.
   void _moved() {
     if (!attached || !hasSize) return;
     final at = MatrixUtils.transformRect(getTransformTo(null), Offset.zero & size);
-    if (at.overlaps(Offset.zero & _screen)) markNeedsPaint();
+    final root = owner?.rootNode;
+    final window = root is RenderView ? root.size : _screen;
+    if (at.overlaps(Offset.zero & window)) markNeedsPaint();
   }
 
   @override
@@ -650,9 +654,10 @@ class RenderSky extends RenderShiftedBox {
             ..color = _white.withValues(alpha: a * (0.3 + 0.3 * g));
           canvas.drawCircle(p, s.radius * (1.8 + 0.8 * g), soft);
         case StarKind.mid:
+          // A TV's GPU is the weakest: its halo a plain faint ring, not blurred.
           soft
-            ..maskFilter = _halo
-            ..color = _white.withValues(alpha: a * 0.3);
+            ..maskFilter = onTv ? null : _halo
+            ..color = _white.withValues(alpha: a * (onTv ? 0.2 : 0.3));
           canvas.drawCircle(p, s.radius + 0.8, soft);
         case StarKind.faint:
           break;

@@ -223,22 +223,11 @@ void main() {
       // The fade: from nothing at the window's very edge to whole on the margin, both sides.
       expect(shelfFadeFrom(size, bleed: true), 0);
       expect(shelfFade(size, bleed: true) * size.width, moreOrLessEquals(e));
-      // Painted over the band's ends, not masked out of a layer of its own.
-      expect(find.descendant(of: conveyorOf('a'), matching: find.byType(ShaderMask)), findsNothing);
-      final fade =
-          tester
-                  .widget<CustomPaint>(
-                    find.descendant(
-                      of: conveyorOf('a'),
-                      matching: find.byWidgetPredicate(
-                        (w) => w is CustomPaint && w.painter is EdgeFade,
-                      ),
-                    ),
-                  )
-                  .painter!
-              as EdgeFade;
-      expect(fade.from, 0);
-      expect(fade.fade * size.width, moreOrLessEquals(e));
+      // The cards fade out at the ends, over the glow as it is.
+      expect(
+        find.descendant(of: conveyorOf('a'), matching: find.byType(ShaderMask)),
+        findsOneWidget,
+      );
       alternate(waysOf(tester), name);
     });
   }

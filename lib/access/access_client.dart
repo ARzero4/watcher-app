@@ -79,9 +79,13 @@ abstract class DeviceVault {
 
 class SecureVault implements DeviceVault {
   // On Linux the keyring is often missing or not running, so a file of our own takes over
-  // (see file_vault.dart). Elsewhere the system's store is the only one.
+  // (see file_vault.dart). So it does on Android when its keystore fails to save (some phones'
+  // keystores break after an update or a lock-screen change): the service has already moved on
+  // to the new token, and losing it would sign the device out. Elsewhere the system's store is
+  // the only one.
   SecureVault({DeviceVault? fallback})
-    : _fallback = fallback ?? (Platform.isLinux ? FileVault.standard() : null);
+    : _fallback =
+          fallback ?? (Platform.isLinux || Platform.isAndroid ? FileVault.standard() : null);
 
   // On a Mac, the login keychain (as Watcher's Mac app is signed without an Apple Developer
   // profile, which the newer data-protection keychain asks for: there, saving the sign-in failed

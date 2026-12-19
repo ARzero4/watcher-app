@@ -3,6 +3,8 @@
 // "Nolan, 2014", then its length and rating (or where a series was left, or why a search found
 // it), each cut after a whole word, never in the middle of one; focus or the pointer on one shows
 // the start of its story. Search's rows of posters have a still colour trail behind them.
+import 'dart:async';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:material_ui/material_ui.dart';
@@ -14,9 +16,10 @@ import '../data/view_choice.dart';
 import '../design/picture.dart';
 import '../design/tap.dart';
 import '../design/tokens.dart';
-import '../home/conveyor.dart' show StillTrail, Trail, TrailView;
+import '../home/conveyor.dart' show StillTrail, Trail, TrailView, trailAbove, trailTall;
 import '../home/poster_options.dart';
-import '../home/widgets.dart' show Intertitle, PosterLift, noteCardOpened, takesFocusBack;
+import '../home/widgets.dart'
+    show Intertitle, PosterLift, noteCardOpened, posterPixels, takesFocusBack;
 import '../shell/router.dart';
 
 // List | Posters: one pill wherever a list can be seen either way (search, the full lists, My
@@ -280,34 +283,39 @@ class _TrailedRowState extends State<TrailedRow> {
       children: [
         Positioned.fill(
           child: IgnorePointer(
+            // Faded out at the row's top and foot into the page's black: the black painted over
+            // it there, rather than the trail masked out of a layer of its own at every frame.
             child: ClipRect(
-              child: ShaderMask(
-                blendMode: BlendMode.dstIn,
-                shaderCallback: (r) => const LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Color(0x00000000),
-                    Color(0xFF000000),
-                    Color(0xFF000000),
-                    Color(0x00000000),
-                  ],
-                  stops: [0, 0.2, 0.75, 1],
-                ).createShader(r),
-                child: LayoutBuilder(
-                  // Where StillTrail draws it: from 0.8 of the row's height above it, 2.6 tall.
-                  builder: (_, box) => Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        top: -box.maxHeight * 0.8,
-                        height: box.maxHeight * 2.6,
-                        child: RepaintBoundary(child: TrailView(trail: trail)),
+              child: LayoutBuilder(
+                // Where StillTrail draws it (trailAbove, trailTall).
+                builder: (_, box) => Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      top: -box.maxHeight * trailAbove,
+                      height: box.maxHeight * trailTall,
+                      child: RepaintBoundary(child: TrailView(trail: trail)),
+                    ),
+                    const Positioned.fill(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Tone.screen,
+                              Color(0x00000000),
+                              Color(0x00000000),
+                              Tone.screen,
+                            ],
+                            stops: [0, 0.2, 0.75, 1],
+                          ),
+                        ),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -316,7 +324,8 @@ class _TrailedRowState extends State<TrailedRow> {
         StillTrail(
           trail: trail,
           movies: widget.movies,
-          pixels: (widget.tile * MediaQuery.devicePixelRatioOf(context)).round(),
+          // As the posters themselves are decoded (PosterOrCard), so each is decoded once.
+          pixels: posterPixels(widget.tile, MediaQuery.devicePixelRatioOf(context)),
           builder: (context, keyOf) => Padding(
             padding: EdgeInsets.fromLTRB(g, 0, g, widget.below),
             child: Row(
@@ -489,24 +498,61 @@ Map<String, String?> _placesNow() {
 }
 
 // The start of a title's story, for the tile the pointer or the remote rests on. The whole
-// catalogue's rows leave it out, so it's read from the title's own record, once each.
+// catalogue's rows leave it out, so it's read from the title's own record, once each, away from
+// the drawing thread: a remote moving along a grid read one record for every tile it passed.
+// Null until it's been read ([readStory]).
 final _stories = <String, String?>{};
+final _storiesReading = <String, Future<void>>{};
 Object? _storiesFrom;
 
 String? storyOf(data.Title m) {
   if (m.overview != null) return m.overview;
-  final catalogue = app.catalogue;
+  _storiesFor(app.catalogue);
+  return _stories[m.slug];
+}
+
+void _storiesFor(data.Catalogue catalogue) {
   if (!identical(_storiesFrom, catalogue) || _stories.length > 500) {
     _stories.clear();
+    _storiesReading.clear();
     _storiesFrom = catalogue;
   }
-  return _stories.putIfAbsent(m.slug, () {
+}
+
+// Whether the story has been read (it may be that there's none).
+bool storyRead(data.Title m) => m.overview != null || _stories.containsKey(m.slug);
+
+Future<void> readStory(data.Title m) {
+  if (storyRead(m)) return Future.value();
+  final catalogue = app.catalogue;
+  _storiesFor(catalogue);
+  final slug = m.slug;
+  return _storiesReading[slug] ??= () async {
+    String? story;
     try {
-      return catalogue.title(m.slug)?.overview;
+      final path = catalogue.path;
+      story = await _storyAway(path, slug);
     } on Object {
-      return null;
+      story = null;
     }
-  });
+    if (!identical(_storiesFrom, catalogue)) return;
+    _storiesReading.remove(slug);
+    _stories[slug] = story;
+  }();
+}
+
+// Top level, so the closure sent to the other thread holds only the path and the slug: made
+// inside readStory it carried the catalogue (its open database can't be sent) and always failed.
+Future<String?> _storyAway(String path, String slug) => Isolate.run(() => _storyIn(path, slug));
+
+// Its own function, so only the path and the slug go to the other thread.
+String? _storyIn(String path, String slug) {
+  final c = data.Catalogue(path);
+  try {
+    return c.title(slug)?.overview;
+  } finally {
+    c.close();
+  }
 }
 
 // A poster, or its title card when there's none or it can't be fetched: the card lies under the
@@ -522,7 +568,9 @@ class PosterOrCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final m = movie;
     if (m.poster == null) return Intertitle(movie: m, hover: hover);
-    final pixels = (width * MediaQuery.devicePixelRatioOf(context)).round();
+    // In steps, as Home's cards (and the trail behind search's rows) are decoded: one decode of
+    // a poster serves them all, and a window being resized doesn't decode it again at each size.
+    final pixels = posterPixels(width, MediaQuery.devicePixelRatioOf(context));
     return Stack(
       children: [
         Intertitle(movie: m, hover: hover),
@@ -611,6 +659,30 @@ class PosterTile extends StatefulWidget {
 class _PosterTileState extends State<PosterTile> {
   // The remote's or keyboard's focus is on it, which shows its story as the pointer does.
   bool focused = false;
+  // The story is read once the pointer or the focus rests on the tile a moment, not for every
+  // tile passed on the way.
+  Timer? storyWait;
+  bool wantsStory = false;
+
+  void wantStory(bool want) {
+    wantsStory = want;
+    if (!want || storyWait != null || storyRead(movie)) return;
+    storyWait = Timer(const Duration(milliseconds: 120), () {
+      storyWait = null;
+      if (!mounted || !wantsStory) return;
+      unawaited(
+        readStory(movie).then((_) {
+          if (mounted && wantsStory) setState(() {});
+        }),
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    storyWait?.cancel();
+    super.dispose();
+  }
 
   data.Title get movie => widget.movie;
 
@@ -649,17 +721,21 @@ class _PosterTileState extends State<PosterTile> {
           label: picking ? '${m.title}${widget.chosen! ? ', chosen' : ''}' : m.title,
           autofocus: !picking && takesFocusBack(m.slug),
           onFocus: (on) => setState(() => focused = on),
-          builder: (_, hover) => PosterFace(
-            movie: m,
-            width: widget.width,
-            hover: hover,
-            story: !picking && (hover || focused) ? storyOf(m) ?? '' : '',
-            more: gridMore(m, why: widget.why, place: placeOf(m)),
-            watched: watched,
-            seen: seen,
-            always: widget.always,
-            chosen: widget.chosen,
-          ),
+          builder: (_, hover) {
+            final story = !picking && (hover || focused);
+            wantStory(story);
+            return PosterFace(
+              movie: m,
+              width: widget.width,
+              hover: hover,
+              story: story ? storyOf(m) ?? '' : '',
+              more: gridMore(m, why: widget.why, place: placeOf(m)),
+              watched: watched,
+              seen: seen,
+              always: widget.always,
+              chosen: widget.chosen,
+            );
+          },
         ),
       ),
     );

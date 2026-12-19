@@ -17,7 +17,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../access/access_client.dart' show Answer;
-import 'safe_write.dart';
+import 'save_later.dart';
 import 'source_checks.dart';
 
 // Asks the service for the list, with these headers (If-None-Match).
@@ -50,6 +50,17 @@ class HiddenTitles extends ChangeNotifier {
   Set<String>? changedSlugs;
 
   File? _file;
+  // Written a moment after a new list, away from the screen's thread (save_later.dart).
+  late final _saver = SaveLater(
+    null,
+    () => {
+      'version': version,
+      'slugs': {...slugs, ...held}.toList(),
+      'shown': shown.toList(),
+      'checked': checked,
+    },
+    size: () => slugs.length + held.length + shown.length,
+  );
   HiddenFetch? _fetch;
   Timer? _timer;
   Future<void>? _fetching;
@@ -69,6 +80,7 @@ class HiddenTitles extends ChangeNotifier {
   void open(File file) {
     if (_file != null) return;
     _file = file;
+    _saver.file = file;
     try {
       final saved = jsonDecode(file.readAsStringSync());
       if (saved is Map<String, dynamic>) _take(saved);
@@ -118,18 +130,7 @@ class HiddenTitles extends ChangeNotifier {
   bool use(Map<String, dynamic> m) {
     final changed = _take(m);
     if (changed == null) return false;
-    final file = _file;
-    if (file != null) {
-      writeSafely(
-        file,
-        jsonEncode({
-          'version': version,
-          'slugs': {...slugs, ...held}.toList(),
-          'shown': shown.toList(),
-          'checked': checked,
-        }),
-      );
-    }
+    _saver.soon();
     if (changed) notifyListeners();
     return true;
   }
@@ -150,6 +151,13 @@ class HiddenTitles extends ChangeNotifier {
     _fetch = fetch;
     _timer ??= Timer.periodic(every, (_) => unawaited(refresh()));
     unawaited(refresh());
+  }
+
+  // Signed out, or refused: nothing more is asked until [begin] again. What's known stays.
+  void stop() {
+    _timer?.cancel();
+    _timer = null;
+    _fetch = null;
   }
 
   // The live stream's word of the version now: fetched if it isn't the one here.
@@ -191,6 +199,9 @@ class HiddenTitles extends ChangeNotifier {
     _timer = null;
     _fetch = null;
     _file = null;
+    _saver
+      ..drop()
+      ..file = null;
     slugs = const {};
     held = const {};
     shown = const {};

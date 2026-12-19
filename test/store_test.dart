@@ -174,6 +174,41 @@ void main() {
     expect((jsonDecode(file.readAsStringSync()) as Map)['list'], ['heat']);
   });
 
+  test('a long history saving a film’s place is moved in place and made into text apart', () async {
+    final before = Store.large;
+    Store.large = 50;
+    addTearDown(() => Store.large = before);
+    final s = Store(File('${dir.path}/watcher.json'), away: true);
+    for (var i = 0; i < 60; i++) {
+      s.saveProgress('film-$i', 600, 6000);
+    }
+    final kept = s.progress;
+    s.saveProgress('film-3', 900, 6000);
+    expect(identical(s.progress, kept), isTrue, reason: 'not copied every few seconds');
+    await s.flush();
+    final saved = jsonDecode(File('${dir.path}/watcher.json').readAsStringSync()) as Map;
+    expect((saved['progress'] as Map).length, 60);
+    expect((saved['progress'] as Map)['film-3']['time'], 900);
+  });
+
+  test('signed out is kept on disk until someone signs in again', () {
+    final s = fresh()..belongTo('ravi');
+    s.leave();
+    expect(fresh().signedOut, isTrue);
+    expect(fresh().owner, 'ravi');
+    // The same person back: what they had stays, and they're signed in.
+    s.toggleList('dune');
+    s.belongTo('ravi');
+    expect(s.signedOut, isFalse);
+    expect(fresh().signedOut, isFalse);
+    expect(s.list, ['dune']);
+    // Another person after a sign-out.
+    s.leave();
+    s.belongTo('sita');
+    expect(fresh().signedOut, isFalse);
+    expect(fresh().owner, 'sita');
+  });
+
   test('"In progress" follows changes to the store', () {
     final s = fresh();
     final rows = [title('a'), title('b')];

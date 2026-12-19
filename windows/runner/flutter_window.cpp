@@ -366,11 +366,55 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+// The close button's own path (window_bar.dart's _SaveOnClose, through window_manager): a
+// WM_CLOSE, then messages are handled here, Dart's included, until Dart has saved and asked to
+// quit, the window has gone, or 4.5 s have passed (Windows offers to end an app that holds up
+// the end of the session for 5). A quit asked for meanwhile is passed on to the main loop.
+void FlutterWindow::SaveBeforeSessionEnds(HWND window) {
+  // Told first, so the close skips the question about stopping downloads (nobody is there to
+  // answer it) and goes straight to saving.
+  if (screen_channel_) {
+    screen_channel_->InvokeMethod("sessionEnding", nullptr);
+  }
+  if (!::PostMessageW(window, WM_CLOSE, 0, 0)) {
+    return;
+  }
+  const ULONGLONG until = ::GetTickCount64() + 4500;
+  for (;;) {
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= until) {
+      return;
+    }
+    const DWORD waited = ::MsgWaitForMultipleObjectsEx(
+        0, nullptr, static_cast<DWORD>(until - now), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    if (waited == WAIT_TIMEOUT || waited == WAIT_FAILED) {
+      return;
+    }
+    ::MSG msg;
+    while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      if (msg.message == WM_QUIT) {
+        ::PostQuitMessage(static_cast<int>(msg.wParam));
+        return;
+      }
+      ::TranslateMessage(&msg);
+      ::DispatchMessageW(&msg);
+    }
+    if (!::IsWindow(window)) {
+      return;
+    }
+  }
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   if (media_ && media_->HandleMessage(message, wparam, lparam)) {
+    return 0;
+  }
+  if (message == WM_ENDSESSION && wparam == TRUE && !session_ending_) {
+    session_ending_ = true;
+    SaveBeforeSessionEnds(hwnd);
     return 0;
   }
   // Every move and change of size, a snap with Win and an arrow included, reaches Dart once the

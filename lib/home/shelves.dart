@@ -144,6 +144,8 @@ class _MovingShelvesState extends State<MovingShelves> {
   @override
   Widget build(BuildContext context) {
     ids = [for (final s in widget.shelves) idOf(s)];
+    // Titles of shelves coming back as they were left are theirs before any shelf takes one.
+    claimKept(widget.shelves, seen);
     final still = [
       for (final b in widget.between)
         if (b is Trailed) stillId(b),
@@ -273,8 +275,9 @@ class Trailed extends StatelessWidget {
   Widget build(BuildContext context) => builder(null);
 }
 
-// Where a trail lies: behind its child, from 0.8 of the child's height above it to 1.8 below,
-// across the list's whole width and [Trail.pad] past each side. The shelves' list draws it.
+// Where a trail lies: behind its child, from [trailAbove] of the child's height above it,
+// [trailTall] of it high (0.8 above to 1.8 below; less on a phone or a TV), across the list's
+// whole width and [Trail.pad] past each side. The shelves' list draws it.
 class _TrailSlot extends SingleChildRenderObjectWidget {
   const _TrailSlot({required this.trail, super.child});
 
@@ -448,9 +451,9 @@ class _RenderShelfList extends RenderSliverList {
       if (h <= 0) continue;
       final band = Rect.fromLTWH(
         -trail.pad + trail.shift.value,
-        at.dy - h * 0.8,
+        at.dy - h * trailAbove,
         width + 2 * trail.pad,
-        h * 2.6,
+        h * trailTall,
       );
       trail.laid = MatrixUtils.transformRect(toScreen, band.shift(offset));
       placed.add((at.dy, trail, band));

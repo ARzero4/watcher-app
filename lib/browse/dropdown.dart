@@ -15,6 +15,8 @@ import '../design/tokens.dart';
 // A phone's rows are big enough for a finger.
 double get _rowHeight => bigTargets ? touchTarget : 38.0;
 const _listHeight = 260.0;
+// Between the field and a floating list.
+const _gap = 6.0;
 const _shadow = BoxShadow(
   color: Color.fromRGBO(0, 0, 0, 0.6),
   offset: Offset(0, 24),
@@ -74,11 +76,31 @@ class _DropdownState extends State<Dropdown> {
   // A floating list hangs from the field's right edge, or its left when that would leave the
   // screen, as on a phone where the field sits at the left.
   bool fromLeft = false;
+  // A floating list opens upward when there's more room above the field than below (a season
+  // picker low on a TV's page had its list open off the screen), and is no taller than the
+  // room it has.
+  bool upward = false;
+  double room = _listHeight;
+  // The list as a phone's sheet: a page of its own, which takes the focus while it's up.
+  bool sheet = false;
 
   List<Option> get shown => widget.options;
 
   @override
+  void initState() {
+    super.initState();
+    keys.addListener(left);
+  }
+
+  // The remote's Left or Right (or Tab) moved on from the field: the list closes rather than
+  // being left hanging there.
+  void left() {
+    if (open && !sheet && !keys.hasFocus) set(false);
+  }
+
+  @override
   void dispose() {
+    keys.removeListener(left);
     BackSteps.remove(closeOnBack);
     list.dispose();
     keys.dispose();
@@ -104,6 +126,7 @@ class _DropdownState extends State<Dropdown> {
   // hanging off the field. It's a page of its own, so Back closes it before the panel under it.
   Future<void> openSheet() async {
     if (open) return;
+    sheet = true;
     setState(() => open = true);
     await showModalBottomSheet<void>(
       context: context,
@@ -125,6 +148,7 @@ class _DropdownState extends State<Dropdown> {
         },
       ),
     );
+    sheet = false;
     if (mounted) setState(() => open = false);
   }
 
@@ -135,10 +159,17 @@ class _DropdownState extends State<Dropdown> {
     if (value && widget.floating && box != null && box.hasSize) {
       // In the overlay's space, where the list is laid out (the display size scales it on screen).
       final space = Overlay.maybeOf(context)?.context.findRenderObject();
-      final right = box
-          .localToGlobal(Offset(box.size.width, 0), ancestor: space is RenderBox ? space : null)
-          .dx;
+      final ancestor = space is RenderBox ? space : null;
+      final right = box.localToGlobal(Offset(box.size.width, 0), ancestor: ancestor).dx;
       fromLeft = right - (widget.panelWidth ?? 0) < 0;
+      final top = box.localToGlobal(Offset.zero, ancestor: ancestor).dy;
+      final height = ancestor?.size.height ?? MediaQuery.sizeOf(context).height;
+      final below = height - top - box.size.height - _gap - Space.s2;
+      final above = top - _gap - Space.s2;
+      // The whole list, its padding and edge, as tall as it would be with room enough.
+      final want = (shown.length * _rowHeight + 2 * Space.s1 + 2).clamp(0.0, _listHeight);
+      upward = below < want && above > below;
+      room = (upward ? above : below).clamp(_rowHeight * 2, _listHeight);
     }
     setState(() {
       open = value;
@@ -289,7 +320,7 @@ class _DropdownState extends State<Dropdown> {
         mainAxisSize: MainAxisSize.min,
         children: [
           ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: _listHeight),
+            constraints: BoxConstraints(maxHeight: widget.floating ? room : _listHeight),
             child: ListView.builder(
               controller: list,
               shrinkWrap: true,
@@ -320,9 +351,19 @@ class _DropdownState extends State<Dropdown> {
               child: CompositedTransformFollower(
                 link: link,
                 showWhenUnlinked: false,
-                targetAnchor: fromLeft ? Alignment.bottomLeft : Alignment.bottomRight,
-                followerAnchor: fromLeft ? Alignment.topLeft : Alignment.topRight,
-                offset: const Offset(0, 6),
+                targetAnchor: switch ((fromLeft, upward)) {
+                  (true, false) => Alignment.bottomLeft,
+                  (false, false) => Alignment.bottomRight,
+                  (true, true) => Alignment.topLeft,
+                  (false, true) => Alignment.topRight,
+                },
+                followerAnchor: switch ((fromLeft, upward)) {
+                  (true, false) => Alignment.topLeft,
+                  (false, false) => Alignment.topRight,
+                  (true, true) => Alignment.bottomLeft,
+                  (false, true) => Alignment.bottomRight,
+                },
+                offset: Offset(0, upward ? -_gap : _gap),
                 child: TapRegion(
                   groupId: region,
                   child: Focus(

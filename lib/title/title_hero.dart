@@ -39,45 +39,179 @@ Widget? titlePicture(BuildContext context, data.Title m, {double share = 1}) {
       alignment: const Alignment(0, -0.3),
     );
   }
-  if (m.poster != null) {
-    return BlurredPoster(
-      child: Picture(
-        url: posterUrl(m.poster!, 342),
-        aspect: 2 / 3,
-        decodeWidth: 200,
-        eager: true,
-        fill: true,
-      ),
-    );
-  }
+  if (m.poster != null) return BlurredPoster(url: posterUrl(m.poster!, 342));
   return null;
 }
 
 // A poster standing in for a backdrop: blurred past recognition (40), its colours only, under a
-// darker shade than a backdrop's, so the words over it read as well.
+// darker shade than a backdrop's, so the words over it read as well. The poster at [url] is
+// decoded tiny (a pixel of it about as wide as the blur, so nothing is lost), blurred and shaded
+// once at an eighth of the band's size as it arrives, and shown stretched: no blur worked out
+// again at every frame, which a phone's or a TV's GPU felt all the while the page moved. [child]
+// in its place (tests) is blurred as it's drawn.
 class BlurredPoster extends StatelessWidget {
-  const BlurredPoster({super.key, required this.child});
+  const BlurredPoster({super.key, this.url, this.child});
 
-  // The poster, covering the band.
-  final Widget child;
+  final String? url;
+  // A picture covering the band, blurred as it's drawn, where there's no [url].
+  final Widget? child;
 
   static const blur = 40.0;
   static const shade = Color.fromRGBO(0, 0, 0, 0.35);
 
   @override
-  Widget build(BuildContext context) => RepaintBoundary(
-    child: ClipRect(
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ImageFiltered(
-            imageFilter: ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur, tileMode: TileMode.clamp),
-            child: child,
-          ),
-          const ColoredBox(color: shade),
-        ],
+  Widget build(BuildContext context) {
+    final url = this.url;
+    if (url != null) return _BlurredOnce(url: url);
+    return RepaintBoundary(
+      child: ClipRect(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            ImageFiltered(
+              imageFilter: ui.ImageFilter.blur(
+                sigmaX: blur,
+                sigmaY: blur,
+                tileMode: TileMode.clamp,
+              ),
+              child: child,
+            ),
+            const ColoredBox(color: shade),
+          ],
+        ),
       ),
-    ),
+    );
+  }
+}
+
+class _BlurredOnce extends StatefulWidget {
+  const _BlurredOnce({required this.url});
+
+  final String url;
+
+  @override
+  State<_BlurredOnce> createState() => _BlurredOnceState();
+}
+
+class _BlurredOnceState extends State<_BlurredOnce> {
+  // Worked out at an eighth of the band's size.
+  static const _scale = 8;
+
+  ImageStream? stream;
+  late final listener = ImageStreamListener((info, _) {
+    if (!mounted) return info.image.dispose();
+    setState(() {
+      poster?.dispose();
+      poster = info.image;
+      forget();
+    });
+  }, onError: (_, _) {});
+  ui.Image? poster;
+  ui.Image? blurred;
+  Size? blurredFor;
+  String? held;
+
+  void watch() {
+    // A phone's band is narrow: 32 pixels across are a pixel to about every 12 points, well
+    // under the blur. A computer's wide window takes 64.
+    final next = ResizeImage(
+      NetPicture(widget.url),
+      width: lowPower ? 32 : 64,
+    ).resolve(createLocalImageConfiguration(context));
+    if (stream != null && next.key == stream!.key) return;
+    stream?.removeListener(listener);
+    if (held != widget.url) {
+      if (held != null) NetPicture.release(held!, first: true);
+      held = widget.url;
+      // The page's main picture: fetched first, as a backdrop would be.
+      NetPicture.hold(widget.url, first: true);
+    }
+    stream = next..addListener(listener);
+  }
+
+  void forget() {
+    blurred?.dispose();
+    blurred = null;
+    blurredFor = null;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    watch();
+  }
+
+  @override
+  void didUpdateWidget(_BlurredOnce old) {
+    super.didUpdateWidget(old);
+    if (old.url == widget.url) return;
+    poster?.dispose();
+    poster = null;
+    forget();
+    watch();
+  }
+
+  @override
+  void dispose() {
+    stream?.removeListener(listener);
+    if (held != null) NetPicture.release(held!, first: true);
+    poster?.dispose();
+    forget();
+    super.dispose();
+  }
+
+  static ui.Image _blur(ui.Image poster, Size size) {
+    final w = max(1, (size.width / _scale).round());
+    final h = max(1, (size.height / _scale).round());
+    final bounds = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    canvas.saveLayer(
+      bounds,
+      Paint()
+        ..imageFilter = ui.ImageFilter.blur(
+          sigmaX: BlurredPoster.blur / _scale,
+          sigmaY: BlurredPoster.blur / _scale,
+          tileMode: TileMode.clamp,
+        ),
+    );
+    paintImage(
+      canvas: canvas,
+      rect: bounds,
+      image: poster,
+      fit: BoxFit.cover,
+      filterQuality: FilterQuality.medium,
+    );
+    canvas.restore();
+    canvas.drawRect(bounds, Paint()..color = BlurredPoster.shade);
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(w, h);
+    picture.dispose();
+    return image;
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final poster = this.poster;
+      if (poster == null || !box.hasBoundedWidth || !box.hasBoundedHeight) {
+        // The shade alone until it comes, as it was under a poster still on its way.
+        return const ColoredBox(color: BlurredPoster.shade);
+      }
+      final size = box.biggest;
+      if (blurred == null || blurredFor != size) {
+        blurred?.dispose();
+        blurred = _blur(poster, size);
+        blurredFor = size;
+      }
+      return RawImage(
+        image: blurred,
+        width: size.width,
+        height: size.height,
+        fit: BoxFit.fill,
+        filterQuality: FilterQuality.medium,
+      );
+    },
   );
 }
 

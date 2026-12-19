@@ -1,7 +1,9 @@
 // Where the renewal token goes when the system can't keep it. On Linux the keyring is
 // libsecret's Secret Service, which many machines don't run, so the token is kept in a file in
 // the app's own folder instead: encrypted with AES-GCM under a key made from this machine's own
-// ID, and readable only by this user. Copied to another machine, it opens to nothing.
+// ID, and readable only by this user. Copied to another machine, it opens to nothing. Android
+// uses it too when its keystore fails to save the token: keyed to the phone's own ID for Watcher
+// (android_device.dart), in the app's private folder.
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -12,14 +14,16 @@ import 'package:path_provider/path_provider.dart';
 import 'package:pointycastle/export.dart';
 
 import 'access_client.dart';
+import 'android_device.dart';
 
 class FileVault implements DeviceVault {
   FileVault(this._file, this._machineId);
 
-  // The token file in the app support folder, keyed to /etc/machine-id.
+  // The token file in the app support folder, keyed to /etc/machine-id (on Android, the
+  // phone's ID for Watcher).
   factory FileVault.standard() => FileVault(
     () async => File('${(await getApplicationSupportDirectory()).path}/renewal.vault'),
-    linuxMachineId,
+    Platform.isAndroid ? AndroidDevice.id : linuxMachineId,
   );
 
   final Future<File> Function() _file;
@@ -93,12 +97,14 @@ class FileVault implements DeviceVault {
     final file = await _file();
     await file.parent.create(recursive: true);
     // The folder is closed to other users too, before anything goes in it.
-    if (!Platform.isWindows) await Process.run('chmod', ['700', file.parent.path]);
+    // (An Android app's own folder is closed to other apps already.)
+    final chmod = !Platform.isWindows && !Platform.isAndroid;
+    if (chmod) await Process.run('chmod', ['700', file.parent.path]);
     // Written beside it, closed to other users, then moved into place, so a crash mid-write
     // never leaves half a token.
     final temp = File('${file.path}.new');
     await temp.writeAsBytes(const [], flush: true);
-    if (!Platform.isWindows) await Process.run('chmod', ['600', temp.path]);
+    if (chmod) await Process.run('chmod', ['600', temp.path]);
     await temp.writeAsBytes([..._magic, ...salt, ...nonce, ...sealed], flush: true);
     await temp.rename(file.path);
   }

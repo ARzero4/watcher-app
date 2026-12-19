@@ -6,7 +6,7 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart'
-    show HardwareKeyboard, KeyDownEvent, KeyEvent, KeyUpEvent, LogicalKeyboardKey;
+    show HardwareKeyboard, KeyDownEvent, KeyEvent, KeyUpEvent, LogicalKeyboardKey, SystemChannels;
 import 'package:flutter/widgets.dart';
 
 import '../android/host.dart';
@@ -15,10 +15,15 @@ import 'display_size.dart';
 import 'tokens.dart';
 
 // Touch: nothing hovers, so hover styling never shows and nothing waits for a pointer to rest.
-// Phones and tablets always; a desktop while its touch screen is in use, until the mouse moves.
+// Phones and tablets until a mouse moves (a tablet or a Chromebook with one plugged in); a
+// desktop while its touch screen is in use, until the mouse moves. A TV never: it's a remote.
 final touchDevice = ValueNotifier<bool>(Platform.isAndroid);
-// Phones make every target at least 48 points, as Android and iOS ask.
-bool bigTargets = Platform.isAndroid;
+// Phones make every target at least 48 points, as Android and iOS ask; so does a computer while
+// its touch screen is in use (a touch laptop's fingers are no smaller). Something sized by it
+// is built again as touch comes and goes by depending on it through [touchOf].
+bool get bigTargets => _bigTargets || (onComputer && touchDevice.value);
+set bigTargets(bool on) => _bigTargets = on;
+bool _bigTargets = Platform.isAndroid;
 const touchTarget = 48.0;
 
 // One height for the controls that stand side by side in a row (chips, dropdown fields, buttons
@@ -41,7 +46,8 @@ class TouchScope extends InheritedNotifier<ValueNotifier<bool>> {
   TouchScope({super.key, required super.child}) : super(notifier: touchDevice);
 }
 
-// Wraps the app: a touch on a desktop's screen turns touch on, and the mouse turns it off.
+// Wraps the app: a touch on a screen turns touch on, and the mouse turns it off (anywhere but a
+// TV, whose remote may come as a pointer).
 class TouchWatch extends StatelessWidget {
   const TouchWatch({super.key, required this.child});
 
@@ -54,7 +60,7 @@ class TouchWatch extends StatelessWidget {
       if (e.kind == PointerDeviceKind.touch) touchDevice.value = true;
     },
     onPointerHover: (e) {
-      if (e.kind == PointerDeviceKind.mouse && onComputer) {
+      if (e.kind == PointerDeviceKind.mouse && !onTv) {
         touchDevice.value = false;
       }
     },
@@ -122,6 +128,109 @@ class ArrowsLeave extends StatelessWidget {
     },
     child: child,
   );
+}
+
+// A text box a remote can move past. A TV brings its full-screen keyboard up as soon as a box
+// takes the focus, so passing over one on the way down a panel covered the screen. On a TV the
+// box is read-only (no keyboard) until OK is pressed in it, and again once the focus leaves;
+// elsewhere it's an ordinary box. `builder` gets the node to give the TextField and whether it's
+// read-only now.
+class OkToType extends StatefulWidget {
+  const OkToType({super.key, this.focusNode, required this.builder});
+
+  final FocusNode? focusNode;
+  final Widget Function(FocusNode focus, bool readOnly) builder;
+
+  @override
+  State<OkToType> createState() => _OkToTypeState();
+}
+
+class _OkToTypeState extends State<OkToType> {
+  FocusNode? _own;
+  FocusNode get node => widget.focusNode ?? (_own ??= FocusNode());
+  bool typing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    node.addListener(left);
+  }
+
+  @override
+  void didUpdateWidget(OkToType old) {
+    super.didUpdateWidget(old);
+    final was = old.focusNode ?? _own;
+    if (was != node) {
+      was?.removeListener(left);
+      node.addListener(left);
+    }
+  }
+
+  @override
+  void dispose() {
+    node.removeListener(left);
+    _own?.dispose();
+    super.dispose();
+  }
+
+  void left() {
+    if (!node.hasFocus && typing) setState(() => typing = false);
+  }
+
+  KeyEventResult onKey(FocusNode _, KeyEvent e) {
+    if (e is! KeyDownEvent || !okKeys.contains(e.logicalKey)) return KeyEventResult.ignored;
+    if (typing) {
+      // The keyboard put away with Back while still in the box: OK brings it up again. The key
+      // goes on, so a keyboard's Enter still sends what's typed.
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.show'));
+      return KeyEventResult.ignored;
+    }
+    setState(() => typing = true);
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!onTv) return widget.builder(node, false);
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: onKey,
+      child: widget.builder(node, !typing),
+    );
+  }
+}
+
+// The thing with the keyboard's or remote's focus is about to go (a "+12 more" chip that gives way
+// to the chips it stood for, a person picked or taken out): once it has, the focus goes to
+// whatever is nearest where it was, its own row first, rather than falling to the top of the
+// panel for the next arrow to start again from (as poster_options.dart's _focusNear). Touch has
+// no focus to keep, and moving it there could bring up a text box's keyboard.
+void focusNearOnceGone() {
+  if (FocusManager.instance.highlightMode != FocusHighlightMode.traditional) return;
+  final gone = FocusManager.instance.primaryFocus;
+  final scope = gone?.enclosingScope;
+  if (gone == null || gone.context == null || scope == null) return;
+  final was = gone.rect;
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    final now = FocusManager.instance.primaryFocus;
+    // Still there, or the focus went on somewhere of its own (a dialog opened).
+    if (identical(now, gone) && (gone.context?.mounted ?? false)) return;
+    if (now != null && !identical(now, gone) && now is! FocusScopeNode) return;
+    if (scope.context == null) return;
+    FocusNode? best;
+    var score = double.infinity;
+    for (final n in scope.traversalDescendants) {
+      if (n is FocusScopeNode || !n.canRequestFocus || n.context == null) continue;
+      final r = n.rect;
+      final s = (r.center.dy - was.center.dy).abs() * 3 + (r.center.dx - was.center.dx).abs();
+      if (s < score) {
+        score = s;
+        best = n;
+      }
+    }
+    best?.requestFocus();
+  });
 }
 
 // The keys that press a thing: OK on a remote, Enter, a controller's A.
@@ -352,13 +461,21 @@ class _Ring extends CustomPainter {
 
   final double gap;
 
+  // A hairline is lost from a sofa: a thick ring on a TV, a clear one elsewhere. The stroke is
+  // drawn inside the gap, its outer edge where the gap ends, so a parent's clip doesn't shave it.
+  static double get width => onTv ? 3.5 : 2;
+
   @override
-  void paint(Canvas canvas, Size size) => canvas.drawRect(
-    (Offset.zero & size).inflate(gap),
-    Paint()
-      ..color = Tone.print
-      ..style = PaintingStyle.stroke,
-  );
+  void paint(Canvas canvas, Size size) {
+    final w = width;
+    canvas.drawRect(
+      (Offset.zero & size).inflate(gap - w / 2),
+      Paint()
+        ..color = Tone.print
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = w,
+    );
+  }
 
   @override
   bool shouldRepaint(_Ring old) => old.gap != gap;

@@ -15,12 +15,14 @@ import 'package:flutter/services.dart'
     show KeyDownEvent, KeyUpEvent, LogicalKeyboardKey, TextInputAction;
 import 'package:flutter/widgets.dart';
 
+import '../android/back.dart';
 import '../app.dart';
 import '../browse/filter_sheet.dart';
 import '../data/filters.dart';
 import '../data/library.dart';
 import '../data/people.dart' show creditHits;
 import '../data/recent_searches.dart';
+import '../data/themes.dart' show themeIndex;
 import '../design/display_size.dart' show displayScale;
 import '../design/tap.dart';
 import '../design/tokens.dart';
@@ -314,7 +316,7 @@ class Header extends StatelessWidget {
       duration: _duration,
       curve: ease,
       // No line along its foot: over a picture it showed as a pale stripe across the screen.
-      decoration: BoxDecoration(color: raised ? Tone.surface1Glass : const Color(0x00000000)),
+      decoration: BoxDecoration(color: raised ? barGlass : const Color(0x00000000)),
       // Empty parts of the header move the window.
       child: Stack(
         children: [
@@ -352,7 +354,7 @@ class _TvBar extends StatelessWidget {
         duration: _duration,
         curve: ease,
         height: tvHeaderHeight,
-        decoration: BoxDecoration(color: raised ? Tone.surface1Glass : const Color(0x00000000)),
+        decoration: BoxDecoration(color: raised ? barGlass : const Color(0x00000000)),
         child: ListenableBuilder(
           listenable: Listenable.merge([app.library, app.store, _unfinished, filtersOnPage]),
           // The wordmark, the links and the icons together in the middle of the screen, while
@@ -406,7 +408,9 @@ class _TvBar extends StatelessWidget {
 
 // Over the page, the bar frosts what's beneath it. The wrapper is always there, only switched
 // on and off: swapping it in and out would build the whole bar anew, search box and all, which
-// took the cursor out of the box as the page scrolled.
+// took the cursor out of the box as the page scrolled. On a phone, a TV or a box short of memory
+// there's no frosting: the blur is worked out again at every frame anything under the bar moves
+// (Home's shelves, always), and the bar is all but solid there instead ([barGlass]).
 class Frosted extends StatelessWidget {
   const Frosted({super.key, required this.raised, required this.child});
 
@@ -414,14 +418,20 @@ class Frosted extends StatelessWidget {
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => ClipRect(
-    child: BackdropFilter(
-      enabled: raised,
-      filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-      child: child,
-    ),
-  );
+  Widget build(BuildContext context) => lowPower
+      ? child
+      : ClipRect(
+          child: BackdropFilter(
+            enabled: raised,
+            filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+            child: child,
+          ),
+        );
 }
+
+// The bar's colour over the page: see-through to the frosting, or nearly solid where there's no
+// frosting (Frosted).
+Color get barGlass => lowPower ? Tone.surface1.withValues(alpha: 0.94) : Tone.surface1Glass;
 
 // Back to the previous page: just the arrow, a little dimmer until the pointer is on it.
 class BackArrow extends StatelessWidget {
@@ -529,7 +539,7 @@ void noteSearch(AppRouter router) {
 // Signed out: the next account starts with no search of the last one's, in the box or kept.
 void forgetSearch() {
   _lastSearch = null;
-  _searchWait?.cancel();
+  _stopSearchWait();
   _searchText.clear();
 }
 
@@ -603,7 +613,23 @@ class _PhoneBarState extends State<_PhoneBar> {
         children: [
           Wordmark(size: TypeSize.fs21, pointer: widget.pointer, onTap: () => router.go('/')),
           const SizedBox(width: Space.s4),
-          Expanded(child: _ChipRow(type: null, onPick: pick)),
+          Expanded(
+            child: _ChipRow(
+              type: null,
+              onPick: pick,
+              // Over Home's picture nothing behind it is one colour; scrolled, a frosted bar
+              // isn't either, but the solid one of a phone is. A phone or TV fades the end over
+              // the picture into near black, painted over the chips: a mask of their own is a
+              // layer drawn every frame while the shelves move under the bar.
+              solid: over
+                  ? (lowPower ? const Color(0xD9000000) : null)
+                  : !widget.raised
+                  ? Tone.screen
+                  : lowPower
+                  ? Tone.surface1
+                  : null,
+            ),
+          ),
           const WindowButtons(),
         ],
       );
@@ -652,7 +678,7 @@ class _PhoneBarState extends State<_PhoneBar> {
                 colors: [Color(0x99000000), Color(0x00000000)],
               ),
             )
-          : BoxDecoration(color: widget.raised ? Tone.surface1Glass : Tone.screen),
+          : BoxDecoration(color: widget.raised ? barGlass : Tone.screen),
       padding: EdgeInsets.only(top: MediaQuery.paddingOf(context).top),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -705,6 +731,7 @@ class SearchChips extends StatelessWidget {
     child: _ChipRow(
       type: router.here.queryParameters['type'],
       onPick: (type) => pickType(router, type),
+      solid: Tone.screen,
     ),
   );
 }
@@ -712,7 +739,11 @@ class SearchChips extends StatelessWidget {
 // The three chips, scrolling sideways when large text needs more room than there is. The lit
 // one is brought into view.
 class _ChipRow extends StatefulWidget {
-  const _ChipRow({required this.type, required this.onPick});
+  const _ChipRow({required this.type, required this.onPick, this.solid});
+
+  // The one colour behind the row, if it's one (or a shade over a picture), which its end fades
+  // into, painted over the chips there rather than masking them out of a layer of their own.
+  final Color? solid;
 
   // The type chosen, whose chip is lit.
   final String? type;
@@ -724,6 +755,19 @@ class _ChipRow extends StatefulWidget {
 
 class _ChipRowState extends State<_ChipRow> {
   final lit = GlobalKey();
+  final list = GlobalKey();
+  // The chips run past the row's end (large text): only then does its end fade.
+  bool more = false;
+
+  bool measure(ScrollMetricsNotification n) {
+    final now = n.metrics.maxScrollExtent > 0;
+    if (now != more) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() => more = now);
+      });
+    }
+    return false;
+  }
 
   void reveal() {
     final chip = lit.currentContext;
@@ -748,31 +792,63 @@ class _ChipRowState extends State<_ChipRow> {
   }
 
   // The last chip clear of the row's end, and the row fading out there, so a chip cut short by
-  // large text reads as more to scroll to rather than a word cut off.
+  // large text reads as more to scroll to rather than a word cut off. Only when the chips run
+  // past it: with room for them all, nothing is faded.
   @override
-  Widget build(BuildContext context) => ShaderMask(
-    blendMode: BlendMode.dstIn,
-    shaderCallback: (r) => LinearGradient(
-      colors: const [Color(0xFF000000), Color(0xFF000000), Color(0x00000000)],
-      stops: [0, r.width <= 0 ? 1 : max(0.0, 1 - Space.s5 / r.width), 1],
-    ).createShader(r),
-    child: ListView(
-      scrollDirection: Axis.horizontal,
-      padding: const EdgeInsets.only(right: Space.s5),
-      children: [
-        for (final (type, label) in _chips) ...[
-          Center(
-            child: _Chip(
-              key: type == widget.type ? lit : null,
-              label: label,
-              current: type == widget.type,
-              onTap: () => widget.onPick(type),
+  Widget build(BuildContext context) {
+    final chips = NotificationListener<ScrollMetricsNotification>(
+      onNotification: measure,
+      child: chipList(),
+    );
+    if (!more) return chips;
+    final solid = widget.solid;
+    if (solid != null) {
+      return Stack(
+        children: [
+          chips,
+          Positioned(
+            top: 0,
+            bottom: 0,
+            right: 0,
+            width: Space.s5,
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(colors: [solid.withValues(alpha: 0), solid]),
+                ),
+              ),
             ),
           ),
-          const SizedBox(width: Space.s2),
         ],
+      );
+    }
+    return ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (r) => LinearGradient(
+        colors: const [Color(0xFF000000), Color(0xFF000000), Color(0x00000000)],
+        stops: [0, r.width <= 0 ? 1 : max(0.0, 1 - Space.s5 / r.width), 1],
+      ).createShader(r),
+      child: chips,
+    );
+  }
+
+  Widget chipList() => ListView(
+    key: list,
+    scrollDirection: Axis.horizontal,
+    padding: const EdgeInsets.only(right: Space.s5),
+    children: [
+      for (final (type, label) in _chips) ...[
+        Center(
+          child: _Chip(
+            key: type == widget.type ? lit : null,
+            label: label,
+            current: type == widget.type,
+            onTap: () => widget.onPick(type),
+          ),
+        ),
+        const SizedBox(width: Space.s2),
       ],
-    ),
+    ],
   );
 }
 
@@ -1163,7 +1239,9 @@ void searchAgain(String words, AppRouter router) {
     text: words,
     selection: TextSelection.collapsed(offset: words.length),
   );
-  _searchWait?.cancel();
+  _stopSearchWait();
+  // Its themes too ("time travel"): the index is started, if the box never had the cursor.
+  themeIndex();
   _SearchBoxState.look(words, router);
   _searches.add(words);
 }
@@ -1172,10 +1250,23 @@ bool _searchHadFocus = false;
 // A search typed but not yet looked for, waiting for a pause in the typing.
 Timer? _searchWait;
 Timer? _creditsAhead;
-const searchPause = Duration(milliseconds: 150);
+// At least a quarter second, so a phone's or TV's search isn't worked out between every key.
+const searchPause = Duration(milliseconds: 250);
+// The search typed last, worked out ahead before it's shown (filters.dart's searchAhead): one
+// typed after it takes over.
+var _searchTurn = 0;
+bool _searchingAhead = false;
+
+// A search waiting to be looked for, or worked out ahead, isn't any more.
+void _stopSearchWait() {
+  _searchWait?.cancel();
+  _searchTurn++;
+  _searchingAhead = false;
+}
 
 // Whether someone is typing a search, so nothing swaps the page out from under them.
-bool get typingSearch => _searchFocus.hasFocus || (_searchWait?.isActive ?? false);
+bool get typingSearch =>
+    _searchFocus.hasFocus || (_searchWait?.isActive ?? false) || _searchingAhead;
 
 // The device's recent searches; a box shown on its own (in a test) keeps its own.
 final _ownSearches = RecentSearches();
@@ -1237,6 +1328,12 @@ class _SearchBoxState extends State<SearchBox> {
     final key = e.logicalKey;
     final list = panel.isShowing ? choices : const <VoidCallback>[];
     if (key == LogicalKeyboardKey.arrowDown && list.isNotEmpty) {
+      // A remote has no other way out of the box: Down past the last suggestion goes on to
+      // what's below. A keyboard stays on the last one, as the mouse is there to leave.
+      if (onTv && active >= list.length - 1) {
+        setState(() => active = -1);
+        return KeyEventResult.ignored;
+      }
       setState(() => active = min(active + 1, list.length - 1));
       return KeyEventResult.handled;
     }
@@ -1286,8 +1383,26 @@ class _SearchBoxState extends State<SearchBox> {
         focus.hasFocus &&
         !dismissed &&
         (shownRecent.isNotEmpty || matches.isNotEmpty || genresFound.isNotEmpty);
-    if (want && !panel.isShowing) panel.show();
-    if (!want && panel.isShowing) panel.hide();
+    if (want && !panel.isShowing) {
+      panel.show();
+      // A remote's Back puts the suggestions away before it leaves the page. A phone's
+      // panel is only its recent searches, which Back needn't stop at.
+      if (!widget.phone) BackSteps.add(closeOnBack);
+    }
+    if (!want && panel.isShowing) {
+      panel.hide();
+      BackSteps.remove(closeOnBack);
+    }
+  }
+
+  bool closeOnBack() {
+    if (!mounted || !panel.isShowing) return false;
+    setState(() {
+      dismissed = true;
+      active = -1;
+      showPanel();
+    });
+    return true;
   }
 
   List<String> get shownRecent => text.text.trim().isEmpty ? _searches.words : const [];
@@ -1321,13 +1436,13 @@ class _SearchBoxState extends State<SearchBox> {
 
   void openTitle(data.Title m) {
     _searches.add(text.text);
-    _searchWait?.cancel();
+    _stopSearchWait();
     focus.unfocus();
     widget.router.go(data.hrefOf(m));
   }
 
   void openGenre(String slug) {
-    _searchWait?.cancel();
+    _stopSearchWait();
     focus.unfocus();
     widget.router.go('/all?genre=$slug');
   }
@@ -1337,7 +1452,7 @@ class _SearchBoxState extends State<SearchBox> {
       text: words,
       selection: TextSelection.collapsed(offset: words.length),
     );
-    _searchWait?.cancel();
+    _stopSearchWait();
     look(words, widget.router);
     suggest(words);
   }
@@ -1374,6 +1489,10 @@ class _SearchBoxState extends State<SearchBox> {
     if (focus.hasFocus) {
       dismissed = false;
       active = -1;
+      // The index of themes ("time travel") is read, or made the first time, away from the
+      // screen, from the moment a search may start: not at the app's start, where a phone has
+      // enough to do.
+      themeIndex();
     }
     refresh();
   }
@@ -1384,7 +1503,7 @@ class _SearchBoxState extends State<SearchBox> {
 
   void clear() {
     text.clear();
-    _searchWait?.cancel();
+    _stopSearchWait();
     look('', widget.router);
     focus.requestFocus();
   }
@@ -1392,7 +1511,7 @@ class _SearchBoxState extends State<SearchBox> {
   // The box shows what the address says, so going back shows the earlier search. Not while a
   // search is waiting to be looked for: the address hasn't caught up with the box yet.
   void follow() {
-    if (_searchWait?.isActive ?? false) return;
+    if ((_searchWait?.isActive ?? false) || _searchingAhead) return;
     final q = ListPlace(widget.router).params['q'] ?? '';
     if (q == text.text.trim()) return;
     text.value = TextEditingValue(
@@ -1405,20 +1524,43 @@ class _SearchBoxState extends State<SearchBox> {
   // phone or TV keeps up with the fingers. A title or page opened in that pause (a result
   // tapped) isn't taken away again by the search coming after.
   void onInput(String value) {
-    _searchWait?.cancel();
+    _stopSearchWait();
     dismissed = false;
     active = -1;
     final router = widget.router;
     final from = router.here;
+    final turn = _searchTurn;
     _searchWait = Timer(searchPause, () {
-      if (router.here == from) look(value, router);
-      suggest(value);
+      void show() {
+        if (turn != _searchTurn) return;
+        _searchingAhead = false;
+        if (router.here == from) look(value, router);
+        suggest(value);
+      }
+
+      // A long catalogue is searched a piece at a time first, the screen still drawn, and the
+      // page and suggestions then take the answer kept (filters.dart's searchAhead).
+      final ahead = _lookAhead(value, router);
+      if (ahead == null) return show();
+      _searchingAhead = true;
+      unawaited(ahead.then((_) => show(), onError: (Object _) => show()));
     });
-    // The titles found through people are looked for, away from the screen, a moment into the
-    // pause, so they're mostly in by the time the list is built and it's built once with them.
+    // The titles found through people are looked for, away from the screen, once the typing
+    // pauses as the search itself does: a thread for each key held up a slow phone or TV.
     _creditsAhead?.cancel();
-    _creditsAhead = Timer(const Duration(milliseconds: 40), () => creditHits(value));
+    _creditsAhead = Timer(searchPause, () => creditHits(value));
     if (value.trim().isEmpty) suggest('');
+  }
+
+  static Future<void>? _lookAhead(String value, AppRouter router) {
+    List<data.Title>? rows;
+    try {
+      rows = app.library.rows;
+    } on Error {
+      // A box shown on its own (in a test): nothing to search.
+    }
+    if (rows == null || value.trim().isEmpty) return null;
+    return searchAhead(value, rows, ListPlace(router).kind);
   }
 
   // Keeps whatever filters and sort are already chosen. Refining a list replaces its history
@@ -1444,6 +1586,7 @@ class _SearchBoxState extends State<SearchBox> {
     _searchAsked.removeListener(ask);
     focus.removeListener(focused);
     _searches.removeListener(refresh);
+    BackSteps.remove(closeOnBack);
     remember?.cancel();
     text.removeListener(refresh);
     // The next box takes the focus back, as this one goes only because the bar is built anew.
@@ -1464,16 +1607,21 @@ class _SearchBoxState extends State<SearchBox> {
       child: Align(
         alignment: Alignment.topLeft,
         child: TextFieldTapRegion(
-          child: _Suggestions(
-            active: active,
-            recent: shownRecent,
-            titles: matches,
-            genres: genresFound,
-            onRecent: again,
-            onForget: _searches.remove,
-            onClear: _searches.clear,
-            onTitle: openTitle,
-            onGenre: openGenre,
+          // Never a stop for the focus: the arrows move through it from the box. A remote's Down
+          // out of the box went into the list, which closed as the box lost the focus, and the
+          // focus fell back into the box.
+          child: ExcludeFocus(
+            child: _Suggestions(
+              active: active,
+              recent: shownRecent,
+              titles: matches,
+              genres: genresFound,
+              onRecent: again,
+              onForget: _searches.remove,
+              onClear: _searches.clear,
+              onTitle: openTitle,
+              onGenre: openGenre,
+            ),
           ),
         ),
       ),

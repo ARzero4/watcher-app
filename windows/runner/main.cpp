@@ -76,10 +76,22 @@ static void ForgetLinks() {
 // uses them (installer\watcher.iss looks too). Copies deleted since are dropped from the list.
 constexpr wchar_t kCopies[] = L"Software\\dev.abhiman\\watcher\\Copies";
 
+// Watcher's own path, however long (installed under a long path, \\?\ prefixed): the buffer
+// grows until the whole path fits, up to Windows' own limit.
 static std::wstring OwnPath() {
-  wchar_t exe[MAX_PATH];
-  const DWORD length = ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  return length == 0 || length >= MAX_PATH ? std::wstring() : std::wstring(exe);
+  std::vector<wchar_t> exe(MAX_PATH);
+  while (exe.size() <= 32768) {
+    const DWORD size = static_cast<DWORD>(exe.size());
+    const DWORD length = ::GetModuleFileNameW(nullptr, exe.data(), size);
+    if (length == 0) {
+      return std::wstring();
+    }
+    if (length < size) {
+      return std::wstring(exe.data(), length);
+    }
+    exe.resize(exe.size() * 2);
+  }
+  return std::wstring();
 }
 
 // The copies noted other than [own] that are still there; with [tidy], the rest are forgotten.
@@ -91,9 +103,11 @@ static std::vector<std::wstring> OtherCopies(const std::wstring& own, bool tidy)
     return found;
   }
   std::vector<std::wstring> gone;
+  // A value's name (a copy's path) can be as long as the registry allows, 16,383 characters.
+  std::vector<wchar_t> buffer(16384);
   for (DWORD i = 0;; i++) {
-    wchar_t name[MAX_PATH + 1];
-    DWORD size = MAX_PATH + 1;
+    wchar_t* name = buffer.data();
+    DWORD size = static_cast<DWORD>(buffer.size());
     const LSTATUS status =
         ::RegEnumValueW(key, i, name, &size, nullptr, nullptr, nullptr, nullptr);
     if (status == ERROR_NO_MORE_ITEMS) {

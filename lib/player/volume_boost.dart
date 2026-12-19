@@ -103,5 +103,9 @@ double boostDb(double app) {
 // than clipped. Null with no boost.
 String? boostFilter(double app) {
   final db = boostDb(app);
-  return db <= 0 ? null : '@boost:lavfi=[volume=${db}dB,alimiter=limit=0.97]';
+  return db <= 0 ? null : boostFilterAt(db);
 }
+
+// The boost's filter at [db] (0 too: once in the chain it stays, and a step changes its gain in
+// place, engine.dart's _setBoost). Its volume filter is the one the gain is sent to.
+String boostFilterAt(double db) => '@boost:lavfi=[volume=${db}dB,alimiter=limit=0.97]';

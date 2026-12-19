@@ -1,5 +1,5 @@
 // Images, saved to disk after their first download, and the site's .media frame: space
-// reserved, a faint fill, then a 200ms fade in.
+// reserved, a faint fill, then a 200ms fade in (none on a moving shelf's cards).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -8,6 +8,7 @@ import 'dart:ui' as ui;
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart' show SliverMultiBoxAdaptorParentData;
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/widgets.dart';
 
 import '../app.dart';
@@ -36,6 +37,16 @@ class NetPicture extends ImageProvider<NetPicture> {
   // view moves up and one scrolled away waits.
   static const _atOnce = 8;
   static final _queued = <_Job>[];
+  // Downloads put aside because every frame that showed their picture has gone (a card that slid
+  // or scrolled away before its turn): run only if a frame or a [hold] wants them again, so a
+  // screen of cards gone by doesn't hold up the ones now in view, or cost data for nothing.
+  static final _parked = <String, _Job>{};
+  // Pictures wanted by something other than a frame (a shelf's trail fetching the next poster
+  // before its card comes, a glow), by how many: waiting as a frame out of sight does, never put
+  // aside.
+  static final _held = <String, int>{};
+  // Of those, the ones that are a page's main picture (a title's blurred poster), first in turn.
+  static final _heldFirst = <String, int>{};
   static var _running = 0;
   static var _stamps = 0;
   static var _parts = 0;
@@ -97,10 +108,43 @@ class NetPicture extends ImageProvider<NetPicture> {
     }
   }
 
+  // Asked for often (each picture asked for, each one done, each frame that wants one again),
+  // often while a page is being built, when where its frames are isn't known yet: done once,
+  // after the next frame is drawn, for all of them.
+  static var _pumpAsked = false;
+
   static void _pump() {
+    if (_pumpAsked) return;
+    _pumpAsked = true;
+    void once() {
+      _pumpAsked = false;
+      _pumpNow();
+    }
+
+    final binding = SchedulerBinding.instance;
+    // A window that draws no frames now (minimized, or the app in the background): a moment on.
+    if (!binding.framesEnabled || binding.lifecycleState != AppLifecycleState.resumed) {
+      Timer.run(once);
+      return;
+    }
+    binding
+      ..addPostFrameCallback((_) => once())
+      ..ensureVisualUpdate();
+  }
+
+  static void _pumpNow() {
+    if (_queued.isEmpty) return;
+    // Where each stands, worked out once: it walks its frames' place on screen.
+    final ranks = {for (final j in _queued) j: j.rank};
+    // Nothing wants these any more: put aside rather than fetched.
+    _queued.removeWhere((j) {
+      if (!j.unwantedAt(ranks[j]!)) return false;
+      _parked[j.url] = j;
+      return true;
+    });
     while (_running < _atOnce && _queued.isNotEmpty) {
       final next = _queued.removeAt(
-        nextInQueue([for (final j in _queued) (rank: j.rank, stamp: j.stamp)]),
+        nextInQueue([for (final j in _queued) (rank: ranks[j]!, stamp: j.stamp)]),
       );
       _running++;
       next.go.complete();
@@ -121,6 +165,41 @@ class NetPicture extends ImageProvider<NetPicture> {
 
   // The frames showing each picture now (Picture), asked at each turn whether they're on screen.
   static final _frames = <String, Set<_PictureState>>{};
+
+  // A frame or a hold wants [url] again: its download, if it was put aside, takes its turn.
+  static void _wanted(String url) {
+    final job = _parked.remove(url);
+    if (job == null) return;
+    _queued.add(job);
+    _pump();
+  }
+
+  // Something other than a frame wants the picture at [url] fetched (a trail's next poster): it
+  // waits as a picture built but out of sight does ([first]: as a page's main picture does), and
+  // isn't put aside, until [release] (with the same [first]).
+  static void hold(String url, {bool first = false}) {
+    _count(_held, url, 1);
+    if (first) _count(_heldFirst, url, 1);
+    _wanted(url);
+  }
+
+  static void release(String url, {bool first = false}) {
+    _count(_held, url, -1);
+    if (first) _count(_heldFirst, url, -1);
+  }
+
+  static void _count(Map<String, int> counts, String url, int by) {
+    final n = (counts[url] ?? 0) + by;
+    if (n > 0) {
+      counts[url] = n;
+    } else {
+      counts.remove(url);
+    }
+  }
+
+  // Whether a download for [url] waits put aside (tests).
+  @visibleForTesting
+  static bool parked(String url) => _parked.containsKey(url);
 
   // Opens a few connections to the service, their TLS done, before the first screen of posters
   // needs them.
@@ -161,7 +240,17 @@ class NetPicture extends ImageProvider<NetPicture> {
     if (!fromService(address, app.api.address)) {
       throw StateError('Pictures come only from Watcher: $url');
     }
-    final bytes = await _get(address, _wait);
+    final session = app.api.session;
+    Uint8List bytes;
+    try {
+      bytes = await _get(address, _wait);
+    } on _Refused {
+      // The session lapsed (a computer asleep, a phone in a pocket): renewed once, shared with
+      // every other request that found the same (Api.renew), and asked again. One renewed while
+      // this was out is only asked again.
+      if (app.api.session == session && !(await app.api.renew()).ok) rethrow;
+      bytes = await _get(address, _wait);
+    }
     // Saved whole or not at all: half a picture would be shown broken from then on. Each
     // download writes a part of its own, so none is renamed while another still writes it.
     final part = File('${file.path}.${pid}_${_parts++}.part');
@@ -188,6 +277,7 @@ class NetPicture extends ImageProvider<NetPicture> {
       if (response.statusCode != 200) {
         // Read off, so the connection is free for the next picture.
         await response.drain<void>().catchError((_) {});
+        if (response.statusCode == 401) throw _Refused(address);
         throw StateError('$address answered ${response.statusCode}');
       }
       return await consolidateHttpClientResponseBytes(response).timeout(wait);
@@ -233,21 +323,41 @@ class NetPicture extends ImageProvider<NetPicture> {
   int get hashCode => url.hashCode;
 }
 
+// The service said the session had lapsed (401).
+class _Refused implements Exception {
+  const _Refused(this.address);
+
+  final String address;
+
+  @override
+  String toString() => '$address answered 401';
+}
+
 // One picture being downloaded, shared by every frame showing it: when it was first asked for,
 // which with where its frames are decides its place in the queue.
 class _Job {
-  _Job(this.url) : stamp = ++NetPicture._stamps;
+  _Job(this.url) : stamp = ++NetPicture._stamps {
+    framed = NetPicture._frames[url]?.isNotEmpty ?? false;
+  }
 
   final String url;
   final int stamp;
   final go = Completer<void>();
   late final Future<Uint8List> bytes;
+  // Asked for by a frame (Picture) at some time. One asked for by something else only (the hero's
+  // lettering, a glow) is never put aside: nothing would ever ask for it again.
+  bool framed = false;
 
-  // 0 for a page's main picture, 1 on screen, 2 built but out of sight, 3 in no frame now (its
-  // page gone while it waited).
+  // Its frames have all gone, and nothing holds it ([rank] as just worked out).
+  bool unwantedAt(int rank) => framed && rank == 3 && !NetPicture._held.containsKey(url);
+
+  // 0 for a page's main picture, 1 on screen, 2 built but out of sight (or held), 3 in no frame
+  // now (its page gone while it waited).
   int get rank {
+    if (NetPicture._heldFirst.containsKey(url)) return 0;
     final frames = NetPicture._frames[url];
-    if (frames == null || frames.isEmpty) return 3;
+    if (frames == null || frames.isEmpty) return NetPicture._held.containsKey(url) ? 2 : 3;
+    framed = true;
     var best = 2;
     for (final f in frames) {
       if (f.widget.eager) return 0;
@@ -268,12 +378,16 @@ class Picture extends StatefulWidget {
     this.eager = false,
     this.fill = false,
     this.alignment = Alignment.center,
+    this.fade = true,
   });
 
   final String url;
   final double aspect;
   final int? decodeWidth;
   final bool eager;
+  // Fades in as it arrives. A moving shelf's cards come in already moving, so theirs just show:
+  // a fade there is a frame more of work as each card comes, for nothing anyone sees.
+  final bool fade;
   // Covers whatever box it's given, edge to edge, with no frame (Home's hero across a window).
   final bool fill;
   // Which part of it stays in view when [fill] crops it.
@@ -283,16 +397,25 @@ class Picture extends StatefulWidget {
   State<Picture> createState() => _PictureState();
 }
 
-class _PictureState extends State<Picture> {
+class _PictureState extends State<Picture> with SingleTickerProviderStateMixin {
   // A picture that didn't arrive is asked for again a few times, a little later each time,
   // rather than leaving an empty frame for good.
   int attempt = 0;
   Timer? again;
+  // The fade in, given to the image to draw itself by rather than through a layer of its own
+  // (an Opacity's offscreen pass, at every frame of the fade and on a phone well after it).
+  AnimationController? _fadeIn;
+  late final Animation<double> _shown = CurvedAnimation(parent: _fadeIn!, curve: ease);
+
+  void _join(String url) {
+    (NetPicture._frames[url] ??= {}).add(this);
+    NetPicture._wanted(url);
+  }
 
   @override
   void initState() {
     super.initState();
-    (NetPicture._frames[widget.url] ??= {}).add(this);
+    _join(widget.url);
   }
 
   @override
@@ -302,7 +425,7 @@ class _PictureState extends State<Picture> {
       again?.cancel();
       attempt = 0;
       _leave(old.url);
-      (NetPicture._frames[widget.url] ??= {}).add(this);
+      _join(widget.url);
     }
   }
 
@@ -317,6 +440,7 @@ class _PictureState extends State<Picture> {
   void dispose() {
     again?.cancel();
     _leave(widget.url);
+    _fadeIn?.dispose();
     super.dispose();
   }
 
@@ -352,46 +476,61 @@ class _PictureState extends State<Picture> {
     });
   }
 
+  // The first frame came: shown at once if it was already here (or this frame doesn't fade),
+  // else faded in from nothing. Started after this frame, not while it's being built.
+  void _arrived(bool sync) {
+    final fade = _fadeIn;
+    if (fade == null || fade.value > 0 || fade.isAnimating) return;
+    if (sync) {
+      fade.value = 1;
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !fade.isAnimating && fade.value == 0) fade.forward();
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final fades = widget.fade && !widget.eager;
+    if (fades) {
+      _fadeIn ??= AnimationController(vsync: this, duration: const Duration(milliseconds: 200));
+    } else {
+      _fadeIn?.value = 1;
+    }
     final image = Image(
       key: ValueKey(attempt),
       image: _image,
       fit: BoxFit.cover,
       alignment: widget.alignment,
       gaplessPlayback: true,
+      opacity: _fadeIn == null ? null : _shown,
       errorBuilder: (_, _, _) {
         failed();
         return const SizedBox.shrink();
       },
-      frameBuilder: (_, child, frame, sync) => sync || widget.eager
-          ? child
-          : AnimatedOpacity(
-              opacity: frame == null ? 0 : 1,
-              duration: const Duration(milliseconds: 200),
-              curve: ease,
-              child: child,
-            ),
+      frameBuilder: (_, child, frame, sync) {
+        if (frame != null || sync) _arrived(sync);
+        return child;
+      },
     );
     if (widget.fill) return SizedBox.expand(child: image);
+    // No clip: the image covers the frame by drawing only the part of it that fits, and the
+    // frame's corners are square, so a clip would be an extra pass on every poster for nothing.
     return AspectRatio(
       aspectRatio: widget.aspect,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(2),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            const ColoredBox(color: Color.fromRGBO(255, 255, 255, 0.04)),
-            image,
-            // A hairline edge so dark frames don't dissolve into the black page.
-            DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(2),
-                border: Border.all(color: const Color.fromRGBO(255, 255, 255, 0.08)),
-              ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          const ColoredBox(color: Color.fromRGBO(255, 255, 255, 0.04)),
+          image,
+          // A hairline edge so dark frames don't dissolve into the black page.
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              border: Border.fromBorderSide(BorderSide(color: Color.fromRGBO(255, 255, 255, 0.08))),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

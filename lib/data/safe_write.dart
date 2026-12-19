@@ -21,9 +21,18 @@ bool writeSafely(File file, String text) {
 }
 
 // The same, away from the screen's thread, for a file written often (the list and progress).
-Future<bool> writeSafelyAsync(File file, String text) async {
+// [aside]: the name the new copy is written under first, apart from writeSafely's, so the two
+// never write the same one at once. [still]: asked once it's written; false when a newer copy
+// was saved meanwhile, which then stands (this one is left aside, true is returned).
+Future<bool> writeSafelyAsync(
+  File file,
+  String text, {
+  String aside = '.new',
+  bool Function()? still,
+}) async {
   try {
-    final next = await File('${file.path}.new').writeAsString(text, flush: true);
+    final next = await File('${file.path}$aside').writeAsString(text, flush: true);
+    if (still != null && !still()) return true;
     await next.rename(file.path);
     return true;
   } on FileSystemException {

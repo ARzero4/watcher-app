@@ -5,7 +5,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-import 'safe_write.dart';
+import 'save_later.dart';
 
 class RecentSearches extends ChangeNotifier {
   RecentSearches([this.file]) {
@@ -24,6 +24,8 @@ class RecentSearches extends ChangeNotifier {
   // The file again, after another account's searches were put aside (account_files.dart).
   // [empty]: the file couldn't be put aside and is still theirs, so none are read from it.
   void reload({bool empty = false}) {
+    // Anything waiting was the last account's, written before its files were put aside.
+    _saver.drop();
     _words.clear();
     if (!empty) _read();
     notifyListeners();
@@ -31,6 +33,8 @@ class RecentSearches extends ChangeNotifier {
 
   final File? file;
   final _words = <String>[];
+  // Written a moment after the last change, away from the screen's thread (save_later.dart).
+  late final _saver = SaveLater(file, () => [..._words]);
   static const most = 8;
 
   List<String> get words => List.unmodifiable(_words);
@@ -61,7 +65,9 @@ class RecentSearches extends ChangeNotifier {
 
   void _changed() {
     notifyListeners();
-    final f = file;
-    if (f != null) writeSafely(f, jsonEncode(_words));
+    _saver.soon();
   }
+
+  // Anything waiting, written now: done once it's on the disk.
+  Future<void> flush() => _saver.flush();
 }

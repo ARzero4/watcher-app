@@ -26,12 +26,17 @@ class NewEpisodeAlerts {
   // episodes aren't counted as told, nor from when the last one began. [empty]: the file
   // couldn't be put aside and is still theirs, so nothing is read from it.
   void reload({bool empty = false}) {
-    since = null;
-    told = {};
-    if (!empty) _read();
+    _stale = empty;
+    _read();
   }
 
+  // The file is still the last account's (reload): not read again until this one saves.
+  bool _stale = false;
+
   void _read() {
+    since = null;
+    told = {};
+    if (_stale) return;
     try {
       final saved = jsonDecode(file.readAsStringSync());
       if (saved is Map) {
@@ -63,6 +68,49 @@ class NewEpisodeAlerts {
   // The notification for the episodes out since the last look that haven't been told, or null
   // when there are none. What's returned counts as told.
   EpisodeNote? look(Store store, Catalogue catalogue) {
+    // The app and Android's job with no screen (episode_check.dart) may look at once, each with
+    // its own copy of this: one looks, the other leaves it, and each reads what the last look
+    // told first, so no episode is told twice.
+    if (!_take()) return null;
+    try {
+      _read();
+      return _look(store, catalogue);
+    } finally {
+      _let();
+    }
+  }
+
+  File get _lock => File('${file.path}.lock');
+  // A look takes seconds at most: a lock older than this was left by one that never finished.
+  static const _lockStale = Duration(minutes: 5);
+
+  bool _take() {
+    for (var tries = 0; tries < 2; tries++) {
+      try {
+        _lock.createSync(exclusive: true);
+        return true;
+      } on FileSystemException {
+        try {
+          final at = _lock.lastModifiedSync();
+          if (DateTime.now().difference(at) < _lockStale) return false;
+          _lock.deleteSync();
+        } on FileSystemException {
+          // Gone meanwhile: tried again.
+        }
+      }
+    }
+    return false;
+  }
+
+  void _let() {
+    try {
+      _lock.deleteSync();
+    } on FileSystemException {
+      // Already gone.
+    }
+  }
+
+  EpisodeNote? _look(Store store, Catalogue catalogue) {
     final at = now();
     final first = since;
     if (first == null) {
@@ -118,8 +166,11 @@ class NewEpisodeAlerts {
 
   static String _short(FollowedEpisode e) => 'S${e.season} E${e.number}';
 
-  void _save() => writeSafely(
-    file,
-    jsonEncode({if (since != null) 'since': since!.millisecondsSinceEpoch, 'told': told}),
-  );
+  void _save() {
+    final saved = writeSafely(
+      file,
+      jsonEncode({if (since != null) 'since': since!.millisecondsSinceEpoch, 'told': told}),
+    );
+    if (saved) _stale = false;
+  }
 }

@@ -12,10 +12,19 @@ import 'tokens.dart';
 // around it is built again, which would snap the row back from wherever a finger took it), and
 // one reached with the keyboard or a remote as it's reached.
 class ChipRow extends StatefulWidget {
-  const ChipRow({super.key, required this.children, this.padding = EdgeInsets.zero});
+  const ChipRow({
+    super.key,
+    required this.children,
+    this.padding = EdgeInsets.zero,
+    this.fadeInto = Tone.screen,
+  });
 
   final List<Widget> children;
   final EdgeInsets padding;
+  // The solid colour behind the row, which its ends fade into: painted over the chips there,
+  // rather than masking them out of a layer of their own, a pass more at every frame on a phone.
+  // Null over something that isn't one colour (a picture), where they're masked.
+  final Color? fadeInto;
 
   @override
   State<ChipRow> createState() => _ChipRowState();
@@ -23,6 +32,7 @@ class ChipRow extends StatefulWidget {
 
 class _ChipRowState extends State<ChipRow> {
   final scroll = ScrollController();
+  final rowKey = GlobalKey();
   final keys = <GlobalKey>[];
   // Around each chip, to find what in it takes the focus.
   final nodes = <FocusNode>[];
@@ -127,7 +137,9 @@ class _ChipRowState extends State<ChipRow> {
       keys.add(GlobalKey());
       nodes.add(FocusNode(canRequestFocus: false, skipTraversal: true));
     }
+    // Kept by its key as the fades come and go around it, so it keeps its place.
     final row = SingleChildScrollView(
+      key: rowKey,
       controller: scroll,
       scrollDirection: Axis.horizontal,
       padding: widget.padding,
@@ -156,23 +168,51 @@ class _ChipRowState extends State<ChipRow> {
         ],
       ),
     );
+    final into = widget.fadeInto;
+    final Widget faded;
+    if (!before && !after) {
+      // Nothing out of sight: nothing to fade.
+      faded = row;
+    } else if (into != null) {
+      Widget end(bool left) => Positioned(
+        top: 0,
+        bottom: 0,
+        left: left ? 0 : null,
+        right: left ? null : 0,
+        width: 24,
+        child: IgnorePointer(
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: left ? Alignment.centerLeft : Alignment.centerRight,
+                end: left ? Alignment.centerRight : Alignment.centerLeft,
+                colors: [into, into.withValues(alpha: 0)],
+              ),
+            ),
+          ),
+        ),
+      );
+      faded = Stack(children: [row, if (before) end(true), if (after) end(false)]);
+    } else {
+      faded = ShaderMask(
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (r) => LinearGradient(
+          colors: [
+            before ? const Color(0x00000000) : const Color(0xFF000000),
+            const Color(0xFF000000),
+            const Color(0xFF000000),
+            after ? const Color(0x00000000) : const Color(0xFF000000),
+          ],
+          stops: [0, 24 / r.width, 1 - 24 / r.width, 1],
+        ).createShader(r),
+        child: row,
+      );
+    }
     return NotificationListener<ScrollMetricsNotification>(
       onNotification: (n) => n.depth == 0 && measure(n.metrics),
       child: NotificationListener<ScrollNotification>(
         onNotification: (n) => n.depth == 0 && measure(n.metrics),
-        child: ShaderMask(
-          blendMode: BlendMode.dstIn,
-          shaderCallback: (r) => LinearGradient(
-            colors: [
-              before ? const Color(0x00000000) : const Color(0xFF000000),
-              const Color(0xFF000000),
-              const Color(0xFF000000),
-              after ? const Color(0x00000000) : const Color(0xFF000000),
-            ],
-            stops: [0, 24 / r.width, 1 - 24 / r.width, 1],
-          ).createShader(r),
-          child: row,
-        ),
+        child: faded,
       ),
     );
   }

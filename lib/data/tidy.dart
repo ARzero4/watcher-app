@@ -196,11 +196,15 @@ void _installedUpdates(TidyPlaces at, DateTime now, Tidied t) {
   }
 }
 
-// Settings and list files written beside the old copy (safe_write.dart) and never swapped in.
+// Settings and list files written beside the old copy and never swapped in (a crash, or the
+// app ended mid-write): .new (safe_write.dart), .saving (save_later.dart, which the downloads
+// list uses too) and .soon (the downloads list as earlier versions saved it).
+const _halfWrittenEnds = ['.new', '.saving', '.soon'];
+
 void _halfWritten(TidyPlaces at, DateTime now, Tidied t) {
   for (final dir in [at.support, p.join(at.cache, 'watcher-lane')]) {
     for (final e in _list(dir)) {
-      if (e is File && e.path.endsWith('.new') && _old(e, _day, now)) {
+      if (e is File && _halfWrittenEnds.any(e.path.endsWith) && _old(e, _day, now)) {
         _remove(e, 'half-written files', t);
       }
     }

@@ -19,7 +19,7 @@ import '../app.dart';
 import '../browse/addons_page.dart' show AddonsPage;
 import '../browse/browse_page.dart' show PageColumn, PageHeading;
 import '../data/catalogue.dart' as data;
-import '../data/filters.dart' show bestMatches;
+import '../data/filters.dart' show aheadFrom, bestMatches, searchAhead;
 import '../data/library.dart' show regionName;
 import '../data/store.dart';
 import '../data/ui_memory.dart';
@@ -771,66 +771,76 @@ Future<void> showChoices<T>(
   required void Function(T) onChoose,
 }) {
   final phone = phoneLayout(MediaQuery.sizeOf(context));
-  Widget body(BuildContext context) => Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Padding(
-        padding: const EdgeInsets.fromLTRB(Space.s5, Space.s4, Space.s5, Space.s1),
-        child: Text(title, style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2)),
-      ),
-      Padding(
-        padding: const EdgeInsets.fromLTRB(Space.s5, 0, Space.s5, Space.s3),
-        child: Text(
-          lede,
-          style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
+  // Scrolls when it's taller than the room it has: large text on a phone, a short window.
+  Widget body(BuildContext context) => SingleChildScrollView(
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(Space.s5, Space.s4, Space.s5, Space.s1),
+          child: Text(title, style: textStyle(size: TypeSize.fs21, weight: 600, height: 1.2)),
         ),
-      ),
-      for (final e in choices.entries)
-        Semantics(
-          selected: e.key == chosen,
-          child: Tap(
-            onTap: () {
-              onChoose(e.key);
-              Navigator.of(context).pop();
-            },
-            label: e.value,
-            ring: 0,
-            autofocus: e.key == chosen && !phone,
-            builder: (_, hover) => Container(
-              constraints: const BoxConstraints(minHeight: 48),
-              color: hover ? Tone.surface3 : null,
-              padding: const EdgeInsets.symmetric(horizontal: Space.s5, vertical: Space.s2),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(e.value, style: textStyle(size: TypeSize.fs15, height: 1.2)),
-                        if (lines[e.key] case final line?)
-                          Text(
-                            line,
-                            style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
-                          ),
-                      ],
+        Padding(
+          padding: const EdgeInsets.fromLTRB(Space.s5, 0, Space.s5, Space.s3),
+          child: Text(
+            lede,
+            style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.4),
+          ),
+        ),
+        for (final e in choices.entries)
+          Semantics(
+            selected: e.key == chosen,
+            child: Tap(
+              onTap: () {
+                onChoose(e.key);
+                Navigator.of(context).pop();
+              },
+              label: e.value,
+              ring: 0,
+              autofocus: e.key == chosen && !phone,
+              builder: (_, hover) => Container(
+                constraints: const BoxConstraints(minHeight: 48),
+                color: hover ? Tone.surface3 : null,
+                padding: const EdgeInsets.symmetric(horizontal: Space.s5, vertical: Space.s2),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(e.value, style: textStyle(size: TypeSize.fs15, height: 1.2)),
+                          if (lines[e.key] case final line?)
+                            Text(
+                              line,
+                              style: textStyle(
+                                size: TypeSize.fs13,
+                                color: Tone.silver,
+                                height: 1.4,
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
-                  if (e.key == chosen) const Icon(Icons.check, size: 20, color: Tone.print),
-                ],
+                    if (e.key == chosen) const Icon(Icons.check, size: 20, color: Tone.print),
+                  ],
+                ),
               ),
             ),
           ),
-        ),
-      const SizedBox(height: Space.s4),
-    ],
+        const SizedBox(height: Space.s4),
+      ],
+    ),
   );
   if (phone) {
     return showModalBottomSheet<void>(
       context: context,
       backgroundColor: Tone.surface2,
       showDragHandle: true,
+      // As tall as it needs, up to most of the screen, then it scrolls.
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.85),
       builder: (sheet) => SafeArea(child: body(sheet)),
     );
   }
@@ -842,6 +852,8 @@ Future<void> showChoices<T>(
       child: Center(
         child: Container(
           width: dialogWidth(dialog),
+          // A short window: the box keeps clear of its edges and scrolls.
+          constraints: BoxConstraints(maxHeight: max(160.0, MediaQuery.sizeOf(dialog).height - 32)),
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(
             color: Tone.surface2,
@@ -1351,39 +1363,42 @@ class _CountryListState extends State<_CountryList> {
           ),
         ),
         Expanded(
-          child: ListView(
+          // Built as the rows come into view, not all at once.
+          child: ListView.builder(
             controller: scroll,
             padding: const EdgeInsets.only(bottom: Space.s4),
-            children: [
-              for (final c in codes)
-                Semantics(
-                  selected: c == app.store.region,
-                  child: Tap(
-                    onTap: () {
-                      app.store.setRegion(c);
-                      app.library.rank(c);
-                      Navigator.of(context).pop();
-                    },
-                    label: regionName(c),
-                    ring: 0,
-                    // On a TV the search box takes no focus (it'd bring up the keyboard): the
-                    // country chosen has it.
-                    autofocus: onTv && c == app.store.region,
-                    builder: (_, hover) => Container(
-                      height: 48,
-                      color: hover ? Tone.surface3 : null,
-                      padding: const EdgeInsets.symmetric(horizontal: Space.s5),
-                      child: Row(
-                        children: [
-                          Expanded(child: Text(regionName(c), style: style)),
-                          if (c == app.store.region)
-                            const Icon(Icons.check, size: 20, color: Tone.print),
-                        ],
-                      ),
+            itemExtent: 48,
+            itemCount: codes.length,
+            itemBuilder: (context, i) {
+              final c = codes[i];
+              return Semantics(
+                selected: c == app.store.region,
+                child: Tap(
+                  onTap: () {
+                    app.store.setRegion(c);
+                    app.library.rank(c);
+                    Navigator.of(context).pop();
+                  },
+                  label: regionName(c),
+                  ring: 0,
+                  // On a TV the search box takes no focus (it'd bring up the keyboard): the
+                  // country chosen has it.
+                  autofocus: onTv && c == app.store.region,
+                  builder: (_, hover) => Container(
+                    height: 48,
+                    color: hover ? Tone.surface3 : null,
+                    padding: const EdgeInsets.symmetric(horizontal: Space.s5),
+                    child: Row(
+                      children: [
+                        Expanded(child: Text(regionName(c), style: style)),
+                        if (c == app.store.region)
+                          const Icon(Icons.check, size: 20, color: Tone.print),
+                      ],
                     ),
                   ),
                 ),
-            ],
+              );
+            },
           ),
         ),
       ],
@@ -1449,6 +1464,26 @@ class _FilmSearchState extends State<FilmSearch> {
   List<data.Title>? titles;
   List<data.Title> popular = const [];
   bool failed = false;
+  // The words searched for: in a long catalogue, once the typing rests for a quarter second and
+  // the search has been worked out a piece at a time (filters.dart's searchAhead), so a phone or
+  // TV doesn't stop at every key.
+  String words = '';
+  Timer? wait;
+  var turn = 0;
+
+  void typed(String value) {
+    final all = titles;
+    wait?.cancel();
+    final mine = ++turn;
+    if (all == null || all.length < aheadFrom || value.trim().isEmpty) {
+      setState(() => words = value.trim());
+      return;
+    }
+    wait = Timer(const Duration(milliseconds: 250), () async {
+      await searchAhead(value, all, 'all');
+      if (mounted && mine == turn) setState(() => words = value.trim());
+    });
+  }
 
   @override
   void initState() {
@@ -1479,6 +1514,7 @@ class _FilmSearchState extends State<FilmSearch> {
 
   @override
   void dispose() {
+    wait?.cancel();
     query.dispose();
     super.dispose();
   }
@@ -1491,7 +1527,6 @@ class _FilmSearchState extends State<FilmSearch> {
 
   @override
   Widget build(BuildContext context) {
-    final words = query.text.trim();
     final all = titles;
     final found = all == null
         ? const <data.Title>[]
@@ -1533,7 +1568,7 @@ class _FilmSearchState extends State<FilmSearch> {
                       controller: query,
                       // Not on a TV, where the focus in it brings up the keyboard at once.
                       autofocus: !phoneLayout(MediaQuery.sizeOf(context)) && !onTv,
-                      onChanged: (_) => setState(() {}),
+                      onChanged: typed,
                       style: style,
                       cursorColor: Tone.print,
                       decoration: InputDecoration(

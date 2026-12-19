@@ -9,6 +9,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pointycastle/export.dart';
 import 'package:watcher/app.dart' show fetchAloneAllowed;
+import 'package:watcher/data/save_later.dart';
 import 'package:watcher/downloads/downloads.dart';
 import 'package:watcher/downloads/playlists.dart';
 import 'package:watcher/player/streams.dart' as s;
@@ -1271,6 +1272,27 @@ void main() {
     expect(list.readAsStringSync(), isNot(first));
     d.dispose();
   });
+
+  test(
+    'a change to the list is written a moment later, away from the screen, or at close',
+    () async {
+      SaveLater.later = true;
+      addTearDown(() => SaveLater.later = false);
+      final list = File('${folder.path}/list.json');
+      final d = Downloads(list)..setSettings(folder: folder.path);
+      expect(list.existsSync(), isFalse, reason: 'not written on the screen’s thread at once');
+      await d.flushListSoon();
+      expect(jsonDecode(list.readAsStringSync())['settings']['folder'], folder.path);
+      // Many changes, one write; the app closing writes what's waiting at once.
+      for (final m in [MobileData.wifi, MobileData.save, MobileData.free]) {
+        d.setSettings(mobileData: m);
+      }
+      expect(jsonDecode(list.readAsStringSync())['settings']['mobileData'], isNot('free'));
+      d.flushList();
+      expect(jsonDecode(list.readAsStringSync())['settings']['mobileData'], 'free');
+      d.dispose();
+    },
+  );
 
   test('the saved list claims only what is on disk', () async {
     final list = File('${folder.path}/list.json');

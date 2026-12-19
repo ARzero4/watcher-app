@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 
 import '../player/prefs.dart';
 import 'safe_write.dart';
+import 'save_later.dart';
 import 'tidy.dart' show perTitlePrefs;
 
 // One person's files, whole. player.json is the device's (volume, speakers, picture) and only
@@ -45,6 +46,9 @@ Set<String> parkAccountFiles(
   PlayerPrefs? prefs,
 }) {
   if (from == to) return const {};
+  // Changes still waiting to be written are the account signed in now: written first, so they
+  // go aside with it (save_later.dart).
+  SaveLater.flushAllNow();
   final stuck = <String>{};
   final away = Directory(accountFolder(folder, from));
   final back = Directory(accountFolder(folder, to));

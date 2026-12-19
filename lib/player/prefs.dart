@@ -6,7 +6,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
-import '../data/safe_write.dart';
+import '../data/save_later.dart';
 import '../design/tokens.dart' show onComputer, onTv;
 import 'audio.dart';
 import 'sound_order.dart';
@@ -301,26 +301,31 @@ class PlayerPrefs extends ChangeNotifier {
         _chosen[e.key] = e.value;
       }
     }
-    _later?.cancel();
     if (soon) {
-      _later = Timer(const Duration(milliseconds: 400), save);
+      _saver.soon();
     } else {
       save();
     }
     notifyListeners();
   }
 
-  Timer? _later;
+  // Written away from the screen's thread (save_later.dart): a choice in the menu, a subtitle
+  // picked or a delay moved wrote and flushed the file on it, a stutter on a phone each time.
+  late final _saver = SaveLater(
+    file,
+    () => Map<String, Object?>.of(_chosen),
+    wait: const Duration(milliseconds: 400),
+  );
 
+  // Written now (away from the screen's thread).
   void save() {
-    _later?.cancel();
-    _later = null;
-    writeSafely(file, jsonEncode(_chosen));
+    _saver.soon();
+    unawaited(_saver.flush());
   }
 
   // A write still waiting, done now (the player closing, the app going to the background).
   void flush() {
-    if (_later != null) save();
+    if (_saver.pending) unawaited(_saver.flush());
   }
 
   void setDelay(String saveAs, double value) => set({
@@ -395,7 +400,8 @@ String? centreMix(String? layout) {
   final (left, right) = switch (layout) {
     '5.1' => (['BL'], ['BR']),
     '5.1(side)' => (['SL'], ['SR']),
-    '7.1' || '7.1(wide)' => (['SL', 'BL'], ['SR', 'BR']),
+    // Not '7.1(wide)': its extra pair is front-centre left and right, with no side channels.
+    '7.1' => (['SL', 'BL'], ['SR', 'BR']),
     _ => (null, null),
   };
   if (left == null || right == null) return null;

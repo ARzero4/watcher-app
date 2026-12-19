@@ -205,6 +205,13 @@ class MediaControls(private val activity: Activity, messenger: BinaryMessenger) 
         return made
     }
 
+    // The phone locked with the film in picture in picture (MainActivity): paused as the lock
+    // screen's Pause does, unless its sound is to carry on in the background.
+    fun pauseUnlessKept() {
+        if (keep || !playing) return
+        send("pause")
+    }
+
     private fun pauseForOther() {
         if (!playing) return
         pauseSent = true

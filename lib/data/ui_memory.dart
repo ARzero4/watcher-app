@@ -5,7 +5,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-import 'safe_write.dart';
+import 'save_later.dart';
 
 // Kept by older copies and no longer used (a controller's vibration and maker, My list's kind and
 // state chips): dropped as the file is next written.
@@ -35,6 +35,8 @@ class UiMemory extends ChangeNotifier {
   // The file again, after another account's choices were put aside (account_files.dart).
   // [empty]: the file couldn't be put aside and is still theirs, so nothing is read from it.
   void reload({bool empty = false}) {
+    // Anything waiting was the last account's, written before its files were put aside.
+    _saver.drop();
     _values.clear();
     if (!empty) _read();
     notifyListeners();
@@ -42,6 +44,10 @@ class UiMemory extends ChangeNotifier {
 
   final File? file;
   final _values = <String, Object?>{};
+  // Kept in memory and written once the changes rest for a second, away from the screen's
+  // thread, and as the app goes to the background (save_later.dart): the place and how far down
+  // it is change with every page.
+  late final _saver = SaveLater(file, () => Map<String, Object?>.of(_values));
 
   T? get<T>(String key) {
     final v = _values[key];
@@ -51,10 +57,12 @@ class UiMemory extends ChangeNotifier {
   void set(String key, Object? value) {
     if (_values[key] == value) return;
     value == null ? _values.remove(key) : _values[key] = value;
-    final f = file;
-    if (f != null) writeSafely(f, jsonEncode(_values));
+    _saver.soon();
     notifyListeners();
   }
+
+  // Anything waiting, written now: done once it's on the disk.
+  Future<void> flush() => _saver.flush();
 }
 
 // What the top of Home shows (Settings): one film (Interstellar until the person chooses their

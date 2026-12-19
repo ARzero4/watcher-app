@@ -916,6 +916,8 @@ class _PeopleBoxState extends State<PeopleBox> {
   }
 
   void pick(String fold) {
+    // The suggestion picked goes, and the focus to what's near it rather than the panel's top.
+    focusNearOnceGone();
     words.clear();
     setState(() => hits = const []);
     widget.onChange([...widget.chosen.where((f) => f != fold), fold], widget.any);
@@ -932,23 +934,30 @@ class _PeopleBoxState extends State<PeopleBox> {
         Material(
           type: MaterialType.transparency,
           child: ArrowsLeave(
-            child: TextField(
-              controller: words,
-              style: textStyle(size: TypeSize.fs15),
-              cursorColor: Tone.print,
-              decoration: InputDecoration(
-                isDense: true,
-                hintText: 'A director or an actor',
-                hintStyle: textStyle(size: TypeSize.fs15, color: Tone.silver),
-                border: const OutlineInputBorder(borderSide: BorderSide(color: Tone.controlEdge)),
-                enabledBorder: const OutlineInputBorder(
-                  borderSide: BorderSide(color: Tone.controlEdge),
+            // On a TV the keyboard waits for OK, so the remote can move past the box.
+            child: OkToType(
+              builder: (focus, readOnly) => TextField(
+                focusNode: focus,
+                readOnly: readOnly,
+                controller: words,
+                style: textStyle(size: TypeSize.fs15),
+                cursorColor: Tone.print,
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: 'A director or an actor',
+                  hintStyle: textStyle(size: TypeSize.fs15, color: Tone.silver),
+                  border: const OutlineInputBorder(borderSide: BorderSide(color: Tone.controlEdge)),
+                  enabledBorder: const OutlineInputBorder(
+                    borderSide: BorderSide(color: Tone.controlEdge),
+                  ),
+                  focusedBorder: const OutlineInputBorder(
+                    borderSide: BorderSide(color: Tone.print),
+                  ),
                 ),
-                focusedBorder: const OutlineInputBorder(borderSide: BorderSide(color: Tone.print)),
+                onSubmitted: (_) {
+                  if (hits.isNotEmpty) pick(hits.first.fold);
+                },
               ),
-              onSubmitted: (_) {
-                if (hits.isNotEmpty) pick(hits.first.fold);
-              },
             ),
           ),
         ),
@@ -977,7 +986,10 @@ class _PeopleBoxState extends State<PeopleBox> {
                   chosen: true,
                   label: p?.nameOf(f) ?? f,
                   spoken: 'Remove ${p?.nameOf(f) ?? f}',
-                  onTap: () => widget.onChange([...widget.chosen.where((x) => x != f)], widget.any),
+                  onTap: () {
+                    focusNearOnceGone();
+                    widget.onChange([...widget.chosen.where((x) => x != f)], widget.any);
+                  },
                 ),
             ],
           ),

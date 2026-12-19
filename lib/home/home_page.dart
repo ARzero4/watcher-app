@@ -66,14 +66,28 @@ List<String> heroCandidates(
       return [for (var i = 0; i < unseen.length; i++) unseen[(day + i) % unseen.length]];
     case HeroChoice.random:
       final thisYear = (now ?? DateTime.now()).year;
-      final pool = [
-        for (final m in rows)
-          if (!m.folder &&
-              !m.noSource &&
-              store.rating(m.slug) >= 0 &&
-              (m.year == null || m.year! <= thisYear))
-            m,
-      ]..shuffle(random);
+      bool fits(data.Title m) =>
+          !m.folder &&
+          !m.noSource &&
+          store.rating(m.slug) >= 0 &&
+          (m.year == null || m.year! <= thisYear);
+      // A whole catalogue isn't gone through and shuffled for 48 titles (it held up a frame as
+      // the catalogue arrived): that many are drawn at random from it, as a shuffle would give.
+      final List<data.Title> pool;
+      if (rows.length <= 2000) {
+        pool = [
+          for (final m in rows)
+            if (fits(m)) m,
+        ]..shuffle(random);
+      } else {
+        final draw = random ?? Random();
+        final picked = <int>{};
+        pool = [];
+        for (var tries = 0; pool.length < 48 && tries < 48 * 40; tries++) {
+          final i = draw.nextInt(rows.length);
+          if (picked.add(i) && fits(rows[i])) pool.add(rows[i]);
+        }
+      }
       final out = <String>[];
       for (final row in pool.take(48)) {
         final m = whole == null ? row : whole(row.slug);
@@ -91,7 +105,9 @@ List<String> heroCandidates(
 // by 1.3 about its middle, at 0.42 opacity, toned down and darkened ([spillSaturation],
 // [spillBrightness]) so text over it always reads, and blurred (80). That's worked out once,
 // an eighth of the size, when the poster arrives or the band changes size, and shown stretched:
-// the same glow, without blurring the top of the page again at every frame.
+// the same glow, without blurring the top of the page again at every frame. Its fade into the
+// black page is worked into it too, so the page draws one picture there, not a picture and a
+// shade over it; on a phone or a TV the poster is decoded small, as small as the glow needs.
 class Spill extends StatefulWidget {
   const Spill({super.key, required this.movie, required this.height});
 
@@ -135,13 +151,25 @@ class _SpillState extends State<Spill> {
     return backdrop == null ? null : imageUrl(backdrop, 300);
   }
 
+  // The picture held for fetching (NetPicture.hold), with no frame of its own to show it.
+  String? held;
+
   void watch() {
     final url = this.url;
     final next = url == null
         ? null
-        : NetPicture(url).resolve(createLocalImageConfiguration(context));
+        : ResizeImage.resizeIfNeeded(
+            lowPower ? 64 : null,
+            null,
+            NetPicture(url),
+          ).resolve(createLocalImageConfiguration(context));
     if (next?.key != null && next?.key == stream?.key) return;
     stream?.removeListener(listener);
+    if (url != held) {
+      if (held != null) NetPicture.release(held!);
+      held = url;
+      if (url != null) NetPicture.hold(url);
+    }
     stream = next?..addListener(listener);
   }
 
@@ -172,20 +200,27 @@ class _SpillState extends State<Spill> {
   @override
   void dispose() {
     stream?.removeListener(listener);
+    if (held != null) NetPicture.release(held!);
     poster?.dispose();
     forget();
     super.dispose();
   }
 
-  // The glow for a band of [size], over the whole of the poster grown by [_spillGrow].
+  // The glow for a band of [size]: the poster covering the band grown by [_spillGrow] about its
+  // middle, blurred, and the part of it on the band faded into the page's black at its foot.
   static ui.Image _glow(ui.Image poster, Size size) {
-    final w = max(1, (size.width * _spillGrow / _spillScale).round());
-    final h = max(1, (size.height * _spillGrow / _spillScale).round());
+    final w = max(1, (size.width / _spillScale).round());
+    final h = max(1, (size.height / _spillScale).round());
     final bounds = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
+    final grown = Rect.fromCenter(
+      center: bounds.center,
+      width: w * _spillGrow,
+      height: h * _spillGrow,
+    );
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
     canvas.saveLayer(
-      bounds,
+      grown,
       Paint()
         ..imageFilter = ui.ImageFilter.compose(
           outer: ui.ImageFilter.blur(sigmaX: 80 / _spillScale, sigmaY: 80 / _spillScale),
@@ -194,13 +229,27 @@ class _SpillState extends State<Spill> {
     );
     paintImage(
       canvas: canvas,
-      rect: bounds,
+      rect: grown,
       image: poster,
       fit: BoxFit.cover,
       filterQuality: FilterQuality.low,
       opacity: spillOpacity,
     );
     canvas.restore();
+    // The fade into the black page, as a black shade from nothing at the top to 0.45 at 0.45
+    // of the way down and the page's own black at the foot: over a black page, the same as
+    // taking that much of the glow away.
+    canvas.drawRect(
+      bounds,
+      Paint()
+        ..blendMode = BlendMode.dstIn
+        ..shader = const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF000000), Color.fromRGBO(0, 0, 0, 0.55), Color(0x00000000)],
+          stops: [0, 0.45, 1],
+        ).createShader(bounds),
+    );
     final picture = recorder.endRecording();
     final image = picture.toImageSync(w, h);
     picture.dispose();
@@ -212,47 +261,19 @@ class _SpillState extends State<Spill> {
     if (url == null) return const SizedBox.shrink();
     return SizedBox(
       height: widget.height,
-      child: ClipRect(
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            LayoutBuilder(
-              builder: (context, box) {
-                final poster = this.poster;
-                if (poster == null || !box.hasBoundedWidth) return const SizedBox.shrink();
-                final size = Size(box.maxWidth, widget.height);
-                if (glow == null || glowFor != size) {
-                  glow?.dispose();
-                  glow = _glow(poster, size);
-                  glowFor = size;
-                }
-                return OverflowBox(
-                  minWidth: size.width * _spillGrow,
-                  maxWidth: size.width * _spillGrow,
-                  minHeight: size.height * _spillGrow,
-                  maxHeight: size.height * _spillGrow,
-                  child: RawImage(
-                    image: glow,
-                    fit: BoxFit.fill,
-                    filterQuality: FilterQuality.medium,
-                  ),
-                );
-              },
-            ),
-            // The fade into the black page is painted over the glow rather than masked out of
-            // it, as it always has been.
-            const DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Color(0x00000000), Color.fromRGBO(0, 0, 0, 0.45), Tone.screen],
-                  stops: [0, 0.45, 1],
-                ),
-              ),
-            ),
-          ],
-        ),
+      width: double.infinity,
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final poster = this.poster;
+          if (poster == null || !box.hasBoundedWidth) return const SizedBox.shrink();
+          final size = Size(box.maxWidth, widget.height);
+          if (glow == null || glowFor != size) {
+            glow?.dispose();
+            glow = _glow(poster, size);
+            glowFor = size;
+          }
+          return RawImage(image: glow, fit: BoxFit.fill, filterQuality: FilterQuality.medium);
+        },
       ),
     );
   }
@@ -532,23 +553,28 @@ class HeroBand extends StatelessWidget {
         colors: [Color(0xFF000000), Color(0xFF000000), Color(0x00000000)],
         stops: [0, 0.55, 1],
       ).createShader(box),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          picture,
-          // The header's words over its top.
-          const DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [Color.fromRGBO(0, 0, 0, 0.6), Color(0x00000000)],
-                stops: [0, 0.24],
+      // Short of the mask's foot: scrolled to part of a pixel, the row the foot crosses was
+      // drawn unfaded, a bright line under the hero.
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 2),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            picture,
+            // The header's words over its top.
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color.fromRGBO(0, 0, 0, 0.6), Color(0x00000000)],
+                  stops: [0, 0.24],
+                ),
               ),
             ),
-          ),
-          DecoratedBox(decoration: BoxDecoration(gradient: heroShade(share))),
-        ],
+            DecoratedBox(decoration: BoxDecoration(gradient: heroShade(share))),
+          ],
+        ),
       ),
     );
     final shaded = open == null
@@ -905,8 +931,10 @@ class _HomePageState extends State<HomePage> {
     app.store.addListener(onStore);
     // The shelves made from your own viewing need the whole catalogue, read soon after start.
     app.library.addListener(onLibrary);
-    // The choice of what the top of Home shows (Settings).
-    app.memory.addListener(onLibrary);
+    // The choice of what the top of Home shows (Settings). Only that: the same memory keeps
+    // every page's scroll place too, saved as Home scrolls.
+    heroChoice = heroChoiceIn(app.memory);
+    app.memory.addListener(onMemory);
     // The titles with no source changed (data/hidden.dart), before the whole catalogue is read
     // too: what Home offers is worked out again.
     HiddenTitles.shared.addListener(onLibrary);
@@ -928,18 +956,37 @@ class _HomePageState extends State<HomePage> {
   );
   (int, int)? _yoursFor;
 
+  // Worked out a few milliseconds at a time (for_you.dart's alikeLater, newestLater): read in one
+  // go, the whole catalogue held a frame up as it arrived (50 ms on a computer, longer on a
+  // phone), a skip in every moving shelf. The shelves as they were stay until the new ones are
+  // ready.
   ({data.Title? seed, List<data.Title> like, List<data.Title> fresh}) get yours {
     final rows = app.library.rows;
     if (rows == null) return (seed: null, like: const [], fresh: const []);
     final key = (app.store.shape, app.library.version);
     if (key == _yoursFor) return _yours;
-    _yoursFor = key;
+    if (key != _yoursAsked) {
+      _yoursAsked = key;
+      unawaited(_workOutYours(key, rows));
+    }
+    return _yours;
+  }
+
+  (int, int)? _yoursAsked;
+
+  Future<void> _workOutYours((int, int) key, List<data.Title> rows) async {
+    bool still() => mounted && _yoursAsked == key;
     final seed = lastWatched(app.store, app.library.bySlug);
-    return _yours = (
-      seed: seed,
-      like: seed == null ? const [] : alike(seed, rows, app.store, most: 24),
-      fresh: newest(rows, most: 24),
-    );
+    final like = seed == null
+        ? const <data.Title>[]
+        : await alikeLater(seed, rows, app.store, most: 24, still: still);
+    if (like == null) return;
+    final fresh = await newestLater(rows, most: 24, still: still);
+    if (fresh == null || !still()) return;
+    setState(() {
+      _yours = (seed: seed, like: like, fresh: fresh);
+      _yoursFor = key;
+    });
   }
 
   // The title at the top, as chosen in Settings: the one film (Interstellar until the person
@@ -1022,6 +1069,16 @@ class _HomePageState extends State<HomePage> {
     setState(() => home = app.catalogue.home(region));
   }
 
+  // What the top of Home shows, as last read: Home is made again only when it changes.
+  late HeroChoice heroChoice;
+
+  void onMemory() {
+    final now = heroChoiceIn(app.memory);
+    if (now == heroChoice) return;
+    heroChoice = now;
+    onLibrary();
+  }
+
   void onStore() {
     if (!mounted) return;
     setState(() {
@@ -1036,7 +1093,7 @@ class _HomePageState extends State<HomePage> {
     askContinue?.cancel();
     app.store.removeListener(onStore);
     app.library.removeListener(onLibrary);
-    app.memory.removeListener(onLibrary);
+    app.memory.removeListener(onMemory);
     HiddenTitles.shared.removeListener(onLibrary);
     super.dispose();
   }
