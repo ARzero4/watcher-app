@@ -1115,7 +1115,7 @@ impl Open {
                 film.from = point.unwrap_or(0);
                 // The speed it starts by is measured from now.
                 film.speeds = Speeds::default();
-                let (by_file, bytes) = film_bytes(&handle, file);
+                let (by_file, bytes) = film_bytes(&handle, file)?;
                 film.speeds.add(Instant::now(), by_file, bytes);
             }
             films.retain(|_, f| f.playing || f.kept);
@@ -1240,10 +1240,17 @@ impl Open {
     // How a film's torrent is doing, for the app to judge it by (see Reading), and whether it can
     // start. [minutes], the film's length, gives its bitrate if open didn't. None for a film not
     // open.
-    fn health(&self, id: usize, file: usize, minutes: Option<usize>) -> Option<String> {
+    fn health(
+        &self,
+        id: usize,
+        file: usize,
+        minutes: Option<usize>,
+    ) -> anyhow::Result<Option<String>> {
         let (handle, len, rate, resume, from, speed) = {
             let mut films = self.films.lock().unwrap_or_else(|e| e.into_inner());
-            let film = films.get_mut(&(id, file))?;
+            let Some(film) = films.get_mut(&(id, file)) else {
+                return Ok(None);
+            };
             if let Some(rate) = bitrate(film.len, minutes) {
                 if film.bitrate != Some(rate) {
                     film.bitrate = Some(rate);
@@ -1253,7 +1260,7 @@ impl Open {
                 }
             }
             film.seen = Instant::now();
-            let (by_file, bytes) = film_bytes(&film.handle, file);
+            let (by_file, bytes) = film_bytes(&film.handle, file)?;
             film.speeds.add(Instant::now(), by_file, bytes);
             (film.handle.clone(), film.len, film.bitrate, film.resume, film.from, film.speeds.speed())
         };
@@ -1273,7 +1280,7 @@ impl Open {
         }
         now.have = film_have(&handle, file).min(len);
         now.total = len;
-        Some(now.json(Some(&gate)))
+        Ok(Some(now.json(Some(&gate))))
     }
 
     // A place for a /film connection, among those open at once (see FILM_READS_MOST); a download
@@ -1384,13 +1391,16 @@ fn peer_options() -> PeerConnectionOptions {
 
 // What a film has fetched so far, to tell its speed by: every byte its torrent fetched from peers,
 // when the film is all that's wanted of it, which counts each part of a piece as it comes; else
-// the film's own pieces here (true), so another file wanted from the same torrent (an episode
+// the film's own received chunks, so another file wanted from the same torrent (an episode
 // downloading) doesn't pass for the film's speed.
-fn film_bytes(handle: &ManagedTorrent, file: usize) -> (bool, u64) {
+fn film_bytes(handle: &ManagedTorrent, file: usize) -> anyhow::Result<(bool, u64)> {
     if handle.only_files().is_some_and(|only| only == [file]) {
-        return (false, handle.stats().live.map(|l| l.snapshot.fetched_bytes).unwrap_or(0));
+        return Ok((
+            false,
+            handle.stats().live.map(|l| l.snapshot.fetched_bytes).unwrap_or(0),
+        ));
     }
-    (true, film_have(handle, file))
+    Ok((true, handle.file_received_bytes(file)?))
 }
 
 // The bytes of a torrent's file that are here and checked.
@@ -1633,8 +1643,17 @@ async fn handle(open: Arc<Open>, mut socket: TcpStream) -> anyhow::Result<()> {
             return reply(&mut socket, "400 Bad Request", "text/plain", "Which film?").await;
         };
         return match open.health(id, file, number("minutes")) {
-            Some(json) => reply(&mut socket, "200 OK", "application/json", &json).await,
-            None => reply(&mut socket, "404 Not Found", "text/plain", "Not open").await,
+            Ok(Some(json)) => reply(&mut socket, "200 OK", "application/json", &json).await,
+            Ok(None) => reply(&mut socket, "404 Not Found", "text/plain", "Not open").await,
+            Err(_error) => {
+                reply(
+                    &mut socket,
+                    "500 Internal Server Error",
+                    "text/plain",
+                    "Could not read torrent health",
+                )
+                .await
+            }
         };
     }
     match film_path(&path) {
@@ -2711,7 +2730,7 @@ mod tests {
         // Its seeders come back and the film arrives; it can start.
         let arrives = async {
             loop {
-                let json = open.health(id, 0, Some(1)).unwrap();
+                let json = open.health(id, 0, Some(1)).unwrap().unwrap();
                 if json.contains("\"ready\":true") {
                     return json;
                 }
@@ -2908,13 +2927,18 @@ mod tests {
         open.stop(id, file, Some(number(&again))).await;
         assert!(session.get(id.into()).is_some());
         assert!(!open.films.lock().unwrap_or_else(|e| e.into_inner())[&(id, file)].playing);
-        assert!(open.health(id, file, None).unwrap().contains("\"live\":true"));
+        assert!(
+            open.health(id, file, None)
+                .unwrap()
+                .unwrap()
+                .contains("\"live\":true")
+        );
         // Paused: it stops, keeping what it has, and says it isn't running (rather than that no
         // one shares it); opened again, it carries on.
         open.pause(id, file).await;
         assert!(torrent.is_paused());
         assert!(torrent.file_range_ready(file, 0, film.len() as u64)?);
-        let paused = open.health(id, file, None).unwrap();
+        let paused = open.health(id, file, None).unwrap().unwrap();
         assert!(paused.contains("\"live\":false"), "{paused}");
         open.add(&src, None, true, None, None).await?;
         assert!(!torrent.is_paused());

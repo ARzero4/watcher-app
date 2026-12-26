@@ -7,6 +7,7 @@
 // 12, Android asks to confirm each update).
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' show min;
 import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
@@ -18,7 +19,7 @@ import '../design/tokens.dart' show handheld;
 
 /// This build's version. The fallback must equal pubspec.yaml's version, which a test checks;
 /// release builds may pass `--dart-define=WATCHER_VERSION=x.y.z`.
-const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.32');
+const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.34');
 
 // Watcher's own certificate, which signs every Windows file it ships. An update signed by
 // anything else isn't run.
@@ -302,11 +303,18 @@ class Updater {
         if (!whole) {
           // Told once for each whole percent, not for each piece of the download as it comes:
           // every change redraws whatever shows it.
-          await source.fetch(found.file.name, part, (have) {
+          void progress(int have) {
             final share = have / found.file.size;
             if ((share * 100).floor() == (state.value.progress * 100).floor()) return;
             state.value = state.value.copy(progress: share);
-          });
+          }
+
+          final from = source;
+          if (from is ServiceUpdates) {
+            await from.fetchPackage(found.file, part, progress);
+          } else {
+            await from.fetch(found.file.name, part, progress);
+          }
           if (!await _whole(part, found.file)) {
             await part.delete();
             throw const FormatException('The update arrived damaged. Try again.');
@@ -701,7 +709,9 @@ Future<Installed?> _installLinux(File package) async {
 
 /// The service, as the source of updates.
 class ServiceUpdates implements UpdateSource {
-  ServiceUpdates(this.ask, this.open, {this.idle = const Duration(seconds: 30)});
+  ServiceUpdates(this.ask, this.open, {this.idle = const Duration(seconds: 30), this.fullSpeed});
+
+  final bool Function()? fullSpeed;
 
   // GETs a path, signed in: the answer's data, or null.
   final Future<Map<String, dynamic>?> Function(String path) ask;
@@ -713,6 +723,60 @@ class ServiceUpdates implements UpdateSource {
 
   @override
   Future<Map<String, dynamic>?> latest() => ask('/v1/update');
+
+  // Keep a contiguous, resumable prefix even if later ranges finish first. Probe
+  // support with one part before opening a batch of at most 8 MiB.
+  Future<void> fetchPackage(UpdateFile file, File to, void Function(int) progress) async {
+    const chunk = 2 * 1024 * 1024;
+    var done = await to.exists() ? await to.length() : 0;
+    if (fullSpeed?.call() != true || file.size - done < chunk * 4) {
+      return fetch(file.name, to, progress);
+    }
+    final path = '/v1/update/file?name=${Uri.encodeQueryComponent(file.name)}';
+    Future<Uint8List?> read(int start) async {
+      final end = min(start + chunk, file.size) - 1;
+      final response = await open(path, {
+        HttpHeaders.rangeHeader: 'bytes=$start-$end',
+        HttpHeaders.acceptEncodingHeader: 'identity',
+      }).timeout(idle);
+      if (response.statusCode != 206 ||
+          response.headers.value(HttpHeaders.contentRangeHeader) != 'bytes $start-$end/${file.size}') {
+        await response.listen(null).cancel();
+        if (response.statusCode == 200 || response.statusCode == 416) return null;
+        throw HttpException('Invalid update range (HTTP ${response.statusCode})');
+      }
+      final bytes = Uint8List(end - start + 1);
+      var at = 0;
+      await for (final data in response.timeout(idle)) {
+        if (at + data.length > bytes.length) throw const HttpException('Oversized update range');
+        bytes.setRange(at, at + data.length, data);
+        at += data.length;
+      }
+      if (at != bytes.length) throw const HttpException('Incomplete update range');
+      return bytes;
+    }
+
+    var next = done;
+    final output = await to.open(mode: FileMode.append);
+    try {
+      var width = 1;
+      while (next < file.size && fullSpeed?.call() == true) {
+        final parts = await Future.wait([
+          for (var i = 0; i < width && next < file.size; i++, next += chunk) read(next),
+        ]);
+        if (parts.contains(null)) break;
+        for (final bytes in parts.nonNulls) {
+          await output.writeFrom(bytes);
+          done += bytes.length;
+          progress(done);
+        }
+        width = 4;
+      }
+    } finally {
+      await output.close();
+    }
+    if (done < file.size) await fetch(file.name, to, progress);
+  }
 
   @override
   Future<void> fetch(String name, File to, void Function(int have) progress) async {

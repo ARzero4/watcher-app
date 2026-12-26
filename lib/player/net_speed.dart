@@ -379,11 +379,10 @@ class NetSpeed extends ChangeNotifier {
         }
         await for (final chunk in response) {
           if (done.isCompleted) break;
-          if (!clock.isRunning) {
-            clock.start();
-          } else {
-            bytes += chunk.length;
-          }
+          // The first chunk counts toward the shared byte budget too. Dropping
+          // it made a complete fast sample look like a slower, uncapped test.
+          if (!clock.isRunning) clock.start();
+          bytes += chunk.length;
           if (warmAt == null && clock.elapsed >= _warmUp) {
             warmAt = clock.elapsed;
             warmBytes = bytes;

@@ -705,10 +705,11 @@ class WatchPageState extends State<WatchPage> {
         hostOf: hostSpeedOf,
       );
     } else {
-      // Up only on what actually arrives of this film, not the best the line has done: a host
-      // that brings 2 MB/s doesn't carry a sharper copy however fast the line. Through the lane
-      // that's what it brought in; read directly, what mpv's store took in.
-      final speed = arriving > 0 ? arriving : null;
+      // Up on the faster of what this film brings in and the line's speed (climbSpeed): with
+      // what's ahead full, the film brings in only its own bitrate. A host that's slower than the
+      // line is caught by the sharper copy's own test before the film moves (startsWell below).
+      final climb = climbSpeed(arriving: arriving, line: app.netSpeed.value);
+      final speed = climb > 0 ? climb : null;
       final left = player.state.duration - player.state.position;
       if (speed == null ||
           !playing ||
@@ -721,8 +722,9 @@ class WatchPageState extends State<WatchPage> {
       if (loaded < 30 || !mounted) return;
       // Straight to the sharpest copy this speed carries, not a size at a time; only to one that
       // can be proven before the film moves (moveWhenReady): a web file fetched ahead, or a
-      // torrent the helper found working.
-      target = autoStep(
+      // torrent the helper found working. Until its own test says it plays, the copies Auto could
+      // move up to are tested (testAhead), and the film stays where it is.
+      final (move, testFirst) = climbTarget(
         [
           for (final c in copies)
             if (c == here || (fetchableAhead(c.$1) && !notReady.contains(c.$1.url))) c,
@@ -731,22 +733,14 @@ class WatchPageState extends State<WatchPage> {
         here,
         speed: speed,
         minutes: minutes,
-        struggling: false,
         most: sharpest,
         hostOf: hostSpeedOf,
+        proven: (x) =>
+            x.kind == 'torrent' ||
+            startsWell(app.tester.of(x.url), needOf(x, minutes, app.tester.of(x.url))),
       );
-      // A copy playing well is left only for one known to play: its own test found its first
-      // bytes coming at [hostMargin] times what it needs (startsWell). Until one is tested, the
-      // ones Auto could move up to are (testAhead), and the film stays where it is.
-      if (target != null &&
-          target.kind != 'torrent' &&
-          !startsWell(
-            app.tester.of(target.url),
-            needOf(target, minutes, app.tester.of(target.url)),
-          )) {
-        unawaited(testAhead());
-        target = null;
-      }
+      if (testFirst) unawaited(testAhead());
+      target = move;
     }
     if (target == null || !mounted) {
       if (struggling) unawaited(lookAgain());
@@ -2558,7 +2552,7 @@ class WatchPageState extends State<WatchPage> {
   List<s.Stream> stepUpCopies() {
     final current = stream, minutes = viewing.minutes;
     if (!pictureShown || !autoQuality || current == null || current.kind == 'torrent') return [];
-    final speed = arriving > 0 ? arriving : (app.netSpeed.value ?? 0);
+    final speed = climbSpeed(arriving: arriving, line: app.netSpeed.value);
     if (speed <= 0 || minutes == null || minutes <= 0) return [];
     final playing = StreamInfo.of(current);
     final language = playing.languages;

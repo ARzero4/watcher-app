@@ -290,17 +290,16 @@ class FastLane {
   static const _openRetries = Duration(seconds: 6);
 
   // At full speed (on Wi-Fi or a computer, or on mobile data when chosen in Settings) every film
-  // starts with this many connections fetching, and adds one at a time while that raises its
-  // speed by a tenth or more; otherwise 2 to 4. Set by the player (Lane.rules).
+  // starts with this many connections and grows while throughput improves.
   static bool full = true;
   // Whether parts are fetched on past what's held in memory, into the store on this device, so a
   // film paused (or playing slower than it arrives) fills it. "Load ahead while paused".
   static bool loadAhead = true;
 
   static int get atOnce => !full ? 2 : (Platform.isAndroid ? 3 : 4);
-  // The most fetching from one host at once. Past about 8, more connections rarely help and
-  // they take the rest of the home's connection; debrid hosts get 4 in all (_Host.ceiling).
-  static int get mostAtOnce => !full ? 4 : 8;
+  // Leave room in the 16-socket pool for seeks and probes. Small devices have fewer
+  // parts in memory, and debrid accounts have their own lower limit (_Host.ceiling).
+  static int get mostAtOnce => !full ? 4 : (small ? 8 : 12);
   // Parts held in memory ahead of the player, and more while many connections are busy, so they
   // all have work. Fewer on a TV or a box short of memory ([small]).
   static int get ahead => small ? 6 : (Platform.isAndroid ? 10 : 12);
@@ -1974,8 +1973,9 @@ class _Host {
   bool get splits => _splitAgain == null || DateTime.now().isAfter(_splitAgain!);
   void unsplit() => _splitAgain = DateTime.now().add(const Duration(seconds: 30));
 
-  // Every second while every connection is busy: one more if the last one raised the speed by
-  // a tenth or more, and no more once it didn't, so the host's own limit is found and kept to.
+  // Compare saturated intervals only. Give new sockets a second sample to finish
+  // connecting before treating a slow interval as a plateau.
+  int _weak = 0;
   bool tune(Duration step) {
     final rate = (bytes - counted) / (step.inMicroseconds / 1e6);
     counted = bytes;
@@ -1985,22 +1985,24 @@ class _Host {
       before = 0;
       _growAgain = null;
     }
-    if (gone || !growing || running < allowed || rate <= 0) return false;
-    if (before > 0 && rate < before * 1.1) {
+    if (gone || !growing || running < allowed || rate <= 0 || allowed >= ceiling) return false;
+    if (before > 0 && rate < before * 1.08) {
+      if (++_weak < 2) return false;
+      _weak = 0;
       growing = false;
       capsEach ??= false;
       _growAgain = DateTime.now().add(const Duration(minutes: 1));
       return false;
     }
-    // Two at a time while the last ones brought nearly as much each as those before them: a
-    // host that caps every connection, where each one more is worth having.
+    _weak = 0;
+    // Grow by about half when the last sockets made nearly proportional gains.
+    // Otherwise try just one. Never open extra probes on a restricted account.
     if (before > 0) capsEach = true;
     final full = before > 0 && rate >= before * (1 + _added / max(1, allowed - _added) * 0.8);
     before = rate;
-    if (allowed >= ceiling) return false;
     // Past what it was seen to take: tried again only now, a minute or more after it refused.
     if (limit != null && allowed >= limit!) limit = null;
-    _added = min(full ? 2 : 1, ceiling - allowed);
+    _added = min(full && FastLane.full ? max(2, allowed ~/ 2) : 1, ceiling - allowed);
     allowed += _added;
     return true;
   }
@@ -3082,8 +3084,8 @@ class _Source extends _Film {
 
   // Twice a second while anything is being fetched: a part the player waits on that has gone
   // quiet, and connections bringing far less than the others, are taken over by a fresh
-  // connection (on another host, when there is one); every second, each host's connections are
-  // tuned. With nothing being fetched there's nothing to time or take over, and no host to tune
+  // connection (on another host, when there is one). Tune each tick at full speed,
+  // otherwise once a second. With nothing being fetched there is no host to tune
   // (a host is tuned only while all its connections are busy), so after 3 s of that the ticks
   // stop until a fetch starts again: a film paused with all it holds here wakes nothing.
   void _tick() {
@@ -3161,8 +3163,9 @@ class _Source extends _Film {
     if (hosts.map((h) => h.rested()).toList().contains(true)) _pump();
     // Opened in order, and the player shows by now (or would): on as any film.
     if (_ordered && !_orderOver && !_inOrder) _pump();
-    if (++_ticks % 2 == 0) {
-      final more = hosts.map((h) => h.tune(_step * 2)).toList().contains(true);
+    final interval = FastLane.full ? 1 : 2;
+    if (++_ticks % interval == 0) {
+      final more = hosts.map((h) => h.tune(_step * interval)).toList().contains(true);
       for (final h in hosts) {
         h.remember();
       }

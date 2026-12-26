@@ -45,7 +45,7 @@ void main() {
       '${host.most} connections at most',
     );
     expect(fast, greaterThan(one * 3));
-    // Up to 8 fetching, and the one kept free for the part the player waits on.
+    // Up to the adaptive ceiling fetching, and the one kept free for the part the player waits on.
     expect(host.most, greaterThanOrEqualTo(FastLane.mostAtOnce));
     expect(host.most, lessThanOrEqualTo(FastLane.mostAtOnce + 2));
   }, timeout: const Timeout(Duration(seconds: 60)));

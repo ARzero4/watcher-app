@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -136,6 +137,84 @@ void main() {
     installed.clear();
   });
   tearDown(() => dir.deleteSync(recursive: true));
+
+  test('a mismatched update range leaves the resumable prefix intact', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    final client = HttpClient();
+    addTearDown(() async {
+      client.close(force: true);
+      await server.close(force: true);
+    });
+    server.listen((request) async {
+      final response = request.response;
+      response.statusCode = 206;
+      response.headers.set('content-range', 'bytes 0-1/10000000');
+      response.add([0, 1]);
+      await response.close();
+    });
+    final source = ServiceUpdates((_) async => null, (path, headers) async {
+      final request = await client.getUrl(Uri.parse('http://127.0.0.1:${server.port}$path'));
+      headers.forEach(request.headers.set);
+      return request.close();
+    }, fullSpeed: () => true);
+    final part = await File('${dir.path}/pkg.part').writeAsBytes([1, 2, 3]);
+    await expectLater(
+      source.fetchPackage(const UpdateFile('x.apk', '', 10000000), part, (_) {}),
+      throwsA(isA<HttpException>()),
+    );
+    expect(await part.readAsBytes(), [1, 2, 3]);
+  });
+
+  for (final ranges in [true, false]) {
+    test('package resumes in order with range support $ranges', () async {
+      const size = 10 * 1024 * 1024 + 73;
+      final server = await HttpServer.bind('127.0.0.1', 0);
+      final client = HttpClient();
+      addTearDown(() async {
+        client.close(force: true);
+        await server.close(force: true);
+      });
+      var active = 0, peak = 0;
+      final data = Uint8List(size);
+      for (var i = 0; i < size; i++) {
+        data[i] = i % 251;
+      }
+      server.listen((request) async {
+        final response = request.response;
+        active++;
+        if (active > peak) peak = active;
+        try {
+          final range = request.headers.value('range')!;
+          final pair = range.substring(6).split('-');
+          final start = ranges ? int.parse(pair.first) : 0;
+          final end = ranges ? int.parse(pair.last) : size - 1;
+          if (ranges) {
+            response.statusCode = 206;
+            response.headers.set('content-range', 'bytes $start-$end/$size');
+          }
+          await Future<void>.delayed(Duration(milliseconds: start == 2097163 ? 80 : 10));
+          response.add(data.sublist(start, end + 1));
+          await response.close();
+        } on SocketException {
+          // The probe stopped a server that ignored its range.
+        } finally {
+          active--;
+        }
+      });
+      final source = ServiceUpdates((_) async => null, (path, headers) async {
+        final request = await client.getUrl(Uri.parse('http://127.0.0.1:${server.port}$path'));
+        headers.forEach(request.headers.set);
+        return request.close();
+      }, fullSpeed: () => true);
+      final part = File('${dir.path}/pkg.part');
+      await part.writeAsBytes(data.take(11).toList());
+      final progress = <int>[];
+      await source.fetchPackage(const UpdateFile('x.apk', '', size), part, progress.add);
+      expect(progress.last, size);
+      expect(await sha256.bind(part.openRead()).first, sha256.convert(data));
+      if (ranges) expect(peak, 4);
+    });
+  }
 
   test('a newer version is fetched, checked whole, and installed with a tap', () async {
     final u = updater();

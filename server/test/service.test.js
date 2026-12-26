@@ -673,6 +673,13 @@ test('apps update from what was published, and only from the files it lists', as
   const part = await file(apk, { range: 'bytes=3-' })
   assert.equal(part.status, 206)
   assert.equal(await part.text(), 'bytes')
+  const chunks = await Promise.all([0, 2, 4, 6].map(async start => {
+    const piece = await file(apk, { range: `bytes=${start}-${start + 1}` })
+    assert.equal(piece.status, 206)
+    assert.equal(piece.headers.get('content-range'), `bytes ${start}-${start + 1}/8`)
+    return piece.text()
+  }))
+  assert.equal(chunks.join(''), 'apkbytes')
   for (const name of ['secret.txt', '../server.db', 'latest.json', 'Watcher-9.9.9-android.apk'])
     assert.equal((await file(name)).status, 404, name)
   assert.equal((await viewer('GET', `/v1/update/file?name=${apk}`)).status, 401)

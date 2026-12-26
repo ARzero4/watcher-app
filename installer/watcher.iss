@@ -30,7 +30,14 @@ AppName=Watcher
 AppVersion={#AppVersion}
 AppVerName=Watcher {#AppVersion}
 AppPublisher=ARzero4
+#ifdef BuildNumber
+VersionInfoVersion={#AppVersion}.{#BuildNumber}
+VersionInfoProductVersion={#AppVersion}.{#BuildNumber}
+; The update service compares the public version separately from the build number.
+VersionInfoProductTextVersion={#AppVersion}
+#else
 VersionInfoVersion={#AppVersion}
+#endif
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\Watcher
 DefaultGroupName=Watcher

@@ -277,6 +277,19 @@ impl ManagedTorrent {
         }
     }
 
+    /// Bytes received for a file, including chunks whose piece is not verified yet.
+    pub fn file_received_bytes(&self, file_id: usize) -> anyhow::Result<u64> {
+        let metadata = self
+            .metadata
+            .load_full()
+            .context("torrent is not resolved")?;
+        let file_info = metadata
+            .file_infos
+            .get(file_id)
+            .context("invalid file")?;
+        self.with_chunk_tracker(|tracker| tracker.file_received_bytes(file_id, file_info))
+    }
+
     /// Get the live state if the torrent is live.
     pub fn live(&self) -> Option<Arc<TorrentStateLive>> {
         let g = self.locked.read();

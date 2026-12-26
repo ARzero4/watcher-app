@@ -97,13 +97,16 @@ class App {
   // True while a signed-in device can't reach Watcher. Downloads keep playing, with no time
   // limit, and the app reconnects by itself.
   final offline = ValueNotifier<bool>(false);
-  // Watcher updating itself from the service: found, fetched in the background and installed
-  // with a tap. A phone fetches on its own only as mayFetchAlone says.
+  bool get _fastTransfers =>
+      !network.value.dataSaver &&
+      ((downloads.onWifi && !network.value.metered) || downloads.mobileData == MobileData.free);
+
+  // Background updates follow mayFetchAlone, including on Android.
   late final Updater updates = Updater(
     source: ServiceUpdates((path) async {
       final answer = await api.send('GET', path);
       return answer.ok ? answer.data : null;
-    }, (path, headers) => api.open(path, headers: headers)),
+    }, (path, headers) => api.open(path, headers: headers), fullSpeed: () => _fastTransfers),
   )..mayFetchAlone = () => mayFetchAlone;
 
   // What Watcher fetches by itself (its updates, newer catalogues): on a phone only on Wi-Fi,
@@ -177,6 +180,7 @@ class App {
   DateTime? _swapFailed;
 
   late final Downloads downloads = Downloads(File('${store.file.parent.path}/downloads.json'))
+    ..fullSpeed = (() => _fastTransfers)
     // Sound in Hindi, then English; an anime's in Japanese, then Hindi.
     ..soundFor = ((slug) => soundOrder(anime: catalogue.title(slug)?.type == 'anime').join(','))
     // What a host said to a download counts in its memory, as what it said to the player does.

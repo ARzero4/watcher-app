@@ -54,6 +54,17 @@ if (-not $Version) {
 }
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Version must look like 1.2.3, got $Version" }
 
+# Use the same build number as the Flutter runner and Android packages.
+$versionLine = Select-String -Path (Join-Path $root 'pubspec.yaml') -Pattern '^version:\s*(\d+\.\d+\.\d+)\+(\d+)\s*$'
+if (-not $versionLine -or $versionLine.Matches[0].Groups[1].Value -ne $Version) {
+  throw 'The package version must match x.y.z+build in pubspec.yaml'
+}
+$buildNumber = $versionLine.Matches[0].Groups[2].Value
+$runnerVersion = (Get-Item -LiteralPath (Join-Path $Release 'watcher.exe')).VersionInfo
+if ($runnerVersion.ProductVersion -ne "$Version+$buildNumber") {
+  throw "Rebuild watcher.exe for $Version+$buildNumber before packaging."
+}
+
 $out = Join-Path $root 'dist\windows'
 $stage = Join-Path $out 'stage'
 $app = Join-Path $stage 'Watcher'
@@ -240,7 +251,7 @@ if (-not $NoInstaller) {
   } else {
     $setup = Join-Path $out 'Watcher-windows-setup.exe'
     if (Test-Path $setup) { Remove-Item -Force $setup }
-    $isccArgs = @("/DSourceDir=$app", "/DAppVersion=$Version", "/DOutputDir=$out")
+    $isccArgs = @("/DSourceDir=$app", "/DAppVersion=$Version", "/DBuildNumber=$buildNumber", "/DOutputDir=$out")
     if ($SignThumbprint) {
       # $q and $f are Inno Setup's own placeholders for a quote and the file to sign.
       $isccArgs += '/DSign'

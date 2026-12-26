@@ -411,6 +411,12 @@ void main() {
       expect(up(50e6, at: 1), ['2160p']);
       expect(up(50e6, most: 1080), ['1080p.x', '1080p']);
       expect(up(50e6, at: 3), isEmpty);
+      // A 720p film with what's ahead full brings in only its own bitrate (about 0.35 MB/s here):
+      // on that alone nothing is sharper, and Auto stayed at 720p. The line's speed lets it up.
+      expect(up(climbSpeed(arriving: 0.35e6)), isEmpty);
+      expect(up(climbSpeed(arriving: 0.35e6, line: 6e6)), ['1080p.x', '1080p']);
+      expect(climbSpeed(arriving: 3e6, line: 1e6), 3e6);
+      expect(climbSpeed(arriving: 0, line: null), 0);
     });
 
     test('a quick read stops at once when another copy is chosen', () async {

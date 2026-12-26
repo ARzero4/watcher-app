@@ -172,10 +172,10 @@ void main() {
     await folder.delete(recursive: true);
   });
 
-  Future<void> measure(String what, HostSetup setup, String path, String kind, int size) async {
+  Future<void> measure(String what, HostSetup setup, String path, String kind, int size, {bool full = true}) async {
     final h = host = await BenchHost.start(setup);
     final d = Downloads(File('${folder.path}/list.json'))
-      ..boost = 4
+      ..fullSpeed = (() => full)
       ..setSettings(folder: folder.path);
     final clock = Stopwatch()..start();
     await d.add(
@@ -207,8 +207,32 @@ void main() {
   }
 
   final skip = Platform.environment['BENCH'] == 'yes' ? false : 'a measurement, run with BENCH=yes';
+  test('worker budget follows transfer policy and honors an explicit override', () {
+    var full = false;
+    final d = Downloads(File('${folder.path}/list.json'))..fullSpeed = (() => full);
+    addTearDown(d.dispose);
+    expect(d.boost, 4);
+    full = true;
+    expect(d.boost, 8);
+    d.boost = 2;
+    expect(d.boost, 2);
+  });
+
   const long = Timeout(Duration(minutes: 3));
   const mb = 1024 * 1024;
+
+  for (final full in [false, true]) {
+    test('capped transfers at full speed $full', () async {
+      await measure(
+        'Capped file, full speed $full',
+        const HostSetup(fileSize: 96 * mb, perConnection: 4 * mb),
+        '/film.mp4',
+        'file',
+        96 * mb,
+        full: full,
+      );
+    }, skip: skip, timeout: long);
+  }
 
   test(
     'HLS: 150 segments of 200 KB, 60 ms for each new connection',

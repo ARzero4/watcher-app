@@ -383,19 +383,57 @@ class _Hls extends _Film {
   static int get atOnce => !FastLane.full ? 2 : (Platform.isAndroid ? 6 : 8);
   static int get perHost => !FastLane.full ? 2 : 4;
 
-  // Each host's most at once for this film (by scheme, name and port): [perHost], or fewer when
-  // the lane learned the host refuses past a few (_Host's limit, from any film), and one fewer
-  // each time it says it's too busy (429, 503); and until when it asked not to be asked ahead
-  // (its Retry-After, a minute at most).
+  // Open extra slots only for sustained, single-origin demand. A host that
+  // refuses requests always falls back to its observed limit.
+  final _parallel = <String, int>{};
+  bool _readingInOrder = false;
+  double? _trialRate;
+  String? _trialOrigin;
+
+  void _tuneSegments(double rate) {
+    if (!FastLane.full || FastLane.small || !_readingInOrder || _failed.isNotEmpty) {
+      return;
+    }
+    final active = _pieces.values.where((p) => p.started && !p.done && !p.failed);
+    if (active.length < perHost) return;
+    final uri = active.first.seg.uri;
+    final origin = _Host._origin(uri);
+    if (active.any((p) => _Host._origin(p.seg.uri) != origin) ||
+        accountOf(uri) != null ||
+        _hostMost.containsKey(origin) ||
+        _Host._learned[origin]?.limit != null) {
+      return;
+    }
+    final slots = _mostFrom(uri);
+    if (active.length < slots) return;
+    if (_trialOrigin == origin && _trialRate != null && rate < _trialRate! * 1.08) {
+      _hostMost[origin] = max(perHost, slots - 2);
+      _parallel.remove(origin);
+      return;
+    }
+    if (slots >= atOnce) {
+      _trialRate = null;
+      _trialOrigin = null;
+      return;
+    }
+    _trialRate = rate;
+    _trialOrigin = origin;
+    _parallel[origin] = min(atOnce, slots + 2);
+  }
+
+  // A learned limit or a busy response overrides the adaptive slots. Honor
+  // Retry-After for up to a minute before fetching ahead again.
   final _hostMost = <String, int>{};
   final _hostRest = <String, DateTime>{};
 
   int _mostFrom(Uri u) {
     final origin = _Host._origin(u);
     final had = _hostMost[origin];
-    if (had != null) return had;
+    if (had != null) return had.clamp(1, FastLane.small ? perHost : atOnce);
     final limit = _Host._learned[origin]?.limit;
-    return limit == null ? perHost : limit.clamp(1, perHost);
+    if (limit != null) return limit.clamp(1, perHost);
+    if (!FastLane.full || FastLane.small || accountOf(u) != null) return perHost;
+    return _parallel[origin] ?? perHost;
   }
 
   bool _resting(Uri u, DateTime now) {
@@ -904,6 +942,7 @@ class _Hls extends _Film {
         return full ? max(old, next) : next;
       }
 
+      if (took >= 0.5) _tuneSegments(rate);
       _quick = blend(_quick, 3);
       _steady = blend(_steady, 9);
       _measured += bytes;
@@ -1556,6 +1595,10 @@ class _Hls extends _Film {
 
   // The player reads segment [number] of [list]: the list is fetched ahead from there.
   void _reading(_List list, int number) {
+    // Avoid scaling up for the initial probe, a seek or a live playlist.
+    if (list == lists[_slot ?? 0] && list.at != number) {
+      _readingInOrder = list.ended && list.reading && list.at == number - 1;
+    }
     list
       ..used = DateTime.now()
       ..reading = true

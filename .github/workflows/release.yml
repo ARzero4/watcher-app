@@ -199,7 +199,7 @@ jobs:
       - name: Fetch packages exactly as locked
         run: flutter pub get --enforce-lockfile
       - name: Build the app
-        run: flutter build windows --release --build-name "$env:VERSION" --build-number "$env:GITHUB_RUN_NUMBER" --dart-define=WATCHER_VERSION=$env:VERSION --obfuscate --split-debug-info=dist/symbols/windows
+        run: flutter build windows --release --build-name "$env:VERSION" --dart-define=WATCHER_VERSION=$env:VERSION --obfuscate --split-debug-info=dist/symbols/windows
       - name: Check the engine and torrent helper are in the build
         run: |
           foreach ($f in 'watcher.exe', 'libmpv-2.dll', 'watcher-torrent.exe') {
@@ -228,7 +228,6 @@ jobs:
     env:
       # tool/package-linux.sh builds the app with this version (it falls back to pubspec.yaml).
       WATCHER_VERSION: ${{ needs.version.outputs.version }}
-      WATCHER_BUILD_NUMBER: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -294,7 +293,7 @@ jobs:
       - name: Fetch packages exactly as locked
         run: flutter pub get --enforce-lockfile
       - name: Build the app
-        run: flutter build macos --release --build-name "$VERSION" --build-number "$GITHUB_RUN_NUMBER" --dart-define=WATCHER_VERSION="$VERSION" --obfuscate --split-debug-info=dist/symbols/macos
+        run: flutter build macos --release --build-name "$VERSION" --dart-define=WATCHER_VERSION="$VERSION" --obfuscate --split-debug-info=dist/symbols/macos
       # One tar file, because artifacts don't keep the symlinks and permissions an .app needs.
       # The engine and torrent helper go along so sign-macos can put them in the app.
       - name: Pack the unsigned app, engine and torrent helper

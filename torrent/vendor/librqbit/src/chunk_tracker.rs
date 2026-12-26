@@ -320,6 +320,35 @@ impl ChunkTracker {
         self.hns.needed_bytes
     }
 
+    pub fn file_received_bytes(&self, file_id: usize, file_info: &FileInfo) -> u64 {
+        let verified = self.per_file_bytes[file_id];
+        let file_end = file_info.offset_in_torrent.saturating_add(file_info.len);
+        let received_unverified: u64 = file_info
+            .piece_range
+            .clone()
+            .filter_map(|piece| self.lengths.validate_piece_index(piece))
+            .filter(|piece| {
+                self.have
+                    .as_slice()
+                    .get(piece.get_usize())
+                    .is_some_and(|have| !*have)
+            })
+            .flat_map(|piece| self.lengths.iter_chunk_infos(piece))
+            .filter(|chunk| self.chunk_received(chunk))
+            .map(|chunk| {
+                let chunk_start = self.lengths.chunk_absolute_offset(&chunk);
+                let chunk_end = chunk_start.saturating_add(u64::from(chunk.size));
+                chunk_end
+                    .min(file_end)
+                    .saturating_sub(chunk_start.max(file_info.offset_in_torrent))
+            })
+            .sum();
+
+        verified
+            .saturating_add(received_unverified)
+            .min(file_info.len)
+    }
+
     // return true if the whole piece is marked downloaded
     pub fn mark_chunk_downloaded(
         &mut self,
@@ -537,6 +566,60 @@ mod tests {
                 assert!(!chunks[4]);
             }
         }
+    }
+
+    #[test]
+    fn file_received_bytes_counts_partial_chunks_per_file() {
+        let piece_len = CHUNK_SIZE * 2;
+        let total_len = u64::from(piece_len) * 2;
+        let lengths = Lengths::new(total_len, piece_len).unwrap();
+        let boundary = u64::from(CHUNK_SIZE) + u64::from(CHUNK_SIZE) / 2;
+        let files = vec![
+            FileInfo {
+                relative_filename: "first".into(),
+                offset_in_torrent: 0,
+                piece_range: 0..1,
+                len: boundary,
+                attrs: Default::default(),
+            },
+            FileInfo {
+                relative_filename: "second".into(),
+                offset_in_torrent: boundary,
+                piece_range: 0..2,
+                len: total_len - boundary,
+                attrs: Default::default(),
+            },
+        ];
+        let have =
+            BF::from_boxed_slice(vec![0u8; lengths.piece_bitfield_bytes()].into_boxed_slice());
+        let mut selected =
+            BF::from_boxed_slice(vec![0u8; lengths.piece_bitfield_bytes()].into_boxed_slice());
+        selected.get_mut(0..lengths.total_pieces() as usize)
+            .unwrap()
+            .fill(true);
+        let mut tracker = ChunkTracker::new(have.into_dyn(), selected, lengths, &files).unwrap();
+
+        // Chunk 1 crosses the file boundary, so each file receives only its overlapping bytes.
+        tracker.chunk_status.set(0, true);
+        tracker.chunk_status.set(1, true);
+        assert_eq!(
+            tracker.file_received_bytes(0, &files[0]),
+            u64::from(CHUNK_SIZE) + u64::from(CHUNK_SIZE) / 2
+        );
+        assert_eq!(
+            tracker.file_received_bytes(1, &files[1]),
+            u64::from(CHUNK_SIZE) / 2
+        );
+
+        // Once piece 0 verifies, its chunks must not be counted a second time.
+        tracker.have.as_slice_mut().set(0, true);
+        tracker.recalculate_per_file_bytes(&files);
+        tracker.chunk_status.set(2, true);
+        assert_eq!(tracker.file_received_bytes(0, &files[0]), files[0].len);
+        assert_eq!(
+            tracker.file_received_bytes(1, &files[1]),
+            u64::from(CHUNK_SIZE) + u64::from(CHUNK_SIZE) / 2
+        );
     }
 
     #[test]

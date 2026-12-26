@@ -39,6 +39,7 @@ class HlsHost {
   int open = 0, most = 0, live = 0;
   final asked = <String>[];
   static final keyBytes = Uint8List.fromList(List.generate(16, (i) => i * 7));
+  static final _segments = <String, Uint8List>{};
   static final _locked = <String, Uint8List>{};
 
   // AES-128 in CBC with PKCS#7 padding, from the IV the list gives (0x0123).
@@ -57,10 +58,10 @@ class HlsHost {
   Future<void> close() => server.close(force: true);
 
   // A segment's bytes, different for each.
-  static Uint8List seg(String name) {
+  static Uint8List seg(String name) => _segments.putIfAbsent(name, () {
     final seed = name.codeUnits.fold(7, (n, c) => n * 31 + c) & 0xff;
     return Uint8List.fromList([for (var i = 0; i < segment; i++) (i * 13 + seed) % 251]);
-  }
+  });
 
   // One file the low picture's segments are byte ranges of.
   static final low = Uint8List.fromList(List.generate(201000, (i) => (i * 11 + 3) % 253));
@@ -233,6 +234,12 @@ void main() {
     expect(segments.first, endsWith('/seg100.ts'));
     expect(segments[9], endsWith('/seg109.ts'));
 
+    // The local host serves prebuilt media; don't time fixture generation or encryption.
+    for (var i = 0; i < count; i++) {
+      final path = '/hi/seg${100 + i}.ts';
+      HlsHost.locked(path, HlsHost.seg(path));
+    }
+
     // Read one after another, as a player does.
     final clock = Stopwatch()..start();
     final got = [for (final s in segments) await readAll(s)];
@@ -241,7 +248,7 @@ void main() {
       expect(bytes, HlsHost.seg('/hi/seg${100 + i}.ts'), reason: 'segment $i');
     }
     expect(host.most, greaterThan(3), reason: 'segments fetched several at once');
-    expect(host.most, lessThanOrEqualTo(5), reason: 'at most 4 at once from a host, and a list');
+    expect(host.most, lessThanOrEqualTo(9), reason: 'up to 8 adaptive slots and a list');
     // Every segment came from the host once, and the key once.
     expect(host.asked.where((a) => a.contains('seg1')).length, count);
     expect(host.asked.where((a) => a.contains('key.bin')).length, 1);
@@ -260,7 +267,10 @@ void main() {
     }
     final direct = count * segment / (clock.elapsedMicroseconds / 1e6);
     // ignore: avoid_print
-    print('HLS capped at 32 Mbps a connection: directly ${mbps(direct)}, the lane ${mbps(fast)}');
+    print(
+      'HLS capped at 32 Mbps a connection: directly ${mbps(direct)}, '
+      'the lane ${mbps(fast)} with ${host.most} connections',
+    );
     // On a shared build machine (CI) the test's own host and the lane share two slow processors:
     // twice as fast still shows the lane fetching several at once.
     expect(fast, greaterThan(direct * (Platform.environment['CI'] == 'true' ? 2 : 2.5)));

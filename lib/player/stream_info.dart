@@ -437,6 +437,40 @@ Stream? autoStep(
   return next >= now * 4 / 3 ? target : null;
 }
 
+// The speed Auto may look for a sharper copy on: the faster of what the film playing brings in
+// and the line's own speed (net_speed.dart, raised whenever the fast lane runs flat out). Once
+// what's loaded ahead is full, the film brings in only as fast as it plays, so that alone is
+// the copy playing's own bitrate: no sharper copy ever fitted it, none was tested, and a film
+// that started at 720p stayed there. A sharper copy is still moved to only once its own test
+// shows its host brings it fast enough (startsWell), so a slow host doesn't get the film.
+double climbSpeed({required double arriving, double? line}) => max(arriving, line ?? 0);
+
+// A film playing well: the sharper copy Auto moves to now ([move]), or none. Straight to the
+// sharpest one [speed] carries (autoStep), and only once [proven] says it plays (its own test
+// found its host fast enough). One not proven yet isn't moved to: [testFirst] asks for the copies
+// Auto could move up to to be tested, and the film stays where it is meanwhile.
+(Stream? move, bool testFirst) climbTarget(
+  List<(Stream, StreamInfo)> copies,
+  (Stream, StreamInfo) playing, {
+  required double speed,
+  required int minutes,
+  required bool Function(Stream) proven,
+  int? most,
+  double? Function(Stream)? hostOf,
+}) {
+  final target = autoStep(
+    copies,
+    playing,
+    speed: speed,
+    minutes: minutes,
+    struggling: false,
+    most: most,
+    hostOf: hostOf,
+  );
+  if (target == null) return (null, false);
+  return proven(target) ? (target, false) : (null, true);
+}
+
 // The copies Auto could move up to from [playing]: any sharper one whose bitrate [speed] (bytes a
 // second) carries without pausing ([playsAt]), sharpest first (then the larger file), so Auto goes
 // straight to the best the connection carries rather than a size at a time. None past [most] (a

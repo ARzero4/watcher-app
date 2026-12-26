@@ -3,6 +3,22 @@ What's new in Watcher
 Watcher updates itself. If yours is open, it'll ask to restart when a new version is ready.
 
 
+1.0.34  (24 December)
+
+- Films can load faster on hosts that limit each connection. Watcher checks whether opening
+  more connections helps as the film plays.
+- Saved films and large app updates can download several parts at once on Wi-Fi or when
+  mobile data is set to Use freely. Data Saver keeps the lighter settings.
+
+
+1.0.33  (20 December)
+
+- Auto quality moves up again: a film that started at 720p now goes to 1080p or 4K when your
+  connection carries it, after checking the sharper copy plays well. Before, it judged only by
+  what the film itself was downloading, which once the film had loaded ahead was never enough for
+  a sharper copy.
+
+
 1.0.32  (19 December)
 
 - Search finds films by what they're about: type time travel, sci fi, post apocalyptic, zombie or

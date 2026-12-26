@@ -1000,7 +1000,12 @@ class Downloads extends ChangeNotifier {
 
   final File file;
   List<Download> items = [];
-  int boost = 4;
+  // Keep explicit worker counts for callers that tune individual jobs.
+  // A limited connection keeps the original four workers.
+  bool Function()? fullSpeed;
+  int? _boost;
+  int get boost => _boost ?? (fullSpeed?.call() == true ? 8 : 4);
+  set boost(int value) => _boost = value;
   int atOnce = 3;
   String folder = '';
   // Phones: what Watcher may do on mobile data (MobileData). Downloads wait for Wi-Fi with
