@@ -60,6 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.v.outputs.version }}
+      build_number: ${{ steps.v.outputs.build_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,8 +68,10 @@ jobs:
       - id: v
         name: Read the version and check the tag matches pubspec.yaml
         run: |
-          pub="$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' pubspec.yaml)"
-          if [ -z "$pub" ]; then echo "::error::No x.y.z version in pubspec.yaml"; exit 1; fi
+          pub_line="$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)[[:space:]]*$/\1 \2/p' pubspec.yaml)"
+          if [ -z "$pub_line" ]; then echo "::error::No x.y.z+build version in pubspec.yaml"; exit 1; fi
+          pub="${pub_line%% *}"
+          build_number="${pub_line##* }"
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             tag="${GITHUB_REF_NAME#v}"
             if [ "$tag" != "$pub" ]; then
@@ -76,7 +79,8 @@ jobs:
             fi
           fi
           echo "version=$pub" >> "$GITHUB_OUTPUT"
-          echo "Building Watcher $pub"
+          echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
+          echo "Building Watcher $pub+$build_number"
 
   # ---------------------------------------------------------------- engines (cached by recipe)
 
@@ -177,6 +181,7 @@ jobs:
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      BUILD_NUMBER: ${{ needs.version.outputs.build_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -201,7 +206,7 @@ jobs:
       - name: Fetch packages exactly as locked
         run: flutter pub get --enforce-lockfile
       - name: Build the app
-        run: flutter build windows --release --build-name "$env:VERSION" --dart-define=WATCHER_VERSION=$env:VERSION --obfuscate --split-debug-info=dist/symbols/windows
+        run: flutter build windows --release --build-name "$env:VERSION" --build-number "$env:BUILD_NUMBER" --dart-define=WATCHER_VERSION=$env:VERSION --obfuscate --split-debug-info=dist/symbols/windows
       - name: Check the engine and torrent helper are in the build
         run: |
           foreach ($f in 'watcher.exe', 'libmpv-2.dll', 'watcher-torrent.exe') {

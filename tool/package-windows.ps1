@@ -62,7 +62,7 @@ if (-not $versionLine -or $versionLine.Matches[0].Groups[1].Value -ne $Version) 
 $buildNumber = $versionLine.Matches[0].Groups[2].Value
 $runnerVersion = (Get-Item -LiteralPath (Join-Path $Release 'watcher.exe')).VersionInfo
 if ($runnerVersion.ProductVersion -ne "$Version+$buildNumber") {
-  throw "Rebuild watcher.exe for $Version+$buildNumber before packaging."
+  throw "watcher.exe ProductVersion is '$($runnerVersion.ProductVersion)', expected '$Version+$buildNumber'; rebuild before packaging."
 }
 
 $out = Join-Path $root 'dist\windows'
