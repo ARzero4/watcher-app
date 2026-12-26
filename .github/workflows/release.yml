@@ -344,17 +344,23 @@ jobs:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $pfx = Join-Path $env:RUNNER_TEMP 'watcher.pfx'
+          $cert = $null
           try {
             [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
             $password = ConvertTo-SecureString $env:WINDOWS_CERT_PASSWORD -AsPlainText -Force
             $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            if (-not $cert) { throw 'Certificate import returned no certificate.' }
+          } catch {
+            Write-Host "::warning::Windows signing certificate could not be loaded; packaging unsigned. Check WINDOWS_CERT_PFX and WINDOWS_CERT_PASSWORD."
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $pfx
           }
-          New-Item -ItemType Directory -Force dist\windows | Out-Null
-          Export-Certificate -Cert $cert -FilePath dist\windows\watcher-signing.cer -Type CERT | Out-Null
-          "WATCHER_SIGN_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
-          Write-Host "Signing with certificate $($cert.Thumbprint)"
+          if ($cert) {
+            New-Item -ItemType Directory -Force dist\windows | Out-Null
+            Export-Certificate -Cert $cert -FilePath dist\windows\watcher-signing.cer -Type CERT | Out-Null
+            "WATCHER_SIGN_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+            Write-Host "Signing with certificate $($cert.Thumbprint)"
+          }
       - name: No certificate
         if: env.HAS_CERT != 'true'
         run: echo "::warning::WINDOWS_CERT_PFX is not set, so the Windows build is unsigned."

@@ -95,10 +95,11 @@ every release:
   (Flutter and Rust setup) and upload the apps unsigned.
 - **Signing jobs run nothing third-party.** `sign-windows` and `sign-macos` use only GitHub's own
   `actions/checkout`, `actions/download-artifact` and `actions/upload-artifact`, plus our scripts.
-  They load the certificate from the secrets, sign (Windows: `signtool` by thumbprint from the
-  user certificate store, key non-exportable; Mac: `codesign` from a temporary keychain), check
-  the signatures and remove the certificate again. Signing on a Mac needs a Mac, so `sign-macos`
-  is a second macOS job rather than steps in the build job.
+  When their certificate secrets load successfully, they sign (Windows: `signtool` by thumbprint
+  from the user certificate store, key non-exportable; Mac: `codesign` from a temporary keychain)
+  and check the signatures. If a certificate is absent or cannot be loaded, the workflow warns and
+  packages unsigned; unsigned Windows builds cannot be installed by Watcher's self-updater. Signing
+  on a Mac needs a Mac, so `sign-macos` is a second macOS job rather than steps in the build job.
 - **No shared caches.** Release builds download the Flutter SDK fresh and build Rust code from
   scratch, so nothing the Check workflow caches can end up in a signed app. (The engine caches
   are written only by the release workflow's own engine jobs.)
