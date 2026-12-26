@@ -410,11 +410,11 @@ void main() {
     }, timeout: const Timeout(Duration(seconds: 30)));
 
     test('starts as boldly as a plain stream, and steps to a sharper picture', () async {
-      // Each connection 8 Mbps, four at once: plenty for the sharpest (3 Mbps).
+      // Each connection 8 Mbps; leave enough segments for adaptive parallel fetching to step up.
       final host = await LabHost.start(
         locked: true,
         sounds: 0,
-        segments: 400,
+        segments: 1200,
         bandwidths: const [400000, 800000, 1600000, 3000000],
         perConnection: 1024 * 1024,
       );
