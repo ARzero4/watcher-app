@@ -124,8 +124,9 @@ every release:
 3. Watch the run under **Actions** in `watcher-app`. When it finishes, the release is at
    `https://github.com/ARzero4/watcher-releases/releases`.
 
-To try the whole build without publishing anything, open **Actions > Release > Run workflow**
-and leave **publish** unticked. The packages are kept as artifacts of that run for 90 days.
+To build without publishing anything, open **Actions > Release > Run workflow**, leave **publish**
+unticked, and choose **macos-linux** to skip the already-built Windows package (or **macos** to
+skip both Windows and Linux). The packages are kept as artifacts of that run for 90 days.
 
 If a tag was pushed by mistake before the release was published, delete it with
 `git push --delete origin v1.2.0` and `git tag -d v1.2.0`. A release that was already published
