@@ -36,17 +36,21 @@ const _trailSmear = 1.08;
 // speed for a few seconds: each [_trailStep] further back and [_trailFade] as strong.
 const _trailCopies = 4;
 const _trailStep = 10.0;
-const _trailFade = 0.58;
-const _trailInk = 0.65;
+const _trailFade = 0.74;
+const _trailInk = 0.82;
 const _trailBlur = 22.0;
+// A stationary poster needs a symmetric halo extending just beyond its edges.
+const _stillGlowSpread = 10.0;
+const _stillGlowBlur = 20.0;
+const _stillGlowOpacity = 0.72;
 // How far the blur carries a poster's colour (two and a half times its spread), past which
 // nothing of it shows. A trail's band reaches this far past what may come into view, so the
 // band's own end, blurred out into nothing, never slides into sight.
 const _trailReach = _trailBlur * 2.5;
 // How far a moving shelf's trail may slide, in cards' steps, before it's drawn again.
 const _trailRoom = 1.5;
-const _trailSaturate = 1.12;
-const _trailOpacity = 0.42;
+const _trailSaturate = 1.35;
+const _trailOpacity = 0.7;
 const _dwell = Duration(milliseconds: 450);
 const _handRest = Duration(seconds: 2);
 const _flingFade = 0.325; // seconds
@@ -205,11 +209,11 @@ class Trail extends ChangeNotifier {
     canvas.saveLayer(
       bounds,
       Paint()
-        ..color = Color.fromRGBO(0, 0, 0, still ? 0.34 : _trailOpacity)
+        ..color = Color.fromRGBO(0, 0, 0, still ? _stillGlowOpacity : _trailOpacity)
         ..imageFilter = ui.ImageFilter.compose(
           outer: ui.ImageFilter.blur(
-            sigmaX: (still ? 16.0 : _trailBlur) / _trailScale,
-            sigmaY: (still ? 16.0 : _trailBlur) / _trailScale,
+            sigmaX: (still ? _stillGlowBlur : _trailBlur) / _trailScale,
+            sigmaY: (still ? _stillGlowBlur : _trailBlur) / _trailScale,
           ),
           inner: saturate(_trailSaturate),
         ),
@@ -218,7 +222,9 @@ class Trail extends ChangeNotifier {
     for (var k = (still ? 1 : _trailCopies) - 1; k >= 0; k--) {
       ink.color = Color.fromRGBO(255, 255, 255, _trailInk * pow(_trailFade, k));
       for (final (poster, rect) in posters) {
-        final back = rect.shift(Offset(direction * k * _trailStep, 0));
+        final back = still
+            ? rect.inflate(_stillGlowSpread)
+            : rect.shift(Offset(direction * k * _trailStep, 0));
         canvas.drawImageRect(
           poster,
           Offset.zero & Size(poster.width.toDouble(), poster.height.toDouble()),

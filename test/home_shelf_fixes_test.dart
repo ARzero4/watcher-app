@@ -151,17 +151,68 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('a still poster glow does not fill the empty side of the row', (tester) async {
+  testWidgets('a still poster glow does not fill the empty side of the row', (
+    tester,
+  ) async {
     final trail = Trail();
     addTearDown(trail.dispose);
     final image = picture();
     addTearDown(image.dispose);
-    trail.draw(const Size(800, 400), [(image, const Rect.fromLTWH(100, 80, 120, 180))], still: true);
+    trail.draw(const Size(800, 400), [
+      (image, const Rect.fromLTWH(100, 80, 120, 180)),
+    ], still: true);
     final shown = trail.shown!;
     final bytes = await bytesOf(tester, shown);
     int alpha(int x, int y) => bytes[(y * shown.width + x) * 4 + 3];
-    expect(alpha(16, 17), greaterThan(0), reason: 'poster still glows');
+    expect(
+      alpha(8, 17),
+      greaterThan(20),
+      reason: 'visible halo left of poster',
+    );
+    expect(
+      alpha(23, 17),
+      greaterThan(20),
+      reason: 'visible halo right of poster',
+    );
+    expect(alpha(30, 17), lessThan(4), reason: 'glow stays near poster');
     expect(alpha(45, 17), lessThan(4), reason: 'no long red trail');
+  });
+
+  testWidgets('a moving poster keeps a visible but short directional trail', (
+    tester,
+  ) async {
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    final image = picture();
+    addTearDown(image.dispose);
+    trail.draw(const Size(800, 400), [
+      (image, const Rect.fromLTWH(100, 80, 120, 180)),
+    ]);
+    final shown = trail.shown!;
+    final bytes = await bytesOf(tester, shown);
+    int alpha(int x, int y) => bytes[(y * shown.width + x) * 4 + 3];
+    expect(
+      alpha(23, 17),
+      greaterThan(20),
+      reason: 'visible trail beyond poster',
+    );
+    expect(alpha(35, 17), lessThan(4), reason: 'no distant glow');
+    trail.draw(const Size(800, 400), [
+      (image, const Rect.fromLTWH(100, 80, 120, 180)),
+    ], direction: -1);
+    final reversed = trail.shown!;
+    final reversedBytes = await bytesOf(tester, reversed);
+    int reversedAlpha(int x, int y) => reversedBytes[(y * reversed.width + x) * 4 + 3];
+    expect(reversedAlpha(8, 17), greaterThan(20), reason: 'visible when moving the other way');
+    // This sample is 100px from the poster, but only 70px from the last copy:
+    // check farther away in the reverse direction with enough room on the band.
+    trail.draw(const Size(800, 400), [
+      (image, const Rect.fromLTWH(300, 80, 120, 180)),
+    ], direction: -1);
+    final centered = trail.shown!;
+    final centeredBytes = await bytesOf(tester, centered);
+    int centeredAlpha(int x, int y) => centeredBytes[(y * centered.width + x) * 4 + 3];
+    expect(centeredAlpha(15, 17), lessThan(4), reason: 'no distant glow in reverse');
   });
 
   testWidgets('the band reaches past what may slide into view, its blurred end out of sight', (
