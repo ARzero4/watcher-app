@@ -362,8 +362,12 @@ test('skip times are fetched per series, once, the first time someone asks', asy
   assert.deepEqual(now.episodes['1:2'].intro, [10, 70])
   // A series IntroDB doesn't know is asked about once, by its first episode.
   await ask('tt0000001', [[1, 1], [1, 2]])
-  await new Promise((done) => setTimeout(done, 50))
-  assert.equal((await ask('tt0000001', [[1, 1], [1, 2]])).state, 'none')
+  let unknown = await ask('tt0000001', [[1, 1], [1, 2]])
+  for (let i = 0; unknown.state !== 'none' && i < 150; i++) {
+    await new Promise((done) => setTimeout(done, 40))
+    unknown = await ask('tt0000001', [[1, 1], [1, 2]])
+  }
+  assert.equal(unknown.state, 'none')
   assert.equal(asked.filter((u) => u.includes('tt0000001')).length, 1)
   // Only a series' IMDb id and whole episode numbers.
   assert.equal((await viewer('POST', '/v1/segments', { imdb: 'x', episodes: [] }, h)).status, 400)

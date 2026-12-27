@@ -1,8 +1,6 @@
-# Checks the app (flutter analyze, flutter test against a local copy of the service), the
-# service's own tests, and the torrent helper (cargo test, RustSec advisories). Only for releases:
-# the release workflow calls this file (workflow_call) and builds nothing until it passes. Not on
-# every push (the tests are run on the PC before pushing, and each run here took about 25 Linux
-# minutes of the account's monthly allowance); by hand from the Actions tab when wanted.
+# The service tests run on every push. The app (flutter analyze, flutter test against a local
+# copy of the service) and torrent checks (cargo test, RustSec advisories) run for releases or
+# manually, avoiding their roughly 25 Linux minutes on every push.
 #
 # This workflow never sees a secret. Its caches (Flutter SDK, pub, cargo) are never restored by
 # the release workflow, which builds without caches, so nothing written here can reach a release.
@@ -13,6 +11,7 @@
 name: Check
 
 on:
+  push:
   workflow_dispatch:
   workflow_call:
 
@@ -48,6 +47,7 @@ jobs:
 
   app:
     name: App (analyze and test)
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -74,6 +74,7 @@ jobs:
 
   torrent:
     name: Torrent helper (test and advisories)
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
