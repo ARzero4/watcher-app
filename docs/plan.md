@@ -59,6 +59,8 @@ An audit against the code found most of batch 1 and much of batch 7 already in. 
 - **Batch 10:**
   - J7, C6: lists rank by the latest country.
   - C11: failed poster requests are read off, and posters are saved whole.
+- **Player switching:** 8-second ordinary and 12-second standby/torrent deadlines now cover lane
+  opening; standby timeouts restore the previous copy and invalidate stale opens.
 
 **Still open, without a phone, VPS or decision:**
 - J2: store the stream with progress.
@@ -699,7 +701,7 @@ This needs your go-ahead for the deploy. Run it with the tested prompt and `stat
 
 - **F116 (S):** ship the VC++ runtime DLLs, and make packaging fail without them.
 - **U1.1 (S):** remove the 2022 Vulkan test build, SwiftShader and the debug-runtime zlib from the package, then check that video still plays.
-- **U1.2 (S):** add a runner switch to turn Impeller off, for black video or crashes, and test each OS.
+- **U1.2 (S):** macOS ships with Impeller off (`FLTEnableImpeller=false`, Skia) for bundled-libmpv black-video reports; verify the packaged app on a Mac before publishing. Renderer testing on the other OSes remains.
 - **F36, F120, F181, F182, F121, F183 (M):**
   - licence texts on every platform
   - a source bundle for the LGPL engine

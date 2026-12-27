@@ -899,7 +899,9 @@ class _UpdatesCardState extends State<UpdatesCard> {
           : switch (now.stage) {
               UpdateStage.none when checking => ('Looking for a newer version…', null),
               UpdateStage.none => (
-                'Watcher $appVersion is the newest. $pressWord to look again',
+                now.checkMessage.isEmpty
+                    ? 'Watcher $appVersion is the newest. $pressWord to look again'
+                    : '${now.checkMessage} $pressWord to try again',
                 look,
               ),
               UpdateStage.found => (

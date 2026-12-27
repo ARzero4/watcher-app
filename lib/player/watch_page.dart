@@ -36,7 +36,8 @@ import '../shell/router.dart';
 import '../shell/window_bar.dart';
 import '../title/title_page.dart' show NotFoundPage, formatClock;
 import 'audio.dart';
-import 'best_copies.dart' show GoodCopies, Weighing, fasterStart, lighterTorrents, slowStart;
+import 'best_copies.dart'
+    show GoodCopies, Weighing, fasterStart, lighterTorrents, slowStart;
 import 'bottom_tools.dart';
 import 'decoders.dart';
 import 'engine.dart';
@@ -72,7 +73,9 @@ import 'tester.dart';
 import 'torrents.dart';
 import 'volume_boost.dart';
 
-const _stalled = Duration(seconds: 20); // the check found the host, so this is a slow start
+const _stalled = Duration(
+  seconds: 20,
+); // the check found the host, so this is a slow start
 // The same, with other copies still to try: 8 s to the first picture, as players that walk a list
 // give a source (Umbrella waits 8 s for a link), rather than a long wait on one.
 const _stalledWithOthers = Duration(seconds: 8);
@@ -82,13 +85,11 @@ const _quickLook = Duration(milliseconds: 1500);
 const _torrentStalled = Duration(seconds: 60); // peers take a while to find
 // How long a torrent may take to open while a web copy that answered is still left to try.
 const _torrentOpensIn = Duration(seconds: 15);
-// A copy taking over mid-film: the one before was playing, so it isn't waited for long. Past
+// A copy taking over mid-film: the old one keeps playing during this bounded startup wait. Past
 // this, the film goes back to the one before (nextCopyAfter), and this one isn't tried again.
 const _switchStalled = Duration(seconds: 8);
-// A torrent taking over mid-film, its peers already found and its stretch fetched (torrentWorks):
-// a little longer, as the helper opens it afresh.
-const _torrentSwitchStalled = Duration(seconds: 15);
-const _errorGrace = Duration(milliseconds: 1500);
+// Torrent switches and standby engines that must prove a rendered frame have a 12-second cap.
+const _switchStalledSlow = Duration(seconds: 12);
 // A torrent opening with another torrent after it to try (and being asked after meanwhile:
 // peekTorrentsAhead): given this long, not the helper's 40 s for a description and more.
 const _torrentOpensBeside = Duration(seconds: 20);
@@ -126,8 +127,15 @@ const _hideAfterTv = Duration(milliseconds: 4500);
 const _upNextSeconds = 10;
 const _noticeFor = Duration(seconds: 5);
 const _osdFor = Duration(milliseconds: 1200);
-const _subtitleBacks = {'none': null, 'soft': Color.fromRGBO(0, 0, 0, 0.55), 'solid': Tone.screen};
-const _subtitleTints = {'white': Color(0xFFFFFFFF), 'yellow': Color(0xFFFFE14D)};
+const _subtitleBacks = {
+  'none': null,
+  'soft': Color.fromRGBO(0, 0, 0, 0.55),
+  'solid': Tone.screen,
+};
+const _subtitleTints = {
+  'white': Color(0xFFFFFFFF),
+  'yellow': Color(0xFFFFE14D),
+};
 
 // A hard black edge all round a subtitle's letters, as thick as a fifteenth of their size (at
 // least 1.5 px): eight shadows, one each way.
@@ -152,7 +160,12 @@ const _swipeSeconds = 90; // a swipe across the whole picture
 const _dragStart = 16.0; // how far a finger moves before a drag counts
 
 class WatchPage extends StatefulWidget {
-  const WatchPage({super.key, required this.address, required this.router, this.mini = false});
+  const WatchPage({
+    super.key,
+    required this.address,
+    required this.router,
+    this.mini = false,
+  });
 
   // The player's own address (/watch/ with the title, episode and choice). In the mini player
   // the app's address is the page being looked at instead.
@@ -204,7 +217,9 @@ class WatchPageState extends State<WatchPage> {
   late final OpenedFile? opened = widget.slug == OpenedFiles.slug
       ? OpenedFiles.byId(int.tryParse(params['f'] ?? ''))
       : null;
-  late final data.Title? movie = opened != null ? null : app.catalogue.title(widget.slug);
+  late final data.Title? movie = opened != null
+      ? null
+      : app.catalogue.title(widget.slug);
   late final PlayerPrefs prefs = app.playerPrefs;
   // The engine the film plays in. Mid-film, a copy taking over opens in a second one, unseen and
   // silent, and becomes this one only once it plays (swapTo).
@@ -223,9 +238,15 @@ class WatchPageState extends State<WatchPage> {
   late final String back = opened != null ? '/' : '/title/${widget.slug}';
   // What the top bar and the system's media controls call it.
   String get heading => movie?.title ?? opened?.title ?? '';
-  late final List<data.Season> seasons = ep == null ? const [] : app.catalogue.seasons(widget.slug);
-  late final String? following = ep == null ? null : s.nextEpisode(seasons, ep!);
-  late final String? before = ep == null ? null : s.previousEpisode(seasons, ep!);
+  late final List<data.Season> seasons = ep == null
+      ? const []
+      : app.catalogue.seasons(widget.slug);
+  late final String? following = ep == null
+      ? null
+      : s.nextEpisode(seasons, ep!);
+  late final String? before = ep == null
+      ? null
+      : s.previousEpisode(seasons, ep!);
 
   final focus = FocusNode();
   final checks = <String, Future<bool?>>{};
@@ -271,7 +292,10 @@ class WatchPageState extends State<WatchPage> {
   int? get episodeMinutes {
     if (ep == null) return null;
     final [season, number] = ep!.split(':');
-    final episodes = seasons.where((x) => '${x.number}' == season).firstOrNull?.episodes;
+    final episodes = seasons
+        .where((x) => '${x.number}' == season)
+        .firstOrNull
+        ?.episodes;
     return episodes?.where((e) => '${e.number}' == number).firstOrNull?.runtime;
   }
 
@@ -279,7 +303,10 @@ class WatchPageState extends State<WatchPage> {
   // this device say nothing about the connection.
   Future<void> sampleSpeed() async {
     final current = stream;
-    if (current == null || current.kind == 'torrent' || !current.url.startsWith('http')) return;
+    if (current == null ||
+        current.kind == 'torrent' ||
+        !current.url.startsWith('http'))
+      return;
     final double seen;
     if (throughLane) {
       // Read through the fast lane, the player's own speed is how fast it reads from this
@@ -378,7 +405,7 @@ class WatchPageState extends State<WatchPage> {
       if (_heardLoad != loads) {
         _heardLoad = loads;
         _heardAt = at;
-      } else if (at != _heardAt && player.state.duration > Duration.zero) {
+      } else if (at != _heardAt) {
         unawaited(onStarted());
       }
       return;
@@ -414,7 +441,9 @@ class WatchPageState extends State<WatchPage> {
 
   // The film's time moved within the last moment while it plays: no loading circle then.
   bool get filmMoving =>
-      playing && DateTime.now().difference(_timeMovedAt) < const Duration(milliseconds: 1200);
+      playing &&
+      DateTime.now().difference(_timeMovedAt) <
+          const Duration(milliseconds: 1200);
 
   // Two engines at once, for a switch with no break (load): not on a TV or a box short of memory,
   // whose decoders may not run two films, nor on a phone drawing straight to the screen.
@@ -444,7 +473,10 @@ class WatchPageState extends State<WatchPage> {
     // A 4K picture is 33 MB raw: too much to copy on a phone, TV or box short of memory.
     if (lowPower && h > 1080) return;
     final screen = View.of(context).physicalSize;
-    final most = max(screen.width, screen.height).round().clamp(640, lowPower ? 1280 : 1920);
+    final most = max(
+      screen.width,
+      screen.height,
+    ).round().clamp(640, lowPower ? 1280 : 1920);
     // Asked for at once, before the next copy's open: the player takes them in turn.
     final shot = player.screenshot(format: null).catchError((Object _) => null);
     unawaited(() async {
@@ -454,7 +486,10 @@ class WatchPageState extends State<WatchPage> {
             ('video-out-params/dw', 'video-out-params/dh'),
             ('video-params/w', 'video-params/h'),
           ])
-            (int.tryParse(await engine.read(a)) ?? 0, int.tryParse(await engine.read(b)) ?? 0),
+            (
+              int.tryParse(await engine.read(a)) ?? 0,
+              int.tryParse(await engine.read(b)) ?? 0,
+            ),
           (w, h),
         ];
         final raw = await shot.timeout(const Duration(milliseconds: 1500));
@@ -478,23 +513,30 @@ class WatchPageState extends State<WatchPage> {
   }
 
   // Whether the copy opened in [e] (unseen, silent) plays: its picture drawn and its time moving,
-  // within [_takesOverIn]. Null-safe against another copy asked for meanwhile ([run]).
-  static const _takesOverIn = Duration(seconds: 12);
+  // within the bounded standby wait, unless the attempt becomes stale.
 
   // How far ahead of the film the copy taking over waits for it (swapTo).
   static const _swapLead = Duration(seconds: 2);
 
-  Future<bool> playsOn(Engine e, int run) async {
-    await e.player.play();
+  Future<bool> playsOn(
+    Engine e,
+    int run, {
+    Duration timeout = _switchStalledSlow,
+  }) async {
     final clock = Stopwatch()..start();
+    try {
+      await e.player.play().timeout(timeout);
+    } on TimeoutException {
+      return false;
+    }
     var drawn = false;
     unawaited(e.video.waitUntilFirstFrameRendered.then((_) => drawn = true));
     Duration? first;
-    while (clock.elapsed < _takesOverIn) {
+    while (clock.elapsed < timeout) {
       await Future<void>.delayed(const Duration(milliseconds: 200));
       if (run != loads || !mounted || e.disposed) return false;
       final at = e.player.state.position;
-      if (e.player.state.duration <= Duration.zero || at <= Duration.zero) continue;
+      if (at <= Duration.zero) continue;
       first ??= at;
       if (drawn && at - first >= const Duration(milliseconds: 400)) return true;
     }
@@ -504,50 +546,86 @@ class WatchPageState extends State<WatchPage> {
   // [next] plays: it takes over. Lined up with where the film is now, given its sound, volume and
   // speed, then shown in place of the engine before, which is stopped and let go a moment later,
   // once the new picture is on the screen.
-  Future<void> swapTo(Engine next) async {
+  Future<bool> swapTo(Engine next, int run) async {
     final before = engine;
+    bool stale() {
+      if (run == loads &&
+          mounted &&
+          !next.disposed &&
+          identical(engine, before)) {
+        return false;
+      }
+      if (!next.disposed) unawaited(next.dispose());
+      return true;
+    }
+
     // Lined up ahead of the film: [next] goes, paused, to a moment [_swapLead] on and waits there
     // with that picture ready, and takes over as the film reaches it, so there's no wait for it
     // to find its place after the swap (which held the picture still for over a second).
     await next.player.pause();
+    if (stale()) return false;
     await next.set('hr-seek', 'yes');
+    if (stale()) return false;
     // Paused, the film is met where it stands, not a moment on.
     final meet =
-        before.player.state.position + (before.player.state.playing ? _swapLead : Duration.zero);
+        before.player.state.position +
+        (before.player.state.playing ? _swapLead : Duration.zero);
     await next.player.seek(meet);
+    if (stale()) return false;
     final ready = Stopwatch()..start();
-    while (ready.elapsed < const Duration(seconds: 3) &&
-        (next.player.state.position - meet).abs() > const Duration(milliseconds: 300)) {
+    while (!stale() &&
+        ready.elapsed < const Duration(seconds: 3) &&
+        (next.player.state.position - meet).abs() >
+            const Duration(milliseconds: 300)) {
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
+    if (stale()) return false;
     // The film comes up to it (or, paused, is lined up with it at once).
     final waiting = Stopwatch()..start();
-    while (before.player.state.playing &&
-        before.player.state.position < meet - const Duration(milliseconds: 40) &&
+    while (!stale() &&
+        before.player.state.playing &&
+        before.player.state.position <
+            meet - const Duration(milliseconds: 40) &&
         waiting.elapsed < _swapLead + const Duration(seconds: 1)) {
       await Future<void>.delayed(const Duration(milliseconds: 20));
     }
+    if (stale()) return false;
     final was = before.player.state;
     // The one before goes quiet first: the two are never heard together.
     await before.set('mute', 'yes');
-    unawaited(next.resumed());
+    if (stale()) return false;
     await next.player.setRate(was.rate);
+    if (stale()) return false;
     await next.set('mute', 'no');
+    if (stale()) return false;
     await next.applyVolume();
-    if (was.playing) await next.player.play();
+    if (stale()) return false;
+    if (was.playing) {
+      await next.player.play();
+      if (stale()) return false;
+    }
     if (!mounted) {
       unawaited(next.dispose());
-      return;
+      return false;
     }
     setState(() => engine = next);
     listenTo(next);
-    await before.player.pause();
-    WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(before.dispose()));
+    stall?.cancel();
+    unawaited(next.resumed());
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => unawaited(before.dispose()),
+    );
+    return true;
   }
 
   // The copy opened beside the film didn't play: the film goes on as it was, on the copy that was
   // playing, and the other isn't tried again.
   void stayOn(s.Stream failed) {
+    stall?.cancel();
+    // Invalidate any async open from the failed switch before restoring the old copy.
+    loads++;
+    opening = false;
+    unawaited(engine.set('mute', 'no'));
     notReady.add(failed.url);
     // Nothing of the failed copy goes on: its torrent's watch (which would judge the copy playing
     // by the failed torrent's speed, and later leave it as "too slow"), its torrent, and what the
@@ -555,8 +633,14 @@ class WatchPageState extends State<WatchPage> {
     torrentTimer?.cancel();
     torrentWatch = null;
     final back = order.indexWhere((x) => x.url == playedUrl);
-    if (failed.kind == 'torrent' && (back < 0 || order[back].kind != 'torrent')) stopTorrent();
+    if (failed.kind == 'torrent' && (back < 0 || order[back].kind != 'torrent'))
+      stopTorrent();
     final was = _before;
+    final pending = pendingLane;
+    pendingLane = null;
+    if (pending != null && pending != was?.address) {
+      Lane.shared.discard(pending);
+    }
     if (was != null) {
       handedAddress = was.address;
       handedHeaders = was.headers ?? const {};
@@ -573,7 +657,13 @@ class WatchPageState extends State<WatchPage> {
     restoreSubtitles();
   }
 
-  ({String? address, Map<String, String>? headers, bool lane, int laneBefore, DateTime laneSince})?
+  ({
+    String? address,
+    Map<String, String>? headers,
+    bool lane,
+    int laneBefore,
+    DateTime laneSince,
+  })?
   _before;
 
   // The load whose time [timeMoved] first heard before it started, and that time.
@@ -607,7 +697,8 @@ class WatchPageState extends State<WatchPage> {
     // A short wait is a skip ahead settling; a long one is the connection falling behind.
     final since = waitingSince;
     waitingSince = null;
-    if (since != null && now.difference(since) >= const Duration(seconds: 3)) waits.add(now);
+    if (since != null && now.difference(since) >= const Duration(seconds: 3))
+      waits.add(now);
   }
 
   // The copies Auto may move between: web copies that answered, in the sound language of the one
@@ -642,9 +733,13 @@ class WatchPageState extends State<WatchPage> {
     _nextChecks();
     final current = stream, minutes = viewing.minutes;
     final now = DateTime.now();
-    if (started && playing && current != null && current.addon != 'This device') {
+    if (started &&
+        playing &&
+        current != null &&
+        current.addon != 'This device') {
       final since = waitingSince;
-      if (since != null && now.difference(since) >= const Duration(seconds: 12)) {
+      if (since != null &&
+          now.difference(since) >= const Duration(seconds: 12)) {
         return rescue(current);
       }
       // New copies now and then (an add-on that was slow at the start, a new upload), but only
@@ -655,22 +750,33 @@ class WatchPageState extends State<WatchPage> {
         unawaited(lookAgain());
       }
     }
-    if (!autoQuality || !started || current == null || minutes == null || minutes <= 0) return;
+    if (!autoQuality ||
+        !started ||
+        current == null ||
+        minutes == null ||
+        minutes <= 0)
+      return;
     if (current.kind == 'torrent' || current.addon == 'This device') return;
     waits.removeWhere((t) => now.difference(t) > const Duration(minutes: 2));
     // Waits since the last move are the copy playing now's (load clears them): two of them go
     // down at once, however soon after that move.
-    if (now.difference(lastMove) < const Duration(seconds: 45) && waits.length < Moves.badStart) {
+    if (now.difference(lastMove) < const Duration(seconds: 45) &&
+        waits.length < Moves.badStart) {
       return;
     }
     final stuck =
-        waitingSince != null && now.difference(waitingSince!) >= const Duration(seconds: 8);
+        waitingSince != null &&
+        now.difference(waitingSince!) >= const Duration(seconds: 8);
     final struggling = stuck || waits.length >= 2;
     // Moving copy stays rare (tester.dart's Moves): not with plenty loaded, not soon after the
     // copy started or after the last move. A film stopped to load is the exception.
     // Two stops in a copy's first minute and a half: down at once (Moves.badStart).
     if (!stuck &&
-        !keepingUp.moves.may(ahead: loadedAhead, forSpeed: struggling, stalls: waits.length)) {
+        !keepingUp.moves.may(
+          ahead: loadedAhead,
+          forSpeed: struggling,
+          stalls: waits.length,
+        )) {
       return;
     }
     final copies = autoCopies;
@@ -693,7 +799,9 @@ class WatchPageState extends State<WatchPage> {
     if (struggling) {
       // What actually arrived lately, not the best the line has ever done.
       final known = app.netSpeed.value ?? 0;
-      final speed = arriving > 0 ? (known > 0 ? min(arriving, known) : arriving) : known / 2;
+      final speed = arriving > 0
+          ? (known > 0 ? min(arriving, known) : arriving)
+          : known / 2;
       if (speed <= 0) return;
       target = autoStep(
         copies,
@@ -727,7 +835,9 @@ class WatchPageState extends State<WatchPage> {
       final (move, testFirst) = climbTarget(
         [
           for (final c in copies)
-            if (c == here || (fetchableAhead(c.$1) && !notReady.contains(c.$1.url))) c,
+            if (c == here ||
+                (fetchableAhead(c.$1) && !notReady.contains(c.$1.url)))
+              c,
           ...torrentCopies(),
         ],
         here,
@@ -737,7 +847,10 @@ class WatchPageState extends State<WatchPage> {
         hostOf: hostSpeedOf,
         proven: (x) =>
             x.kind == 'torrent' ||
-            startsWell(app.tester.of(x.url), needOf(x, minutes, app.tester.of(x.url))),
+            startsWell(
+              app.tester.of(x.url),
+              needOf(x, minutes, app.tester.of(x.url)),
+            ),
       );
       if (testFirst) unawaited(testAhead());
       target = move;
@@ -778,7 +891,9 @@ class WatchPageState extends State<WatchPage> {
       for (final c in autoCopies)
         if (c.$1 != current && !stuckCopies.contains(c.$1.url)) c,
     ];
-    final elsewhere = all.where((c) => !stuckHosts.contains(hostOf(c.$1))).toList();
+    final elsewhere = all
+        .where((c) => !stuckHosts.contains(hostOf(c.$1)))
+        .toList();
     final target = rescueFrom(
       elsewhere.isNotEmpty ? elsewhere : all,
       StreamInfo.of(current),
@@ -802,7 +917,9 @@ class WatchPageState extends State<WatchPage> {
   // that didn't answer before are checked again, as a host can come back. At most every 5 minutes.
   Future<void> lookAgain() async {
     final m = movie;
-    if (m == null || asking || DateTime.now().difference(lastAsked) < const Duration(minutes: 5)) {
+    if (m == null ||
+        asking ||
+        DateTime.now().difference(lastAsked) < const Duration(minutes: 5)) {
       return;
     }
     asking = true;
@@ -812,7 +929,12 @@ class WatchPageState extends State<WatchPage> {
       if (!mounted || found.error) return;
       final known = {for (final x in order) x.url};
       final fresh = [
-        for (final x in s.playOrder(found.streams, null, null, viewing: viewing))
+        for (final x in s.playOrder(
+          found.streams,
+          null,
+          null,
+          viewing: viewing,
+        ))
           if (!known.contains(x.url)) x,
       ];
       for (final x in order) {
@@ -848,7 +970,12 @@ class WatchPageState extends State<WatchPage> {
       if (found.error) continue;
       final known = {for (final x in order) x.url};
       final fresh = [
-        for (final x in s.playOrder(found.streams, null, params['binge'], viewing: viewing))
+        for (final x in s.playOrder(
+          found.streams,
+          null,
+          params['binge'],
+          viewing: viewing,
+        ))
           if (!known.contains(x.url)) x,
       ];
       if (fresh.isEmpty) continue;
@@ -895,13 +1022,16 @@ class WatchPageState extends State<WatchPage> {
     final gamma = await engine.read('video-params/gamma');
     if (!mounted || stream != current) return;
     final info = StreamInfo.of(current);
-    final tenBit = info.tenBit || format.contains('10') || gamma == 'pq' || gamma == 'hlg';
+    final tenBit =
+        info.tenBit || format.contains('10') || gamma == 'pq' || gamma == 'hlg';
     if (codec != null && height != null && height > 0) {
       Decoders.tooHeavy(codec, height, tenBit, prefs);
     }
     // The chip decoding it and the frames dropped all the same: the usual drawing can't keep up
     // on this phone, so the next film draws straight to the screen (decoders.dart's drawDirect).
-    if (!engine.direct && !onTv && (await engine.read('hwdec-current')).startsWith('mediacodec')) {
+    if (!engine.direct &&
+        !onTv &&
+        (await engine.read('hwdec-current')).startsWith('mediacodec')) {
       Decoders.needDirect(prefs);
     }
     if (!mounted || stream != current) return;
@@ -914,14 +1044,22 @@ class WatchPageState extends State<WatchPage> {
       for (final c in autoCopies)
         if (c.$1 != current && c.$2.height != null)
           if (c.$2.height! < tall ||
-              (c.$2.height == tall && size != null && (c.$2.bytes ?? size) < size * 0.6))
+              (c.$2.height == tall &&
+                  size != null &&
+                  (c.$2.bytes ?? size) < size * 0.6))
             c,
     ];
     if (lighter.isEmpty) return;
     final minutes = viewing.minutes ?? 0, speed = app.netSpeed.value;
     final s.Stream? target;
     if (minutes > 0 && speed != null) {
-      target = bestFor(lighter, speed, minutes, most: sharpest, hostOf: hostSpeedOf);
+      target = bestFor(
+        lighter,
+        speed,
+        minutes,
+        most: sharpest,
+        hostOf: hostSpeedOf,
+      );
     } else {
       // The sharpest of them, in its smallest file.
       lighter.sort(
@@ -973,12 +1111,19 @@ class WatchPageState extends State<WatchPage> {
   final notReady = <String>{};
 
   static bool fetchableAhead(s.Stream x) =>
-      x.kind == 'file' && x.url.startsWith('http') && !x.live && x.addon != 'This device';
+      x.kind == 'file' &&
+      x.url.startsWith('http') &&
+      !x.live &&
+      x.addon != 'This device';
 
   // [down]: the copy playing isn't keeping up (it keeps stopping, or falls behind). Then a copy
   // that can't be fetched ahead (a playlist) is moved to as it is, as before 1.0.26: waiting for
   // a proof the struggling line can't give left the film stuck.
-  Future<void> moveWhenReady(s.Stream target, {String? why, bool down = false}) async {
+  Future<void> moveWhenReady(
+    s.Stream target, {
+    String? why,
+    bool down = false,
+  }) async {
     if (warming != null) return;
     warming = target;
     // The copy it moves from: another switch meanwhile (a rescue, a copy chosen by hand) has
@@ -1009,7 +1154,8 @@ class WatchPageState extends State<WatchPage> {
           stream == target ||
           !order.contains(target) ||
           !(decodes?.call(StreamInfo.of(target)) ?? true)) {
-        if (stream != target && target.kind != 'torrent') Lane.shared.unwarm(target.url);
+        if (stream != target && target.kind != 'torrent')
+          Lane.shared.unwarm(target.url);
         return;
       }
       moveTo(order.indexOf(target));
@@ -1031,7 +1177,9 @@ class WatchPageState extends State<WatchPage> {
       target.url,
       target.headers,
       fraction: duration > 0 ? ahead / duration : 0,
-      bytesPerSecond: bytes != null && minutes > 0 ? bytes ~/ (minutes * 60) : 1024 * 1024,
+      bytesPerSecond: bytes != null && minutes > 0
+          ? bytes ~/ (minutes * 60)
+          : 1024 * 1024,
     );
     if (!ready) Lane.shared.unwarm(target.url);
     return ready;
@@ -1135,7 +1283,9 @@ class WatchPageState extends State<WatchPage> {
   // missing even with plenty loaded (its manual says so), as with some HLS and MKV copies; then
   // it's the end of what's loaded less where the picture is. Null when neither can be told.
   Future<double?> readAhead() async {
-    final duration = double.tryParse(await engine.read('demuxer-cache-duration'));
+    final duration = double.tryParse(
+      await engine.read('demuxer-cache-duration'),
+    );
     if (duration != null) return duration;
     final end = double.tryParse(await engine.read('demuxer-cache-time'));
     final at = double.tryParse(await engine.read('time-pos'));
@@ -1233,7 +1383,8 @@ class WatchPageState extends State<WatchPage> {
   bool get pip => inPip;
   // A phone (an Android device that stays upright outside the player): its player is always
   // sideways and fills the screen, with no fullscreen button. A tablet or TV isn't one.
-  bool get phoneHeld => Platform.isAndroid && !onTv && AndroidHost.restingOrientations.isNotEmpty;
+  bool get phoneHeld =>
+      Platform.isAndroid && !onTv && AndroidHost.restingOrientations.isNotEmpty;
   // Players open now: the next episode's opens before the last one closes. And of those, the
   // ones in the full window rather than the mini player.
   static int _open = 0;
@@ -1241,7 +1392,14 @@ class WatchPageState extends State<WatchPage> {
   Duration startAt = Duration.zero;
   double wheel = 0;
   final clicks = DoubleClick();
-  Timer? hide, stall, noticeTimer, osdTimer, ticker, saver, sleepTimer, nextTimer, errorCheck;
+  Timer? hide,
+      stall,
+      noticeTimer,
+      osdTimer,
+      ticker,
+      saver,
+      sleepTimer,
+      nextTimer;
   int sleep = 0;
   s.Subtitle? chosen;
   // The subtitle the player has now, which may stay after subtitles are turned off: off only
@@ -1276,7 +1434,9 @@ class WatchPageState extends State<WatchPage> {
   void refresh(VoidCallback change) => setState(change);
 
   s.Stream? get stream => at < order.length ? order[at] : null;
-  bool get failed => answer != null && (answer!.error || (at >= order.length && answer != null));
+  bool get failed =>
+      answer != null &&
+      (answer!.error || (at >= order.length && answer != null));
   Player get player => engine.player;
   // Streams that answered their check but then wouldn't play; the Quality page leaves them out.
   final broken = <String>{};
@@ -1316,7 +1476,12 @@ class WatchPageState extends State<WatchPage> {
   // add-on's, a synced file) among them, and media_kit doesn't tell them
   // apart, so those are left out by mpv's own word ([addedTracks]).
   Iterable<SubtitleTrack> get fileTracks => player.state.tracks.subtitle.where(
-    (t) => t.id != 'auto' && t.id != 'no' && !t.uri && !t.data && !addedTracks.contains(t.id),
+    (t) =>
+        t.id != 'auto' &&
+        t.id != 'no' &&
+        !t.uri &&
+        !t.data &&
+        !addedTracks.contains(t.id),
   );
 
   // mpv's ids of the subtitle tracks added beside the film, read from its track list whenever
@@ -1333,9 +1498,11 @@ class WatchPageState extends State<WatchPage> {
     if (list is! List || !mounted) return;
     final added = {
       for (final t in list)
-        if (t is Map && t['type'] == 'sub' && t['external'] == true) '${t['id']}',
+        if (t is Map && t['type'] == 'sub' && t['external'] == true)
+          '${t['id']}',
     };
-    if (added.length == addedTracks.length && added.containsAll(addedTracks)) return;
+    if (added.length == addedTracks.length && added.containsAll(addedTracks))
+      return;
     setState(() => addedTracks = added);
   }
 
@@ -1348,8 +1515,10 @@ class WatchPageState extends State<WatchPage> {
           id: 'track:${t.id}',
           url: '',
           lang: 'file',
-          label: '${t.title ?? t.language ?? 'Track ${t.id}'} (can’t show here)',
-          release: '${t.title ?? t.language ?? 'Track ${t.id}'} (can’t show here)',
+          label:
+              '${t.title ?? t.language ?? 'Track ${t.id}'} (can’t show here)',
+          release:
+              '${t.title ?? t.language ?? 'Track ${t.id}'} (can’t show here)',
         )
       else
         s.Subtitle(
@@ -1368,12 +1537,15 @@ class WatchPageState extends State<WatchPage> {
   ];
   List<s.SubtitleGroup> get groups => s.subtitleGroups(allSubtitles, stream);
 
-  List<AudioTrack> get audioTracks =>
-      player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
-  List<VideoTrack> get videoTracks =>
-      player.state.tracks.video.where((t) => t.id != 'auto' && t.id != 'no').toList();
+  List<AudioTrack> get audioTracks => player.state.tracks.audio
+      .where((t) => t.id != 'auto' && t.id != 'no')
+      .toList();
+  List<VideoTrack> get videoTracks => player.state.tracks.video
+      .where((t) => t.id != 'auto' && t.id != 'no')
+      .toList();
 
-  String? get previousHref => before == null ? null : s.watchHref(widget.slug, before);
+  String? get previousHref =>
+      before == null ? null : s.watchHref(widget.slug, before);
 
   // An episode's address, with the copy's release so it plays the same one, as Next does.
   String episodeHref(String episode) => s.watchHref(widget.slug, episode, {
@@ -1398,7 +1570,9 @@ class WatchPageState extends State<WatchPage> {
       SystemMedia.shared.show(
         NowPlaying(
           title: heading,
-          subtitle: ep != null ? s.episodeLabel(ep!) : (m?.year != null ? '${m!.year}' : ''),
+          subtitle: ep != null
+              ? s.episodeLabel(ep!)
+              : (m?.year != null ? '${m!.year}' : ''),
           duration: player.state.duration,
           position: player.state.position,
           playing: playing,
@@ -1470,7 +1644,8 @@ class WatchPageState extends State<WatchPage> {
             // Paused during "Next episode starts in" at the credits (a headset, the lock screen,
             // the sleep timer): the next one waits, rather than opening on a paused film. Not the
             // film's own end, which pauses it as the countdown there begins.
-            if (nextTimer?.isActive == true && !player.state.completed) holdCountdown();
+            if (nextTimer?.isActive == true && !player.state.completed)
+              holdCountdown();
             keepPlace();
             save();
             // A pause is a good moment to send the place to the account at once.
@@ -1481,43 +1656,26 @@ class WatchPageState extends State<WatchPage> {
         // Only once this copy is the engine's: until then a length is the copy before's, still
         // playing during a switch (a live or HLS one, whose length grows).
         e.player.stream.duration.listen((d) {
-          if (d > Duration.zero && !started && handedOver == loads && answer != null) onStarted();
+          if (d > Duration.zero &&
+              !started &&
+              handedOver == loads &&
+              answer != null)
+            onStarted();
         }),
-        // An error can arrive after the next stream has begun, so it counts only if nothing
-        // has started a moment later.
+        // An error can be recoverable while the stream is still opening; the bounded start timer
+        // decides whether to fall back, rather than treating the first error as a failed stream.
         e.player.stream.error.listen((message) {
           // Kept for the start log: what mpv said of the copy opening, so a copy passed over says
           // why (an expired link, a web page in the film's place, a format it can't read).
-          if (!started && handedOver == loads && !harmlessError(message)) noteError(message);
-          // Only once this copy was handed to the engine: until then, an error is the last copy's,
-          // still closing. Not mpv's word on a setting or an extra file (harmless).
-          if (started ||
-              answer == null ||
-              errorCheck?.isActive == true ||
-              handedOver != loads ||
-              harmlessError(message)) {
-            return;
-          }
-          // Only for the copy that was opening: another one opened since gets its own chance.
-          // It fails only if by then it opened nothing at all: one whose length is known is
-          // there, and on its way (a copy through the fast lane takes a few seconds to its first
-          // picture, and was being left for any message mpv wrote meanwhile).
-          final run = loads;
-          errorCheck = Timer(_errorGrace, () {
-            if (run == loads &&
-                !started &&
-                mounted &&
-                stream != null &&
-                player.state.duration <= Duration.zero) {
-              skipStream('It wouldn’t play');
-            }
-          });
+          if (!started && handedOver == loads && !harmlessError(message))
+            noteError(message);
         }),
         e.player.stream.completed.listen((done) {
           if (!done || !started) return;
           // Ending well before the credits means the connection dropped: carry on from here.
           final left = player.state.duration - player.state.position;
-          if (player.state.duration > Duration.zero && left > const Duration(minutes: 3)) {
+          if (player.state.duration > Duration.zero &&
+              left > const Duration(minutes: 3)) {
             return reconnect();
           }
           save(finished: true);
@@ -1542,7 +1700,8 @@ class WatchPageState extends State<WatchPage> {
           await readAddedTracks();
           if (!mounted) return;
           // The file's own subtitles are known now: C pressed before there were any goes on.
-          if (started && chosen == null && subtitlesAsked && subtitlesOnOffer) toggleSubtitles();
+          if (started && chosen == null && subtitlesAsked && subtitlesOnOffer)
+            toggleSubtitles();
         }),
         // Before the film starts, media_kit's own word on it; once it plays, [checkStall]'s.
         e.player.stream.buffering.listen((b) {
@@ -1597,7 +1756,9 @@ class WatchPageState extends State<WatchPage> {
     ]);
     // Development only: what the engine complained about, as a picture can't show it.
     if (shots.isNotEmpty) {
-      subs.add(player.stream.error.listen((e) => debugPrint('watcher-player $e')));
+      subs.add(
+        player.stream.error.listen((e) => debugPrint('watcher-player $e')),
+      );
     }
     saver = Timer.periodic(const Duration(seconds: 5), (_) {
       if (playing) save();
@@ -1702,7 +1863,11 @@ class WatchPageState extends State<WatchPage> {
     // A controller on a phone: its right stick sets the volume.
     Controllers.shared.rightStick.addListener(onStick);
     // A computer set to open films in fullscreen (Settings > Watching).
-    if (onComputer && !widget.mini && first && !fullscreen && prefs.get<bool>('openFullscreen')) {
+    if (onComputer &&
+        !widget.mini &&
+        first &&
+        !fullscreen &&
+        prefs.get<bool>('openFullscreen')) {
       unawaited(setFullscreen(true));
     }
     if (Platform.isAndroid) {
@@ -1780,7 +1945,9 @@ class WatchPageState extends State<WatchPage> {
   // the network.
   void followPlaying(bool on) {
     final state = player.state;
-    unawaited(AndroidHost.keepScreenOn(on, network: stream?.addon != 'This device'));
+    unawaited(
+      AndroidHost.keepScreenOn(on, network: stream?.addon != 'This device'),
+    );
     unawaited(
       AndroidHost.setPip(
         // A TV has no small window to shrink into.
@@ -1815,7 +1982,8 @@ class WatchPageState extends State<WatchPage> {
 
   void barHeights({double? top, double? bottom}) {
     if (!mounted) return;
-    if ((top ?? topBarHeight) == topBarHeight && (bottom ?? bottomBarHeight) == bottomBarHeight) {
+    if ((top ?? topBarHeight) == topBarHeight &&
+        (bottom ?? bottomBarHeight) == bottomBarHeight) {
       return;
     }
     setState(() {
@@ -1826,7 +1994,8 @@ class WatchPageState extends State<WatchPage> {
 
   // Just under the top bar's buttons and title while it shows; near the top when it doesn't.
   double get belowTopBar {
-    final clear = MediaQuery.paddingOf(context).top + (onTv ? tvOverscan.top : 0);
+    final clear =
+        MediaQuery.paddingOf(context).top + (onTv ? tvOverscan.top : 0);
     final bar = topBarHeight;
     if ((shown || !playing) && bar != null) return bar - Space.s16 + Space.s2;
     return clear + Space.s8;
@@ -1834,7 +2003,8 @@ class WatchPageState extends State<WatchPage> {
 
   // Just over the bottom bar while it shows; near the bottom when it doesn't.
   double get aboveBottomBar {
-    final clear = MediaQuery.paddingOf(context).bottom + (onTv ? tvOverscan.bottom : 0);
+    final clear =
+        MediaQuery.paddingOf(context).bottom + (onTv ? tvOverscan.bottom : 0);
     final bar = bottomBarHeight;
     if ((shown || !playing) && bar != null) return bar - Space.s16 + Space.s4;
     return clear + Space.s12;
@@ -1857,7 +2027,10 @@ class WatchPageState extends State<WatchPage> {
   }
 
   // Through closures, so it reaches the engine playing now, after a swap too (swapTo).
-  late final hiddenPicture = HiddenPicture((n) => engine.read(n), (n, v) => engine.set(n, v));
+  late final hiddenPicture = HiddenPicture(
+    (n) => engine.read(n),
+    (n, v) => engine.set(n, v),
+  );
 
   void onShown() {
     unawaited(hiddenPicture.show());
@@ -1882,7 +2055,8 @@ class WatchPageState extends State<WatchPage> {
     final run = tapRun, width = context.size?.width ?? 0;
     if (run != null && width > 0) {
       final part = tapAt / width;
-      if (run.forward ? part > 2 / 3 : part < 1 / 3) return tapSkip(run.forward);
+      if (run.forward ? part > 2 / 3 : part < 1 / 3)
+        return tapSkip(run.forward);
     }
     if (shown && playing) {
       hide?.cancel();
@@ -1936,9 +2110,11 @@ class WatchPageState extends State<WatchPage> {
   void onHoldStart() {
     // In a room, everyone plays at the room's pace.
     if (inRoom) return flash('In a room, everyone plays at the same speed');
-    if (prefs.number('speed') >= 2 && started && playing) return flash('Already at 2× or faster');
+    if (prefs.number('speed') >= 2 && started && playing)
+      return flash('Already at 2× or faster');
     final current = stream;
-    if (!started || !playing || noSeek || current == null || current.live) return;
+    if (!started || !playing || noSeek || current == null || current.live)
+      return;
     if (prefs.number('speed') >= 2) return;
     setState(() => holdingFast = true);
     unawaited(player.setRate(2));
@@ -1998,7 +2174,8 @@ class WatchPageState extends State<WatchPage> {
     if (next == zoom.value) return;
     final was = zoom.value;
     zoom.value = next;
-    if (mpvDrawsChosen && (was * 20).round() != (next * 20).round()) unawaited(scaleMpvSubtitles());
+    if (mpvDrawsChosen && (was * 20).round() != (next * 20).round())
+      unawaited(scaleMpvSubtitles());
     flash('Zoom ${(next * 100).round()}%');
   }
 
@@ -2022,7 +2199,12 @@ class WatchPageState extends State<WatchPage> {
       if (moved.dx.abs() > moved.dy.abs()) {
         dragging = 'seek';
         dragBase = player.state.position.inMilliseconds / 1000;
-      } else if (swipeChanges(from.dx, size.width, android: Platform.isAndroid) == 'volume') {
+      } else if (swipeChanges(
+            from.dx,
+            size.width,
+            android: Platform.isAndroid,
+          ) ==
+          'volume') {
         dragging = 'volume';
         volumeSteps = 0;
       } else {
@@ -2038,7 +2220,10 @@ class WatchPageState extends State<WatchPage> {
         var to = dragBase + moved.dx / size.width * _swipeSeconds;
         to = to < 0 ? 0 : (end > 0 && to > end ? end : to);
         dragTo = Duration(milliseconds: (to * 1000).round());
-        showGhost(dragTo!, Duration(milliseconds: ((to - dragBase) * 1000).round()));
+        showGhost(
+          dragTo!,
+          Duration(milliseconds: ((to - dragBase) * 1000).round()),
+        );
       case 'volume':
         // A step for each twentieth of the way, as the keys step: the player's own volume up
         // to 200% first, then the device's (volume_boost.dart).
@@ -2052,7 +2237,8 @@ class WatchPageState extends State<WatchPage> {
           volumeSteps--;
         }
       case 'light':
-        final level = ((dragBase + upright).clamp(0.01, 1.0) * 100).round() / 100;
+        final level =
+            ((dragBase + upright).clamp(0.01, 1.0) * 100).round() / 100;
         if (level == light) return;
         light = level;
         lightSet = true;
@@ -2068,7 +2254,9 @@ class WatchPageState extends State<WatchPage> {
   Timer? _lightLater;
 
   void sendLight() {
-    final wait = const Duration(milliseconds: 100) - DateTime.now().difference(_lightSent);
+    final wait =
+        const Duration(milliseconds: 100) -
+        DateTime.now().difference(_lightSent);
     if (wait <= Duration.zero) {
       _lightLater?.cancel();
       _lightLater = null;
@@ -2153,7 +2341,9 @@ class WatchPageState extends State<WatchPage> {
     final current = chosen;
     final language = current == null ? '' : current.lang;
     var wanted = chosen;
-    if (wanted != null && wanted.id.startsWith('track:') && chosenIn != stream?.url) {
+    if (wanted != null &&
+        wanted.id.startsWith('track:') &&
+        chosenIn != stream?.url) {
       wanted = fileTrackIn(language, full: true);
       setState(() => chosen = null);
     }
@@ -2161,7 +2351,11 @@ class WatchPageState extends State<WatchPage> {
     if (wanted == null && language.isNotEmpty) {
       wanted =
           fileTrackIn(language, full: true) ??
-          groups.where((g) => sameLanguage(g.lang, language)).firstOrNull?.items.firstOrNull;
+          groups
+              .where((g) => sameLanguage(g.lang, language))
+              .firstOrNull
+              ?.items
+              .firstOrNull;
       if (wanted == null) {
         wanted = fileTrackIn(language, full: false);
         standing = wanted != null;
@@ -2180,9 +2374,15 @@ class WatchPageState extends State<WatchPage> {
   s.Subtitle? fileTrackIn(String language, {required bool full}) {
     if (language.isEmpty) return null;
     final same = fileTracks
-        .where((t) => sameLanguage(t.language ?? '', language) && (!full || wholeTextTrack(t)))
+        .where(
+          (t) =>
+              sameLanguage(t.language ?? '', language) &&
+              (!full || wholeTextTrack(t)),
+        )
         .firstOrNull;
-    return same == null ? null : embedded.where((e) => e.id == 'track:${same.id}').firstOrNull;
+    return same == null
+        ? null
+        : embedded.where((e) => e.id == 'track:${same.id}').firstOrNull;
   }
 
   // The subtitle C turns on, as the film's start would put it back: a track in the file in the
@@ -2190,7 +2390,8 @@ class WatchPageState extends State<WatchPage> {
   // streams.dart's choice.
   s.Subtitle? get toTurnOn {
     final language = prefs.get<String>('subLang');
-    return fileTrackIn(language, full: true) ?? s.subtitlesToTurnOn(groups, language);
+    return fileTrackIn(language, full: true) ??
+        s.subtitlesToTurnOn(groups, language);
   }
 
   // Subtitle formats that are pictures, not text: mpv's names for them.
@@ -2211,20 +2412,26 @@ class WatchPageState extends State<WatchPage> {
   // songs.
   static bool wholeTextTrack(SubtitleTrack t) =>
       !pictureTrack(t) &&
-      !RegExp(r'\b(forced|signs?|songs?)\b', caseSensitive: false).hasMatch(t.title ?? '');
+      !RegExp(
+        r'\b(forced|signs?|songs?)\b',
+        caseSensitive: false,
+      ).hasMatch(t.title ?? '');
 
   // A styled text track (ASS or SSA, as most anime's are): its fonts, colours, signs and placing
   // are lost as plain text, so on a computer mpv draws it itself (libass, with the computer's
   // fonts). Not yet on a phone or TV, whose mpv has no fonts of its own to find.
   static bool styledTrack(SubtitleTrack t) =>
-      onComputer && const {'ass', 'ssa'}.contains((t.codec ?? '').toLowerCase());
+      onComputer &&
+      const {'ass', 'ssa'}.contains((t.codec ?? '').toLowerCase());
 
   // Whether mpv draws the subtitle chosen (a picture track, or a styled one on a computer), and
   // the player's own text is left out.
   bool get mpvDrawsChosen {
     final id = chosen?.id;
     if (id == null || !id.startsWith('track:')) return false;
-    final track = player.state.tracks.subtitle.where((t) => t.id == id.substring(6)).firstOrNull;
+    final track = player.state.tracks.subtitle
+        .where((t) => t.id == id.substring(6))
+        .firstOrNull;
     return track != null && (pictureTrack(track) || styledTrack(track));
   }
 
@@ -2262,7 +2469,12 @@ class WatchPageState extends State<WatchPage> {
   // "en", "eng" and "English" are one language; files and add-ons write it in any of these.
   static bool sameLanguage(String a, String b) {
     final x = a.trim().toLowerCase(), y = b.trim().toLowerCase();
-    if (x.isEmpty || y.isEmpty || x == 'file' || x == 'own' || y == 'file' || y == 'own') {
+    if (x.isEmpty ||
+        y.isEmpty ||
+        x == 'file' ||
+        x == 'own' ||
+        y == 'file' ||
+        y == 'own') {
       return false;
     }
     return x == y || x.startsWith(y) || y.startsWith(x);
@@ -2270,7 +2482,10 @@ class WatchPageState extends State<WatchPage> {
 
   // [early]: the list already asked for (begin); [earlyAhead], whether it was asked ahead, so a
   // failure there is asked again.
-  Future<void> ask({Future<s.StreamAnswer>? early, bool earlyAhead = false}) async {
+  Future<void> ask({
+    Future<s.StreamAnswer>? early,
+    bool earlyAhead = false,
+  }) async {
     final m = movie;
     if (m == null) return;
     // The add-ons' subtitles are asked for beside the list, which doesn't wait for them.
@@ -2278,7 +2493,9 @@ class WatchPageState extends State<WatchPage> {
     // A list asked for ahead (streams_ahead.dart), when there's one still fresh.
     final ahead = early ?? StreamsAhead.take(m.slug, ep);
     final wasAhead = early != null ? earlyAhead : ahead != null;
-    var found = ahead == null ? await s.findStreams(app.api, m, ep) : await ahead;
+    var found = ahead == null
+        ? await s.findStreams(app.api, m, ep)
+        : await ahead;
     if (wasAhead && found.error) found = await s.findStreams(app.api, m, ep);
     if (!mounted) return;
     // A copy on this device plays first, and plays without the internet.
@@ -2319,7 +2536,9 @@ class WatchPageState extends State<WatchPage> {
     health.step('list');
     listIn ??= startClock.elapsed;
     if (params['pick'] == null) {
-      final start = weighing.startOn(ranked, binge: params['binge']) ?? autoStart(ranked, weighing);
+      final start =
+          weighing.startOn(ranked, binge: params['binge']) ??
+          autoStart(ranked, weighing);
       if (start != null) {
         ranked = [start, ...ranked.where((x) => x != start)];
       } else {
@@ -2392,9 +2611,13 @@ class WatchPageState extends State<WatchPage> {
   // first part are the ones it plays from; when it doesn't, it's let go. The others are asked for
   // a small read (64 KB). Gives the order with the winner first, or as it was. As
   // 1.0.18 did: few copies, no reads beyond the host's answer, and no waiting on a better one.
-  Future<List<s.Stream>> raceStart(List<s.Stream> ranked, {Weighing? weighing}) async {
+  Future<List<s.Stream>> raceStart(
+    List<s.Stream> ranked, {
+    Weighing? weighing,
+  }) async {
     final first = ranked.firstOrNull;
-    if (first == null || app.offline.value || !Tester.testable(first)) return ranked;
+    if (first == null || app.offline.value || !Tester.testable(first))
+      return ranked;
     if (app.tester.of(first.url)?.alive == true) return ranked;
     // Never two from one source (raceTop). One an add-on marks as not on its debrid service yet
     // is only opened when it's chosen: a read would have the service fetch it into the account.
@@ -2402,7 +2625,9 @@ class WatchPageState extends State<WatchPage> {
       ranked,
       meteredNow() ? 2 : 3,
       (x) =>
-          Tester.testable(x) && !app.tester.knownDead(x.url) && (x == first || !Tester.uncached(x)),
+          Tester.testable(x) &&
+          !app.tester.knownDead(x.url) &&
+          (x == first || !Tester.uncached(x)),
     );
     if (top.length < 2) return ranked;
     // The lane's addresses of the files raced, and, once the race is over, the copy kept.
@@ -2415,7 +2640,10 @@ class WatchPageState extends State<WatchPage> {
       // a small read of their own. Opened through the lane, each would start fetching the film
       // and hold back the winner's start (a fast host's first picture at 3.5 s rather than 0.7 s
       // in lane_start_test).
-      if (x != first || x.kind != 'file' || !x.url.startsWith('http') || x.live) {
+      if (x != first ||
+          x.kind != 'file' ||
+          !x.url.startsWith('http') ||
+          x.live) {
         // On a debrid account, counted with the lane's connections (roomFor), so the race never
         // takes the account past its most.
         final got = await roomFor(x.url, 1, wait: const Duration(seconds: 4));
@@ -2438,7 +2666,9 @@ class WatchPageState extends State<WatchPage> {
         // an older one (kept up to 10 minutes) let a link dead since win the race unasked.
         known: s.laneKnows(freshAnswer(x)),
         resume: resume,
-        need: unknown ? needFor(StreamInfo.of(x), viewing.minutes)?.round() : null,
+        need: unknown
+            ? needFor(StreamInfo.of(x), viewing.minutes)?.round()
+            : null,
       );
       final tookIt = lane.address != x.url;
       if (tookIt) {
@@ -2507,7 +2737,10 @@ class WatchPageState extends State<WatchPage> {
           setState(() => answered[stream.url] = alive);
           // The film opened without waiting for this check, and the host turned out not to be
           // there: on to the next copy now, rather than after the stall's wait.
-          if (alive == false && !started && this.stream?.url == stream.url && opening) {
+          if (alive == false &&
+              !started &&
+              this.stream?.url == stream.url &&
+              opening) {
             skipStream('The host isn’t answering');
           }
         }),
@@ -2534,7 +2767,9 @@ class WatchPageState extends State<WatchPage> {
           if (wanted(j.$1)) k,
       ];
       if (jobs.isEmpty) return;
-      final i = nextCheck([for (final k in jobs) _checkQueue[k].$1.url], _checkingOn);
+      final i = nextCheck([
+        for (final k in jobs) _checkQueue[k].$1.url,
+      ], _checkingOn);
       if (i == null) return;
       _runCheck(_checkQueue.removeAt(jobs[i]));
     }
@@ -2551,14 +2786,20 @@ class WatchPageState extends State<WatchPage> {
   // first. None before the first picture, with Auto off, a torrent playing, or no speed known.
   List<s.Stream> stepUpCopies() {
     final current = stream, minutes = viewing.minutes;
-    if (!pictureShown || !autoQuality || current == null || current.kind == 'torrent') return [];
+    if (!pictureShown ||
+        !autoQuality ||
+        current == null ||
+        current.kind == 'torrent')
+      return [];
     final speed = climbSpeed(arriving: arriving, line: app.netSpeed.value);
     if (speed <= 0 || minutes == null || minutes <= 0) return [];
     final playing = StreamInfo.of(current);
     final language = playing.languages;
     final web = [
       for (final x in order)
-        if (x.kind != 'torrent' && x.addon != 'This device' && !broken.contains(x.url))
+        if (x.kind != 'torrent' &&
+            x.addon != 'This device' &&
+            !broken.contains(x.url))
           if (StreamInfo.of(x) case final info
               when (decodes?.call(info) ?? true) &&
                   (language.isEmpty ||
@@ -2593,7 +2834,8 @@ class WatchPageState extends State<WatchPage> {
           .whenComplete(() {
             _checking--;
             checkingNow.remove(job.$1.url);
-            if (account != null) _checkingOn[account] = _checkingOn[account]! - 1;
+            if (account != null)
+              _checkingOn[account] = _checkingOn[account]! - 1;
             if (mounted) _nextChecks();
           }),
     );
@@ -2609,7 +2851,8 @@ class WatchPageState extends State<WatchPage> {
   // A copy's check, its host's answer kept and remembered for the host.
   Future<bool?> checkOne(s.Stream x) => s.checkStream(
     x,
-    ask: (uri, headers, limit) => Lane.shared.check(uri.toString(), headers, limit: limit),
+    ask: (uri, headers, limit) =>
+        Lane.shared.check(uri.toString(), headers, limit: limit),
     heard: (a) {
       heardFrom[x.url] = a;
       app.hosts.heard(x.url, a);
@@ -2624,10 +2867,23 @@ class WatchPageState extends State<WatchPage> {
 
   Future<void> load() async {
     stall?.cancel();
-    errorCheck?.cancel();
     torrentTimer?.cancel();
     torrentWatch = null;
     final run = ++loads;
+    Engine? standbyEngine;
+    void armStall(Duration wait) {
+      stall?.cancel();
+      stall = Timer(wait, () {
+        if (run != loads || !mounted || started) return;
+        final pending = standbyEngine;
+        if (pending != null) {
+          standbyEngine = null;
+          unawaited(pending.dispose());
+        }
+        skipStream('It took too long to start');
+      });
+    }
+
     _errors.clear();
     _torrentWhy = null;
     // What the copy playing had, put back if the one opened beside it doesn't play (stayOn).
@@ -2672,7 +2928,10 @@ class WatchPageState extends State<WatchPage> {
         screenNext();
         final screen = _screens[current.url];
         if (screen != null) {
-          final v = await screen.timeout(_screenWait, onTimeout: () => Verdict(at: DateTime.now()));
+          final v = await screen.timeout(
+            _screenWait,
+            onTimeout: () => Verdict(at: DateTime.now()),
+          );
           if (run != loads || !mounted) return;
           if (v.alive == false) {
             notePassedOver(current, 'The host isn’t answering');
@@ -2699,7 +2958,10 @@ class WatchPageState extends State<WatchPage> {
       if (known?.alive == true) break;
       // A web file goes to the fast lane, whose first request is its check (load() below):
       // nothing waits on a separate one.
-      if (current.kind == 'file' && current.url.startsWith('http') && !current.live) break;
+      if (current.kind == 'file' &&
+          current.url.startsWith('http') &&
+          !current.live)
+        break;
       final check = checkNow(current);
       // A host in trouble lately is heard out; any other opens after a quick look, the check
       // going on beside it, so a slow answer doesn't hold the film up.
@@ -2712,6 +2974,24 @@ class WatchPageState extends State<WatchPage> {
     }
     final current = stream;
     if (current == null) return;
+    final switchClock = Stopwatch()..start();
+    final info = StreamInfo.of(current);
+    final standby =
+        switching &&
+        await twoPlayers(height: info.height)
+            .timeout(_switchStalledSlow, onTimeout: () => false);
+    if (run != loads || !mounted) return;
+    final switchLimit = current.kind == 'torrent' || standby
+        ? _switchStalledSlow
+        : _switchStalled;
+    Duration remainingSwitchWait() {
+      final remaining = switchLimit - switchClock.elapsed;
+      return remaining > Duration.zero ? remaining : Duration.zero;
+    }
+
+    if (switching) {
+      armStall(remainingSwitchWait());
+    }
     var address = current.url;
     // Moving off a torrent to another kind of copy: the helper stops fetching and sharing the
     // one before (opening another torrent lets it go by itself). Mid-film, once this one has
@@ -2738,10 +3018,20 @@ class WatchPageState extends State<WatchPage> {
       // opens later all the same is let go.
       final webLeft = order
           .skip(at + 1)
-          .any((x) => x.kind != 'torrent' && !broken.contains(x.url) && answered[x.url] != false);
+          .any(
+            (x) =>
+                x.kind != 'torrent' &&
+                !broken.contains(x.url) &&
+                answered[x.url] != false,
+          );
       final torrentLeft = order
           .skip(at + 1)
-          .any((x) => x.kind == 'torrent' && !broken.contains(x.url) && !nobodyShares(x));
+          .any(
+            (x) =>
+                x.kind == 'torrent' &&
+                !broken.contains(x.url) &&
+                !nobodyShares(x),
+          );
       final limit = webLeft
           ? _torrentOpensIn
           : torrentLeft
@@ -2759,7 +3049,8 @@ class WatchPageState extends State<WatchPage> {
                   opening
                       .then((late) {
                         final address = late?.address;
-                        if (address != null && helper != null) return helper.stopPlaying(address);
+                        if (address != null && helper != null)
+                          return helper.stopPlaying(address);
                       })
                       .catchError((Object _) {}),
                 );
@@ -2779,7 +3070,9 @@ class WatchPageState extends State<WatchPage> {
       if (run != loads || !mounted) {
         // Opened for a load no longer wanted: the helper stops fetching and sharing it, unless
         // the copy wanted now is this same torrent (its own load has it).
-        if (opened != null && helper != null && (!mounted || stream?.url != current.url)) {
+        if (opened != null &&
+            helper != null &&
+            (!mounted || stream?.url != current.url)) {
           unawaited(helper.stopPlaying(opened).catchError((Object _) {}));
         }
         return;
@@ -2799,7 +3092,9 @@ class WatchPageState extends State<WatchPage> {
       // A stored RAR or ZIP plays through mpv's archive://, when this engine has it; one whose
       // film is compressed can't be read from any point, so it needs downloading first.
       final head = await s.readHead(address, current.headers);
-      final hasArchive = (await engine.read('protocol-list')).split(',').contains('archive');
+      final hasArchive = (await engine.read('protocol-list'))
+          .split(',')
+          .contains('archive');
       if (run != loads || !mounted) return;
       if (!hasArchive || head == null || s.storedArchive(head) != true) {
         return skipStream('It needs downloading before it can play');
@@ -2870,12 +3165,15 @@ class WatchPageState extends State<WatchPage> {
       }
       // Clearly not there (gone, a web page instead of a film, or no answer at all in the lane's
       // time): the next copy, rather than the player waiting out the same silence again.
-      if (fast == address && heard != null && (heard.gone || heard.html || heard.timedOut)) {
+      if (fast == address &&
+          heard != null &&
+          (heard.gone || heard.html || heard.timedOut)) {
         answered[current.url] = false;
         return skipStream('The host isn’t answering');
       }
       // A short clip where the film should be: the add-on's way of saying the link won't play.
-      if (heard != null && placeholder(heard.total, StreamInfo.of(current).bytes)) {
+      if (heard != null &&
+          placeholder(heard.total, StreamInfo.of(current).bytes)) {
         answered[current.url] = false;
         if (fast != address) Lane.shared.discard(fast);
         return skipStream('It sent a short clip, not the film');
@@ -2887,7 +3185,8 @@ class WatchPageState extends State<WatchPage> {
         laneBefore = Lane.shared.received;
         laneSince = DateTime.now();
       }
-    } else if ((current.kind == 'hls' || current.kind == 'dash') && address.startsWith('http')) {
+    } else if ((current.kind == 'hls' || current.kind == 'dash') &&
+        address.startsWith('http')) {
       // An HLS stream too, and a DASH one made into HLS: one picture (for this connection and
       // screen) and one sound track offered, segments several at once and well ahead (a live
       // stream from its live edge, only a segment or two ahead). One the lane can't vouch for
@@ -2922,18 +3221,15 @@ class WatchPageState extends State<WatchPage> {
     // taken over, as the one before plays on from its own until then.
     if (throughLane) pendingLane = address;
     if (!switching) Lane.shared.keepOnly(address);
-    stall = Timer(
-      switching
-          ? (current.kind == 'torrent' ? _torrentSwitchStalled : _switchStalled)
-          : current.kind == 'torrent'
-          ? _torrentStalled
-          : elsewhereToGo
-          ? _stalledWithOthers
-          : _stalled,
-      () {
-        if (!started && mounted) skipStream('It took too long to start');
-      },
-    );
+    if (!switching) {
+      armStall(
+        current.kind == 'torrent'
+            ? _torrentStalled
+            : elsewhereToGo
+            ? _stalledWithOthers
+            : _stalled,
+      );
+    }
     // A slow start isn't waited out when a tested copy is faster (switchIfSlow). Not mid-film:
     // the copy before plays on meanwhile, and the one taking over has been proven already.
     if (!switching) Timer(slowStart, () => switchIfSlow(run));
@@ -2953,21 +3249,24 @@ class WatchPageState extends State<WatchPage> {
     syncedId = null;
     beforeSync = null;
     nextSyncAt = _firstSync;
-    syncNote = meterAsked ? 'Another copy took over. Listening again: ready after a minute' : '';
+    syncNote = meterAsked
+        ? 'Another copy took over. Listening again: ready after a minute'
+        : '';
     // A bigger first fill when the copy comes slower than it needs: by its host's speed, or
     // mid-film what arrived of the copy before from the same host; the line's only when neither
     // is known.
     final need = needOf(current, viewing.minutes, app.tester.of(current.url));
     final comes =
         hostSpeedOf(current) ??
-        (switching && arriving > 0 && sameHost(current.url, playedUrl) ? arriving : null) ??
+        (switching && arriving > 0 && sameHost(current.url, playedUrl)
+            ? arriving
+            : null) ??
         app.netSpeed.value;
     await engineReady;
     if (run != loads || !mounted) return;
     await engine.firstFill(slow: Engine.slowFor(need, comes));
     // The store sized for how it comes (engine.dart): in memory through the lane, which keeps
     // parts on disk itself. A live stream starts at its live edge, not a saved place.
-    final info = StreamInfo.of(current);
     if (openIn == null) {
       openIn = startClock.elapsed;
       // The first frame drawn (once a player's), the moment a viewer feels the film start.
@@ -2993,15 +3292,17 @@ class WatchPageState extends State<WatchPage> {
     // (swapTo). Where they don't, the picture playing now is held, still, over the player while
     // the next copy opens in its place (frozen): never a black screen between them. It goes once
     // that copy's own picture moves (timeMoved).
-    final standby = switching && await twoPlayers(height: info.height);
-    if (run != loads || !mounted) return;
     final into = standby ? Engine(prefs) : engine;
+    if (standby) {
+      standbyEngine = into;
+    }
     // The copy's length, for its bitrate and so the store it gets (engine.dart's storeFor): the
     // film's as playing, as saved, or as the catalogue says.
     final playingFor = player.state.duration.inMilliseconds / 1000;
     final length = playingFor > 0
         ? playingFor
-        : savedLength ?? (viewing.minutes == null ? null : viewing.minutes! * 60.0);
+        : savedLength ??
+              (viewing.minutes == null ? null : viewing.minutes! * 60.0);
     Future<void> openCopy(Engine e, {required bool beside}) => e.open(
       address,
       current.live ? Duration.zero : startAt,
@@ -3028,46 +3329,68 @@ class WatchPageState extends State<WatchPage> {
       unawaited(mpvDrawsSubtitles(false));
     }
     if (standby) {
-      // Its own wait (playsOn) decides; the copy before is still playing meanwhile.
-      stall?.cancel();
+      // The switch watchdog covers setup and opening until playsOn proves a frame.
       await into.start();
+      if (run != loads || !mounted) {
+        unawaited(into.dispose());
+        return;
+      }
       await into.firstFill(slow: Engine.slowFor(need, comes));
+      if (run != loads || !mounted) {
+        unawaited(into.dispose());
+        return;
+      }
       await into.set('mute', 'yes');
+      if (run != loads || !mounted) {
+        unawaited(into.dispose());
+        return;
+      }
     }
     if (!standby && switching && run == loads) holdStill(run);
     handedAddress = address;
     handedHeaders = headers;
     await openCopy(into, beside: standby);
+    var swapped = false;
     if (standby) {
-      final plays = run == loads && mounted && await playsOn(into, run);
+      if (run != loads || !mounted) {
+        unawaited(into.dispose());
+        return;
+      }
+      final plays = await playsOn(into, run, timeout: remainingSwitchWait());
       if (!plays || run != loads || !mounted) {
         unawaited(into.dispose());
         if (address != current.url) Lane.shared.discard(address);
         if (run == loads && mounted) stayOn(current);
         return;
       }
+      final processor = await decodedByProcessor(into);
+      if (run != loads || !mounted) {
+        unawaited(into.dispose());
+        return;
+      }
       // A phone whose chip wouldn't take a second film decodes it on the processor, which can't
       // keep up with it: it opens in the film's own engine instead, as on a TV, with the picture
       // held still over the switch.
-      if (await decodedByProcessor(into)) {
+      if (processor) {
+        stall?.cancel();
+        standbyEngine = null;
         unawaited(into.dispose());
-        if (run != loads || !mounted) return;
         unawaited(mpvDrawsSubtitles(false));
         if (!current.live) {
           final now = player.state.position;
           if (now > Duration.zero) startAt = now;
         }
-        stall = Timer(current.kind == 'torrent' ? _torrentSwitchStalled : _switchStalled, () {
-          if (!started && mounted) skipStream('It took too long to start');
-        });
+        armStall(_switchStalledSlow);
         holdStill(run);
         await openCopy(engine, beside: false);
       } else {
-        await swapTo(into);
+        swapped = await swapTo(into, run);
+        if (swapped) standbyEngine = null;
       }
     }
     if (run != loads || !mounted) return;
     handedOver = run;
+    if (swapped) unawaited(onStarted());
     health.step('mpv');
     mpvIn ??= startClock.elapsed;
     if (pendingLane == address) pendingLane = null;
@@ -3120,7 +3443,8 @@ class WatchPageState extends State<WatchPage> {
         'subtitleTracks': embedded.length,
       }),
     );
-    final seconds = int.tryParse(Platform.environment['WATCHER_SAMPLE'] ?? '') ?? 0;
+    final seconds =
+        int.tryParse(Platform.environment['WATCHER_SAMPLE'] ?? '') ?? 0;
     if (seconds > 0) await sample(seconds);
   }
 
@@ -3132,7 +3456,12 @@ class WatchPageState extends State<WatchPage> {
     void timings(List<FrameTiming> list) {
       for (final t in list) {
         frames++;
-        final ms = max(t.buildDuration.inMicroseconds, t.rasterDuration.inMicroseconds) ~/ 1000;
+        final ms =
+            max(
+              t.buildDuration.inMicroseconds,
+              t.rasterDuration.inMicroseconds,
+            ) ~/
+            1000;
         if (ms > 16) slow.add(ms);
       }
     }
@@ -3181,7 +3510,10 @@ class WatchPageState extends State<WatchPage> {
 
   void watchTorrent(Torrents helper, String address, int run) {
     final current = stream!;
-    final watch = torrentWatch = TorrentWatch(opened: DateTime.now(), minutes: viewing.minutes);
+    final watch = torrentWatch = TorrentWatch(
+      opened: DateTime.now(),
+      minutes: viewing.minutes,
+    );
     var reading = false, quiet = 0;
     torrentTimer = Timer.periodic(const Duration(seconds: 2), (timer) async {
       if (run != loads || !mounted) return timer.cancel();
@@ -3197,7 +3529,9 @@ class WatchPageState extends State<WatchPage> {
           h,
           now: DateTime.now(),
           started: started,
-          left: state.duration > Duration.zero ? state.duration - state.position : null,
+          left: state.duration > Duration.zero
+              ? state.duration - state.position
+              : null,
         );
         arriving = h.speed.toDouble();
         // What the torrent is like goes to its verdict, so it isn't opened again in vain.
@@ -3222,7 +3556,8 @@ class WatchPageState extends State<WatchPage> {
   }
 
   // Whether a copy after the one playing is left to try: moving on only goes forward.
-  bool get elsewhereToGo => order.skip(at + 1).any((x) => !broken.contains(x.url));
+  bool get elsewhereToGo =>
+      order.skip(at + 1).any((x) => !broken.contains(x.url));
 
   // A copy has played in this player, so another opening takes over mid-film.
   bool playedOnce = false;
@@ -3254,7 +3589,7 @@ class WatchPageState extends State<WatchPage> {
   bool get underWay => started || oldPlaying;
 
   Future<void> onStarted() async {
-    if (!mounted) return;
+    if (!mounted || started) return;
     // The controls shown as the film opened go after the usual moment, with nothing touched: the
     // hide timer started only with the mouse, a touch or a key, so a film watched hands-off kept
     // them up for good.
@@ -3263,7 +3598,9 @@ class WatchPageState extends State<WatchPage> {
     if (!widget.mini && !playedOnce) reveal();
     // A clip a few minutes long where the film should be (under half its running time, and under
     // five minutes): an add-on's "link expired / not cached" video. On to the next copy.
-    final current = stream, minutes = viewing.minutes, length = player.state.duration;
+    final current = stream,
+        minutes = viewing.minutes,
+        length = player.state.duration;
     if (current != null &&
         !current.live &&
         minutes != null &&
@@ -3302,7 +3639,10 @@ class WatchPageState extends State<WatchPage> {
     // Development only: a switch to the next copy a moment in, with a picture every quarter second
     // through it, to see that the screen never goes black (WATCHER_SWITCH, seconds).
     final switchIn = int.tryParse(Platform.environment['WATCHER_SWITCH'] ?? '');
-    if (shots.isNotEmpty && switchIn != null && !_switchTried && order.length > 1) {
+    if (shots.isNotEmpty &&
+        switchIn != null &&
+        !_switchTried &&
+        order.length > 1) {
       _switchTried = true;
       Future<void>.delayed(Duration(seconds: switchIn), () async {
         if (!mounted) return;
@@ -3364,7 +3704,8 @@ class WatchPageState extends State<WatchPage> {
     final seekable = await engine.read('seekable');
     if (!mounted || (seekable != 'no' && stream?.cantSeek != true)) return;
     setState(() => noSeek = true);
-    if (startAt > Duration.zero) say('This host can’t skip ahead, so playing from the start.');
+    if (startAt > Duration.zero)
+      say('This host can’t skip ahead, so playing from the start.');
   }
 
   // The catalogue's times for this episode with this device's: each part marked by hand first,
@@ -3381,7 +3722,11 @@ class WatchPageState extends State<WatchPage> {
     final found = app.catalogue.segments(widget.slug, season, number);
     final catalogue = found == null
         ? null
-        : SkipTimes(intro: found.intro, recap: found.recap, credits: found.credits);
+        : SkipTimes(
+            intro: found.intro,
+            recap: found.recap,
+            credits: found.credits,
+          );
     final imdb = movie?.tconst;
     if (ep == null || imdb == null) return catalogue;
     return app.skipStore.timesFor(imdb, season, number, catalogue: catalogue);
@@ -3392,7 +3737,10 @@ class WatchPageState extends State<WatchPage> {
   // still finding the rest, asked once more 20 s later; the next episode played asks again too.
   Future<void> findSkipTimes({bool again = false}) async {
     final imdb = movie?.tconst;
-    if (ep == null || listed != null || imdb == null || !RegExp(r'^tt\d{7,10}$').hasMatch(imdb)) {
+    if (ep == null ||
+        listed != null ||
+        imdb == null ||
+        !RegExp(r'^tt\d{7,10}$').hasMatch(imdb)) {
       return;
     }
     if (!again && !app.skipStore.due(imdb)) return;
@@ -3403,7 +3751,10 @@ class WatchPageState extends State<WatchPage> {
             if (e.number != null && e.number! > 0) (season.number, e.number!),
     ];
     if (episodes.isEmpty) return;
-    final [season, number] = ep!.split(':').map((n) => int.tryParse(n) ?? 0).toList();
+    final [season, number] = ep!
+        .split(':')
+        .map((n) => int.tryParse(n) ?? 0)
+        .toList();
     final finding = await app.skipStore.ask(
       app.api,
       imdb,
@@ -3440,7 +3791,8 @@ class WatchPageState extends State<WatchPage> {
     if (chapterList.isEmpty) return flash('This copy has no chapters');
     final to = next
         ? chapterList.where((c) => c.start > at + 0.5).firstOrNull
-        : chapterList.where((c) => c.start < at - 3).lastOrNull ?? chapterList.first;
+        : chapterList.where((c) => c.start < at - 3).lastOrNull ??
+              chapterList.first;
     if (to == null) return flash('This is the last chapter');
     seekTo(Duration(milliseconds: (to.start * 1000).round()), say: false);
     flash(to.title.isEmpty ? formatClock(to.start.round()) : to.title);
@@ -3488,8 +3840,10 @@ class WatchPageState extends State<WatchPage> {
 
   // What shows now: Skip only where the stream can skip ahead, and Next not once the up-next
   // countdown has taken over.
-  Offer? get skipShown => noSeek || !buttonsShown ? null : skips.shown(skips.skip);
-  Offer? get nextShown => countdown != null || !buttonsShown ? null : skips.shown(skips.next);
+  Offer? get skipShown =>
+      noSeek || !buttonsShown ? null : skips.shown(skips.skip);
+  Offer? get nextShown =>
+      countdown != null || !buttonsShown ? null : skips.shown(skips.next);
 
   // The controls stay while the pointer rests on them.
   bool overBars = false;
@@ -3512,7 +3866,11 @@ class WatchPageState extends State<WatchPage> {
 
   void countAtCredits() {
     final credits = knownTimes.credits;
-    if (_countedAtCredits || credits == null || nextHref == null || countdown != null) return;
+    if (_countedAtCredits ||
+        credits == null ||
+        nextHref == null ||
+        countdown != null)
+      return;
     if (!playing || sleepAtEnd || widget.mini) return;
     final at = player.state.position.inMilliseconds / 1000;
     if (at < credits.start || at > credits.start + 30) return;
@@ -3527,7 +3885,11 @@ class WatchPageState extends State<WatchPage> {
 
   void sayResumed() {
     final at = startAt;
-    if (at < const Duration(seconds: 30) || inRoom || params['t'] != null || noSeek) return;
+    if (at < const Duration(seconds: 30) ||
+        inRoom ||
+        params['t'] != null ||
+        noSeek)
+      return;
     setState(() => resumedAt = at);
     resumedTimer?.cancel();
     resumedTimer = Timer(const Duration(seconds: 7), () {
@@ -3546,7 +3908,8 @@ class WatchPageState extends State<WatchPage> {
   // Left or Right held (a TV's long press too): a target built up, further the longer it's held
   // (10 s a step, then 30, then 60), shown with a still where there is one, and gone to once
   // on letting go, rather than a pile of seeks each from a place not reached yet.
-  ({Duration from, int total, bool forward, DateTime began, DateTime last})? seekRun;
+  ({Duration from, int total, bool forward, DateTime began, DateTime last})?
+  seekRun;
   Timer? seekRunTimer;
 
   void runSeek(bool forward, int first, {required bool repeat}) {
@@ -3555,7 +3918,9 @@ class WatchPageState extends State<WatchPage> {
     if (run == null || run.forward != forward || !repeat) {
       if (run != null && run.forward != forward) endSeekRun();
       seekRun = (
-        from: run != null && run.forward == forward ? run.from : player.state.position,
+        from: run != null && run.forward == forward
+            ? run.from
+            : player.state.position,
         total: (run != null && run.forward == forward ? run.total : 0) + first,
         forward: forward,
         began: now,
@@ -3583,10 +3948,14 @@ class WatchPageState extends State<WatchPage> {
     seekRunTimer = Timer(const Duration(milliseconds: 900), endSeekRun);
   }
 
-  Duration seekTarget(({Duration from, int total, bool forward, DateTime began, DateTime last}) r) {
+  Duration seekTarget(
+    ({Duration from, int total, bool forward, DateTime began, DateTime last}) r,
+  ) {
     final end = player.state.duration;
     final to = r.from + Duration(seconds: r.forward ? r.total : -r.total);
-    return to < Duration.zero ? Duration.zero : (end > Duration.zero && to > end ? end : to);
+    return to < Duration.zero
+        ? Duration.zero
+        : (end > Duration.zero && to > end ? end : to);
   }
 
   // Back while a skip is being held or is about to land: called off, and the film stays where it
@@ -3625,16 +3994,25 @@ class WatchPageState extends State<WatchPage> {
   // --- A phone held sideways follows the picture's shape (C11) ---
 
   void fitPhone() {
-    if (!Platform.isAndroid || !phoneHeld || widget.mini || !fullscreen || androidPip) return;
+    if (!Platform.isAndroid ||
+        !phoneHeld ||
+        widget.mini ||
+        !fullscreen ||
+        androidPip)
+      return;
     final v = player.state.videoParams;
-    var w = v.dw ?? player.state.width ?? 16, h = v.dh ?? player.state.height ?? 9;
+    var w = v.dw ?? player.state.width ?? 16,
+        h = v.dh ?? player.state.height ?? 9;
     if ((v.rotate ?? 0) % 180 == 90) (w, h) = (h, w);
     final upright = h > w;
     unawaited(
       SystemChrome.setPreferredOrientations(
         upright
             ? const [DeviceOrientation.portraitUp]
-            : const [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight],
+            : const [
+                DeviceOrientation.landscapeLeft,
+                DeviceOrientation.landscapeRight,
+              ],
       ),
     );
   }
@@ -3646,7 +4024,8 @@ class WatchPageState extends State<WatchPage> {
   Timer? skippedTimer;
 
   void skipByItself() {
-    if (prefs.intros != 'auto' || noSeek || !playing || countdown != null) return;
+    if (prefs.intros != 'auto' || noSeek || !playing || countdown != null)
+      return;
     final offer = skips.shown(skips.skip);
     if (offer == null) return;
     skips.used(offer);
@@ -3668,7 +4047,8 @@ class WatchPageState extends State<WatchPage> {
   }
 
   // The picture's enhancement (Picture > Enhance picture), for the picture playing now.
-  Future<void> applyEnhance() => engine.applyEnhance(height: player.state.height);
+  Future<void> applyEnhance() =>
+      engine.applyEnhance(height: player.state.height);
 
   // The skip times known now, for the marks on the timeline.
   SkipTimes get knownTimes => chapters.or(listed);
@@ -3771,7 +4151,8 @@ class WatchPageState extends State<WatchPage> {
         // shows here, not in the connection's speed above.
         if (arriving > 0) 'arriving': arriving.round(),
         'need': ?neededSpeed?.round(),
-        if (outcome != 'played' && _errors.isNotEmpty) 'error': _errors.join(' | '),
+        if (outcome != 'played' && _errors.isNotEmpty)
+          'error': _errors.join(' | '),
         if (outcome != 'played') 'torrent': ?_torrentWhy,
         'passedOver': _passedOver,
       }),
@@ -3791,7 +4172,9 @@ class WatchPageState extends State<WatchPage> {
 
   double? get resumeFraction {
     if (startAt <= Duration.zero) return null;
-    final s = startAt.inSeconds, length = savedLength, minutes = viewing.minutes ?? 0;
+    final s = startAt.inSeconds,
+        length = savedLength,
+        minutes = viewing.minutes ?? 0;
     if (length != null && length > s) return s / length;
     return minutes > 0 ? s / (minutes * 60) : null;
   }
@@ -3808,7 +4191,8 @@ class WatchPageState extends State<WatchPage> {
         0;
     // Gone to the mini player while the engine answered: the box has the screen as the pages
     // do (screenForMini cleared the rate), so a rate set now would stay changed.
-    if (fps > 0 && mounted && !widget.mini) await AndroidHost.matchFrameRate(fps);
+    if (fps > 0 && mounted && !widget.mini)
+      await AndroidHost.matchFrameRate(fps);
   }
 
   // The helper's address of the torrent film playing, if one is.
@@ -3853,7 +4237,9 @@ class WatchPageState extends State<WatchPage> {
     final picture = tracks.video.any((t) => real(t.id));
     if (sound && picture) return;
     lookFully.add(current.url);
-    debugPrint('watcher-start the quick look missed a track; opening again with the full one');
+    debugPrint(
+      'watcher-start the quick look missed a track; opening again with the full one',
+    );
     // Quietly, from here: the connection didn't drop, so nothing is said and no drop counted.
     keepPlace();
     save();
@@ -3893,7 +4279,9 @@ class WatchPageState extends State<WatchPage> {
   HostAnswer? freshAnswer(s.Stream x) {
     final raced = heardFrom[x.url];
     final v = app.tester.of(x.url);
-    final recent = v != null && DateTime.now().difference(v.at) < const Duration(minutes: 1);
+    final recent =
+        v != null &&
+        DateTime.now().difference(v.at) < const Duration(minutes: 1);
     return recent ? (v.answer ?? raced) : null;
   }
 
@@ -3907,7 +4295,10 @@ class WatchPageState extends State<WatchPage> {
     if (meteredNow()) return;
     final next = [
       for (final x in order.skip(at + 1))
-        if (x.kind == 'torrent' && x.url != opening.url && !broken.contains(x.url)) x,
+        if (x.kind == 'torrent' &&
+            x.url != opening.url &&
+            !broken.contains(x.url))
+          x,
     ].take(2);
     for (final x in next) {
       if (!_peeking.add(x.url)) continue;
@@ -3922,7 +4313,11 @@ class WatchPageState extends State<WatchPage> {
   // A torrent the helper joined for a while (peekTorrentsAhead) and heard of no one sharing.
   bool nobodyShares(s.Stream x) {
     final h = torrentPeeks[x.url];
-    return h != null && h.live && h.peers == 0 && h.seen == 0 && h.connecting == 0;
+    return h != null &&
+        h.live &&
+        h.peers == 0 &&
+        h.seen == 0 &&
+        h.connecting == 0;
   }
 
   // Once a copy has failed to start, the web copies next in line are asked at once for a first
@@ -3938,10 +4333,16 @@ class WatchPageState extends State<WatchPage> {
     var running = 0;
     for (final x in order.skip(at)) {
       if (running >= _screenMost) break;
-      if (broken.contains(x.url) || x.kind != 'file' || x.live || !x.url.startsWith('http')) {
+      if (broken.contains(x.url) ||
+          x.kind != 'file' ||
+          x.live ||
+          !x.url.startsWith('http')) {
         continue;
       }
-      if (!Tester.testable(x) || Tester.uncached(x) || app.tester.of(x.url) != null) continue;
+      if (!Tester.testable(x) ||
+          Tester.uncached(x) ||
+          app.tester.of(x.url) != null)
+        continue;
       final account = debridOf(x.url);
       final key = account ?? checkKey(x.url) ?? Hosts.hostOf(x.url) ?? x.url;
       final most = account != null ? 1 : 2;
@@ -4021,14 +4422,23 @@ class WatchPageState extends State<WatchPage> {
     if (!mounted || run != loads || current == null || !autoQuality) return;
     // Its length known isn't a start: until its first picture, it can still be left.
     if (started && (pictureIn != null || pictureShown)) return;
-    if (current.addon == 'This device' || s.streamKey(current.url) == params['pick']) return;
+    if (current.addon == 'This device' ||
+        s.streamKey(current.url) == params['pick'])
+      return;
     if (leftSlow.length >= 2) return;
     final weighing = Weighing.here(widget.slug, ep, viewing: viewing);
     final others = [
       for (final x in order)
-        if (x != current && !broken.contains(x.url) && answered[x.url] != false) x,
+        if (x != current && !broken.contains(x.url) && answered[x.url] != false)
+          x,
     ];
-    final target = fasterStart(others, current, weighing, left: leftSlow, speedNow: speedNow);
+    final target = fasterStart(
+      others,
+      current,
+      weighing,
+      left: leftSlow,
+      speedNow: speedNow,
+    );
     if (target == null) return;
     leftSlow.add(current.url);
     setState(() {
@@ -4052,16 +4462,23 @@ class WatchPageState extends State<WatchPage> {
     final current = stream;
     if (!mounted || run != loads || current == null || !autoQuality) return;
     if (pictureIn != null || pictureShown || meteredNow()) return;
-    final need = neededSpeed ?? needFor(StreamInfo.of(current), viewing.minutes);
+    final need =
+        neededSpeed ?? needFor(StreamInfo.of(current), viewing.minutes);
     if (need != null && arriving >= need * hostMargin) return;
-    String keyOf(s.Stream x) => debridOf(x.url) ?? checkKey(x.url) ?? Hosts.hostOf(x.url) ?? x.url;
+    String keyOf(s.Stream x) =>
+        debridOf(x.url) ?? checkKey(x.url) ?? Hosts.hostOf(x.url) ?? x.url;
     final seen = {keyOf(current)};
     final others = <s.Stream>[];
     for (final x in order.skip(at + 1)) {
       if (others.length >= 2) break;
-      if (broken.contains(x.url) || answered[x.url] == false || leftSlow.contains(x.url)) continue;
+      if (broken.contains(x.url) ||
+          answered[x.url] == false ||
+          leftSlow.contains(x.url))
+        continue;
       if (x.kind != 'file' || x.live || !x.url.startsWith('http')) continue;
-      if (!Tester.testable(x) || Tester.uncached(x) || app.tester.of(x.url)?.speed != null) {
+      if (!Tester.testable(x) ||
+          Tester.uncached(x) ||
+          app.tester.of(x.url)?.speed != null) {
         continue;
       }
       if (seen.add(keyOf(x))) others.add(x);
@@ -4070,7 +4487,11 @@ class WatchPageState extends State<WatchPage> {
       await Future.wait([
         for (final x in others)
           () async {
-            final got = await roomFor(x.url, 1, wait: const Duration(seconds: 2));
+            final got = await roomFor(
+              x.url,
+              1,
+              wait: const Duration(seconds: 2),
+            );
             if (got == null) return;
             try {
               final v = await quickRead(
@@ -4124,13 +4545,15 @@ class WatchPageState extends State<WatchPage> {
         m != null &&
         current.url.startsWith('http') &&
         current.addon != 'This device' &&
-        (last == null || DateTime.now().difference(last) > const Duration(minutes: 2))) {
+        (last == null ||
+            DateTime.now().difference(last) > const Duration(minutes: 2))) {
       final uri = Uri.tryParse(current.url);
       final a = uri == null ? null : await askHost(uri, current.headers);
       if (!mounted || stream != current) return;
       // Used up for now (a captcha, a limit, Drive's quota: probe.dart's Refusal): a fresh link
       // wouldn't change it, so on to the next copy. Too many at once is only busy: opened again.
-      if (a != null && a.usedUp) return skipStream('The host won’t give it for now');
+      if (a != null && a.usedUp)
+        return skipStream('The host won’t give it for now');
       if (a != null && !a.busy && const [401, 403, 410].contains(a.status)) {
         final found = await s.findStreams(app.api, m, ep, again: true);
         if (!mounted || stream != current) return;
@@ -4139,7 +4562,9 @@ class WatchPageState extends State<WatchPage> {
           renewed[fresh.url] = DateTime.now();
           app.tester.forget([current.url, fresh.url]);
           checks.remove(fresh.url);
-          setState(() => order = [...order.take(at), fresh, ...order.skip(at + 1)]);
+          setState(
+            () => order = [...order.take(at), fresh, ...order.skip(at + 1)],
+          );
         }
       }
     }
@@ -4158,7 +4583,12 @@ class WatchPageState extends State<WatchPage> {
     if (!mounted || stream != current) return;
     if ((codec != 'HEVC' && codec != 'AV1') || height < 1600) return;
     final tenBit = StreamInfo.of(current).tenBit || format.contains('10');
-    Decoders.decodedOnComputer(codec!, tenBit, used.isNotEmpty && used != 'no', prefs);
+    Decoders.decodedOnComputer(
+      codec!,
+      tenBit,
+      used.isNotEmpty && used != 'no',
+      prefs,
+    );
   }
 
   // On a phone: a copy the chip decodes that fell to the processor instead. The chip's decoding
@@ -4166,14 +4596,20 @@ class WatchPageState extends State<WatchPage> {
   // drawDirect).
   Future<void> learnDrawing() async {
     final current = stream, chip = Decoders.here;
-    if (!mounted || !started || current == null || chip == null || engine.direct) return;
+    if (!mounted ||
+        !started ||
+        current == null ||
+        chip == null ||
+        engine.direct)
+      return;
     final codec = Decoders.codecNamed(await engine.read('video-format'));
     final height = int.tryParse(await engine.read('video-params/h')) ?? 0;
     final used = await engine.read('hwdec-current');
     final format = await engine.read('video-params/pixelformat');
     if (!mounted || stream != current || codec == null || height <= 0) return;
     final tenBit = StreamInfo.of(current).tenBit || format.contains('10');
-    if (used == 'no' && chip.chipTakes(codec, height, tenBit)) Decoders.needDirect(prefs);
+    if (used == 'no' && chip.chipTakes(codec, height, tenBit))
+      Decoders.needDirect(prefs);
   }
 
   // The copy that last showed a picture, whose health (health.dart) goes to its host's memory
@@ -4202,7 +4638,8 @@ class WatchPageState extends State<WatchPage> {
   // fast the line (bestFor's hostOf, [weighing]'s hostSpeed).
   s.Stream? autoStart(List<s.Stream> ranked, [Weighing? weighing]) {
     final speed = app.netSpeed.value, minutes = viewing.minutes;
-    if (speed == null || speed <= 0 || minutes == null || minutes <= 0) return null;
+    if (speed == null || speed <= 0 || minutes == null || minutes <= 0)
+      return null;
     final wanted = viewing;
     final binge = params['binge'];
     final w = weighing ?? Weighing(verdictOf: app.tester.of, hosts: app.hosts);
@@ -4211,7 +4648,10 @@ class WatchPageState extends State<WatchPage> {
     // likely to play, not the biggest that fits.
     var copies = [
       for (final x in ranked)
-        if (x.kind != 'torrent' && x.addon != 'This device' && !w.dead(x) && !Tester.uncached(x))
+        if (x.kind != 'torrent' &&
+            x.addon != 'This device' &&
+            !w.dead(x) &&
+            !Tester.uncached(x))
           if (StreamInfo.of(x) case final info
               when (decodes?.call(info) ?? true) &&
                   heardWell(info, wanted) &&
@@ -4236,7 +4676,9 @@ class WatchPageState extends State<WatchPage> {
   }
 
   static bool sameHost(String a, String? b) =>
-      b != null && Hosts.hostOf(a) != null && Hosts.hostOf(a) == Hosts.hostOf(b);
+      b != null &&
+      Hosts.hostOf(a) != null &&
+      Hosts.hostOf(a) == Hosts.hostOf(b);
 
   // How fast a copy's host brings it, when anything says (best_copies.dart's Weighing.hostSpeed).
   double? hostSpeedOf(s.Stream x) =>
@@ -4265,10 +4707,19 @@ class WatchPageState extends State<WatchPage> {
   void chooseAuto() {
     autoQuality = true;
     setState(() => tab = '');
-    final current = stream, minutes = viewing.minutes, speed = app.netSpeed.value;
-    if (current == null || minutes == null || minutes <= 0 || speed == null) return;
+    final current = stream,
+        minutes = viewing.minutes,
+        speed = app.netSpeed.value;
+    if (current == null || minutes == null || minutes <= 0 || speed == null)
+      return;
     if (current.addon == 'This device') return;
-    final target = bestFor(autoCopies, speed, minutes, most: sharpest, hostOf: hostSpeedOf);
+    final target = bestFor(
+      autoCopies,
+      speed,
+      minutes,
+      most: sharpest,
+      hostOf: hostSpeedOf,
+    );
     if (target == null || target == current) return;
     lastMove = DateTime.now();
     unawaited(moveWhenReady(target));
@@ -4281,7 +4732,8 @@ class WatchPageState extends State<WatchPage> {
     // this one passes it.
     if (noSeek && !finished && t < startAt.inMilliseconds / 1000) return;
     final file = opened;
-    if (started && file != null) return OpenedFiles.savePlace(prefs, file, t, d);
+    if (started && file != null)
+      return OpenedFiles.savePlace(prefs, file, t, d);
     if (started) {
       app.store.saveProgress(
         saveAs,
@@ -4293,7 +4745,8 @@ class WatchPageState extends State<WatchPage> {
       );
       // A copy that carries the film most of the way is tried first next time (best_copies.dart).
       final current = stream;
-      if (current != null) GoodCopies.shared.played(widget.slug, ep, current, t, d);
+      if (current != null)
+        GoodCopies.shared.played(widget.slug, ep, current, t, d);
     }
   }
 
@@ -4330,8 +4783,10 @@ class WatchPageState extends State<WatchPage> {
       // volume): the controls stay, and are looked at again a moment later. Giving up here left
       // them up for good after a pause ended by a key, the remote or the system's controls,
       // with the mouse still.
-      final aiming = overBars && DateTime.now().difference(_movedAt) < _restOnBars;
-      if (!playing || tab.isNotEmpty || LastInput.held > 0 || aiming) return reveal();
+      final aiming =
+          overBars && DateTime.now().difference(_movedAt) < _restOnBars;
+      if (!playing || tab.isNotEmpty || LastInput.held > 0 || aiming)
+        return reveal();
       // The bars go: their MouseRegions say nothing as they leave the tree, so the cursor counts
       // as off them until one says it's on again.
       overBars = false;
@@ -4364,7 +4819,8 @@ class WatchPageState extends State<WatchPage> {
       if (!mounted) return timer.cancel();
       // Out of sight with the film's sound not carrying on (Home on a TV, the phone locked): the
       // count waits for the viewer's return, so no episode opens unseen and unheard.
-      if (countdownWaits(hidden: hiddenNow, soundGoesOn: soundGoesOnHidden)) return;
+      if (countdownWaits(hidden: hiddenNow, soundGoesOn: soundGoesOnHidden))
+        return;
       final left = (countdown ?? 1) - 1;
       if (left <= 0) {
         timer.cancel();
@@ -4379,11 +4835,14 @@ class WatchPageState extends State<WatchPage> {
   // Whether "Next episode starts in" stands still: while the app is out of sight, unless the film's
   // sound goes on there (Android's choice to keep the sound with the screen off, or a computer's
   // minimised window, which plays on).
-  static bool countdownWaits({required bool hidden, required bool soundGoesOn}) =>
-      hidden && !soundGoesOn;
+  static bool countdownWaits({
+    required bool hidden,
+    required bool soundGoesOn,
+  }) => hidden && !soundGoesOn;
 
   bool get soundGoesOnHidden =>
-      !Platform.isAndroid || (BackgroundSound.offered && prefs.get<bool>('keepSound'));
+      !Platform.isAndroid ||
+      (BackgroundSound.offered && prefs.get<bool>('keepSound'));
 
   // The countdown called off without the viewer choosing (a pause): the next episode waits, as
   // with "Stay here", but it doesn't count as the viewer being there ("Still watching?").
@@ -4442,7 +4901,8 @@ class WatchPageState extends State<WatchPage> {
     // Back into the episode from "Next episode starts in": the viewer is watching it again, so
     // the next one waits.
     if (countdown != null && to < player.state.position) stayHere();
-    if (ended && to < end - const Duration(seconds: 1)) setState(() => ended = false);
+    if (ended && to < end - const Duration(seconds: 1))
+      setState(() => ended = false);
     // The lock screen and media controls show the new place, not the one before the jump.
     Future<void>.delayed(const Duration(milliseconds: 300), () {
       if (mounted) tellSystem();
@@ -4452,7 +4912,8 @@ class WatchPageState extends State<WatchPage> {
     if (say) flash(formatClock(to.inSeconds));
   }
 
-  void skipBy(int seconds) => seekTo(player.state.position + Duration(seconds: seconds));
+  void skipBy(int seconds) =>
+      seekTo(player.state.position + Duration(seconds: seconds));
 
   void setSpeed(double speed) {
     // In a room, the speed is the room's (keepWithRoom), so changing it here would only snap
@@ -4467,8 +4928,14 @@ class WatchPageState extends State<WatchPage> {
   void stepSpeed(int by) {
     final now = prefs.number('speed');
     final next = by > 0
-        ? playerSpeeds.firstWhere((v) => v > now + 1e-6, orElse: () => playerSpeeds.last)
-        : playerSpeeds.lastWhere((v) => v < now - 1e-6, orElse: () => playerSpeeds.first);
+        ? playerSpeeds.firstWhere(
+            (v) => v > now + 1e-6,
+            orElse: () => playerSpeeds.last,
+          )
+        : playerSpeeds.lastWhere(
+            (v) => v < now - 1e-6,
+            orElse: () => playerSpeeds.first,
+          );
     setSpeed(next);
   }
 
@@ -4542,12 +5009,20 @@ class WatchPageState extends State<WatchPage> {
     }
 
     step();
-    stickVolume = Timer.periodic(const Duration(milliseconds: 150), (_) => step());
+    stickVolume = Timer.periodic(
+      const Duration(milliseconds: 150),
+      (_) => step(),
+    );
   }
 
   void nudgeVolume(double by) {
     final device = engine.device.level;
-    final next = stepLoudness(app: engine.volume, device: device, by: by, mark: _deviceMark);
+    final next = stepLoudness(
+      app: engine.volume,
+      device: device,
+      by: by,
+      mark: _deviceMark,
+    );
     _deviceMark = next.mark;
     final moved = next.device;
     if (moved != null && device != null && moved != device) {
@@ -4628,8 +5103,13 @@ class WatchPageState extends State<WatchPage> {
   Future<void> systemPip() async {
     if (Platform.isAndroid) {
       final state = player.state;
-      await AndroidHost.setPip(auto: playing, width: state.width ?? 16, height: state.height ?? 9);
-      if (!await AndroidHost.enterPip()) flash('Picture in picture is off for Watcher');
+      await AndroidHost.setPip(
+        auto: playing,
+        width: state.width ?? 16,
+        height: state.height ?? 9,
+      );
+      if (!await AndroidHost.enterPip())
+        flash('Picture in picture is off for Watcher');
       return;
     }
     await toggleSmallWindow();
@@ -4639,7 +5119,9 @@ class WatchPageState extends State<WatchPage> {
   Future<void> toggleSmallWindow() async {
     final next = !pip;
     if (next && windowHost.wayland) {
-      flash('Wayland keeps the small window where it is, and may not keep it on top');
+      flash(
+        'Wayland keeps the small window where it is, and may not keep it on top',
+      );
     }
     await setPictureInPicture(next);
   }
@@ -4700,7 +5182,9 @@ class WatchPageState extends State<WatchPage> {
     await AndroidHost.setPip(auto: false);
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     await AndroidHost.measure();
-    await SystemChrome.setPreferredOrientations(AndroidHost.restingOrientations);
+    await SystemChrome.setPreferredOrientations(
+      AndroidHost.restingOrientations,
+    );
     await AndroidHost.setBrightness(-1);
   }
 
@@ -4732,9 +5216,11 @@ class WatchPageState extends State<WatchPage> {
     if (widget.mini || !mounted || e is KeyUpEvent) return false;
     if (focus.hasFocus) {
       final inside = FocusManager.instance.primaryFocus != focus;
-      if (!inside || tab.isNotEmpty || !_arrows.contains(e.logicalKey)) return false;
+      if (!inside || tab.isNotEmpty || !_arrows.contains(e.logicalKey))
+        return false;
     }
-    if (!(ModalRoute.of(context)?.isCurrent ?? true) || typingInBox()) return false;
+    if (!(ModalRoute.of(context)?.isCurrent ?? true) || typingInBox())
+      return false;
     // The focus moves at once, so the focus system hands this same key to the player (onKey)
     // itself, once. Handling it here as well did it twice (two skips), and the button or slider
     // that had the focus still got it too (the volume moving with the seek).
@@ -4778,7 +5264,8 @@ class WatchPageState extends State<WatchPage> {
   }
 
   // The subtitles' delay.
-  Future<void> setSubtitleDelay(double delay) => engine.set('sub-delay', '$delay');
+  Future<void> setSubtitleDelay(double delay) =>
+      engine.set('sub-delay', '$delay');
 
   void moveSubtitles(double by) {
     final next = ((prefs.delayOf(delayKey) + by) * 1000).round() / 1000;
@@ -4803,7 +5290,9 @@ class WatchPageState extends State<WatchPage> {
     unawaited(setSubtitleDelay(prefs.delayOf(delayKey)));
     if (subtitle.id.startsWith('track:')) {
       final id = subtitle.id.substring(6);
-      final track = player.state.tracks.subtitle.where((t) => t.id == id).firstOrNull;
+      final track = player.state.tracks.subtitle
+          .where((t) => t.id == id)
+          .firstOrNull;
       // Gone with the copy it was in.
       if (track == null) return setState(() => chosen = null);
       // A picture subtitle where the chip draws straight onto the screen: mpv has no picture of
@@ -4812,7 +5301,8 @@ class WatchPageState extends State<WatchPage> {
       unawaited(mpvDrawsSubtitles(pictureTrack(track) || styledTrack(track)));
       chosenIn = stream?.url;
       final language = track.language;
-      if (language != null && language.isNotEmpty) prefs.set({'subLang': language});
+      if (language != null && language.isNotEmpty)
+        prefs.set({'subLang': language});
       // Already the player's track (chosen as the file opened, or before turning off): nothing
       // to change, so nothing is read again.
       if (inPlayer?.id == subtitle.id || player.state.track.subtitle.id == id) {
@@ -4856,14 +5346,18 @@ class WatchPageState extends State<WatchPage> {
         (language.isEmpty
             ? null
             : groups
-                  .where((g) => g.lang != 'file' && sameLanguage(g.lang, language))
+                  .where(
+                    (g) => g.lang != 'file' && sameLanguage(g.lang, language),
+                  )
                   .firstOrNull
                   ?.items
                   .firstOrNull) ??
         (forced == null || isPictureId(forced.id) ? null : forced);
     if (text == null) {
       setState(() => chosen = null);
-      flash('Picture subtitles can’t show on this phone. Try one from the list');
+      flash(
+        'Picture subtitles can’t show on this phone. Try one from the list',
+      );
       return Future.value();
     }
     flash('Picture subtitles can’t show on this phone: a text one instead');
@@ -4873,7 +5367,9 @@ class WatchPageState extends State<WatchPage> {
   // Whether the subtitle [id] ('track:3') is a picture track in the file.
   bool isPictureId(String id) {
     if (!id.startsWith('track:')) return false;
-    final t = player.state.tracks.subtitle.where((t) => t.id == id.substring(6)).firstOrNull;
+    final t = player.state.tracks.subtitle
+        .where((t) => t.id == id.substring(6))
+        .firstOrNull;
     return t != null && pictureTrack(t);
   }
 
@@ -4914,7 +5410,11 @@ class WatchPageState extends State<WatchPage> {
   // this person chose (the next episode, another film), so the room moves to it with them.
   void joinedHere() {
     final r = Live.shared.room.value;
-    if (!mounted || r == null || r.plays(widget.slug, ep) || Live.shared.player != this) return;
+    if (!mounted ||
+        r == null ||
+        r.plays(widget.slug, ep) ||
+        Live.shared.player != this)
+      return;
     // Opened by following the room, it would be playing this already; so this was asked here.
     unawaited(
       Live.shared.move(
@@ -4938,7 +5438,11 @@ class WatchPageState extends State<WatchPage> {
       _roomSeen = seen;
       // Everyone on to another title or episode, at the room's place (the new player starts
       // there).
-      MiniPlayer.shared.toEpisode(widget.router, s.watchHref(r.slug, r.ep), mini: widget.mini);
+      MiniPlayer.shared.toEpisode(
+        widget.router,
+        s.watchHref(r.slug, r.ep),
+        mini: widget.mini,
+      );
       return;
     }
     // Opening: taken in once it plays (keepWithRoom), not lost. During a switch the copy before,
@@ -5033,10 +5537,13 @@ class WatchPageState extends State<WatchPage> {
   // the others see by how much.
   void sayRoomState(String state) {
     final now = Live.shared.clock.local;
-    if (state == _roomSaid && (state != 'behind' || now - _roomSaidAt < 10000)) return;
+    if (state == _roomSaid && (state != 'behind' || now - _roomSaidAt < 10000))
+      return;
     _roomSaid = state;
     _roomSaidAt = now;
-    unawaited(Live.shared.status(state, player.state.position.inMilliseconds / 1000));
+    unawaited(
+      Live.shared.status(state, player.state.position.inMilliseconds / 1000),
+    );
   }
 
   // Behind, and the viewer asked to catch up: straight to where the room will be once loaded.
@@ -5094,13 +5601,20 @@ class WatchPageState extends State<WatchPage> {
   // as that would be a second download beside the film. One try for each part on each copy: a
   // failure isn't tried again every second. An episode whose print is kept already (played
   // before) isn't read again.
-  bool _printingOpen = false, _printingEnd = false, _printedOpen = false, _printedEnd = false;
+  bool _printingOpen = false,
+      _printingEnd = false,
+      _printedOpen = false,
+      _printedEnd = false;
   final _printTried = <String>{};
 
   ({String imdb, int season, int episode})? get printable {
     final imdb = movie?.tconst, e = ep;
-    if (imdb == null || e == null || !RegExp(r'^tt\d{7,10}$').hasMatch(imdb)) return null;
-    final [season, number] = e.split(':').map((n) => int.tryParse(n) ?? 0).toList();
+    if (imdb == null || e == null || !RegExp(r'^tt\d{7,10}$').hasMatch(imdb))
+      return null;
+    final [season, number] = e
+        .split(':')
+        .map((n) => int.tryParse(n) ?? 0)
+        .toList();
     if (season <= 0 || number <= 0) return null;
     return (imdb: imdb, season: season, episode: number);
   }
@@ -5111,7 +5625,10 @@ class WatchPageState extends State<WatchPage> {
   // passed over, and the sound after it heard at the wrong time.
   ({String url, Map<String, String> headers, String? audio})? get printSource {
     final current = stream, address = handedAddress;
-    if (current == null || address == null || current.kind == 'torrent' || current.live) {
+    if (current == null ||
+        address == null ||
+        current.kind == 'torrent' ||
+        current.live) {
       return null;
     }
     if (!address.contains('://') || address.startsWith('file:')) {
@@ -5132,17 +5649,25 @@ class WatchPageState extends State<WatchPage> {
     if (onTv || lowMemory || hiddenNow) return;
     final who = printable;
     if (who == null || !started) return;
-    final at = player.state.position.inSeconds, length = player.state.duration.inSeconds;
+    final at = player.state.position.inSeconds,
+        length = player.state.duration.inSeconds;
     if (length < 900) return;
     final known = chapters.or(listed);
     final url = stream?.url ?? '';
-    final open = !_printedOpen && !_printingOpen && known.intro == null && at > 630;
-    final end = !_printedEnd && !_printingEnd && known.credits == null && length - at < 60;
+    final open =
+        !_printedOpen && !_printingOpen && known.intro == null && at > 630;
+    final end =
+        !_printedEnd &&
+        !_printingEnd &&
+        known.credits == null &&
+        length - at < 60;
     if (!open && !end) return;
     final source = printSource;
     if (source == null) return;
-    if (open && _printTried.add('open $url')) unawaited(_printOpening(who, source));
-    if (end && _printTried.add('end $url')) unawaited(_printEnd(who, length, source));
+    if (open && _printTried.add('open $url'))
+      unawaited(_printOpening(who, source));
+    if (end && _printTried.add('end $url'))
+      unawaited(_printEnd(who, length, source));
   }
 
   static const _openFor = 600, _endFor = 420;
@@ -5154,7 +5679,12 @@ class WatchPageState extends State<WatchPage> {
     _printingOpen = true;
     try {
       final copy = loads;
-      if (await IntroPrints.shared.has(who.imdb, who.season, who.episode, 'open')) {
+      if (await IntroPrints.shared.has(
+        who.imdb,
+        who.season,
+        who.episode,
+        'open',
+      )) {
         _printedOpen = true;
         return;
       }
@@ -5167,10 +5697,20 @@ class WatchPageState extends State<WatchPage> {
         still: _stillOn(copy),
       );
       // Two minutes at least: what the lane still held may end well short of ten.
-      if (sound == null || sound.length < soundRate * 120 || !mounted || copy != loads) return;
+      if (sound == null ||
+          sound.length < soundRate * 120 ||
+          !mounted ||
+          copy != loads)
+        return;
       final print = await Isolate.run(() => fingerprintOf(sound, soundRate));
       if (print.isEmpty) return;
-      await IntroPrints.shared.keep(who.imdb, who.season, who.episode, 'open', print);
+      await IntroPrints.shared.keep(
+        who.imdb,
+        who.season,
+        who.episode,
+        'open',
+        print,
+      );
       _printedOpen = true;
       for (final other in await IntroPrints.shared.others(
         who.imdb,
@@ -5182,8 +5722,20 @@ class WatchPageState extends State<WatchPage> {
         final found = await Isolate.run(() => sharedStretch(before, print));
         if (found == null) continue;
         final sure = sureOf(found);
-        reportFound(who.imdb, who.season, who.episode, sure, intro: (found.startB, found.endB));
-        reportFound(who.imdb, other.season, other.episode, sure, intro: (found.startA, found.endA));
+        reportFound(
+          who.imdb,
+          who.season,
+          who.episode,
+          sure,
+          intro: (found.startB, found.endB),
+        );
+        reportFound(
+          who.imdb,
+          other.season,
+          other.episode,
+          sure,
+          intro: (found.startA, found.endA),
+        );
         break;
       }
     } on Object {
@@ -5203,7 +5755,12 @@ class WatchPageState extends State<WatchPage> {
     _printingEnd = true;
     try {
       final copy = loads;
-      if (await IntroPrints.shared.has(who.imdb, who.season, who.episode, 'end')) {
+      if (await IntroPrints.shared.has(
+        who.imdb,
+        who.season,
+        who.episode,
+        'end',
+      )) {
         _printedEnd = true;
         return;
       }
@@ -5217,13 +5774,22 @@ class WatchPageState extends State<WatchPage> {
         still: _stillOn(copy),
       );
       // Nearly all of it: credits are looked for at the end, which a cut-short sound lacks.
-      if (sound == null || sound.length < soundRate * (_endFor - 30) || !mounted || copy != loads) {
+      if (sound == null ||
+          sound.length < soundRate * (_endFor - 30) ||
+          !mounted ||
+          copy != loads) {
         return;
       }
       final print = await Isolate.run(() => fingerprintOf(sound, soundRate));
       if (print.isEmpty) return;
       final kept = Int32List.fromList([from * 10, ...print]);
-      await IntroPrints.shared.keep(who.imdb, who.season, who.episode, 'end', kept);
+      await IntroPrints.shared.keep(
+        who.imdb,
+        who.season,
+        who.episode,
+        'end',
+        kept,
+      );
       _printedEnd = true;
       for (final other in await IntroPrints.shared.others(
         who.imdb,
@@ -5235,7 +5801,8 @@ class WatchPageState extends State<WatchPage> {
         final otherFrom = other.print[0] / 10;
         final before = Int32List.sublistView(other.print, 1);
         final found = await Isolate.run(
-          () => sharedStretch(before, print, least: 20, most: _endFor.toDouble()),
+          () =>
+              sharedStretch(before, print, least: 20, most: _endFor.toDouble()),
         );
         // Credits run to the end (within a minute and a half of it, for a last scene after).
         if (found == null || found.endB < _endFor - 90) continue;
@@ -5290,7 +5857,10 @@ class WatchPageState extends State<WatchPage> {
             : null,
       ),
     );
-    if (mounted && mine != null && mine.season == season && mine.episode == episode) {
+    if (mounted &&
+        mine != null &&
+        mine.season == season &&
+        mine.episode == episode) {
       setState(() => listed = listedTimes());
     }
   }
@@ -5316,7 +5886,8 @@ class WatchPageState extends State<WatchPage> {
   final retimedFiles = <String, String>{};
   // Every synced file this player wrote, deleted as it closes.
   final syncedFiles = <String>{};
-  bool get retimedNow => inPlayer != null && retimedFiles.containsKey(inPlayer!.id);
+  bool get retimedNow =>
+      inPlayer != null && retimedFiles.containsKey(inPlayer!.id);
   bool syncing = false;
   // What the sync did last, for the menu.
   String syncNote = '';
@@ -5373,7 +5944,8 @@ class WatchPageState extends State<WatchPage> {
       final loud = await engine.loudness();
       // The sound delay plays the sound that much after the picture, so what the meter hears at
       // a moment of the picture is the film's sound from that much before it.
-      if (loud != null) heardSound.add(at + meterLead - prefs.number('audioDelay'), loud);
+      if (loud != null)
+        heardSound.add(at + meterLead - prefs.number('audioDelay'), loud);
     });
   }
 
@@ -5401,9 +5973,12 @@ class WatchPageState extends State<WatchPage> {
     }
 
     if (current == null) return tell('Turn subtitles on first');
-    if (!syncable(current)) return tell('Subtitles inside the file are made for it already');
+    if (!syncable(current))
+      return tell('Subtitles inside the file are made for it already');
     if (!engine.meterPossible) {
-      return tell('The sound goes to the receiver untouched, so it can’t be listened to here');
+      return tell(
+        'The sound goes to the receiver untouched, so it can’t be listened to here',
+      );
     }
     if (!engine.listening) {
       // The meter was off (nothing to sync, or synced already): on now, for this sync.
@@ -5426,7 +6001,8 @@ class WatchPageState extends State<WatchPage> {
     final copy = loads;
     bool gone() => !mounted || copy != loads;
     try {
-      if (heardSound.seconds < 60) return tell('Listening. Ready after a minute of the film');
+      if (heardSound.seconds < 60)
+        return tell('Listening. Ready after a minute of the film');
       // By itself, the one in use and one other: each one more is a long search on a phone.
       final others = dataSaverNow()
           ? const <s.Subtitle>[]
@@ -5444,13 +6020,17 @@ class WatchPageState extends State<WatchPage> {
       final loud = heardSound.copy();
       final fits = await Isolate.run(() {
         final speech = loud.speech();
-        return [for (final text in texts) text == null ? null : subFitOf(cuesOf(text), speech)];
+        return [
+          for (final text in texts)
+            text == null ? null : subFitOf(cuesOf(text), speech),
+        ];
       });
       if (gone() || chosen?.id != current.id) return;
       var best = 0;
       for (var i = 1; i < fits.length; i++) {
         if (!sure(fits[i])) continue;
-        if (!sure(fits[best]) || fits[i]!.fit > fits[best]!.fit + (best == 0 ? 0.08 : 0)) {
+        if (!sure(fits[best]) ||
+            fits[i]!.fit > fits[best]!.fit + (best == 0 ? 0.08 : 0)) {
           best = i;
         }
       }
@@ -5459,9 +6039,18 @@ class WatchPageState extends State<WatchPage> {
       // A delay that changes part way, where enough was heard apart to tell.
       final text = texts[best]!;
       final whole = fit!;
-      final steps = await Isolate.run(() => stepsOf(cuesOf(text), loud.speech(), whole));
+      final steps = await Isolate.run(
+        () => stepsOf(cuesOf(text), loud.speech(), whole),
+      );
       if (gone() || chosen?.id != current.id) return;
-      await applySync(candidates[best], fit, text, steps: steps, asked: asked, copy: copy);
+      await applySync(
+        candidates[best],
+        fit,
+        text,
+        steps: steps,
+        asked: asked,
+        copy: copy,
+      );
     } finally {
       if (mounted) setState(() => syncing = false);
     }
@@ -5472,8 +6061,9 @@ class WatchPageState extends State<WatchPage> {
       final path = await subtitleFile(x);
       if (path == null) return null;
       final u = Uri.tryParse(path);
-      final bytes = await (u != null && u.isScheme('file') ? File.fromUri(u) : File(path))
-          .readAsBytes();
+      final bytes =
+          await (u != null && u.isScheme('file') ? File.fromUri(u) : File(path))
+              .readAsBytes();
       try {
         return utf8.decode(bytes);
       } on FormatException {
@@ -5493,7 +6083,11 @@ class WatchPageState extends State<WatchPage> {
     required int copy,
   }) async {
     bool gone() => !mounted || copy != loads || chosen?.id != x.id;
-    final before = (delay: prefs.delayOf(delayKey), subtitle: chosen!, retimed: retimedNow);
+    final before = (
+      delay: prefs.delayOf(delayKey),
+      subtitle: chosen!,
+      retimed: retimedNow,
+    );
     if (x.id != chosen?.id) await pick(x);
     if (gone()) return;
     if (fit.ratio != 1.0 || steps != null) {
@@ -5520,14 +6114,18 @@ class WatchPageState extends State<WatchPage> {
       // retimed file with the delay saved beside it ([pick]).
       retimedFiles[x.id] = file.path;
       inPlayer = x;
-      await player.setSubtitleTrack(SubtitleTrack.uri(file.path, title: x.label, language: x.lang));
+      await player.setSubtitleTrack(
+        SubtitleTrack.uri(file.path, title: x.label, language: x.lang),
+      );
     } else if (retimedFiles.remove(x.id) != null) {
       // Retimed by a sync before, and now fitted as made: the file as made again, as the delay
       // found is for it.
       final path = await subtitleFile(x);
       if (path == null || gone()) return;
       inPlayer = x;
-      await player.setSubtitleTrack(SubtitleTrack.uri(path, title: x.label, language: x.lang));
+      await player.setSubtitleTrack(
+        SubtitleTrack.uri(path, title: x.label, language: x.lang),
+      );
     }
     if (gone()) return;
     final delay = steps != null ? 0.0 : (fit.delay * 10).round() / 10;
@@ -5535,7 +6133,8 @@ class WatchPageState extends State<WatchPage> {
     await setSubtitleDelay(delay);
     syncedId = x.id;
     beforeSync = before;
-    final same = delay == before.delay && fit.ratio == 1.0 && x.id == before.subtitle.id;
+    final same =
+        delay == before.delay && fit.ratio == 1.0 && x.id == before.subtitle.id;
     final moved = same
         ? 'already in time'
         : steps != null
@@ -5544,7 +6143,9 @@ class WatchPageState extends State<WatchPage> {
         : delay == 0
         ? 'moved'
         : 'moved ${delay.abs().toStringAsFixed(1)} s ${delay > 0 ? 'later' : 'earlier'}';
-    final other = x.id != before.subtitle.id ? ', to another that fits better' : '';
+    final other = x.id != before.subtitle.id
+        ? ', to another that fits better'
+        : '';
     final said = 'Subtitles synced to the voices: $moved$other';
     if (!mounted) return;
     setState(() => syncNote = said);
@@ -5580,7 +6181,10 @@ class WatchPageState extends State<WatchPage> {
   Future<void> primeSubtitles() async {
     if (!mounted || !started || chosen != null) return;
     final likely = toTurnOn;
-    if (likely == null || inPlayer?.id == likely.id || likely.id.startsWith('track:')) return;
+    if (likely == null ||
+        inPlayer?.id == likely.id ||
+        likely.id.startsWith('track:'))
+      return;
     if (likely.lang == 'own' || dataSaverNow() || _priming == likely.id) return;
     _priming = likely.id;
     final copy = loads;
@@ -5592,7 +6196,12 @@ class WatchPageState extends State<WatchPage> {
     }
     // Turned on meanwhile (pick uses this same file), closed, or moved to another copy (which
     // makes it ready again as it plays).
-    if (!mounted || path == null || chosen != null || inPlayer != null || copy != loads) return;
+    if (!mounted ||
+        path == null ||
+        chosen != null ||
+        inPlayer != null ||
+        copy != loads)
+      return;
     inPlayer = likely;
     await player.setSubtitleTrack(
       SubtitleTrack.uri(path, title: likely.label, language: likely.lang),
@@ -5632,7 +6241,8 @@ class WatchPageState extends State<WatchPage> {
   void fetchSubtitlesAhead() {
     if (dataSaverNow() && !subtitlesOn) return;
     final likely = chosen ?? toTurnOn;
-    if (likely != null && !likely.id.startsWith('track:')) unawaited(subtitleFile(likely));
+    if (likely != null && !likely.id.startsWith('track:'))
+      unawaited(subtitleFile(likely));
   }
 
   // The subtitle keys (C on a computer): off, or on in the language last chosen (English unless
@@ -5655,7 +6265,9 @@ class WatchPageState extends State<WatchPage> {
     final name = first.lang == 'file' || first.lang == 'own'
         ? first.label
         : s.languageName(first.lang);
-    flash(name == null || name.isEmpty ? 'Subtitles on' : 'Subtitles on, $name');
+    flash(
+      name == null || name.isEmpty ? 'Subtitles on' : 'Subtitles on, $name',
+    );
     unawaited(pick(first));
   }
 
@@ -5663,7 +6275,13 @@ class WatchPageState extends State<WatchPage> {
   bool subtitlesAsked = false;
 
   void addOwnSubtitle(String path, String name) {
-    final entry = s.Subtitle(id: 'own-$name', url: path, lang: 'own', label: name, release: name);
+    final entry = s.Subtitle(
+      id: 'own-$name',
+      url: path,
+      lang: 'own',
+      label: name,
+      release: name,
+    );
     setState(() => own.insert(0, entry));
     unawaited(pick(entry));
   }
@@ -5685,7 +6303,9 @@ class WatchPageState extends State<WatchPage> {
   void setSleep(int minutes) {
     stopFade();
     sleepAtEnd = minutes == endOfEpisode;
-    _sleepAt = minutes > 0 ? DateTime.now().add(Duration(minutes: minutes)) : null;
+    _sleepAt = minutes > 0
+        ? DateTime.now().add(Duration(minutes: minutes))
+        : null;
     _sleepChosen = minutes > 0 ? minutes : 0;
     if (sleepAtEnd) {
       sleepTimer?.cancel();
@@ -5703,11 +6323,14 @@ class WatchPageState extends State<WatchPage> {
 
   // What the menu says of the sleep timer: Off, the time left, or the end of this episode.
   String get sleepLeft {
-    if (sleepAtEnd) return ep != null ? 'End of this episode' : 'End of this film';
+    if (sleepAtEnd)
+      return ep != null ? 'End of this episode' : 'End of this film';
     final at = _sleepAt;
     if (at == null) return 'Off';
     final seconds = at.difference(DateTime.now()).inSeconds;
-    return seconds < 60 ? 'Under a minute left' : '${(seconds / 60).ceil()} min left';
+    return seconds < 60
+        ? 'Under a minute left'
+        : '${(seconds / 60).ceil()} min left';
   }
 
   // The sound back to its level, after a fade or when the timer is changed during one.
@@ -5824,7 +6447,8 @@ class WatchPageState extends State<WatchPage> {
   ];
 
   int get frameAt => frames.indexWhere(
-    (f) => f.$2 == prefs.get<String>('fit') && f.$3 == prefs.get<String>('aspect'),
+    (f) =>
+        f.$2 == prefs.get<String>('fit') && f.$3 == prefs.get<String>('aspect'),
   );
 
   void cycleFrame() {
@@ -5855,7 +6479,8 @@ class WatchPageState extends State<WatchPage> {
       return true;
     }
     final c = (character ?? '').toLowerCase();
-    if (HardwareKeyboard.instance.isControlPressed || HardwareKeyboard.instance.isAltPressed) {
+    if (HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isAltPressed) {
       return false;
     }
     return c.length == 1 && 'jl,.0123456789'.contains(c);
@@ -5885,12 +6510,16 @@ class WatchPageState extends State<WatchPage> {
     // Typing in a box in the menu (a subtitle search, a time to jump to) is typing, not
     // shortcuts. Escape still closes the menu from there.
     final typing = typingInBox();
-    if (typing && key != LogicalKeyboardKey.escape) return KeyEventResult.ignored;
+    if (typing && key != LogicalKeyboardKey.escape)
+      return KeyEventResult.ignored;
     if (typing) focused?.unfocus();
     // With a menu open and one of its rows chosen with the keyboard, the arrows, Space and
     // Enter move through and pick in the menu instead of seeking or pausing. Esc and a
     // controller's B still step back out of it, and Start or the Menu key close it.
-    if (tab.isNotEmpty && focused != focus && !typing && !_menuKeys.contains(key)) {
+    if (tab.isNotEmpty &&
+        focused != focus &&
+        !typing &&
+        !_menuKeys.contains(key)) {
       return KeyEventResult.ignored;
     }
     // Windows' media controls hear the media keys themselves; acting here too would do each
@@ -5959,12 +6588,14 @@ class WatchPageState extends State<WatchPage> {
     final tvKeys = onTv || fromPad(e);
     if (key == LogicalKeyboardKey.f11 ||
         (keys.isAltPressed &&
-            (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter))) {
+            (key == LogicalKeyboardKey.enter ||
+                key == LogicalKeyboardKey.numpadEnter))) {
       // F11 and Alt+Enter, as in other players, besides f.
       unawaited(toggleFullscreen());
     } else if (_seekKeys[key] case final forward?) {
       runSeek(forward, by, repeat: held);
-    } else if (key == LogicalKeyboardKey.pageDown || key == LogicalKeyboardKey.pageUp) {
+    } else if (key == LogicalKeyboardKey.pageDown ||
+        key == LogicalKeyboardKey.pageUp) {
       toChapter(key == LogicalKeyboardKey.pageDown);
     } else if (key == LogicalKeyboardKey.backspace) {
       // Backspace leaves the film, as the arrow at the top does (Esc no longer does).
@@ -6016,7 +6647,8 @@ class WatchPageState extends State<WatchPage> {
     } else if (key == LogicalKeyboardKey.gameButtonThumbRight) {
       // Pressing the right stick does nothing in the player (a page goes back to its top), and is
       // kept from the page under it. Only Android reads controllers.
-    } else if (key == LogicalKeyboardKey.info || key == LogicalKeyboardKey.gameButtonSelect) {
+    } else if (key == LogicalKeyboardKey.info ||
+        key == LogicalKeyboardKey.gameButtonSelect) {
       flash(
         [
           if (heading.isNotEmpty) heading,
@@ -6039,7 +6671,8 @@ class WatchPageState extends State<WatchPage> {
       nudgeVolume(0.05);
     } else if (key == LogicalKeyboardKey.arrowDown) {
       nudgeVolume(-0.05);
-    } else if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.gameButtonB) {
+    } else if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.gameButtonB) {
       // A step back: out of "Next episode starts in" (staying), out of the menu; then the first
       // press pauses a playing film and the next leaves the player (fullscreen with it), so one
       // pressed once too often only pauses.
@@ -6064,7 +6697,8 @@ class WatchPageState extends State<WatchPage> {
       // Ctrl, Cmd or Alt with a letter is the system's or the window's (Ctrl+C, Cmd+W), not the
       // letter's own shortcut.
       final k = HardwareKeyboard.instance;
-      if (k.isControlPressed || k.isMetaPressed || k.isAltPressed) return KeyEventResult.ignored;
+      if (k.isControlPressed || k.isMetaPressed || k.isAltPressed)
+        return KeyEventResult.ignored;
       final Map<String, VoidCallback> actions = {
         ' ': togglePlay,
         'k': togglePlay,
@@ -6076,7 +6710,8 @@ class WatchPageState extends State<WatchPage> {
         '<': () => stepSpeed(-1),
         '>': () => stepSpeed(1),
         'c': toggleSubtitles,
-        for (var n = 0; n <= 9; n++) '$n': () => seekTo(player.state.duration * (n / 10)),
+        for (var n = 0; n <= 9; n++)
+          '$n': () => seekTo(player.state.duration * (n / 10)),
         'f': toggleFullscreen,
         'm': toggleMute,
         // Shift+P and Shift+N: the episode before and the next.
@@ -6148,10 +6783,15 @@ class WatchPageState extends State<WatchPage> {
                 alignment: Alignment.centerRight,
                 child: Padding(
                   padding: const EdgeInsets.all(Space.s2),
-                  child: MenuHead(title: '', onClose: () => Navigator.of(context).pop()),
+                  child: MenuHead(
+                    title: '',
+                    onClose: () => Navigator.of(context).pop(),
+                  ),
                 ),
               ),
-              const Expanded(child: SingleChildScrollView(child: ControlsPage())),
+              const Expanded(
+                child: SingleChildScrollView(child: ControlsPage()),
+              ),
             ],
           ),
         ),
@@ -6183,10 +6823,16 @@ class WatchPageState extends State<WatchPage> {
 
   // The sound's delay for this device's speakers or headphones (Settings > Sound).
   void delaySound(double by) {
-    final next = ((prefs.number('audioDelay') + by).clamp(-1.0, 1.0) * 100).round() / 100;
+    final next =
+        ((prefs.number('audioDelay') + by).clamp(-1.0, 1.0) * 100).round() /
+        100;
     prefs.set({'audioDelay': next});
     unawaited(engine.set('audio-delay', '$next'));
-    flash(next == 0 ? 'Sound in time' : 'Sound ${next > 0 ? '+' : ''}${next.toStringAsFixed(2)} s');
+    flash(
+      next == 0
+          ? 'Sound in time'
+          : 'Sound ${next > 0 ? '+' : ''}${next.toStringAsFixed(2)} s',
+    );
   }
 
   // --- Per title (C5, C6, C14) ---
@@ -6198,7 +6844,8 @@ class WatchPageState extends State<WatchPage> {
       prefs.get<bool>('subtitles');
 
   void setSubtitlesOn(bool on) {
-    final all = {...((prefs.values['subtitlesFor'] as Map?) ?? const {})}..remove(widget.slug);
+    final all = {...((prefs.values['subtitlesFor'] as Map?) ?? const {})}
+      ..remove(widget.slug);
     all[widget.slug] = on;
     while (all.length > 300) {
       all.remove(all.keys.first);
@@ -6216,7 +6863,8 @@ class WatchPageState extends State<WatchPage> {
   void chooseSound(AudioTrack t) {
     unawaited(player.setAudioTrack(t));
     if (t.language != null) prefs.set({'audioLang': t.language});
-    final all = {...((prefs.values['soundsFor'] as Map?) ?? const {})}..remove(widget.slug);
+    final all = {...((prefs.values['soundsFor'] as Map?) ?? const {})}
+      ..remove(widget.slug);
     all[widget.slug] = {'lang': t.language ?? '', 'title': t.title ?? ''};
     while (all.length > 300) {
       all.remove(all.keys.first);
@@ -6232,7 +6880,9 @@ class WatchPageState extends State<WatchPage> {
     if (kept is! Map || tracks.length < 2) return;
     final lang = '${kept['lang'] ?? ''}', title = '${kept['title'] ?? ''}';
     final same = tracks.where((t) => (t.language ?? '') == lang);
-    final pick = same.where((t) => (t.title ?? '') == title).firstOrNull ?? same.firstOrNull;
+    final pick =
+        same.where((t) => (t.title ?? '') == title).firstOrNull ??
+        same.firstOrNull;
     if (pick == null || pick.id == player.state.track.audio.id) return;
     unawaited(player.setAudioTrack(pick));
   }
@@ -6304,7 +6954,8 @@ class WatchPageState extends State<WatchPage> {
   @override
   void dispose() {
     // Closed before the first picture: kept as such, with what had happened so far.
-    if (movie != null) keepStart(started ? 'no picture' : 'left before it started');
+    if (movie != null)
+      keepStart(started ? 'no picture' : 'left before it started');
     appClosing.removeListener(closingApp);
     Live.shared.room.removeListener(onRoom);
     SystemMedia.shared.ducked.removeListener(onDucked);
@@ -6331,7 +6982,8 @@ class WatchPageState extends State<WatchPage> {
       unawaited(
         fetched
             .then((path) async {
-              if (path != null && s.fetchedSubtitle(path)) await File(path).delete();
+              if (path != null && s.fetchedSubtitle(path))
+                await File(path).delete();
             })
             .then((_) {}, onError: (Object _) {}),
       );
@@ -6339,7 +6991,8 @@ class WatchPageState extends State<WatchPage> {
     Lane.shared.release(handedAddress);
     // A copy the lane opened that the engine was never given (closed while it opened).
     final pending = pendingLane;
-    if (pending != null && pending != handedAddress) Lane.shared.discard(pending);
+    if (pending != null && pending != handedAddress)
+      Lane.shared.discard(pending);
     stopTorrent(after: const Duration(seconds: 8));
     for (final t in [
       hide,
@@ -6351,7 +7004,6 @@ class WatchPageState extends State<WatchPage> {
       saver,
       sleepTimer,
       nextTimer,
-      errorCheck,
       torrentTimer,
       fadeTimer,
       volumeTimer,
@@ -6378,7 +7030,9 @@ class WatchPageState extends State<WatchPage> {
       unawaited(AndroidHost.keepScreenOn(false));
       // Not when the next episode is opening: it matches the screen again itself, and clearing
       // it between made the TV change its picture twice, black each time.
-      if (Platform.isAndroid && !widget.mini && !widget.router.path.startsWith('/watch/')) {
+      if (Platform.isAndroid &&
+          !widget.mini &&
+          !widget.router.path.startsWith('/watch/')) {
         unawaited(AndroidHost.clearFrameRate());
       }
       // The next episode keeps a brightness swiped to; closing the player gives it back.
@@ -6413,13 +7067,15 @@ class WatchPageState extends State<WatchPage> {
     // room, and keeps the screen on while it plays.
     final left = _players.isEmpty ? null : _players.last;
     if (left != null && left.mounted) {
-      if (Live.shared.player == null && left.opened == null) Live.shared.player = left;
+      if (Live.shared.player == null && left.opened == null)
+        Live.shared.player = left;
       if (Platform.isAndroid) left.followPlaying(left.playing);
     }
     // The last player gone, or the mini player's box closed (its X, or another film taking over
     // from it): the sleep timer and the brightness swiped to were for that sitting, as with
     // leave(). The next episode in the box keeps them.
-    if (_open == 0 || (widget.mini && MiniPlayer.shared.docked == null)) _carriedLight = null;
+    if (_open == 0 || (widget.mini && MiniPlayer.shared.docked == null))
+      _carriedLight = null;
     // The last player gone: languages chosen elsewhere are everything's again. (The next
     // episode opens before this one closes, so it keeps the series.)
     if (_open == 0) {
@@ -6430,7 +7086,8 @@ class WatchPageState extends State<WatchPage> {
     if (_open == 0) unawaited(SystemMedia.shared.clear());
     // The next episode's player, open already, has the volume buttons now.
     if (Platform.isAndroid) {
-      if (AndroidHost.onVolumeKey == onVolumeKey) AndroidHost.onVolumeKey = null;
+      if (AndroidHost.onVolumeKey == onVolumeKey)
+        AndroidHost.onVolumeKey = null;
       if (_open == 0) unawaited(AndroidHost.volumeKeys(open: false));
     }
     unawaited(() async {
@@ -6441,14 +7098,20 @@ class WatchPageState extends State<WatchPage> {
         // Told by the whole screen, not this window, which split screen or the small window may
         // have left small.
         await AndroidHost.measure();
-        await SystemChrome.setPreferredOrientations(AndroidHost.restingOrientations);
+        await SystemChrome.setPreferredOrientations(
+          AndroidHost.restingOrientations,
+        );
       }
     }());
     focus.dispose();
     unawaited(preview?.dispose());
     // An opened file is let go once the engine has stopped reading it.
     final file = opened;
-    unawaited(engine.dispose().whenComplete(() => file == null ? null : OpenedFiles.close(file)));
+    unawaited(
+      engine.dispose().whenComplete(
+        () => file == null ? null : OpenedFiles.close(file),
+      ),
+    );
     super.dispose();
   }
 
@@ -6477,10 +7140,12 @@ class WatchPageState extends State<WatchPage> {
             children: [
               ListenableBuilder(
                 listenable: prefs,
-                builder: (_, _) => _Subtitles(page: this, size: area, small: true),
+                builder: (_, _) =>
+                    _Subtitles(page: this, size: area, small: true),
               ),
               // "Next episode starts in" and "Still watching?" in the box too, small.
-              if (countdown != null && nextHref != null) _MiniUpNext(page: this),
+              if (countdown != null && nextHref != null)
+                _MiniUpNext(page: this),
             ],
           ),
           progress: StreamBuilder<Duration>(
@@ -6488,7 +7153,9 @@ class WatchPageState extends State<WatchPage> {
             builder: (_, _) {
               final state = player.state;
               final total = state.duration.inMilliseconds;
-              return MiniProgress(part: total == 0 ? 0 : state.position.inMilliseconds / total);
+              return MiniProgress(
+                part: total == 0 ? 0 : state.position.inMilliseconds / total,
+              );
             },
           ),
           playing: playing,
@@ -6511,11 +7178,14 @@ class WatchPageState extends State<WatchPage> {
   Widget build(BuildContext context) {
     final m = movie;
     if (m == null && opened == null) {
-      return widget.mini ? const SizedBox.shrink() : NotFoundPage(router: widget.router);
+      return widget.mini
+          ? const SizedBox.shrink()
+          : NotFoundPage(router: widget.router);
     }
     // However it came to nothing playing (no copies, none answering, no connection), the viewer
     // goes back with a line saying so.
-    if (failed && !gaveUp) WidgetsBinding.instance.addPostFrameCallback((_) => giveUp());
+    if (failed && !gaveUp)
+      WidgetsBinding.instance.addPostFrameCallback((_) => giveUp());
     if (widget.mini) return miniPlayer();
     final size = MediaQuery.sizeOf(context);
     final touch = touchOf(context);
@@ -6698,7 +7368,9 @@ class WatchPageState extends State<WatchPage> {
                 // and Back.
                 if (osd.isNotEmpty)
                   Positioned(
-                    top: (shown || !playing) && !pip ? belowTopBar + Space.s3 : Space.s10,
+                    top: (shown || !playing) && !pip
+                        ? belowTopBar + Space.s3
+                        : Space.s10,
                     left: Space.s6,
                     right: Space.s6,
                     child: Center(child: _Osd(osd)),
@@ -6717,7 +7389,10 @@ class WatchPageState extends State<WatchPage> {
                   Positioned.fill(
                     key: const ValueKey('skips'),
                     child: Visibility(
-                      visible: !pip && (tab.isEmpty || !phoneLayout(MediaQuery.sizeOf(context))),
+                      visible:
+                          !pip &&
+                          (tab.isEmpty ||
+                              !phoneLayout(MediaQuery.sizeOf(context))),
                       maintainState: true,
                       maintainAnimation: true,
                       child: SafeArea(
@@ -6773,7 +7448,8 @@ class _Picture extends StatelessWidget {
         );
         return Transform(
           alignment: Alignment.center,
-          transform: Matrix4.identity()..scaleByDouble(x * zoom, y * zoom, 1, 1),
+          transform: Matrix4.identity()
+            ..scaleByDouble(x * zoom, y * zoom, 1, 1),
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -6781,13 +7457,16 @@ class _Picture extends StatelessWidget {
                 controller: page.engine.video,
                 controls: NoVideoControls,
                 fit: fit,
-                subtitleViewConfiguration: const SubtitleViewConfiguration(visible: false),
+                subtitleViewConfiguration: const SubtitleViewConfiguration(
+                  visible: false,
+                ),
               ),
               // The last picture of the copy before, held over a switch (frozen).
               ValueListenableBuilder<ui.Image?>(
                 valueListenable: page.frozen,
-                builder: (_, still, _) =>
-                    still == null ? const SizedBox.shrink() : RawImage(image: still, fit: fit),
+                builder: (_, still, _) => still == null
+                    ? const SizedBox.shrink()
+                    : RawImage(image: still, fit: fit),
               ),
             ],
           ),
@@ -6798,7 +7477,11 @@ class _Picture extends StatelessWidget {
 }
 
 class _Subtitles extends StatelessWidget {
-  const _Subtitles({required this.page, required this.size, this.small = false});
+  const _Subtitles({
+    required this.page,
+    required this.size,
+    this.small = false,
+  });
 
   final WatchPageState page;
   final Size size;
@@ -6808,7 +7491,8 @@ class _Subtitles extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = page.prefs;
-    final color = _subtitleTints[p.get<String>('subTint')] ?? const Color(0xFFFFFFFF);
+    final color =
+        _subtitleTints[p.get<String>('subTint')] ?? const Color(0xFFFFFFFF);
     final back = _subtitleBacks[p.get<String>('subBack')];
     final outline = p.get<String>('subEdge') == 'outline';
     final fontSize =
@@ -6827,7 +7511,12 @@ class _Subtitles extends StatelessWidget {
             return const SizedBox.shrink();
           }
           TextStyle look(double size) =>
-              textStyle(size: size, weight: 500, color: color, height: 1.3).copyWith(
+              textStyle(
+                size: size,
+                weight: 500,
+                color: color,
+                height: 1.3,
+              ).copyWith(
                 backgroundColor: back,
                 shadows: back != null
                     ? null
@@ -6836,7 +7525,10 @@ class _Subtitles extends StatelessWidget {
                     : const [Shadow(blurRadius: 4, color: Tone.screen)],
               );
           // Above the controls while they show, so a line paused on to read isn't under them.
-          final lift = !small && p.number('subLine') > 50 && (page.shown || !page.playing)
+          final lift =
+              !small &&
+                  p.number('subLine') > 50 &&
+                  (page.shown || !page.playing)
               ? (touchOf(context) ? 120.0 : 110.0)
               : 0.0;
           return AnimatedPadding(
@@ -6847,7 +7539,9 @@ class _Subtitles extends StatelessWidget {
             child: Align(
               alignment: Alignment(0, p.number('subLine') / 50 - 1),
               child: Padding(
-                padding: EdgeInsets.symmetric(horizontal: small ? Space.s2 : Space.s10),
+                padding: EdgeInsets.symmetric(
+                  horizontal: small ? Space.s2 : Space.s10,
+                ),
                 child: Text.rich(
                   TextSpan(text: first, style: look(fontSize)),
                   textAlign: TextAlign.center,
@@ -6904,7 +7598,9 @@ class _TopBar extends StatelessWidget {
                 child: Icon(
                   Icons.arrow_back,
                   size: 24,
-                  color: hover ? Tone.print : Tone.print.withValues(alpha: 0.85),
+                  color: hover
+                      ? Tone.print
+                      : Tone.print.withValues(alpha: 0.85),
                 ),
               ),
             ),
@@ -6925,7 +7621,11 @@ class _TopBar extends StatelessWidget {
                       sub,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: textStyle(size: TypeSize.fs15, color: Tone.silver, height: 1.3),
+                      style: textStyle(
+                        size: TypeSize.fs15,
+                        color: Tone.silver,
+                        height: 1.3,
+                      ),
                     ),
                 ],
               ),
@@ -6967,7 +7667,10 @@ class RoomChip extends StatelessWidget {
       onTap: onTap,
       label: 'Room ${room.code}, ${room.members.length} in it',
       builder: (_, hover) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s1),
+        padding: const EdgeInsets.symmetric(
+          horizontal: Space.s3,
+          vertical: Space.s1,
+        ),
         decoration: BoxDecoration(
           color: Color.fromRGBO(255, 255, 255, hover ? 0.18 : 0.1),
           borderRadius: BorderRadius.circular(999),
@@ -6975,9 +7678,16 @@ class RoomChip extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.group, size: 16, color: waiting ? const Color(0xFFFFC266) : Tone.print),
+            Icon(
+              Icons.group,
+              size: 16,
+              color: waiting ? const Color(0xFFFFC266) : Tone.print,
+            ),
             const SizedBox(width: Space.s2),
-            Text(label, style: textStyle(size: TypeSize.fs13, weight: 600, height: 1.2)),
+            Text(
+              label,
+              style: textStyle(size: TypeSize.fs13, weight: 600, height: 1.2),
+            ),
           ],
         ),
       ),
@@ -7027,8 +7737,16 @@ class _SkipIcon extends StatelessWidget {
   final int by;
   final bool back;
 
-  static const _back = {5: Icons.replay_5, 10: Icons.replay_10, 30: Icons.replay_30};
-  static const _forward = {5: Icons.forward_5, 10: Icons.forward_10, 30: Icons.forward_30};
+  static const _back = {
+    5: Icons.replay_5,
+    10: Icons.replay_10,
+    30: Icons.replay_30,
+  };
+  static const _forward = {
+    5: Icons.forward_5,
+    10: Icons.forward_10,
+    30: Icons.forward_30,
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -7060,7 +7778,13 @@ class _BottomBar extends StatelessWidget {
     final phone = phoneLayout(MediaQuery.sizeOf(context));
     final narrow = MediaQuery.sizeOf(context).width < 600;
     final tab = page.tab;
-    final inSubtitles = const ['subtitles', 'versions', 'sublang', 'timing', 'style'].contains(tab);
+    final inSubtitles = const [
+      'subtitles',
+      'versions',
+      'sublang',
+      'timing',
+      'style',
+    ].contains(tab);
     final inAudio = tab == 'audio';
     void menu(String view, bool inMenu) {
       page.refresh(() => page.tab = inMenu ? '' : view);
@@ -7117,9 +7841,15 @@ class _BottomBar extends StatelessWidget {
                     for (final back in const [true, false])
                       _Tool(
                         icon: Icons.replay,
-                        label: '${back ? 'Back' : 'Forward'} ${page.prefs.skipSeconds} seconds',
-                        onTap: () => page.skipBy((back ? -1 : 1) * page.prefs.skipSeconds),
-                        child: _SkipIcon(by: page.prefs.skipSeconds, back: back),
+                        label:
+                            '${back ? 'Back' : 'Forward'} ${page.prefs.skipSeconds} seconds',
+                        onTap: () => page.skipBy(
+                          (back ? -1 : 1) * page.prefs.skipSeconds,
+                        ),
+                        child: _SkipIcon(
+                          by: page.prefs.skipSeconds,
+                          back: back,
+                        ),
                       ),
                   ],
                   if (fit.next)
@@ -7128,9 +7858,14 @@ class _BottomBar extends StatelessWidget {
                       label: 'Next episode',
                       onTap: () => page.goEpisode(page.nextHref!),
                     ),
-                  if (fit.sound) _Sound(page: page, phone: phone, slider: fit.slider),
+                  if (fit.sound)
+                    _Sound(page: page, phone: phone, slider: fit.slider),
                   const SizedBox(width: Space.s2),
-                  Expanded(child: narrow ? const SizedBox.shrink() : _Times(page: page)),
+                  Expanded(
+                    child: narrow
+                        ? const SizedBox.shrink()
+                        : _Times(page: page),
+                  ),
                   // The subtitles and the sound track, each a button of its own (both also in
                   // Options).
                   if (fit.subtitles)
@@ -7151,7 +7886,10 @@ class _BottomBar extends StatelessWidget {
                     icon: Icons.settings_outlined,
                     label: 'Options',
                     on: tab.isNotEmpty && !inSubtitles && !inAudio,
-                    onTap: () => menu('main', tab.isNotEmpty && !inSubtitles && !inAudio),
+                    onTap: () => menu(
+                      'main',
+                      tab.isNotEmpty && !inSubtitles && !inAudio,
+                    ),
                   ),
                   if (fit.pip)
                     _Tool(
@@ -7162,7 +7900,9 @@ class _BottomBar extends StatelessWidget {
                     ),
                   if (!page.phoneHeld)
                     _Tool(
-                      icon: page.fullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
+                      icon: page.fullscreen
+                          ? Icons.fullscreen_exit
+                          : Icons.fullscreen,
                       label: page.fullscreen ? 'Exit fullscreen' : 'Fullscreen',
                       onTap: page.toggleFullscreen,
                     ),
@@ -7186,7 +7926,9 @@ class _Health extends StatelessWidget {
   final WatchPageState page;
 
   static String say(double ahead, double arriving, double? need) {
-    final loaded = ahead >= 90 ? '${(ahead / 60).round()} min loaded' : '${ahead.round()} s loaded';
+    final loaded = ahead >= 90
+        ? '${(ahead / 60).round()} min loaded'
+        : '${ahead.round()} s loaded';
     if (need == null || need <= 0 || arriving <= 0) return loaded;
     final times = arriving / need;
     if (times >= 1.15) {
@@ -7213,8 +7955,11 @@ class _Health extends StatelessWidget {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: page.healthRead,
     builder: (_, _) {
-      if (!page.underWay || page.loadedAhead <= 0) return const SizedBox.shrink();
-      final light = page.stream?.addon == 'This device' ? null : _lights[page.health.light];
+      if (!page.underWay || page.loadedAhead <= 0)
+        return const SizedBox.shrink();
+      final light = page.stream?.addon == 'This device'
+          ? null
+          : _lights[page.health.light];
       // Only when something's wrong: the film only just keeping up, struggling, or stopped to
       // load. Stream details has the whole reading.
       if (!shownFor(page.health.light, waiting: page.waitingSince != null)) {
@@ -7231,7 +7976,11 @@ class _Health extends StatelessWidget {
                 textAlign: TextAlign.right,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.2),
+                style: textStyle(
+                  size: TypeSize.fs13,
+                  color: Tone.silver,
+                  height: 1.2,
+                ),
               ),
             ),
             if (light != null) ...[
@@ -7243,7 +7992,10 @@ class _Health extends StatelessWidget {
                   child: Container(
                     width: 8,
                     height: 8,
-                    decoration: BoxDecoration(color: light.$1, shape: BoxShape.circle),
+                    decoration: BoxDecoration(
+                      color: light.$1,
+                      shape: BoxShape.circle,
+                    ),
                   ),
                 ),
               ),
@@ -7270,7 +8022,8 @@ bool loadingCircle({
   required bool oldPlaying,
   required bool oldHeld,
   bool pictured = true,
-}) => !failed && (!started ? (!oldPlaying || oldHeld) : !pictured && !oldPlaying);
+}) =>
+    !failed && (!started ? (!oldPlaying || oldHeld) : !pictured && !oldPlaying);
 
 String clockText(
   String mode, {
@@ -7288,7 +8041,8 @@ String clockText(
     case 'ends':
       final end = (now ?? DateTime.now()).add(Duration(seconds: left.round()));
       final minute = end.minute.toString().padLeft(2, '0');
-      if (use24) return 'Ends at ${end.hour.toString().padLeft(2, '0')}:$minute';
+      if (use24)
+        return 'Ends at ${end.hour.toString().padLeft(2, '0')}:$minute';
       final hour = end.hour % 12 == 0 ? 12 : end.hour % 12;
       return 'Ends at $hour:$minute ${end.hour < 12 ? 'am' : 'pm'}';
     default:
@@ -7354,7 +8108,10 @@ class _Pill extends StatelessWidget {
   @override
   Widget build(BuildContext context) => IgnorePointer(
     child: Container(
-      padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s1),
+      padding: const EdgeInsets.symmetric(
+        horizontal: Space.s3,
+        vertical: Space.s1,
+      ),
       decoration: BoxDecoration(
         color: const Color.fromRGBO(0, 0, 0, 0.6),
         borderRadius: BorderRadius.circular(16),
@@ -7364,7 +8121,10 @@ class _Pill extends StatelessWidget {
         children: [
           Icon(icon, size: 16, color: Tone.print),
           const SizedBox(width: Space.s1),
-          Text(text, style: textStyle(size: TypeSize.fs13, weight: 600, height: 1.3)),
+          Text(
+            text,
+            style: textStyle(size: TypeSize.fs13, weight: 600, height: 1.3),
+          ),
         ],
       ),
     ),
@@ -7427,7 +8187,11 @@ class _TapRipple extends StatelessWidget {
                     const SizedBox(height: Space.s1),
                     Text(
                       '${run.forward ? '+' : '−'}${run.total} s',
-                      style: textStyle(size: TypeSize.fs15, weight: 600, height: 1.2),
+                      style: textStyle(
+                        size: TypeSize.fs15,
+                        weight: 600,
+                        height: 1.2,
+                      ),
                     ),
                   ],
                 ),
@@ -7474,13 +8238,19 @@ class _ActionNote extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Flexible(
-                    child: Text(text, style: textStyle(size: TypeSize.fs15, height: 1.3)),
+                    child: Text(
+                      text,
+                      style: textStyle(size: TypeSize.fs15, height: 1.3),
+                    ),
                   ),
                   Tap(
                     onTap: onAction,
                     label: action,
                     builder: (_, hover) => Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s2),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: Space.s3,
+                        vertical: Space.s2,
+                      ),
                       child: Text(
                         action,
                         style: textStyle(
@@ -7526,7 +8296,8 @@ class _SeekGhost extends StatelessWidget {
               ValueListenableBuilder(
                 valueListenable: preview.shown,
                 builder: (_, shown, _) {
-                  if (shown == null || (shown.at - g.to).abs() > const Duration(seconds: 20)) {
+                  if (shown == null ||
+                      (shown.at - g.to).abs() > const Duration(seconds: 20)) {
                     return const SizedBox.shrink();
                   }
                   return Container(
@@ -7539,12 +8310,19 @@ class _SeekGhost extends StatelessWidget {
                       border: Border.all(color: Tone.edgeTop),
                     ),
                     clipBehavior: Clip.antiAlias,
-                    child: Image.memory(shown.image, fit: BoxFit.cover, gaplessPlayback: true),
+                    child: Image.memory(
+                      shown.image,
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                    ),
                   );
                 },
               ),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s1),
+              padding: const EdgeInsets.symmetric(
+                horizontal: Space.s3,
+                vertical: Space.s1,
+              ),
               decoration: BoxDecoration(
                 color: const Color.fromRGBO(0, 0, 0, 0.75),
                 borderRadius: BorderRadius.circular(6),
@@ -7620,12 +8398,18 @@ class _SkippedNote extends StatelessWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text('Skipped $kind', style: textStyle(size: TypeSize.fs15, height: 1.3)),
+              Text(
+                'Skipped $kind',
+                style: textStyle(size: TypeSize.fs15, height: 1.3),
+              ),
               Tap(
                 onTap: page.undoSkip,
                 label: 'Undo, and watch the $kind',
                 builder: (_, hover) => Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: Space.s3, vertical: Space.s2),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: Space.s3,
+                    vertical: Space.s2,
+                  ),
                   child: Text(
                     'Undo',
                     style: textStyle(
@@ -7650,7 +8434,11 @@ class _SkippedNote extends StatelessWidget {
 // where holding the speaker mutes. A click mutes with a mouse. With no room in the row for it
 // ([slider] 0) on a phone, a tap mutes.
 class _Sound extends StatefulWidget {
-  const _Sound({required this.page, required this.phone, this.slider = sliderWidth});
+  const _Sound({
+    required this.page,
+    required this.phone,
+    this.slider = sliderWidth,
+  });
 
   final WatchPageState page;
   final bool phone;
@@ -7713,7 +8501,11 @@ class _SoundState extends State<_Sound> {
                   },
                 ),
               )
-            : _Tool(icon: icon, label: muted ? 'Unmute' : 'Mute', onTap: page.toggleMute);
+            : _Tool(
+                icon: icon,
+                label: muted ? 'Unmute' : 'Mute',
+                onTap: page.toggleMute,
+              );
         return CompositedTransformTarget(
           link: link,
           child: OverlayPortal(
@@ -7742,7 +8534,10 @@ class _SoundState extends State<_Sound> {
                       device: page.deviceShown,
                       // Over the timeline, which sits between the buttons and the card.
                       lift: touchOf(context) ? 32 : 22,
-                      child: _VolumeBar(page: page, value: page.muted ? 0 : page.engine.volume),
+                      child: _VolumeBar(
+                        page: page,
+                        value: page.muted ? 0 : page.engine.volume,
+                      ),
                     ),
                   ),
                 ),
@@ -7778,7 +8573,12 @@ class _SoundState extends State<_Sound> {
 // held sideways); the percentages shrink to fit at a large text size. [lift] keeps it clear of
 // the timeline over the button it opens from.
 class _VolumeCard extends StatelessWidget {
-  const _VolumeCard({required this.label, required this.child, this.device, this.lift = 0});
+  const _VolumeCard({
+    required this.label,
+    required this.child,
+    this.device,
+    this.lift = 0,
+  });
 
   final String label;
   final Widget child;
@@ -7791,7 +8591,10 @@ class _VolumeCard extends StatelessWidget {
     final tall = min(150.0, MediaQuery.sizeOf(context).height * 0.35);
     return Container(
       width: system == null ? 60 : 100,
-      padding: const EdgeInsets.symmetric(vertical: Space.s2, horizontal: Space.s1),
+      padding: const EdgeInsets.symmetric(
+        vertical: Space.s2,
+        horizontal: Space.s1,
+      ),
       margin: EdgeInsets.only(bottom: Space.s1 + lift),
       decoration: BoxDecoration(
         color: const Color.fromRGBO(0, 0, 0, 0.75),
@@ -7820,7 +8623,10 @@ class _VolumeCard extends StatelessWidget {
                   Semantics(
                     label: 'Device volume',
                     value: '${(system * 100).round()}%',
-                    child: SizedBox(width: 36, child: _VolumeBar(value: system, device: true)),
+                    child: SizedBox(
+                      width: 36,
+                      child: _VolumeBar(value: system, device: true),
+                    ),
                   ),
               ],
             ),
@@ -7832,7 +8638,11 @@ class _VolumeCard extends StatelessWidget {
               child: Text(
                 'Device ${(system * 100).round()}%',
                 maxLines: 1,
-                style: textStyle(size: TypeSize.fs13, color: Tone.silver, height: 1.2),
+                style: textStyle(
+                  size: TypeSize.fs13,
+                  color: Tone.silver,
+                  height: 1.2,
+                ),
               ),
             ),
           ],
@@ -7892,7 +8702,10 @@ class _VolumeBarState extends State<_VolumeBar> {
           return GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTapUp: (e) {
-              final at = (1 - (e.localPosition.dy - _edge) / height).clamp(0.0, 1.0);
+              final at = (1 - (e.localPosition.dy - _edge) / height).clamp(
+                0.0,
+                1.0,
+              );
               page.setVolume(value > 1 ? 1 + at : at, say: false);
             },
             onVerticalDragStart: (_) {
@@ -7920,7 +8733,9 @@ class _VolumeLayers extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final height = size.height - edge * 2, middle = size.width / 2, bottom = edge + height;
+    final height = size.height - edge * 2,
+        middle = size.width / 2,
+        bottom = edge + height;
     void line(double to, double thick, Color color) => canvas.drawRRect(
       RRect.fromLTRBR(
         middle - thick / 2,
@@ -7949,11 +8764,16 @@ class _VolumeLayers extends CustomPainter {
     line(value, 4, second ? Tone.silver : Tone.print);
     if (second) line(value - 1, 8, Tone.print);
     final at = bottom - height * (second ? value - 1 : value).clamp(0.0, 1.0);
-    canvas.drawCircle(Offset(middle, at), second ? 8 : 7, Paint()..color = Tone.print);
+    canvas.drawCircle(
+      Offset(middle, at),
+      second ? 8 : 7,
+      Paint()..color = Tone.print,
+    );
   }
 
   @override
-  bool shouldRepaint(_VolumeLayers old) => old.value != value || old.device != device;
+  bool shouldRepaint(_VolumeLayers old) =>
+      old.value != value || old.device != device;
 }
 
 // The volume as it changes (keys, the wheel, a swipe, a remote), at the side of the picture
@@ -8019,7 +8839,9 @@ class _SeekBarState extends State<_SeekBar> {
     final preview = widget.page.preview;
     if (preview == null) return null;
     final time = state.duration * at;
-    final loaded = time <= state.buffer && time >= state.position - const Duration(minutes: 5);
+    final loaded =
+        time <= state.buffer &&
+        time >= state.position - const Duration(minutes: 5);
     if (!loaded) return null;
     preview.want(time);
     return Positioned(
@@ -8028,7 +8850,8 @@ class _SeekBarState extends State<_SeekBar> {
       child: ValueListenableBuilder(
         valueListenable: preview.shown,
         builder: (_, shown, _) {
-          if (shown == null || (shown.at - time).abs() > const Duration(seconds: 20)) {
+          if (shown == null ||
+              (shown.at - time).abs() > const Duration(seconds: 20)) {
             return const SizedBox.shrink();
           }
           return Container(
@@ -8098,7 +8921,8 @@ class _SeekBarState extends State<_SeekBar> {
     final part = dragPart;
     dragPart = null;
     _lastSeek = DateTime(2000);
-    if (part != null && !cancelled) widget.page.seekTo(widget.page.player.state.duration * part);
+    if (part != null && !cancelled)
+      widget.page.seekTo(widget.page.player.state.duration * part);
     if (touch) {
       follow(null);
     } else {
@@ -8127,7 +8951,9 @@ class _SeekBarState extends State<_SeekBar> {
             });
           },
           child: MouseRegion(
-            cursor: page.noSeek ? SystemMouseCursors.basic : SystemMouseCursors.click,
+            cursor: page.noSeek
+                ? SystemMouseCursors.basic
+                : SystemMouseCursors.click,
             onEnter: (_) => setState(() => over = true),
             onHover: (e) => setState(() => hover = e.localPosition.dx),
             onExit: (_) => setState(() {
@@ -8136,14 +8962,18 @@ class _SeekBarState extends State<_SeekBar> {
             }),
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTapDown: page.noSeek ? null : (e) => seekAt(e.localPosition.dx, width),
+              onTapDown: page.noSeek
+                  ? null
+                  : (e) => seekAt(e.localPosition.dx, width),
               onHorizontalDragStart: page.noSeek
                   ? null
                   : (e) => dragTo(e.localPosition.dx, width, touch: touch),
               onHorizontalDragUpdate: page.noSeek
                   ? null
                   : (e) => dragTo(e.localPosition.dx, width, touch: touch),
-              onHorizontalDragEnd: page.noSeek ? null : (_) => dragEnd(touch: touch),
+              onHorizontalDragEnd: page.noSeek
+                  ? null
+                  : (_) => dragEnd(touch: touch),
               onHorizontalDragCancel: page.noSeek
                   ? null
                   : () => dragEnd(touch: touch, cancelled: true),
@@ -8154,8 +8984,9 @@ class _SeekBarState extends State<_SeekBar> {
                   builder: (_, _) {
                     final state = page.player.state;
                     final total = state.duration.inMilliseconds;
-                    double part(Duration d) =>
-                        total == 0 ? 0 : (d.inMilliseconds / total).clamp(0.0, 1.0);
+                    double part(Duration d) => total == 0
+                        ? 0
+                        : (d.inMilliseconds / total).clamp(0.0, 1.0);
                     final times = page.knownTimes;
                     return CustomPaint(
                       painter: _Bar(
@@ -8173,10 +9004,24 @@ class _SeekBarState extends State<_SeekBar> {
                         marks: total == 0
                             ? const []
                             : [
-                                for (final span in [times.recap, times.intro]) ?span,
-                                if (times.credits case final c?)
-                                  (start: c.start, end: c.end.isFinite ? c.end : total / 1000),
-                              ].map((x) => (part(_ms(x.start)), part(_ms(x.end)))).toList(),
+                                    for (final span in [
+                                      times.recap,
+                                      times.intro,
+                                    ])
+                                      ?span,
+                                    if (times.credits case final c?)
+                                      (
+                                        start: c.start,
+                                        end: c.end.isFinite
+                                            ? c.end
+                                            : total / 1000,
+                                      ),
+                                  ]
+                                  .map(
+                                    (x) =>
+                                        (part(_ms(x.start)), part(_ms(x.end))),
+                                  )
+                                  .toList(),
                       ),
                       child: hover == null || total == 0
                           ? null
@@ -8187,12 +9032,18 @@ class _SeekBarState extends State<_SeekBar> {
                                   state,
                                   (hover! / width).clamp(0.0, 1.0),
                                   width,
-                                  lift: chapterAt(total, hover! / width) == null ? 0 : 24,
+                                  lift: chapterAt(total, hover! / width) == null
+                                      ? 0
+                                      : 24,
                                 ),
                                 // The chapter under the pointer, by name, over its time.
-                                if (chapterAt(total, hover! / width) case final name?)
+                                if (chapterAt(total, hover! / width)
+                                    case final name?)
                                   Positioned(
-                                    left: (hover! - 120).clamp(0, max(0.0, width - 240)),
+                                    left: (hover! - 120).clamp(
+                                      0,
+                                      max(0.0, width - 240),
+                                    ),
                                     width: min(240.0, width),
                                     top: -54,
                                     child: Center(
@@ -8202,14 +9053,24 @@ class _SeekBarState extends State<_SeekBar> {
                                           vertical: 3,
                                         ),
                                         decoration: BoxDecoration(
-                                          color: const Color.fromRGBO(0, 0, 0, 0.8),
-                                          borderRadius: BorderRadius.circular(4),
+                                          color: const Color.fromRGBO(
+                                            0,
+                                            0,
+                                            0,
+                                            0.8,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            4,
+                                          ),
                                         ),
                                         child: Text(
                                           name,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: textStyle(size: TypeSize.fs13, height: 1.2),
+                                          style: textStyle(
+                                            size: TypeSize.fs13,
+                                            height: 1.2,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -8219,7 +9080,9 @@ class _SeekBarState extends State<_SeekBar> {
                                   top: -30,
                                   child: Container(
                                     width: 56,
-                                    padding: const EdgeInsets.symmetric(vertical: 3),
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 3,
+                                    ),
                                     alignment: Alignment.center,
                                     decoration: BoxDecoration(
                                       color: const Color.fromRGBO(0, 0, 0, 0.8),
@@ -8227,9 +9090,14 @@ class _SeekBarState extends State<_SeekBar> {
                                     ),
                                     child: Text(
                                       formatClock(
-                                        (state.duration.inSeconds * (hover! / width)).round(),
+                                        (state.duration.inSeconds *
+                                                (hover! / width))
+                                            .round(),
                                       ),
-                                      style: textStyle(size: TypeSize.fs13, height: 1.2),
+                                      style: textStyle(
+                                        size: TypeSize.fs13,
+                                        height: 1.2,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -8247,7 +9115,8 @@ class _SeekBarState extends State<_SeekBar> {
   );
 }
 
-Duration _ms(double seconds) => Duration(milliseconds: (seconds * 1000).round());
+Duration _ms(double seconds) =>
+    Duration(milliseconds: (seconds * 1000).round());
 
 class _Bar extends CustomPainter {
   _Bar({
@@ -8375,7 +9244,10 @@ class _Osd extends StatelessWidget {
   @override
   Widget build(BuildContext context) => IgnorePointer(
     child: Container(
-      padding: const EdgeInsets.symmetric(horizontal: Space.s4, vertical: Space.s2),
+      padding: const EdgeInsets.symmetric(
+        horizontal: Space.s4,
+        vertical: Space.s2,
+      ),
       decoration: BoxDecoration(
         color: const Color.fromRGBO(0, 0, 0, 0.75),
         borderRadius: BorderRadius.circular(4),
@@ -8399,7 +9271,10 @@ class _Toast extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final better = page.noSeek
-        ? page.order.indexed.where((e) => e.$1 != page.at && !e.$2.cantSeek).firstOrNull?.$1
+        ? page.order.indexed
+              .where((e) => e.$1 != page.at && !e.$2.cantSeek)
+              .firstOrNull
+              ?.$1
         : null;
     return Container(
       padding: EdgeInsets.fromLTRB(
@@ -8417,7 +9292,10 @@ class _Toast extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Flexible(
-            child: Text(page.notice, style: textStyle(size: TypeSize.fs15, height: 1.3)),
+            child: Text(
+              page.notice,
+              style: textStyle(size: TypeSize.fs15, height: 1.3),
+            ),
           ),
           if (better != null) ...[
             const SizedBox(width: Space.s4),
@@ -8578,19 +9456,33 @@ class _SkipButton extends StatelessWidget {
                   return FractionallySizedBox(
                     alignment: Alignment.centerLeft,
                     widthFactor: _part(at.data ?? Duration.zero, still: still),
-                    child: ColoredBox(color: Tone.print.withValues(alpha: 0.16)),
+                    child: ColoredBox(
+                      color: Tone.print.withValues(alpha: 0.16),
+                    ),
                   );
                 },
               ),
             ),
             Padding(
-              padding: EdgeInsets.fromLTRB(Space.s3 * k, Space.s2 * k, Space.s4 * k, Space.s2 * k),
+              padding: EdgeInsets.fromLTRB(
+                Space.s3 * k,
+                Space.s2 * k,
+                Space.s4 * k,
+                Space.s2 * k,
+              ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(icon, size: 20 * k, color: Tone.print),
                   SizedBox(width: Space.s2 * k),
-                  Text(label, style: textStyle(size: TypeSize.fs15 * k, weight: 600, height: 1.2)),
+                  Text(
+                    label,
+                    style: textStyle(
+                      size: TypeSize.fs15 * k,
+                      weight: 600,
+                      height: 1.2,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -8618,7 +9510,9 @@ class _MiniUpNext extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                page.askStill ? 'Still watching?' : 'Next episode in ${page.countdown}',
+                page.askStill
+                    ? 'Still watching?'
+                    : 'Next episode in ${page.countdown}',
                 style: textStyle(size: TypeSize.fs13, weight: 600),
               ),
               const SizedBox(height: Space.s1),
@@ -8630,7 +9524,10 @@ class _MiniUpNext extends StatelessWidget {
                     onTap: page.playNextNow,
                   ),
                   const SizedBox(width: Space.s2),
-                  LinkButton(label: page.askStill ? 'Stop' : 'Stay', onTap: page.stayHere),
+                  LinkButton(
+                    label: page.askStill ? 'Stop' : 'Stay',
+                    onTap: page.stayHere,
+                  ),
                 ],
               ),
             ],
@@ -8683,7 +9580,10 @@ class _UpNext extends StatelessWidget {
               label: page.askStill ? 'Keep watching' : 'Play now',
               onTap: page.playNextNow,
             ),
-            LinkButton(label: page.askStill ? 'Stop here' : 'Stay here', onTap: page.stayHere),
+            LinkButton(
+              label: page.askStill ? 'Stop here' : 'Stay here',
+              onTap: page.stayHere,
+            ),
           ],
         ),
       ],
@@ -8698,11 +9598,14 @@ class _BarHeight extends SingleChildRenderObjectWidget {
   final ValueChanged<double> onHeight;
 
   @override
-  RenderObject createRenderObject(BuildContext context) => _RenderBarHeight(onHeight);
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderBarHeight(onHeight);
 
   @override
-  void updateRenderObject(BuildContext context, _RenderBarHeight renderObject) =>
-      renderObject.onHeight = onHeight;
+  void updateRenderObject(
+    BuildContext context,
+    _RenderBarHeight renderObject,
+  ) => renderObject.onHeight = onHeight;
 }
 
 class _RenderBarHeight extends RenderProxyBox {

@@ -19,7 +19,7 @@ import '../design/tokens.dart' show handheld;
 
 /// This build's version. The fallback must equal pubspec.yaml's version, which a test checks;
 /// release builds may pass `--dart-define=WATCHER_VERSION=x.y.z`.
-const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.34');
+const appVersion = String.fromEnvironment('WATCHER_VERSION', defaultValue: '1.0.35');
 
 // Watcher's own certificate, which signs every Windows file it ships. An update signed by
 // anything else isn't run.
@@ -49,6 +49,7 @@ class UpdateState {
     this.progress = 0,
     this.message = '',
     this.hidden = false,
+    this.checkMessage = '',
   ]);
 
   final UpdateStage stage;
@@ -58,20 +59,30 @@ class UpdateState {
   final String message;
   // "Not now" was pressed: the notice stays away, and Settings still offers the update.
   final bool hidden;
+  // A failed check or a newer release without a package for this system. Separate from [message],
+  // which belongs to an update already being downloaded or installed.
+  final String checkMessage;
 
-  UpdateState copy({UpdateStage? stage, double? progress, String? message, bool? hidden}) =>
+  UpdateState copy({
+    UpdateStage? stage,
+    double? progress,
+    String? message,
+    bool? hidden,
+    String? checkMessage,
+  }) =>
       UpdateState(
         stage ?? this.stage,
         update,
         progress ?? this.progress,
         message ?? this.message,
         hidden ?? this.hidden,
+        checkMessage ?? this.checkMessage,
       );
 }
 
 /// Where updates come from: the service, or a stand-in in tests.
 abstract class UpdateSource {
-  /// The newest app's description, or null when none is published or it can't be asked.
+  /// The newest app's description, or null when the service can't answer.
   Future<Map<String, dynamic>?> latest();
 
   /// Fetches [name] into [to], carrying on from what's already there.
@@ -193,13 +204,34 @@ class Updater {
     try {
       answer = await source.latest();
     } on Object {
+      state.value = state.value.copy(checkMessage: 'Couldn’t check for updates. Try again later.');
       return;
     }
-    final found = _read(answer, await _ownPackage());
-    if (found == null) return;
+    if (answer == null) {
+      state.value = state.value.copy(checkMessage: 'Couldn’t check for updates. Try again later.');
+      return;
+    }
+    final version = answer['version'];
+    if (version is! String || answer['files'] is! Map) {
+      state.value = state.value.copy(checkMessage: 'Couldn’t check for updates. Try again later.');
+      return;
+    }
     // Read again: Install may have been tapped while the service was asked.
-    final now = state.value;
+    var now = state.value;
     if (_busy(now)) return;
+    if (now.checkMessage.isNotEmpty) {
+      now = now.copy(checkMessage: '');
+      state.value = now;
+    }
+    final found = _read(answer, await _ownPackage());
+    if (found == null) {
+      if (isNewer(version, current)) {
+        state.value = state.value.copy(
+          checkMessage: 'Watcher $version is newer, but has no update package for this system.',
+        );
+      }
+      return;
+    }
     if (!isNewer(found.version, current)) {
       // Up to date: a package or unpacked folder left from an earlier update has nothing to do.
       if (now.update == null) await _clearOld();

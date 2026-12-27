@@ -361,8 +361,6 @@ class _PlayerMenuState extends State<PlayerMenu> {
         detail: _detail([
           ?bitrateOf(c.info, viewing.minutes),
           ?c.info.size,
-          if (viewing.minutes case final minutes? when minutes > 0)
-            'Length ${formatClock(minutes * 60)}',
           // Only languages the stream's name says, each in one word.
           for (final l in c.info.languages) ?languageLabels[l],
         ]),

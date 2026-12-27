@@ -14,18 +14,25 @@ class FakeService implements UpdateSource {
   // Bytes the next fetch stops after, as a dropped connection would.
   int? dropAfter;
   bool damaged = false;
+  bool unavailable = false;
   int fetches = 0;
 
   String get name => 'Watcher-$version-android.apk';
 
   @override
-  Future<Map<String, dynamic>?> latest() async => {
-    'version': version,
-    'notes': 'Faster.',
-    'files': {
-      'android': {'name': name, 'sha256': sha256.convert(bytes).toString(), 'size': bytes.length},
-    },
-  };
+  Future<Map<String, dynamic>?> latest() async => unavailable
+      ? null
+      : {
+          'version': version,
+          'notes': 'Faster.',
+          'files': {
+            'android': {
+              'name': name,
+              'sha256': sha256.convert(bytes).toString(),
+              'size': bytes.length,
+            },
+          },
+        };
 
   @override
   Future<void> fetch(String name, File to, void Function(int have) progress) async {
@@ -243,6 +250,19 @@ void main() {
     final linux = updater(kind: 'linux');
     await linux.check();
     expect(linux.state.value.stage, UpdateStage.none);
+    expect(linux.state.value.checkMessage, contains('no update package'));
+  });
+
+  test('an unavailable update service is shown as a retryable check failure', () async {
+    service.unavailable = true;
+    final u = updater()..mayFetchAlone = () => false;
+    await u.check();
+    expect(u.state.value.stage, UpdateStage.none);
+    expect(u.state.value.checkMessage, contains('Couldn’t check'));
+    service.unavailable = false;
+    await u.check();
+    expect(u.state.value.stage, UpdateStage.found);
+    expect(u.state.value.checkMessage, isEmpty);
   });
 
   test('a dropped download carries on from where it stopped', () async {

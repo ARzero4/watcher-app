@@ -298,14 +298,26 @@ Properties > Permissions > Allow executing) and run it.
 
 ## How the app learns about updates
 
-`lib/shell/update_check.dart` asks
-`https://api.github.com/repos/ARzero4/watcher-releases/releases/latest` at most once a day and
-compares the release's tag with the version built into the app (the workflow passes it with
-`--dart-define=WATCHER_VERSION=...`; a test keeps the fallback equal to `pubspec.yaml`). If the
-release is newer, the app shows "A new version is ready", which opens that release's page. It
-never downloads or installs anything by itself. Drafts and pre-releases are ignored by GitHub's
-"latest" answer, so publishing a pre-release by hand in `watcher-releases` is a safe way to
-share a test build.
+Installed apps ask the authenticated Watcher service for `GET /v1/update` at launch, every six
+hours, and when the app returns to the foreground. The answer is
+`/opt/watcher/data/releases/latest.json`, promoted by `tool\publish-update.ps1`; GitHub releases
+do not feed this updater. A device sees an update only when the published version is newer than
+its own and the feed contains a package for its platform. Phone downloads wait for Wi-Fi unless
+the viewer chooses Update; the app verifies the package size and SHA-256 before offering install.
+
+If Settings says the installed version is newest, check `latest.json` first: publishing the same
+version again will not update existing devices. Raise both `version:` in `pubspec.yaml` and
+`appVersion` in `lib/shell/update_check.dart`, build the packages, then run the publish command
+above. Check and download failures, and a newer release missing a platform package, are shown in
+Settings so they can be distinguished from a feed that simply has no newer version.
+
+## macOS video smoke test
+
+The macOS bundle uses Skia (`FLTEnableImpeller` is `false`) as a compatibility fallback for
+audio-only/black-video reports with the bundled libmpv renderer. After packaging on a Mac, install
+the DMG and verify both picture and sound with a known local video, then switch to another stream
+and confirm playback starts and the “Switching…” indicator clears. A Windows build host cannot
+validate the macOS renderer; repeat this smoke test on the packaged Mac app before publishing it.
 
 ## Notes for maintainers
 
