@@ -304,6 +304,11 @@ jobs:
         run: flutter pub get --enforce-lockfile
       - name: Build the app
         run: flutter build macos --release --build-name "$VERSION" --dart-define=WATCHER_VERSION="$VERSION" --obfuscate --split-debug-info=dist/symbols/macos
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols-macos
+          path: dist/symbols/macos
+          if-no-files-found: error
       # One tar file, because artifacts don't keep the symlinks and permissions an .app needs.
       # The engine and torrent helper go along so sign-macos can put them in the app.
       - name: Pack the unsigned app, engine and torrent helper
