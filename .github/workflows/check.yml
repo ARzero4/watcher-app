@@ -1,6 +1,7 @@
-# The service tests run on every push. The app (flutter analyze, flutter test against a local
-# copy of the service) and torrent checks (cargo test, RustSec advisories) run for releases or
-# manually, avoiding their roughly 25 Linux minutes on every push.
+# The service tests run on every push. For releases or manual runs, the app (flutter analyze,
+# flutter test against a local service) runs after them, then the torrent checks (cargo test,
+# RustSec advisories) run after the app. A failure skips later jobs, and the full checks avoid
+# their roughly 25 Linux minutes on every push.
 #
 # This workflow never sees a secret. Its caches (Flutter SDK, pub, cargo) are never restored by
 # the release workflow, which builds without caches, so nothing written here can reach a release.
@@ -76,7 +77,7 @@ jobs:
   torrent:
     name: Torrent helper (test and advisories)
     if: github.event_name != 'push'
-    needs: service
+    needs: app
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:

@@ -8,7 +8,7 @@
 # How the jobs fit together:
 #   check                           the Check workflow (analyze, tests, advisories); nothing is
 #                                   built into an app until it passes
-#   engine-*                        our libmpv, cached by recipe (runs alongside check)
+#   engine-*                        our libmpv, cached by recipe (only after check passes)
 #   windows, macos                  build the apps and upload them UNSIGNED
 #   linux                           builds the AppImage in Docker (nothing to sign)
 #   sign-windows, sign-macos        package and sign; the only jobs that see a signing secret
@@ -86,6 +86,7 @@ jobs:
 
   engine-windows:
     name: Engine (Windows)
+    needs: [check, version]
     if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -109,6 +110,7 @@ jobs:
 
   engine-linux:
     name: Engine (Linux)
+    needs: [check, version]
     if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -132,6 +134,7 @@ jobs:
 
   engine-macos:
     name: Engine (macOS ${{ matrix.arch }})
+    needs: [check, version]
     strategy:
       matrix:
         include:
