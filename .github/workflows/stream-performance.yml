@@ -1,0 +1,65 @@
+name: Streaming performance checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.50.2'
+          channel: stable
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test test/auto_climb_test.dart test/fast_lane_test.dart test/lane_speed_test.dart test/net_speed_live_test.dart test/streaming_test.dart test/home_shelf_fixes_test.dart test/conveyor_test.dart test/data_saver_test.dart test/downloads_test.dart test/player_test.dart
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - run: cargo test --locked --manifest-path torrent/Cargo.toml --lib
+      - name: Native HTTP range baseline (local synthetic origin)
+        run: python tool/benchmark_http.py --mib 8 --workers 1 2 4 8
+
+  android:
+    name: Android ARM64 debug package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.50.2'
+          channel: stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - name: Install Android SDK/NDK and cargo-ndk
+        run: |
+          sdkmanager "platforms;android-36" "ndk;28.2.13676358"
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build native torrent helper for ARM64
+        working-directory: torrent
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          cargo ndk -t arm64-v8a -P 24 build --locked --profile android --lib
+          mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/android/libwatcher_torrent.so ../android/app/src/main/jniLibs/arm64-v8a/
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter build apk --debug --target-platform android-arm64
+      - name: Verify helper packaged
+        run: unzip -l build/app/outputs/flutter-apk/app-debug.apk | grep 'lib/arm64-v8a/libwatcher_torrent.so'

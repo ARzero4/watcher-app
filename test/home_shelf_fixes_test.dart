@@ -151,6 +151,19 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('a still poster glow does not fill the empty side of the row', (tester) async {
+    final trail = Trail();
+    addTearDown(trail.dispose);
+    final image = picture();
+    addTearDown(image.dispose);
+    trail.draw(const Size(800, 400), [(image, const Rect.fromLTWH(100, 80, 120, 180))], still: true);
+    final shown = trail.shown!;
+    final bytes = await bytesOf(tester, shown);
+    int alpha(int x, int y) => bytes[(y * shown.width + x) * 4 + 3];
+    expect(alpha(16, 17), greaterThan(0), reason: 'poster still glows');
+    expect(alpha(45, 17), lessThan(4), reason: 'no long red trail');
+  });
+
   testWidgets('the band reaches past what may slide into view, its blurred end out of sight', (
     tester,
   ) async {
@@ -183,10 +196,10 @@ void main() {
     int alpha(int column) => bytes[(row * shown.width + column) * 4 + 3];
     final middle = alpha(shown.width ~/ 2);
     expect(middle, greaterThan(50));
-    // The blur (56 points' spread) fades the band's very ends where it's clipped (as drawn on a
+    // The blur (22 points' spread) fades the band's very ends where it's clipped (as drawn on a
     // device; the test's renderer leaves the composed blur unclipped): the band reaches well
     // past the room it slides in, so that fade never comes into view.
-    expect(pad - room, greaterThanOrEqualTo(2 * 56));
+    expect(pad - room, greaterThanOrEqualTo(2 * 22));
     // The outermost columns that can slide into view, either side.
     final reach = ((pad - room) / 10).floor();
     for (final column in [reach, shown.width - 1 - reach]) {

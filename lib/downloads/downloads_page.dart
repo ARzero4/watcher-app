@@ -279,6 +279,8 @@ String downloadsSummary(Downloads d) {
           ? '$queued waiting for Wi-Fi${d.vpnMetered ? ' (VPN counted as mobile data)' : ''}'
           : !d.online
           ? '$queued waiting for a connection'
+          : d.playbackPriority
+          ? '$queued waiting for playback'
           : '$queued waiting',
     if (paused > 0) '$paused paused',
     if (failed > 0) '$failed failed',
@@ -958,6 +960,8 @@ class _Row extends StatelessWidget {
             ? 'Waiting for a connection'
             : !downloads.mayDownload
             ? 'Waiting for Wi-Fi'
+            : downloads.playbackPriority
+            ? 'Waiting for playback'
             : 'Waiting',
         if (d.received > 0) _size(d),
       ].join(', '),

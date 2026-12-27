@@ -397,8 +397,10 @@ Stream? bestFor(
   int minutes, {
   int? most,
   double? Function(Stream)? hostOf,
+  double? Function(Stream)? measuredNeed,
+  bool preferHeight = false,
 }) {
-  double? need((Stream, StreamInfo) c) => c.$2.bytes == null ? null : c.$2.bytes! / (minutes * 60);
+  double? need((Stream, StreamInfo) c) => needFor(c.$2, minutes) ?? measuredNeed?.call(c.$1);
   bool fits((Stream, StreamInfo) c) => most == null || (c.$2.height ?? 0) <= most;
   bool plays((Stream, StreamInfo) c) {
     final host = hostOf?.call(c.$1);
@@ -408,9 +410,16 @@ Stream? bestFor(
 
   final sized = copies.where((c) => need(c) != null).toList();
   final weighed = (sized.any(fits) ? sized.where(fits).toList() : sized)
-    ..sort((a, b) => need(b)!.compareTo(need(a)!));
+    ..sort((a, b) {
+      if (preferHeight) {
+        final taller = (b.$2.height ?? 0).compareTo(a.$2.height ?? 0);
+        if (taller != 0) return taller;
+      }
+      return need(b)!.compareTo(need(a)!);
+    });
   if (weighed.isEmpty) return null;
-  return weighed.where(plays).firstOrNull?.$1 ?? weighed.last.$1;
+  return weighed.where(plays).firstOrNull?.$1 ??
+      (List.of(weighed)..sort((a, b) => need(a)!.compareTo(need(b)!))).first.$1;
 }
 
 // Whether Auto should leave the copy playing, and for which. Going down needs a lighter copy;
@@ -423,17 +432,29 @@ Stream? autoStep(
   required bool struggling,
   int? most,
   double? Function(Stream)? hostOf,
+  double? Function(Stream)? measuredNeed,
+  bool preferHeight = false,
 }) {
-  final now = playing.$2.bytes;
-  final target = bestFor(copies, speed, minutes, most: most, hostOf: hostOf);
+  final now = needFor(playing.$2, minutes) ?? measuredNeed?.call(playing.$1);
+  final target = bestFor(copies, speed, minutes, most: most, hostOf: hostOf,
+      measuredNeed: measuredNeed, preferHeight: preferHeight && !struggling);
   if (target == null || target == playing.$1) return null;
-  final next = copies.firstWhere((c) => c.$1 == target).$2.bytes!;
+  final info = copies.firstWhere((c) => c.$1 == target).$2;
+  final next = needFor(info, minutes) ?? measuredNeed?.call(target);
+  if (next == null) return null;
   if (struggling) return now == null || next < now ? target : null;
+  final host = hostOf?.call(target);
+  if (host == null || host <= 0) {
+    if (!playsAt(next, speed)) return null;
+  } else if (!fitsHost(next, speed > 0 ? min(speed, host) : host)) {
+    return null;
+  }
   // A copy whose size isn't known is moved up from when the one that fits is sharper.
   if (now == null) {
     final sharper = copies.firstWhere((c) => c.$1 == target).$2.height ?? 0;
     return sharper > (playing.$2.height ?? 0) ? target : null;
   }
+  if (preferHeight && (info.height ?? 0) > (playing.$2.height ?? 0)) return target;
   return next >= now * 4 / 3 ? target : null;
 }
 
@@ -457,6 +478,8 @@ double climbSpeed({required double arriving, double? line}) => max(arriving, lin
   required bool Function(Stream) proven,
   int? most,
   double? Function(Stream)? hostOf,
+  double? Function(Stream)? measuredNeed,
+  bool preferHeight = false,
 }) {
   final target = autoStep(
     copies,
@@ -466,6 +489,8 @@ double climbSpeed({required double arriving, double? line}) => max(arriving, lin
     struggling: false,
     most: most,
     hostOf: hostOf,
+    measuredNeed: measuredNeed,
+    preferHeight: preferHeight,
   );
   if (target == null) return (null, false);
   return proven(target) ? (target, false) : (null, true);
@@ -481,13 +506,14 @@ List<Stream> upCopies(
   required double speed,
   required int minutes,
   int? most,
+  double? Function(Stream)? measuredNeed,
 }) {
   final now = playing.height ?? 0;
   final up =
       [
         for (final c in copies)
           if ((c.$2.height ?? 0) > now && (most == null || c.$2.height! <= most))
-            if (needFor(c.$2, minutes) case final need? when playsAt(need, speed)) c,
+            if ((needFor(c.$2, minutes) ?? measuredNeed?.call(c.$1)) case final need? when playsAt(need, speed)) c,
       ]..sort((a, b) {
         final taller = b.$2.height!.compareTo(a.$2.height!);
         return taller != 0 ? taller : byBitrate(a.$2, b.$2);

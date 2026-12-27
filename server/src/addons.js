@@ -690,11 +690,23 @@ function cleanStream(s, addon) {
     title: clip(s.title),
     description: clip(s.description),
     ...link,
-    behaviorHints: { bingeGroup: clip(s.behaviorHints?.bingeGroup) },
+    ...streamMetadata(s),
     ...(kind === 'link' ? {} : { headers: streamHeaders(s) }),
     kind,
     uncertain: kind === 'file' && uncertain(s),
     addon: addonName(addon),
+  }
+}
+
+// Preserve bounded, useful metadata: quality/bitrate selection must not depend on titles alone.
+function streamMetadata(s) {
+  const size = s.behaviorHints?.videoSize ?? s.size
+  return {
+    behaviorHints: {
+      bingeGroup: clip(s.behaviorHints?.bingeGroup),
+      ...(typeof s.behaviorHints?.filename === 'string' ? { filename: clip(s.behaviorHints.filename) } : {}),
+      ...(Number.isSafeInteger(size) && size > 0 ? { videoSize: size } : {}),
+    },
   }
 }
 
@@ -1100,7 +1112,7 @@ function torrentStream(s, addon, shared, type, id, deps) {
     url: `magnet:?xt=urn:btih:${hash}${trackers.map((t) => `&tr=${encodeURIComponent(t)}`).join('')}`,
     fileIdx,
     licence: approved ? said.licence : trust.licence,
-    behaviorHints: { bingeGroup: clip(s.behaviorHints?.bingeGroup) },
+    ...streamMetadata(s),
     kind: 'torrent',
     uncertain: false,
     addon: addonName(addon),
@@ -1238,6 +1250,7 @@ async function collect(type, id, deps, resources) {
     skipped,
     skippedWhy,
     failed: [...failed].map(addonName),
+    pending: jobs.filter((job, i) => job.resource === 'stream' && !settled[i]).length,
   }
 }
 

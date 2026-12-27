@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'range_probe_fixture.dart';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/data/catalogue.dart' as data;
 import 'package:watcher/player/audio.dart' show Surround;
@@ -93,12 +95,7 @@ void main() {
     addTearDown(() => server.close(force: true));
     final piece = List<int>.filled(64 * 1024, 7);
     server.listen((request) async {
-      request.response.statusCode = 206;
-      for (var i = 0; i < 48; i++) {
-        request.response.add(piece);
-        await request.response.flush();
-      }
-      await request.response.close();
+      await sendProbeRange(request, piece);
     });
     final dir = Directory.systemTemp.createTempSync('watcher-speed');
     addTearDown(() => dir.deleteSync(recursive: true));
@@ -126,12 +123,7 @@ void main() {
     var asked = 0;
     server.listen((request) async {
       asked++;
-      request.response.statusCode = 206;
-      for (var i = 0; i < 24; i++) {
-        request.response.add(List<int>.filled(64 * 1024, 7));
-        await request.response.flush();
-      }
-      await request.response.close();
+      await sendProbeRange(request, List<int>.filled(64 * 1024, 7));
     });
     final dir = Directory.systemTemp.createTempSync('watcher-speed');
     addTearDown(() => dir.deleteSync(recursive: true));

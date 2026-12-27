@@ -1987,11 +1987,11 @@ class _Host {
     }
     if (gone || !growing || running < allowed || rate <= 0 || allowed >= ceiling) return false;
     if (before > 0 && rate < before * 1.08) {
-      if (++_weak < 2) return false;
+      if (++_weak < 4) return false;
       _weak = 0;
       growing = false;
       capsEach ??= false;
-      _growAgain = DateTime.now().add(const Duration(minutes: 1));
+      _growAgain = DateTime.now().add(Duration(seconds: limit == null ? 15 : 60));
       return false;
     }
     _weak = 0;
@@ -3016,6 +3016,17 @@ class _Source extends _Film {
           _parts[k]!.skip == 0 &&
           !_parts[k]!.split) {
         run.add((k + 1, next));
+        final rate = host.speed ?? 0;
+        final maxParts = !FastLane.full || FastLane.small || host.debrid
+            ? 2
+            : rate >= 12 * 1024 * 1024 ? 4 : rate >= 6 * 1024 * 1024 ? 3 : 2;
+        for (var offset = 2; offset < maxParts && fits.length > room + offset; offset++) {
+          final index = k + offset;
+          final p = _parts[index];
+          if (p == null || p.started || p.skip != 0 || p.until != null ||
+              p.split || disk.has(index) || !_wanted(index)) break;
+          run.add((index, p));
+        }
       }
       _start(run, host);
     }
@@ -4121,7 +4132,7 @@ class _DiskParts {
   int _writing = 0;
   // A store slow to write (a slow SD card) has several parts waiting: no more are fetched only
   // to be kept there until it catches up, as they would pile up in memory meanwhile.
-  bool get behind => _writing >= 3;
+  bool get behind => _writing >= (Platform.isAndroid || FastLane.small ? 3 : 6);
 
   Future<Uint8List?> take(int k, int length) {
     final slot = _slotOf[k];

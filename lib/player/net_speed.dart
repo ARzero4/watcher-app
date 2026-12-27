@@ -201,14 +201,9 @@ class NetSpeed extends ChangeNotifier {
     _set(bytesPerSecond, save: before == null || bytesPerSecond > before * 1.15);
   }
 
-  // A reading while the fast lane fetched as hard as it could (every connection busy, still
-  // short of what it holds ahead): that is what the line does now, so it lowers the value too,
-  // a step at a time.
+  // A saturated origin still only proves a lower bound of network capacity.
   void flatOut(double bytesPerSecond) {
-    if (!bytesPerSecond.isFinite || bytesPerSecond <= 0) return;
-    final before = value;
-    if (before == null || bytesPerSecond >= before) return saw(bytesPerSecond);
-    _set(before * 0.7 + bytesPerSecond * 0.3, save: bytesPerSecond < before * 0.8);
+    saw(bytesPerSecond);
   }
 
   // Reads from the first two web copies on offer at once and keeps the fastest: what one stream
@@ -254,6 +249,7 @@ class NetSpeed extends ChangeNotifier {
   String? _best;
 
   Future<void> _run(Iterable<Stream> streams, {bool quick = false, bool alongside = false}) async {
+    final networkKey = on.value.key;
     final film = playing();
     alongside = alongside || film != null;
     final busy = film == null ? null : _accountOf(film);
@@ -267,14 +263,18 @@ class NetSpeed extends ChangeNotifier {
     testing = value == null;
     notifyListeners();
     var fastest = 0.0;
-    var floor = false;
+    final origins = <String>{};
+    final candidates = [
+      ...web.where((s) => s.url == _best),
+      ...web.where((s) => s.url != _best),
+    ].where((s) {
+      final uri = Uri.tryParse(s.url);
+      return uri != null && origins.add(uri.origin);
+    }).toList();
     if (quick) {
       // One host at a time, the fastest one first, moving on when one gives no answer, so a slow
       // or silent host doesn't leave the speed where it was.
-      final hosts = [
-        ...web.where((s) => s.url == _best),
-        ...web.where((s) => s.url != _best),
-      ].take(3);
+      final hosts = candidates.take(_metered ? 1 : 3);
       for (final s in hosts) {
         final seen = await _time(
           s,
@@ -283,34 +283,37 @@ class NetSpeed extends ChangeNotifier {
         );
         if (seen != null) {
           // A reading that shared the line with a film isn't the host's own.
-          if (!alongside) this.hosts?.measured(s.url, seen.speed);
+          if (on.value.key != networkKey) break;
+          if (!alongside && !seen.atLeast) this.hosts?.measured(s.url, seen.speed);
           fastest = seen.speed;
-          floor = seen.atLeast;
           break;
         }
       }
     } else {
-      final hosts = web.take(2).toList();
-      final found = await Future.wait(hosts.map(_time));
-      for (final (i, seen) in found.indexed) {
+      for (final host in candidates.take(_metered ? 1 : 2)) {
+        final seen = await _time(host);
+        if (on.value.key != networkKey) break;
         if (seen == null) continue;
-        if (!alongside) this.hosts?.measured(hosts[i].url, seen.speed);
+        if (!alongside && !seen.atLeast) this.hosts?.measured(host.url, seen.speed);
         if (seen.speed > fastest) {
           fastest = seen.speed;
-          floor = seen.atLeast;
-          _best = hosts[i].url;
+          _best = host.url;
         }
       }
     }
     testing = false;
     // A test that found nothing waits as long as one that did, so a host that doesn't answer
     // isn't asked again every few seconds.
+    if (on.value.key != networkKey) {
+      notifyListeners();
+      return;
+    }
     if (!quick) _tested = DateTime.now();
     final before = value;
     // Alongside a film, or ended at its byte limit at once (the line may be faster still), a
     // reading is a floor: it only raises the speed.
-    final onlyUp = alongside || floor;
-    if (fastest > 0 && !(onlyUp && before != null && fastest <= before)) {
+    // Source probes measure attainable throughput, not the ISP capacity.
+    if (fastest > 0 && (before == null || fastest > before)) {
       _set(fastest);
     } else {
       notifyListeners();
@@ -353,6 +356,7 @@ class NetSpeed extends ChangeNotifier {
     if (connections <= 0) return null;
     final http = HttpClient()
       ..connectionTimeout = const Duration(seconds: 4)
+      ..autoUncompress = false
       ..maxConnectionsPerHost = connections
       ..userAgent = 'libmpv';
     final clock = Stopwatch();
@@ -362,42 +366,78 @@ class NetSpeed extends ChangeNotifier {
     final size = s.bytes;
     final from = size != null && size > most * 4 ? size ~/ 3 : 0;
     final done = Completer<void>();
+    final firstRange = Completer<bool>();
+    var nonRange = false;
+    int? total;
     void stop() {
       if (!done.isCompleted) done.complete();
     }
 
     Future<void> one(int k) async {
       try {
+        final start = from + k * share;
+        if (total != null && start >= total!) return;
+        final end = total == null ? start + share - 1 : min(start + share - 1, total! - 1);
         final request = await http.getUrl(Uri.parse(s.url));
         s.headers.forEach(request.headers.set);
-        final start = from + k * share;
-        request.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-${start + share - 1}');
+        request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+        request.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
         final response = await request.close().timeout(const Duration(seconds: 4));
-        if (response.statusCode != 200 && response.statusCode != 206) {
-          unawaited(response.drain<void>().catchError((Object _) {}));
+        var remaining = most;
+        if (response.statusCode == 206) {
+          final range = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$')
+              .firstMatch(response.headers.value(HttpHeaders.contentRangeHeader) ?? '');
+          final a = int.tryParse(range?[1] ?? '');
+          final b = int.tryParse(range?[2] ?? '');
+          final size = int.tryParse(range?[3] ?? '');
+          if (a != start || b == null || size == null || b < start ||
+              b != min(end, size - 1) || (total != null && size != total) ||
+              (response.contentLength >= 0 && response.contentLength != b - start + 1)) {
+            await response.listen((_) {}).cancel();
+            return;
+          }
+          total = size;
+          remaining = b - start + 1;
+          if (k == 0) firstRange.complete(true);
+        } else if (response.statusCode == 200 && k == 0) {
+          // The origin ignored Range. Measure one bounded connection, not six
+          // copies of the same opening bytes, and never call it the host ceiling.
+          nonRange = true;
+          firstRange.complete(false);
+        } else {
+          await response.listen((_) {}).cancel();
           return;
         }
         await for (final chunk in response) {
           if (done.isCompleted) break;
-          // The first chunk counts toward the shared byte budget too. Dropping
-          // it made a complete fast sample look like a slower, uncapped test.
           if (!clock.isRunning) clock.start();
-          bytes += chunk.length;
+          final useful = min(chunk.length, min(remaining, most - bytes));
+          bytes += useful;
+          remaining -= useful;
           if (warmAt == null && clock.elapsed >= _warmUp) {
             warmAt = clock.elapsed;
             warmBytes = bytes;
           }
-          // Enough time, or enough bytes over all the connections; a host that ignores ranges
-          // sends the whole film to each, and this stops that too.
           if (clock.elapsed >= window || bytes >= most) stop();
+          if (remaining <= 0) break;
         }
       } on Object {
         // This connection tells nothing; the others still count.
+      } finally {
+        if (k == 0 && !firstRange.isCompleted) firstRange.complete(false);
       }
     }
 
     try {
-      final all = Future.wait([for (var k = 0; k < connections; k++) one(k)]).whenComplete(stop);
+      final first = one(0);
+      final parallel = await firstRange.future.timeout(
+        const Duration(seconds: 5), onTimeout: () => false,
+      );
+      final all = Future.wait([
+        first,
+        if (parallel)
+          for (var k = 1; k < connections; k++) one(k),
+      ]).whenComplete(stop);
       await done.future.timeout(window + const Duration(seconds: 5), onTimeout: () {});
       clock.stop();
       unawaited(all.catchError((Object _) => <void>[]));
@@ -413,7 +453,7 @@ class NetSpeed extends ChangeNotifier {
           ? (bytes - warmBytes) / ((took - w).inMicroseconds / 1e6)
           : bytes / (took.inMicroseconds / 1e6);
       // Ended at its byte limit before it got past the warm-up: only a floor.
-      return (speed: speed, atLeast: bytes >= most && !warm);
+      return (speed: speed, atLeast: nonRange || bytes >= most);
     } on Object {
       return null;
     } finally {

@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'range_probe_fixture.dart';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:watcher/player/fast_lane.dart' show forgetLandings, noteLanding;
@@ -8,20 +10,14 @@ import 'package:watcher/player/prefs.dart';
 import 'package:watcher/player/streams.dart';
 
 void main() {
-  test('while a list is open the speed follows the connection, down as well as up', () async {
+  test('a slower origin does not lower measured network capacity', () async {
     var delay = 0;
     final server = await HttpServer.bind('127.0.0.1', 0);
     addTearDown(() => server.close(force: true));
     final piece = Uint8List(64 * 1024);
     server.listen((request) async {
-      request.response.statusCode = 206;
       try {
-        for (var i = 0; i < 64; i++) {
-          request.response.add(piece);
-          await request.response.flush();
-          if (delay > 0) await Future<void>.delayed(Duration(milliseconds: delay));
-        }
-        await request.response.close();
+        await sendProbeRange(request, piece, delay: delay);
       } on Object {
         // The test let go.
       }
@@ -43,7 +39,7 @@ void main() {
     delay = 50; // about 1.3 MB a second
     await Future<void>.delayed(const Duration(seconds: 7));
     speed.stopTesting(who);
-    expect(speed.value!, lessThan(fast / 4), reason: 'seen: $seen');
+    expect(speed.value!, greaterThanOrEqualTo(fast * .95), reason: 'seen: $seen');
   }, timeout: const Timeout(Duration(seconds: 30)));
 
   test('Data Saver turned on while a list is open stops the repeated tests', () async {
@@ -53,13 +49,8 @@ void main() {
     var requests = 0;
     server.listen((request) async {
       requests++;
-      request.response.statusCode = 206;
       try {
-        for (var i = 0; i < 16; i++) {
-          request.response.add(piece);
-          await request.response.flush();
-        }
-        await request.response.close();
+        await sendProbeRange(request, piece);
       } on Object {
         // The test let go.
       }
@@ -90,17 +81,11 @@ void main() {
     final piece = Uint8List(64 * 1024);
     var open = 0, most = 0;
     server.listen((request) async {
-      request.response.statusCode = 206;
       open++;
       most = open > most ? open : most;
       try {
         // About 1 MB a second on each connection.
-        for (var i = 0; i < 64; i++) {
-          request.response.add(piece);
-          await request.response.flush();
-          await Future<void>.delayed(const Duration(milliseconds: 60));
-        }
-        await request.response.close();
+        await sendProbeRange(request, piece, delay: 60);
       } on Object {
         // Let go.
       } finally {
@@ -126,14 +111,8 @@ void main() {
       asked++;
       open++;
       most = open > most ? open : most;
-      request.response.statusCode = 206;
       try {
-        for (var i = 0; i < 64; i++) {
-          request.response.add(piece);
-          await request.response.flush();
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-        }
-        await request.response.close();
+        await sendProbeRange(request, piece, delay: 20);
       } on Object {
         // Let go.
       } finally {
@@ -175,6 +154,50 @@ void main() {
     expect(back, [('realdebrid', 1)]);
     expect(speed.value, isNotNull);
   }, timeout: const Timeout(Duration(seconds: 30)));
+
+  test('an origin ignoring Range is probed with one connection only', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    var asked = 0;
+    server.listen((request) async {
+      asked++;
+      try {
+        request.response.statusCode = 200;
+        for (var i = 0; i < 16; i++) {
+          request.response.add(Uint8List(64 * 1024));
+          await request.response.flush();
+        }
+        await request.response.close();
+      } on Object {
+        // The measurement can stop early.
+      }
+    });
+    final dir = Directory.systemTemp.createTempSync('watcher-no-range');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final speed = NetSpeed(PlayerPrefs(File('${dir.path}/player.json')));
+    await speed.test([Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'})]);
+    expect(asked, 1);
+    expect(speed.value, isNotNull);
+  });
+
+  test('a mismatched Content-Range cannot create a speed reading', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    addTearDown(() => server.close(force: true));
+    var asked = 0;
+    server.listen((request) async {
+      asked++;
+      request.response
+        ..statusCode = 206
+        ..headers.set('content-range', 'bytes 400-500/1000');
+      await request.response.close();
+    });
+    final dir = Directory.systemTemp.createTempSync('watcher-bad-range');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final speed = NetSpeed(PlayerPrefs(File('${dir.path}/player.json')));
+    await speed.test([Stream({'url': 'http://127.0.0.1:${server.port}/film.mkv'})]);
+    expect(asked, 1);
+    expect(speed.value, isNull);
+  });
 
   test('a speed test takes a few megabytes in all, not that much on every connection', () async {
     final server = await HttpServer.bind('127.0.0.1', 0);

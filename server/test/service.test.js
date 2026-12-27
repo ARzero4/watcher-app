@@ -2362,6 +2362,7 @@ test('streams come a short grace after the first add-on with streams, and the sl
   const first = await within(1000, gather('movie', 'tt1', deps))
   assert.deepEqual(first.streams.map((s) => s.addon), ['Fast'])
   assert.deepEqual(first.failed, [], 'still asking isn’t failing')
+  assert.equal(first.pending, 1, 'the client knows to keep discovering')
   assert.deepEqual(first.subtitles, [])
   assert.equal(subtitleAsks, 0)
   // Subtitles on their own wait for their add-ons.
@@ -2373,6 +2374,7 @@ test('streams come a short grace after the first add-on with streams, and the sl
   hold()
   const next = await within(1000, gather('movie', 'tt1', deps))
   assert.deepEqual(next.streams.map((s) => s.addon), ['Fast', 'Slow'])
+  assert.equal(next.pending, 0, 'all add-ons finished')
 
   // Older apps get the subtitles with the streams, waited for as before.
   let combined = null

@@ -257,7 +257,10 @@ class _PlayerMenuState extends State<PlayerMenu> {
     final state = page.player.state;
     final info = StreamInfo.of(stream);
     final now = info.playingQuality(state.width, state.height);
-    if (page.autoQuality) return now == null ? 'Auto' : 'Auto ($now)';
+    if (page.autoQuality) {
+      final mode = page.maximumQuality ? 'Maximum quality' : 'Auto';
+      return now == null ? mode : '$mode ($now)';
+    }
     return now ?? info.quality;
   }
 
@@ -387,8 +390,14 @@ class _PlayerMenuState extends State<PlayerMenu> {
             MenuOption(
               label: 'Auto',
               detail: 'Moves to the sharpest copy your speed can play without pausing',
-              chosen: auto,
-              onTap: page.chooseAuto,
+              chosen: auto && !page.maximumQuality,
+              onTap: () => page.chooseAuto(),
+            ),
+            MenuOption(
+              label: 'Maximum quality',
+              detail: 'Prioritizes the sharpest sustainable copy; may use more data',
+              chosen: auto && page.maximumQuality,
+              onTap: page.chooseMaximumQuality,
             ),
             const MenuLine(),
             for (final c in best) option(c, best: c.index == topPick),

@@ -389,6 +389,8 @@ class _Hls extends _Film {
   bool _readingInOrder = false;
   double? _trialRate;
   String? _trialOrigin;
+  int _trialWeak = 0;
+  final _tuneAgain = <String, DateTime>{};
 
   void _tuneSegments(double rate) {
     if (!FastLane.full || FastLane.small || !_readingInOrder || _failed.isNotEmpty) {
@@ -406,11 +408,20 @@ class _Hls extends _Film {
     }
     final slots = _mostFrom(uri);
     if (active.length < slots) return;
+    final again = _tuneAgain[origin];
+    if (again != null && DateTime.now().isBefore(again)) return;
     if (_trialOrigin == origin && _trialRate != null && rate < _trialRate! * 1.08) {
-      _hostMost[origin] = max(perHost, slots - 2);
-      _parallel.remove(origin);
+      // A plateau is not a server refusal. Wait for sustained evidence, then retry
+      // later rather than permanently treating a transient slowdown as a host cap.
+      if (++_trialWeak < 3) return;
+      _parallel[origin] = max(perHost, slots - 2);
+      _tuneAgain[origin] = DateTime.now().add(const Duration(seconds: 20));
+      _trialOrigin = null;
+      _trialRate = null;
+      _trialWeak = 0;
       return;
     }
+    _trialWeak = 0;
     if (slots >= atOnce) {
       _trialRate = null;
       _trialOrigin = null;

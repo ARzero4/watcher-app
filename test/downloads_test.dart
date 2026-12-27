@@ -580,6 +580,32 @@ void main() {
     d.dispose();
   });
 
+  test('a buffering player defers resumable downloads until every player recovers', () async {
+    final d = Downloads(File('${folder.path}/list.json'))
+      ..boost = 2
+      ..setSettings(folder: folder.path);
+    addTearDown(d.dispose);
+    await d.add(slug: 'film', title: 'A Film', stream: stream('$base/limited.mkv', 'file'));
+    final item = d.items.single;
+    for (var i = 0; i < 200 && item.received < 3 * 1024 * 1024; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(item.ranges, isTrue);
+    final a = Object(), b = Object();
+    d.setPlaybackPressure(a, true);
+    d.setPlaybackPressure(b, true);
+    expect(item.state, DownloadState.queued);
+    d.setPlaybackPressure(a, false);
+    expect(d.playbackPriority, isTrue);
+    expect(item.state, DownloadState.queued);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(item.received, greaterThan(0));
+    d.setPlaybackPressure(b, false);
+    await settle(item);
+    expect(item.state, DownloadState.done, reason: item.error);
+    expect(await File(item.file).readAsBytes(), film);
+  });
+
   test('paused part way, a download carries on from what it has', () async {
     final d = Downloads(File('${folder.path}/list.json'))
       ..boost = 2

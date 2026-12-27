@@ -749,7 +749,7 @@ impl TorrentStateLive {
 
     pub fn stats_snapshot(&self) -> StatsSnapshot {
         use Ordering::*;
-        let downloaded_bytes = self.stats.downloaded_and_checked_bytes.load(Relaxed);
+        let downloaded_bytes = self.stats.downloaded_and_checked_bytes.load(std::sync::atomic::Ordering::Relaxed);
         StatsSnapshot {
             downloaded_and_checked_bytes: downloaded_bytes,
             downloaded_and_checked_pieces: self.stats.downloaded_and_checked_pieces.load(Relaxed),
@@ -1068,6 +1068,28 @@ impl UrgentGate {
     }
 }
 
+// Approximately one second of verified transfer in flight; a bounded estimate rather
+// than inferred RTT. Slow peers never receive a window beyond the original default.
+fn watcher_request_window(advertised: usize, verified_bytes: u64, elapsed_ms: u64) -> usize {
+    let base = advertised.min(DEFAULT_PEER_REQUEST_WINDOW);
+    if elapsed_ms == 0 || verified_bytes == 0 || advertised <= base {
+        return base;
+    }
+    let bytes_per_second = verified_bytes.saturating_mul(1000) / elapsed_ms;
+    let blocks = bytes_per_second.div_ceil(CHUNK_SIZE as u64);
+    (blocks.min(advertised as u64) as usize).max(base)
+}
+
+#[cfg(test)]
+#[test]
+fn watcher_window_obeys_peer_limit_and_grows_only_for_fast_peers() {
+    assert_eq!(watcher_request_window(16, 0, 0), 16);
+    assert_eq!(watcher_request_window(512, 0, 0), 128);
+    assert_eq!(watcher_request_window(512, 1024 * 1024, 1000), 128);
+    assert_eq!(watcher_request_window(512, 4 * 1024 * 1024, 1000), 256);
+    assert_eq!(watcher_request_window(300, 20 * 1024 * 1024, 1000), 300);
+}
+
 struct PeerFlowControl {
     i_am_choked: bool,
     request_window: usize,
@@ -1077,7 +1099,7 @@ impl PeerFlowControl {
     fn new(max_request_window: usize) -> Self {
         Self {
             i_am_choked: true,
-            request_window: max_request_window,
+            request_window: max_request_window.min(DEFAULT_PEER_REQUEST_WINDOW),
         }
     }
 }
@@ -2399,8 +2421,13 @@ impl PeerHandler {
             return false;
         }
 
+        // Preserve the ordinary 128-request pipeline for unknown peers; only grow the
+        // window with verified delivery performance and within the advertised ceiling.
+        let checked = self.counters.downloaded_and_checked_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let elapsed_ms = self.counters.total_piece_download_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let window = watcher_request_window(request_window, checked, elapsed_ms);
         self.requested_inflight_count()
-            .is_some_and(|requested| requested < request_window)
+            .is_some_and(|requested| requested < window)
     }
 
     fn lock_flow_control(

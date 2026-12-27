@@ -92,6 +92,23 @@ List<String> _watch({
 }
 
 void main() {
+  test('a higher quality playlist can be considered once its measured need is known', () {
+    final playlist = Stream({'url': 'https://h.example/4k.m3u8', 'name': '4K', 'kind': 'hls'});
+    final copies = [_copies.first, (playlist, StreamInfo.of(playlist))];
+    double? need(Stream s) => s == playlist ? 2e6 : null;
+    expect(upCopies(copies, copies.first.$2, speed: 10e6, minutes: _minutes,
+        measuredNeed: need), [playlist]);
+    final (move, _) = climbTarget(copies, copies.first, speed: 10e6,
+      minutes: _minutes, measuredNeed: need, proven: (_) => true, preferHeight: true);
+    expect(move, playlist);
+  });
+
+  test('maximum quality prefers a sharper sustainable encode over a larger file', () {
+    final copies = [_copy('1080p', 10 * _gb), _copy('2160p', 6 * _gb)];
+    final (move, _) = climbTarget(copies, copies.first, speed: 10e6,
+      minutes: _minutes, proven: (_) => true, preferHeight: true);
+    expect(move, copies.last.$1);
+  });
   test('on a fast line a film that starts at 720p moves up to what the line carries', () {
     // 3 MB/s carries 1080p (0.67 MB/s) with room, not 2160p (5 MB/s).
     expect(_watch(line: 3e6), ['720p', '1080p']);

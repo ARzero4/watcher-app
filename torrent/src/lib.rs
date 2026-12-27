@@ -123,9 +123,10 @@ const SPEED_LEAST: Duration = Duration::from_secs(1);
 // connections are capped well below it: at most FILM_READS_MOST at once, of them at most
 // BACKGROUND_READS_MOST for downloads, so the player always has some. One over the cap waits up to
 // READ_WAIT for a place, then is turned away.
-const DISK_READS_MOST: usize = 64;
-const FILM_READS_MOST: usize = 40;
-const BACKGROUND_READS_MOST: usize = 24;
+// Mobile devices need fewer concurrent blocking operations, leaving reserved write slots.
+const DISK_READS_MOST: usize = if cfg!(target_os = "android") { 24 } else { 64 };
+const FILM_READS_MOST: usize = if cfg!(target_os = "android") { 14 } else { 40 };
+const BACKGROUND_READS_MOST: usize = if cfg!(target_os = "android") { 8 } else { 24 };
 const READ_WAIT: Duration = Duration::from_secs(10);
 // A peer that doesn't answer in this long is given up on (librqbit waits 10 s), so addresses that
 // are gone, which the DHT hands out plenty of, don't hold the places of peers that would answer.
@@ -1386,7 +1387,12 @@ fn warm_film(handle: &ManagedTorrent, names: &[(String, u64)], warm: Warm) {
 // 128 requests waiting: fewer capped what one peer far away could send (32 held a peer 150 ms
 // away to about 3 MB/s, against 12 or more with 128), and made seeks no quicker.
 fn peer_options() -> PeerConnectionOptions {
-    PeerConnectionOptions { connect_timeout: Some(CONNECT_TIME), ..Default::default() }
+    PeerConnectionOptions {
+        connect_timeout: Some(CONNECT_TIME),
+        // Only peers that explicitly advertise a larger reqq and deliver quickly use it.
+        max_request_window: Some(if cfg!(target_os = "android") { 256 } else { 512 }),
+        ..Default::default()
+    }
 }
 
 // What a film has fetched so far, to tell its speed by: every byte its torrent fetched from peers,
@@ -2439,7 +2445,7 @@ mod tests {
     #[test]
     fn peers_keep_librqbits_request_window_and_give_up_on_silence_sooner() {
         let o = peer_options();
-        assert_eq!(o.max_request_window, None, "librqbit's 128");
+        assert_eq!(o.max_request_window, Some(if cfg!(target_os = "android") { 256 } else { 512 }));
         assert_eq!(o.connect_timeout, Some(Duration::from_secs(4)));
     }
 

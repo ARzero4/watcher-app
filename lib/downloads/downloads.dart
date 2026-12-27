@@ -1020,6 +1020,34 @@ class Downloads extends ChangeNotifier {
   set wifiOnly(bool on) => mobileData = on ? MobileData.wifi : MobileData.save;
   bool onWifi = !Platform.isAndroid;
   final _jobs = <String, _Job>{};
+  // Several players can coexist (mini-player, separate window). Only resume
+  // the queue when all have recovered. This is not a user pause.
+  final _playbackPressure = <Object>{};
+  bool get playbackPriority => _playbackPressure.isNotEmpty;
+
+  void setPlaybackPressure(Object owner, bool pressured) {
+    final was = playbackPriority;
+    if (pressured) {
+      _playbackPressure.add(owner);
+    } else {
+      _playbackPressure.remove(owner);
+    }
+    if (was == playbackPriority) return;
+    if (playbackPriority) {
+      for (final d in active.toList()) {
+        // Only interrupt a proven resumable file. Non-range files could
+        // restart from zero, and a torrent may share the playing helper task.
+        if (d.kind != 'file' || !d.ranges) continue;
+        _jobs.remove(d.id)?.stop();
+        d
+          ..state = DownloadState.queued
+          ..speed = 0;
+      }
+      save();
+    }
+    pump();
+  }
+
   // Downloads whose job hasn't finished winding down, stopped or not.
   final _unsettled = <String, _Job>{};
   // Copies being added (see _keyOf), so a second tap doesn't add the same one twice.
@@ -1776,7 +1804,7 @@ class Downloads extends ChangeNotifier {
       items.any((d) => d != mine && (d.file == path || d.audio == path)) || File(path).existsSync();
 
   void pump() {
-    if (!mayDownload || !online) {
+    if (!mayDownload || !online || playbackPriority) {
       notifyListeners();
       return;
     }

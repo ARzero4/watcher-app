@@ -45,6 +45,7 @@ StreamAnswer withSubtitles(StreamAnswer found, List<Subtitle> more) {
     skipped: found.skipped,
     skippedWhy: found.skippedWhy,
     failed: found.failed,
+    pending: found.pending,
     error: found.error,
   );
 }

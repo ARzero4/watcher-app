@@ -244,6 +244,7 @@ class StreamAnswer {
     this.skipped = 0,
     this.skippedWhy = const {},
     this.failed = const [],
+    this.pending,
     this.error = false,
   });
 
@@ -252,6 +253,8 @@ class StreamAnswer {
   final int skipped;
   final Map<String, dynamic> skippedWhy;
   final List<String> failed;
+  // Null means an older service did not report discovery progress.
+  final int? pending;
   final bool error;
 }
 
@@ -268,6 +271,7 @@ Future<StreamAnswer> findStreams(
   if (own != null) {
     final torrent = archiveTorrent(own.$1);
     return StreamAnswer(
+      pending: 0,
       streams: [
         for (final (i, url) in [own.$1, ?own.$2].indexed)
           Stream({
@@ -330,6 +334,7 @@ StreamAnswer readAnswer(Map<String, dynamic> d) => StreamAnswer(
   skipped: d['skipped'] as int? ?? 0,
   skippedWhy: (d['skippedWhy'] as Map? ?? const {}).cast<String, dynamic>(),
   failed: (d['failed'] as List? ?? const []).map((f) => '$f').toList(),
+  pending: d['pending'] is int ? d['pending'] as int : null,
 );
 
 // Streams in the order to try them: the chosen one, then those from the same group as the last

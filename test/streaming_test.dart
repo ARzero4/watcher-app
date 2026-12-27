@@ -498,7 +498,7 @@ void main() {
   });
 
   group('the speed, per network', () {
-    test('each network keeps its own, an old one fades, and the lane flat out lowers it', () {
+    test('each network keeps its own, an old one fades, and a saturated source cannot lower it', () {
       var now = DateTime(2026, 11, 10, 20);
       final on = ValueNotifier(const NetworkNow(key: 'wifi:home', known: true));
       final speed = NetSpeed(_prefs(), null, () => now, on);
@@ -517,7 +517,7 @@ void main() {
       expect(speed.value, isNull);
       speed.saw(4e6);
       speed.flatOut(2e6);
-      expect(speed.value, closeTo(3.4e6, 1));
+      expect(speed.value, 4e6);
       speed.flatOut(9e6);
       expect(speed.value, 9e6);
     });

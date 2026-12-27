@@ -85,6 +85,8 @@ class StreamsAhead {
 
     answer.then((a) async {
       if (a.error) return forget();
+      // An early result can start playback, but must not be kept as a complete discovery.
+      if ((a.pending ?? 0) > 0) forget();
       _found[key] = (at: at, copies: a.streams);
       changes.value++;
       if (test) _testOnce(key, answer, movie, ep);

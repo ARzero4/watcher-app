@@ -31,22 +31,22 @@ import 'widgets.dart';
 const _speed = 26.0; // px per second
 const _gap = 20.0;
 const _trailScale = 10;
-const _trailSmear = 1.6;
+const _trailSmear = 1.08;
 // Behind each poster, copies of it fading away, as the trail left by a shelf moving at its own
 // speed for a few seconds: each [_trailStep] further back and [_trailFade] as strong.
-const _trailCopies = 14;
-const _trailStep = 20.0;
-const _trailFade = 0.87;
-const _trailInk = 0.7;
-const _trailBlur = 56.0;
+const _trailCopies = 4;
+const _trailStep = 10.0;
+const _trailFade = 0.58;
+const _trailInk = 0.65;
+const _trailBlur = 22.0;
 // How far the blur carries a poster's colour (two and a half times its spread), past which
 // nothing of it shows. A trail's band reaches this far past what may come into view, so the
 // band's own end, blurred out into nothing, never slides into sight.
 const _trailReach = _trailBlur * 2.5;
 // How far a moving shelf's trail may slide, in cards' steps, before it's drawn again.
 const _trailRoom = 1.5;
-const _trailSaturate = 1.6;
-const _trailOpacity = 0.75;
+const _trailSaturate = 1.12;
+const _trailOpacity = 0.42;
 const _dwell = Duration(milliseconds: 450);
 const _handRest = Duration(seconds: 2);
 const _flingFade = 0.325; // seconds
@@ -192,6 +192,7 @@ class Trail extends ChangeNotifier {
     int direction = 1,
     double pad = 0,
     double room = 0,
+    bool still = false,
   }) {
     if (gone) return;
     final w = max(1, (size.width / _trailScale).round());
@@ -204,17 +205,17 @@ class Trail extends ChangeNotifier {
     canvas.saveLayer(
       bounds,
       Paint()
-        ..color = const Color.fromRGBO(0, 0, 0, _trailOpacity)
+        ..color = Color.fromRGBO(0, 0, 0, still ? 0.34 : _trailOpacity)
         ..imageFilter = ui.ImageFilter.compose(
           outer: ui.ImageFilter.blur(
-            sigmaX: _trailBlur / _trailScale,
-            sigmaY: _trailBlur / _trailScale,
+            sigmaX: (still ? 16.0 : _trailBlur) / _trailScale,
+            sigmaY: (still ? 16.0 : _trailBlur) / _trailScale,
           ),
           inner: saturate(_trailSaturate),
         ),
     );
     final ink = Paint()..filterQuality = FilterQuality.low;
-    for (var k = _trailCopies - 1; k >= 0; k--) {
+    for (var k = (still ? 1 : _trailCopies) - 1; k >= 0; k--) {
       ink.color = Color.fromRGBO(255, 255, 255, _trailInk * pow(_trailFade, k));
       for (final (poster, rect) in posters) {
         final back = rect.shift(Offset(direction * k * _trailStep, 0));
@@ -1605,7 +1606,7 @@ class _StillTrailState extends State<StillTrail> {
     // Wide enough to slide as far as the row scrolls, and for the smear past its last card.
     final pad =
         step +
-        _trailCopies * _trailStep +
+        _trailReach +
         (scroll != null && scroll.hasContentDimensions ? scroll.maxScrollExtent : 0.0);
     final list = <(ui.Image, Rect)>[];
     for (final (slug, rect) in cards) {
@@ -1617,12 +1618,12 @@ class _StillTrailState extends State<StillTrail> {
         Rect.fromLTWH(
           rect.left - scrolled + pad,
           rect.top + height * trailAbove,
-          w * _trailSmear,
+          w,
           w * 1.5,
         ),
       ));
     }
-    trail.draw(Size(width + 2 * pad, height * trailTall), list, pad: pad);
+    trail.draw(Size(width + 2 * pad, height * trailTall), list, pad: pad, still: true);
   }
 
   // The row scrolled by a finger, a wheel or the keyboard: the trail goes with its cards.

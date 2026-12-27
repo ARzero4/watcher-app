@@ -284,6 +284,7 @@ class WatchPageState extends State<WatchPage> {
   // On a phone, the sharpest Auto moves to: the screen's own height (720p under Data Saver). A
   // computer may go sharper.
   int? get sharpest {
+    if (maximumQuality && !dataSaverNow()) return null;
     if (Decoders.here == null) return dataSaverNow() ? saverHeight : null;
     final screen = viewing.screen;
     return screen == null ? null : max(720, screen);
@@ -322,13 +323,9 @@ class WatchPageState extends State<WatchPage> {
     // A 0 while stopped to load is a real reading (the copy isn't coming); otherwise a 0 is the
     // player's store being full, and the last reading stands.
     if (seen > 0 || waitingSince != null) arriving = seen;
-    // The lane fetching as hard as it can (every connection busy) and still short of what it
-    // holds ahead: that is the line's own speed now, which may be lower than it was.
-    if (throughLane && Lane.shared.flatOut) {
-      app.netSpeed.flatOut(seen);
-    } else {
-      app.netSpeed.saw(seen);
-    }
+    // Saturating one origin's allowed connections is not saturating the network.
+    // Playback throughput is only a lower bound on available internet capacity.
+    app.netSpeed.saw(seen);
   }
 
   // Whether the copy playing comes through the fast lane, and its count of bytes when the speed
@@ -353,6 +350,7 @@ class WatchPageState extends State<WatchPage> {
 
   // Auto quality, on for every film: a copy chosen by hand is for this film only.
   bool autoQuality = true;
+  bool maximumQuality = false;
 
   // How the film is doing (health.dart): the time to its first picture, its stops to load, and
   // the light by the health line.
@@ -391,7 +389,10 @@ class WatchPageState extends State<WatchPage> {
       final wasShown = loadingShown || stalled.value;
       _lastTime = now;
       _timeMovedAt = DateTime.now();
-      if (stalled.value) stalled.value = false;
+      if (stalled.value) {
+        stalled.value = false;
+        onBuffering(false);
+      }
       if (wasShown) setState(() {});
     }
     // A copy is under way once its time moves, even when its length never said so: the length can
@@ -626,7 +627,7 @@ class WatchPageState extends State<WatchPage> {
     loads++;
     opening = false;
     unawaited(engine.set('mute', 'no'));
-    notReady.add(failed.url);
+    retryLater(failed.url);
     // Nothing of the failed copy goes on: its torrent's watch (which would judge the copy playing
     // by the failed torrent's speed, and later leave it as "too slow"), its torrent, and what the
     // copy playing had before the load is put back.
@@ -686,8 +687,22 @@ class WatchPageState extends State<WatchPage> {
     onBuffering(now);
   }
 
+  Timer? _downloadPressureTimer;
+  bool _downloadPressure = false;
+
+  void _prioritizePlayback(bool waiting) {
+    _downloadPressureTimer?.cancel();
+    if (waiting == _downloadPressure) return;
+    _downloadPressureTimer = Timer(Duration(seconds: waiting ? 3 : 5), () {
+      if (!mounted) return;
+      _downloadPressure = waiting;
+      app.downloads.setPlaybackPressure(this, waiting);
+    });
+  }
+
   void onBuffering(bool waiting) {
     health.waiting(waiting);
+    _prioritizePlayback(waiting && stream?.addon != 'This device' && opened == null);
     if (!started) return;
     final now = DateTime.now();
     if (waiting) {
@@ -760,7 +775,7 @@ class WatchPageState extends State<WatchPage> {
     waits.removeWhere((t) => now.difference(t) > const Duration(minutes: 2));
     // Waits since the last move are the copy playing now's (load clears them): two of them go
     // down at once, however soon after that move.
-    if (now.difference(lastMove) < const Duration(seconds: 45) &&
+    if (now.difference(lastMove) < Duration(seconds: maximumQuality ? 20 : 45) &&
         waits.length < Moves.badStart) {
       return;
     }
@@ -771,7 +786,7 @@ class WatchPageState extends State<WatchPage> {
     // Moving copy stays rare (tester.dart's Moves): not with plenty loaded, not soon after the
     // copy started or after the last move. A film stopped to load is the exception.
     // Two stops in a copy's first minute and a half: down at once (Moves.badStart).
-    if (!stuck &&
+    if (struggling && !stuck &&
         !keepingUp.moves.may(
           ahead: loadedAhead,
           forSpeed: struggling,
@@ -811,6 +826,7 @@ class WatchPageState extends State<WatchPage> {
         struggling: true,
         most: sharpest,
         hostOf: hostSpeedOf,
+        measuredNeed: (x) => app.tester.of(x.url)?.need,
       );
     } else {
       // Up on the faster of what this film brings in and the line's speed (climbSpeed): with
@@ -821,13 +837,13 @@ class WatchPageState extends State<WatchPage> {
       final left = player.state.duration - player.state.position;
       if (speed == null ||
           !playing ||
-          now.difference(lastMove) < const Duration(seconds: 90) ||
-          now.difference(lastDown) < const Duration(minutes: 4) ||
-          left < const Duration(minutes: 5)) {
+          now.difference(lastMove) < Duration(seconds: maximumQuality ? 25 : 60) ||
+          now.difference(lastDown) < Duration(seconds: maximumQuality ? 90 : 180) ||
+          left < const Duration(seconds: 60)) {
         return;
       }
       final loaded = await readAhead() ?? 0;
-      if (loaded < 30 || !mounted) return;
+      if (loaded < (maximumQuality ? 15 : 25) || !mounted) return;
       // Straight to the sharpest copy this speed carries, not a size at a time; only to one that
       // can be proven before the film moves (moveWhenReady): a web file fetched ahead, or a
       // torrent the helper found working. Until its own test says it plays, the copies Auto could
@@ -836,7 +852,7 @@ class WatchPageState extends State<WatchPage> {
         [
           for (final c in copies)
             if (c == here ||
-                (fetchableAhead(c.$1) && !notReady.contains(c.$1.url)))
+                (fetchableAhead(c.$1) && !notReadyNow(c.$1.url)))
               c,
           ...torrentCopies(),
         ],
@@ -845,6 +861,8 @@ class WatchPageState extends State<WatchPage> {
         minutes: minutes,
         most: sharpest,
         hostOf: hostSpeedOf,
+        measuredNeed: (x) => app.tester.of(x.url)?.need,
+        preferHeight: maximumQuality && !dataSaverNow(),
         proven: (x) =>
             x.kind == 'torrent' ||
             startsWell(
@@ -957,11 +975,11 @@ class WatchPageState extends State<WatchPage> {
   // (after those there, in its own best order). The opening goes on as it was; a copy that won't
   // start moves on to them, and once the film plays Auto can move up to a better one, proven
   // first (stepUpCopies). Not offline, or for a copy picked by hand or on this device.
-  static const _moreFor = 5;
+  static const _moreFor = 15;
 
   Future<void> askMore() async {
     final m = movie;
-    if (m == null || params['pick'] != null || app.offline.value) return;
+    if (m == null || app.offline.value || answer?.pending == 0) return;
     for (var i = 0; i < _moreFor; i++) {
       await Future<void>.delayed(const Duration(seconds: 1));
       if (!mounted || movie != m) return;
@@ -978,9 +996,11 @@ class WatchPageState extends State<WatchPage> {
         ))
           if (!known.contains(x.url)) x,
       ];
-      if (fresh.isEmpty) continue;
-      setState(() => order = [...order, ...fresh]);
-      checkAll();
+      if (fresh.isNotEmpty) {
+        setState(() => order = [...order, ...fresh]);
+        checkAll();
+      }
+      if (found.pending == 0) break;
     }
   }
 
@@ -1096,7 +1116,7 @@ class WatchPageState extends State<WatchPage> {
         if (x.kind == 'torrent' &&
             x.playsHere &&
             !broken.contains(x.url) &&
-            !notReady.contains(x.url))
+            !notReadyNow(x.url))
           if (StreamInfo.of(x) case final info
               when (decodes?.call(info) ?? true) &&
                   (language.isEmpty ||
@@ -1107,11 +1127,22 @@ class WatchPageState extends State<WatchPage> {
     ];
   }
 
-  // Copies that didn't get ready when the film would have moved to them: not moved to again.
-  final notReady = <String>{};
+  // Temporary warm/switch failures cool down, then can be tried again.
+  final notReady = <String, DateTime>{};
+
+  bool notReadyNow(String url) {
+    final until = notReady[url];
+    if (until == null) return false;
+    if (DateTime.now().isBefore(until)) return true;
+    notReady.remove(url);
+    return false;
+  }
+
+  void retryLater(String url) =>
+      notReady[url] = DateTime.now().add(const Duration(seconds: 90));
 
   static bool fetchableAhead(s.Stream x) =>
-      x.kind == 'file' &&
+      (x.kind == 'file' || x.kind == 'hls' || x.kind == 'dash') &&
       x.url.startsWith('http') &&
       !x.live &&
       x.addon != 'This device';
@@ -1134,16 +1165,16 @@ class WatchPageState extends State<WatchPage> {
       // lane's warm) is switched to: one that wouldn't play is never handed the film, and the one
       // playing goes on. A copy that can't be fetched ahead (a playlist, a torrent, a live
       // stream) isn't switched to mid-film at all.
-      if (notReady.contains(target.url)) return;
+      if (notReadyNow(target.url)) return;
       if (target.kind == 'torrent') {
         if (!await torrentWorks(target)) {
-          notReady.add(target.url);
+          retryLater(target.url);
           return;
         }
       } else if (!fetchableAhead(target)) {
         if (!down) return;
       } else if (!await laneReady(target)) {
-        notReady.add(target.url);
+        retryLater(target.url);
         return;
       }
       // Something else may have changed while it got ready; then what was fetched is let go.
@@ -1173,6 +1204,20 @@ class WatchPageState extends State<WatchPage> {
     final ahead = player.state.position.inMilliseconds + 8000;
     final minutes = viewing.minutes ?? 0;
     final bytes = StreamInfo.of(target).bytes;
+    if (target.kind == 'hls' || target.kind == 'dash') {
+      final speed = app.netSpeed.value;
+      final ready = await Lane.shared.warmHls(
+        target.url, target.headers,
+        hint: StreamHint(
+          bitsPerSecond: speed == null ? null : (speed * 8).round(),
+          height: maximumQuality && !dataSaverNow() ? null : viewing.screen,
+          languages: prefs.trackLanguages,
+          start: player.state.position,
+        ),
+      );
+      if (!ready) Lane.shared.unwarm(target.url);
+      return ready;
+    }
     final ready = await Lane.shared.warm(
       target.url,
       target.headers,
@@ -1213,7 +1258,7 @@ class WatchPageState extends State<WatchPage> {
   // within what one film may spend on tests. The film never waits on them, and nothing is tested
   // while a copy opens: they share its line. Each test reads what its copy's need calls for.
   // Where data costs (mobile data, a phone's hotspot, Data Saver), a sixth of that.
-  int testBudget = (meteredNow() ? 4 : 24) * 1024 * 1024;
+  int testBudget = (meteredNow() ? 4 : (Platform.isAndroid ? 24 : 48)) * 1024 * 1024;
 
   // One round of tests at a time: each spends what's left of the budget before the one before
   // has taken off its own.
@@ -1249,6 +1294,11 @@ class WatchPageState extends State<WatchPage> {
       metered: meteredNow(),
     );
     testBudget -= spent;
+    // Even a probe sharing the active film is evidence of at least this much capacity.
+    for (final x in next) {
+      final speed = app.tester.of(x.url)?.speed;
+      if (speed != null) app.netSpeed.saw(speed);
+    }
   }
 
   // While a film plays under Auto: when what's loaded ahead keeps shrinking and the copy arrives
@@ -1350,6 +1400,7 @@ class WatchPageState extends State<WatchPage> {
     save();
     arriving = 0;
     waitingSince = null;
+    _prioritizePlayback(false);
     dropsBefore = -1;
     heavyReadings = 0;
     setState(() => at = i);
@@ -2514,6 +2565,7 @@ class WatchPageState extends State<WatchPage> {
         ],
         // The subtitles saved with the download come first, so it plays with them offline.
         subtitles: [...local.savedSubtitles, ...found.subtitles],
+        pending: found.pending,
       );
     }
     await Decoders.load();
@@ -2808,16 +2860,20 @@ class WatchPageState extends State<WatchPage> {
                       info.languages.intersection(language).isNotEmpty))
             (x, info),
     ];
-    return upCopies(
-      [
-        for (final c in web)
-          if (fetchableAhead(c.$1) && !notReady.contains(c.$1.url)) c,
-      ],
-      playing,
-      speed: speed,
-      minutes: minutes,
-      most: sharpest,
-    );
+    final available = [for (final c in web)
+      if (fetchableAhead(c.$1) && !notReadyNow(c.$1.url)) c];
+    final fitting = upCopies(available, playing, speed: speed, minutes: minutes,
+      most: sharpest, measuredNeed: (x) => app.tester.of(x.url)?.need);
+    // Explore at most two unknown sharper candidates when playback has spare buffer.
+    // This breaks the loop where an unmeasured source cannot be tested because the current
+    // source is slow. Metered links and Data Saver keep the original bounded behavior.
+    if (loadedAhead < 15 || meteredNow() || dataSaverNow()) return fitting;
+    final explore = available.where((c) =>
+      (c.$2.height ?? 0) > (playing.height ?? 0) &&
+      (sharpest == null || c.$2.height! <= sharpest!) &&
+      app.tester.of(c.$1.url)?.speed == null && !fitting.contains(c.$1)).toList()
+      ..sort((a,b) => (b.$2.height ?? 0).compareTo(a.$2.height ?? 0));
+    return [...fitting, ...explore.take(maximumQuality ? 2 : 1).map((c) => c.$1)];
   }
 
   // Checks under way on each debrid account, or address whose links' landing isn't known yet.
@@ -2899,6 +2955,7 @@ class WatchPageState extends State<WatchPage> {
     switchingCopy = switching;
     // Waiting on the copy before says nothing about this one; how it played goes to its host.
     waitingSince = null;
+    _prioritizePlayback(false);
     waits.clear();
     throughLane = false;
     feedHealth();
@@ -3198,8 +3255,8 @@ class WatchPageState extends State<WatchPage> {
         headers,
         hint: StreamHint(
           bitsPerSecond: speed == null ? null : (speed * 8).round(),
-          // The screen's height, no more than 720p under Data Saver.
-          height: viewing.screen,
+          // Maximum quality can exceed the screen; Data Saver still wins.
+          height: maximumQuality && !dataSaverNow() ? null : viewing.screen,
           languages: prefs.trackLanguages,
           start: startAt,
         ),
@@ -4689,6 +4746,7 @@ class WatchPageState extends State<WatchPage> {
   // over Auto) rather than opening again.
   void choose(int i) {
     autoQuality = false;
+    maximumQuality = false;
     setState(() => tab = '');
     if (i == at && started && !broken.contains(stream?.url)) return;
     // Chosen by hand, a copy gets a real try, however it did before: what was held against it
@@ -4704,8 +4762,11 @@ class WatchPageState extends State<WatchPage> {
   }
 
   // Auto turned on: straight to the copy this connection suits, then it keeps watching.
-  void chooseAuto() {
+  void chooseMaximumQuality() => chooseAuto(maximum: true);
+
+  void chooseAuto({bool maximum = false}) {
     autoQuality = true;
+    maximumQuality = maximum && !dataSaverNow();
     setState(() => tab = '');
     final current = stream,
         minutes = viewing.minutes,
@@ -4719,8 +4780,13 @@ class WatchPageState extends State<WatchPage> {
       minutes,
       most: sharpest,
       hostOf: hostSpeedOf,
+      measuredNeed: (x) => app.tester.of(x.url)?.need,
+      preferHeight: maximumQuality,
     );
-    if (target == null || target == current) return;
+    if (target == null || target == current) {
+      unawaited(testAhead());
+      return;
+    }
     lastMove = DateTime.now();
     unawaited(moveWhenReady(target));
   }
@@ -6967,6 +7033,8 @@ class WatchPageState extends State<WatchPage> {
     unawaited(app.flushSync());
     healthRead.dispose();
     stallTimer?.cancel();
+    _downloadPressureTimer?.cancel();
+    if (_downloadPressure) app.downloads.setPlaybackPressure(this, false);
     stalled.dispose();
     for (final s in _engineSubs) {
       unawaited(s.cancel());
