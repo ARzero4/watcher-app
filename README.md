@@ -1,17 +1,37 @@
-# watcher
+# Watcher
 
-A new Flutter project.
+A cross-platform Flutter media player and library application with a native player, Rust helper and Node.js service.
 
-## Getting Started
+**Status:** active development. Community releases and independent setup are still being prepared.
 
-This project is a starting point for a Flutter application.
+## Development
 
-A few resources to get you started if this is your first Flutter project:
+See the [contribution guide](CONTRIBUTING.md), [Android notes](docs/android.md), [Linux notes](docs/linux.md) and [CI checks](.github/workflows/check.yml).
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+```sh
+flutter pub get
+flutter analyze
+flutter test
+```
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+Some tests require a local service. Use synthetic or authorized media and local test accounts; never production credentials.
+
+## Project structure
+
+| Directory | Purpose |
+| --- | --- |
+| `lib/player/` | Playback, streams, subtitles and synchronization |
+| `lib/data/`, `lib/browse/`, `lib/home/` | Library and navigation |
+| `lib/downloads/` | Downloads |
+| `torrent/` | Rust helper |
+| `server/` | Local service |
+| `engine/`, `tool/` | Native dependencies and packaging |
+| `test/`, `integration_test/` | Automated checks |
+
+## Contributing
+
+[Development guide](CONTRIBUTING.md) · [Roadmap](docs/COMMUNITY_ROADMAP.md) · [Security](SECURITY.md)
+
+## License
+
+Proposed for original code: [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), subject to [third-party review](THIRD_PARTY.md). Vendor code and assets retain their own terms.
