@@ -114,7 +114,7 @@ void main() {
                     watched: false,
                     part: null,
                     episode: (season: '15', episode: '19'),
-                    added: DateTime(2026, 11, 3),
+                    added: DateTime(DateTime.now().year, 11, 3),
                   ),
                   onTap: () {},
                 ),
