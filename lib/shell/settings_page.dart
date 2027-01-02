@@ -35,6 +35,7 @@ import '../player/join_room.dart' show showJoinRoom;
 import '../player/net_speed.dart' show dataSaverOn, network;
 import '../player/player_menu.dart' show LastInput;
 import '../player/prefs.dart' show PlayerPrefs, introChoices, skipChoices;
+import '../player/torrents.dart';
 import '../player/sound_order.dart' show soundFirstChoices;
 import 'account_card.dart';
 import 'controls_page.dart' show controlsHere, controlsSummary;
@@ -686,10 +687,12 @@ List<Widget> watchingRows(BuildContext context, SettingsData d) {
 // opens here), and what may use mobile data (phones). While Android's Data Saver is on for
 // Watcher, a line says so and what Watcher does about it.
 List<Widget> dataRows(BuildContext context, SettingsData d) {
+  final prefs = d.prefs;
   final saver = network.value.dataSaver;
   final phone = Platform.isAndroid && !onTv;
   final downloads = d.downloads;
   final own = downloads.folder.isEmpty;
+  final morePeers = prefs.get<bool>('morePeers');
   return [
     // A computer picks any folder with its own picker. An Android phone chooses between
     // Watcher's own storage and a folder picked with Android's; a TV has no picker, so it only
@@ -722,6 +725,17 @@ List<Widget> dataRows(BuildContext context, SettingsData d) {
               ),
             )
           : null,
+    ),
+    SettingsRow(
+      icon: Icons.hub_outlined,
+      title: 'More torrent peers',
+      value: 'Public torrents only; trackers see your IP and torrent ID',
+      on: morePeers,
+      onTap: () {
+        final enabled = !morePeers;
+        prefs.set({'morePeers': enabled});
+        Torrents.morePeers = enabled;
+      },
     ),
     if (phone) ...[
       SettingsRow(

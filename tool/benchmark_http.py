@@ -16,6 +16,7 @@ MIB = 1024 * 1024
 
 class Synthetic(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
     def log_message(self, *_):
         pass
 
@@ -45,6 +46,11 @@ class Synthetic(http.server.BaseHTTPRequestHandler):
                     time.sleep(max(0, sent / self.server.rate - (time.monotonic() - start)))
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+
+class SyntheticServer(http.server.ThreadingHTTPServer):
+    # The benchmark supports 16 workers; the default listen backlog is smaller.
+    request_queue_size = 64
 
 
 def run(curl, url, protocol, workers, length, timeout):
@@ -129,7 +135,7 @@ def main():
     length = args.mib * MIB
     server = None
     if not args.url:
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Synthetic)
+        server = SyntheticServer(("127.0.0.1", 0), Synthetic)
         server.daemon_threads = True
         server.length = length
         server.rate = args.cap_mib_s * MIB

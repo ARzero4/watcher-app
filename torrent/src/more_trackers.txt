@@ -1,0 +1,12 @@
+# Additional public trackers for the opt-in More torrent peers setting.
+# Snapshot from ngosang/trackerslist trackers_best; contacted only for public torrents.
+udp://tracker.theoks.net:6969/announce
+udp://tracker2.dler.org:80/announce
+http://tracker.dler.com:6969/announce
+udp://tracker.startwork.cv:1337/announce
+udp://tracker.corpscorp.online:80/announce
+udp://tracker.t-rb.org:6969/announce
+udp://tracker.ixuexi.click:6969/announce
+udp://tracker.edkj.club:6969/announce
+https://tracker.aburaya.live:443/announce
+https://track3r.site:443/announce

@@ -4,9 +4,12 @@
 
 - Stream discovery exposes the number of unfinished add-ons. Continue discovery after the first result, preserve an explicit selection, and avoid caching partial results as complete. HTTP and torrent source metadata (filename and size) is preserved for ranking.
 - Separate measured source throughput from connection capacity: an origin that cannot fill the connection is not evidence the connection is slow. Probe distinct origins within a bounded budget; avoid treating a budget-limited sample as a definitive source rating. Respect metered connections.
-- Auto can retry candidates after a cooldown, test playlist sources and use measured playlist bitrate. Maximum quality explicitly favors higher resolution, while Data Saver and decoder compatibility remain safeguards. Confirm readiness before switching.
+- Auto is the only quality mode. It favors the sharpest sustainable copy the device can decode, keeps Data Saver safeguards, refreshes source discovery every five minutes during playback, and confirms readiness before switching. Candidate checks repeat as speed and sources change; their bounded budget refills every five minutes (12 MiB on desktop, 6 MiB on Android, 1 MiB on metered networks) so a long session can keep assessing later finds without unbounded probing. After a short recovery following a move, it can climb again with 15 seconds buffered.
+- The active torrent is eligible for Auto adaptation as well as web copies. Alternative torrents still have to pass a peer-speed and warm-start check before a switch.
+- While the player head is visible, keep the existing loaded-ahead / arriving-speed health line visible even when playback is healthy. Keep the timeline's existing loaded segment visible.
 - FastLane retries transient plateaus, groups adjacent ranges away from playback demand, and bounds queued disk writes. HLS does not permanently stop increasing concurrency merely because one window was slow.
 - Torrent requests can grow from the existing 128-block default for proven fast peers, bounded by peer advertisement and desktop/mobile configuration. Keep streaming piece deadlines, verification, outbound-only networking and no upload. Android gets lower disk concurrency.
+- More torrent peers is an opt-in set of additional public trackers, applied only to public torrents. Trackers can see the device's public IP and torrent infohash; private torrents, inbound connections, router forwarding and uploading remain excluded.
 - Static poster shelves use a single close glow; animated shelves use a shorter, softer trail.
 
 ## Validation and deployment
@@ -29,7 +32,7 @@ On authorized synthetic files / public test torrents, test 10, 50, 100, 300, 100
 - For HTTP an unrestricted range-capable origin, aim for at least 90% of the same-device native HTTP baseline with adequate demand; never force saturation when the playback buffer is full.
 - Test 206/Content-Range correctness, ignored Range (200), HTTPS redirects within policy, 429/503 Retry-After, expiring tokens, HLS/DASH manifest and audio variants, seeks while prefetching and cancellation.
 - Test fast/slow advertised peers and mixed swarms, hash verification, piece deadlines, no upload, disconnects and Android storage pressure. Compare verified useful throughput with an equivalent outbound-only configuration, not a seeding client.
-- Test slow 4K provider beside fast 720p provider; late 1080p/4K results must appear, manual choice must not change, maximum mode must upgrade only once a source is ready, and Data Saver remains capped.
+- Test slow 4K provider beside fast 720p provider; late 1080p/4K results must appear during healthy playback, Auto must upgrade only once a source is ready, and Data Saver remains capped.
 - No regression in baseline startup/rebuffers; no out-of-memory, unbounded prefetch or rate-limit escalation. Exact thresholds should be established with baseline measurements before release.
 
 ## Further optimization (benchmark before shipping)

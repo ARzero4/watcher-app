@@ -7,6 +7,7 @@
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:watcher/player/auto_probe_budget.dart';
 import 'package:watcher/player/stream_info.dart';
 import 'package:watcher/player/streams.dart';
 
@@ -60,9 +61,9 @@ List<String> _watch({
     arriving = fetched / 5;
     fetched = 0;
     lineSeen = max(lineSeen, arriving);
-    // Auto's check (watch_page.dart's adapt): not within 90 s of a move, and only with a good
-    // stretch loaded.
-    if (t - lastMove < 90 || ahead < 30) continue;
+    // Auto's check (watch_page.dart's adapt): allow a short recovery after a move and require
+    // enough ahead to prove a switch without risking the playing copy.
+    if (t - lastMove < 30 || ahead < 15) continue;
     final speed = lineCounts ? climbSpeed(arriving: arriving, line: lineSeen) : arriving;
     final (move, testFirst) = climbTarget(
       _copies,
@@ -92,6 +93,54 @@ List<String> _watch({
 }
 
 void main() {
+  test(
+    'Auto keeps a bounded probe budget replenished for newly found copies',
+    () {
+      const mb = 1024 * 1024;
+      final at = DateTime(2027);
+      final budget = AutoProbeBudget(initial: 48 * mb, now: at);
+
+      budget.spend(48 * mb);
+      expect(budget.available, 0);
+
+      budget.update(
+        now: at.add(const Duration(minutes: 4)),
+        maximum: 48 * mb,
+        refill: 4 * mb,
+      );
+      expect(budget.available, 0);
+
+      budget.update(
+        now: at.add(const Duration(minutes: 10)),
+        maximum: 48 * mb,
+        refill: 12 * mb,
+      );
+      expect(budget.available, 24 * mb);
+
+      budget.update(
+        now: at.add(const Duration(minutes: 70)),
+        maximum: 48 * mb,
+        refill: 12 * mb,
+      );
+      expect(budget.available, 48 * mb);
+
+      budget.update(
+        now: at.add(const Duration(minutes: 71)),
+        maximum: 4 * mb,
+        refill: mb,
+      );
+      expect(budget.available, 4 * mb);
+
+      budget.spend(4 * mb);
+      budget.update(
+        now: at.add(const Duration(minutes: 76)),
+        maximum: 4 * mb,
+        refill: mb,
+      );
+      expect(budget.available, mb);
+    },
+  );
+
   test('a higher quality playlist can be considered once its measured need is known', () {
     final playlist = Stream({'url': 'https://h.example/4k.m3u8', 'name': '4K', 'kind': 'hls'});
     final copies = [_copies.first, (playlist, StreamInfo.of(playlist))];
@@ -103,12 +152,36 @@ void main() {
     expect(move, playlist);
   });
 
-  test('maximum quality prefers a sharper sustainable encode over a larger file', () {
+  test('Auto prefers a sharper sustainable encode over a larger file', () {
     final copies = [_copy('1080p', 10 * _gb), _copy('2160p', 6 * _gb)];
     final (move, _) = climbTarget(copies, copies.first, speed: 10e6,
       minutes: _minutes, proven: (_) => true, preferHeight: true);
     expect(move, copies.last.$1);
   });
+
+  test(
+    'Auto can climb from a playing torrent to a sharper sustainable stream',
+    () {
+      final torrent = Stream({
+        'url': 'magnet:?xt=urn:btih:720p',
+        'name': 'Film 720p',
+        'kind': 'torrent',
+        'size': _gb,
+      });
+      final web = _copy('2160p', 30 * _gb);
+      final playing = (torrent, StreamInfo.of(torrent));
+      final (move, testFirst) = climbTarget(
+        [playing, web],
+        playing,
+        speed: 50e6,
+        minutes: _minutes,
+        proven: (_) => true,
+        preferHeight: true,
+      );
+      expect(move, web.$1);
+      expect(testFirst, isFalse);
+    },
+  );
   test('on a fast line a film that starts at 720p moves up to what the line carries', () {
     // 3 MB/s carries 1080p (0.67 MB/s) with room, not 2160p (5 MB/s).
     expect(_watch(line: 3e6), ['720p', '1080p']);

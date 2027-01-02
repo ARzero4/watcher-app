@@ -384,8 +384,8 @@ double? needFor(StreamInfo i, int? minutes) {
 
 // Auto quality: the copy this connection can play without pausing. The sharpest whose bitrate
 // leaves a fifth of the speed spare; when none does, the lightest. Copies with no size known
-// can't be weighed and are left out. On a phone, [most] is its screen's height: copies sharper
-// than that are left out too, as the screen can't show the difference, while there are others.
+// can't be weighed and are left out. [most], when set, is the caller's height ceiling (for
+// example, Data Saver); sharper copies are left out when there are others within it.
 //
 // [hostOf]: how fast a copy's host is known to bring it (bytes a second), when known. Such a copy
 // comes at no more than that and the line's [speed], and fits only with its bitrate within that
@@ -498,8 +498,8 @@ double climbSpeed({required double arriving, double? line}) => max(arriving, lin
 
 // The copies Auto could move up to from [playing]: any sharper one whose bitrate [speed] (bytes a
 // second) carries without pausing ([playsAt]), sharpest first (then the larger file), so Auto goes
-// straight to the best the connection carries rather than a size at a time. None past [most] (a
-// phone's screen) or with a size not known. Only these are checked while a film plays.
+// straight to the best the connection carries rather than a size at a time. None past [most] or
+// with a size not known. Only these are checked while a film plays.
 List<Stream> upCopies(
   List<(Stream, StreamInfo)> copies,
   StreamInfo playing, {

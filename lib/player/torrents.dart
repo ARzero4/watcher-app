@@ -22,6 +22,8 @@ class Torrents {
   final _http = HttpClient()..connectionTimeout = const Duration(seconds: 5);
   static Future<Torrents?>? _started;
   static List<String>? _sites;
+  // Extra public trackers are an explicit choice; the helper ignores this for private torrents.
+  static bool morePeers = false;
 
   // The sites the admin approved for .torrent files, from the service. Until it answers, the
   // helper keeps to the ones Watcher starts with. A helper already running is told at once.
@@ -269,6 +271,7 @@ class Torrents {
       '/open',
       {
         'src': torrentUrl,
+        'more': morePeers ? '1' : '0',
         if (file != null) 'file': '$file',
         if (keep) 'keep': '1',
         if (minutes != null && minutes > 0) 'minutes': '$minutes',
@@ -340,6 +343,7 @@ class Torrents {
       {
         'src': torrentUrl,
         'wait': '$wait',
+        'more': morePeers ? '1' : '0',
         if (warm) 'warm': '1',
         if (warm && file != null) 'file': '$file',
         if (warm && minutes != null && minutes > 0) 'minutes': '$minutes',

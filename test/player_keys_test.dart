@@ -3,6 +3,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:watcher/player/player_menu.dart' show playerKeys;
 import 'package:watcher/player/watch_page.dart' show WatchPageState;
 
 void main() {
@@ -31,6 +32,17 @@ void main() {
     ]) {
       expect(WatchPageState.leavesKey(key), isFalse, reason: key.debugName);
     }
+  });
+
+  test('V cycles audio tracks on a computer only', () {
+    expect(WatchPageState.cyclesSoundTrackKey(LogicalKeyboardKey.keyV, computer: true), isTrue);
+    expect(WatchPageState.cyclesSoundTrackKey(LogicalKeyboardKey.keyV, computer: false), isFalse);
+    expect(
+      WatchPageState.cyclesSoundTrackKey(LogicalKeyboardKey.mediaAudioTrack, computer: false),
+      isTrue,
+    );
+    expect(playerKeys, contains(('C', 'Subtitles on or off')));
+    expect(playerKeys, contains(('V', 'Next audio track')));
   });
 
   test('the countdown stands still out of sight, unless the sound goes on there', () {

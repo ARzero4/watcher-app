@@ -84,6 +84,7 @@ const USE_DHT: bool = true;
 const OPEN_TO_NETWORK: bool = false;
 // Public trackers added to every torrent that isn't private, built in (src/trackers.txt).
 const TRACKERS: &str = include_str!("trackers.txt");
+const MORE_TRACKERS: &str = include_str!("more_trackers.txt");
 
 // How long a torrent's description (a magnet's metadata from its peers, or a .torrent) may take,
 // and a torrent to get going once added.
@@ -153,6 +154,22 @@ fn default_trackers() -> HashSet<reqwest::Url> {
         .filter(|l| ["udp://", "http://", "https://"].iter().any(|s| l.starts_with(s)))
         .filter_map(|l| reqwest::Url::parse(l).ok())
         .collect()
+}
+
+fn additional_trackers() -> Vec<String> {
+    MORE_TRACKERS
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| reqwest::Url::parse(line).ok().map(|_| line.to_string()))
+        .collect()
+}
+
+fn extra_trackers(enabled: bool, private: bool) -> Option<Vec<String>> {
+    if !enabled || private {
+        return None;
+    }
+    Some(additional_trackers())
 }
 
 // A film's bitrate in bytes a second, from its size and length.
@@ -888,7 +905,13 @@ impl Open {
     //
     // [warm]: the film's first and last bytes, and where it starts playing, are fetched too, and
     // its peers kept rather than let go once counted, for a Play soon after.
-    async fn peek(self: &Arc<Self>, src: &str, wait: Duration, warm: Option<Warm>) -> anyhow::Result<String> {
+    async fn peek(
+        self: &Arc<Self>,
+        src: &str,
+        wait: Duration,
+        more_peers: bool,
+        warm: Option<Warm>,
+    ) -> anyhow::Result<String> {
         let list = self.list(src).await?;
         if !names_ok(&list) {
             return Err(Lasting::BadName.into());
@@ -902,6 +925,7 @@ impl Open {
                     only_files: Some(Vec::new()),
                     sub_folder: Some(list.info_hash.as_string()),
                     peer_opts: Some(peer_options()),
+                    trackers: extra_trackers(more_peers, list.info.info().private),
                     ..Default::default()
                 }),
             )
@@ -1010,6 +1034,7 @@ impl Open {
         src: &str,
         wanted: Option<usize>,
         keep: bool,
+        more_peers: bool,
         minutes: Option<usize>,
         at: Option<f64>,
     ) -> anyhow::Result<String> {
@@ -1021,6 +1046,7 @@ impl Open {
         let file = pick(&names, wanted).ok_or(Lasting::NoFilm)?;
         let (name, len) = names.swap_remove(file);
         let rate = bitrate(len, minutes);
+        let trackers = extra_trackers(more_peers, list.info.info().private);
         // A torrent already here (another episode of the same pack, or the film a download is
         // fetching) comes back as it is; its files are brought in line below. Each torrent has a
         // folder of its own, so two films of the same name never share a file.
@@ -1033,6 +1059,7 @@ impl Open {
                     overwrite: true,
                     sub_folder: Some(list.info_hash.as_string()),
                     peer_opts: Some(peer_options()),
+                    trackers,
                     ..Default::default()
                 }),
             )
@@ -1598,7 +1625,7 @@ async fn handle(open: Arc<Open>, mut socket: TcpStream) -> anyhow::Result<()> {
             return reply(&mut socket, "403 Forbidden", "text/plain", "Not an approved source").await;
         }
         let src = magnet_trackers_out(src);
-        let work = open.add(&src, number("file"), flag("keep"), number("minutes"), at);
+        let work = open.add(&src, number("file"), flag("keep"), flag("more"), number("minutes"), at);
         return match unless_gone(&mut socket, work).await {
             Some(Ok(url)) => reply(&mut socket, "200 OK", "text/plain", &url).await,
             Some(Err(e)) => {
@@ -1615,7 +1642,7 @@ async fn handle(open: Arc<Open>, mut socket: TcpStream) -> anyhow::Result<()> {
         }
         let warm = flag("warm").then(|| Warm { file: number("file"), minutes: number("minutes"), at });
         let src = magnet_trackers_out(src);
-        let work = open.peek(&src, peek_wait(number("wait")), warm);
+        let work = open.peek(&src, peek_wait(number("wait")), flag("more"), warm);
         return match unless_gone(&mut socket, work).await {
             Some(Ok(json)) => reply(&mut socket, "200 OK", "application/json", &json).await,
             Some(Err(_)) => reply(&mut socket, "502 Bad Gateway", "text/plain", "It wouldn't open").await,
@@ -2191,6 +2218,15 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn extra_trackers_are_opt_in_and_never_used_for_private_torrents() {
+        assert!(extra_trackers(false, false).is_none(), "off by default");
+        assert!(extra_trackers(true, true).is_none(), "private torrents are excluded");
+        let extra = extra_trackers(true, false).expect("enabled for public torrents");
+        assert!(!extra.is_empty());
+        assert!(extra.iter().all(|url| reqwest::Url::parse(url).is_ok()));
+    }
+
     // A magnet's trackers on this device or the local network are dropped; the rest are kept.
     #[test]
     fn magnets_keep_only_trackers_out_on_the_internet() {
@@ -2728,7 +2764,7 @@ mod tests {
         // Play: the film opens from the torrent kept, resuming half way.
         let src = format!("magnet:?xt=urn:btih:{hash}");
         open.known.lock().unwrap_or_else(|e| e.into_inner()).remember(known_key(&src), bytes.clone(), Instant::now());
-        let url = open.add(&src, None, false, Some(1), Some(0.5)).await?;
+        let url = open.add(&src, None, false, false, Some(1), Some(0.5)).await?;
         assert!(url.contains(&format!("/film/{id}/0?")), "{url}");
         assert!(open.peeked.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "no longer waiting to go");
         let resume = open.films.lock().unwrap_or_else(|e| e.into_inner())[&(id, 0)].resume;
@@ -2877,9 +2913,9 @@ mod tests {
             })
         };
         let (src, torrent) = added_as_peeked(&open, &bytes, &hash, &peers).await?;
-        let kept = open.add(&src, None, true, None, None).await?;
+        let kept = open.add(&src, None, true, false, None, None).await?;
         assert!(kept.ends_with("&background=1"), "{kept}");
-        let played = open.add(&src, None, false, None, None).await?;
+        let played = open.add(&src, None, false, false, None, None).await?;
         assert!(!played.contains("background"), "{played}");
         let (id, file) = film_path(played.strip_prefix(&format!("http://127.0.0.1:{port}")).unwrap()).unwrap();
         assert_eq!(id, torrent.id());
@@ -2909,7 +2945,7 @@ mod tests {
         // on. The new open's own /stop stops it.
         let number = |address: &str| query(address)["open"].parse::<u64>().unwrap();
         let first = number(&played);
-        let again = open.add(&src, None, false, None, None).await?;
+        let again = open.add(&src, None, false, false, None, None).await?;
         assert_ne!(number(&again), first);
         let ask = |path: String| async move {
             let mut socket = TcpStream::connect(("127.0.0.1", port)).await?;
@@ -2946,7 +2982,7 @@ mod tests {
         assert!(torrent.file_range_ready(file, 0, film.len() as u64)?);
         let paused = open.health(id, file, None).unwrap().unwrap();
         assert!(paused.contains("\"live\":false"), "{paused}");
-        open.add(&src, None, true, None, None).await?;
+        open.add(&src, None, true, false, None, None).await?;
         assert!(!torrent.is_paused());
         // Closed: it goes.
         open.close(id, file).await;
@@ -2976,7 +3012,7 @@ mod tests {
         let (src, torrent) = added_as_peeked(&open, &bytes, &hash, &peers).await?;
         // A 32 MiB film of 10 minutes: about 56 kB a second, so 12 s of it is under a piece.
         let warm = Warm { file: None, minutes: Some(10), at: None };
-        let json = open.peek(&src, Duration::from_secs(2), Some(warm)).await?;
+        let json = open.peek(&src, Duration::from_secs(2), false, Some(warm)).await?;
         assert!(json.starts_with("{\"peers\":"), "{json}");
         let ends = async {
             loop {

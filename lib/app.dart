@@ -53,6 +53,7 @@ bool fetchAloneAllowed({
 
 class App {
   App._(this.api, this.store, this.imageCache, this.databasePath, this.file) {
+    Torrents.morePeers = playerPrefs.get<bool>('morePeers');
     // The stars hold still while a film fills the window (design/stars.dart); one in the mini
     // player leaves the pages as they always are.
     StarClock.shared.holdWhilePlaying(filmsInFront);

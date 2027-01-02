@@ -122,6 +122,8 @@ const _defaults = <String, Object>{
   // On a phone's mobile data: the lane at full speed, as on Wi-Fi (more connections, reading
   // further ahead), rather than as a player reads, which uses less data on a film left early.
   'mobileFull': false,
+  // Extra public trackers are opt-in because they can see the device's IP and torrent infohash.
+  'morePeers': false,
   // Per series (by its address): the sound and subtitle language chosen while it played.
   'seriesLangs': <String, Map<String, String>>{},
 };

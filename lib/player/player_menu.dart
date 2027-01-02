@@ -18,7 +18,6 @@ import '../design/tap.dart';
 import '../design/tokens.dart';
 import '../title/title_page.dart' show formatClock;
 import 'audio.dart';
-import 'best_copies.dart' show Listed, Weighing, inBitrateOrder, shortList;
 import 'engine.dart' show OutsidePlayer;
 import 'lane_worker.dart';
 import 'menu_parts.dart';
@@ -99,7 +98,8 @@ const playerKeys = [
   ('Up, Down', 'Volume'),
   ('[ and ], < and >', 'Slower or faster'),
   ('=', 'Normal speed'),
-  ('C or V', 'Subtitles on or off'),
+  ('C', 'Subtitles on or off'),
+  ('V', 'Next audio track'),
   ('G and H', 'Subtitles earlier or later'),
   ('{ and }', 'Subtitles smaller or larger'),
   ('- and +', 'Sound earlier or later'),
@@ -116,8 +116,6 @@ const playerKeys = [
 ];
 
 String _percent(double v) => '${(v * 100).round()}%';
-
-String? _detail(List<String> parts) => parts.isEmpty ? null : parts.join(', ');
 
 // "Hindi, 5.1" or "Stereo": the track's name or language, and its speakers. The format (aac, eac3)
 // says nothing to most people, so it shows only to tell two otherwise alike tracks apart.
@@ -251,17 +249,12 @@ class _PlayerMenuState extends State<PlayerMenu> {
         tracks.where((t) => t.id == chosen.id).firstOrNull;
   }
 
-  // "Auto (1080p)", or the copy chosen by hand ("4K HDR"). Where the copy's name says nothing,
-  // the picture playing says it.
+  // "Auto (1080p)": where the copy's name says nothing, the picture playing says it.
   String streamQuality(Stream stream) {
     final state = page.player.state;
     final info = StreamInfo.of(stream);
     final now = info.playingQuality(state.width, state.height);
-    if (page.autoQuality) {
-      final mode = page.maximumQuality ? 'Maximum quality' : 'Auto';
-      return now == null ? mode : '$mode ($now)';
-    }
-    return now ?? info.quality;
+    return now == null ? 'Auto' : 'Auto ($now)';
   }
 
   Widget get mainList {
@@ -288,7 +281,7 @@ class _PlayerMenuState extends State<PlayerMenu> {
           value: chosen == null ? 'Off' : (chosen.label ?? languageName(chosen.lang)),
           onTap: () => open('subtitles'),
         ),
-        // The copies, and a copy's own picture sizes (an HLS stream's), on one page.
+        // Auto's current quality, or HLS picture sizes when the stream offers variants.
         if (page.order.length > 1 || videos.length > 1)
           MenuRow(
             label: 'Quality',
@@ -337,40 +330,12 @@ class _PlayerMenuState extends State<PlayerMenu> {
     );
   }
 
-  // The rest of the Quality list, folded under "Show N more" until asked for.
-  bool showMore = false;
-
-  // The copies that would play well, highest bitrate first, "Best for you" on the one with the
-  // best whole score (best_copies.dart). The rest (not answering, too slow here, cinema recordings, the same file from
-  // another add-on) are folded away; any still being checked show up as they answer, and a
-  // torrent nobody shares isn't listed. The one playing always shows. Redrawn as tests come in.
+  // Quality is informational; Auto is the only selectable quality mode.
   Widget get streamList => ListenableBuilder(
     listenable: app.tester,
     builder: (_, _) {
-      final viewing = page.viewing;
-      final list = shortList(
-        page.order,
-        Weighing.here(page.widget.slug, page.ep, viewing: viewing),
-        playing: page.at,
-        gone: (s) => page.broken.contains(s.url) || page.answered[s.url] == false,
-      );
-      final waiting = page.checkingNow.length;
-      final auto = page.autoQuality;
-      final topPick = list.best.firstOrNull?.index;
-      final best = inBitrateOrder(list.best), more = inBitrateOrder(list.more);
-      Widget option(Listed c, {bool best = false}) => MenuOption(
-        label: c.stream.addon == 'This device' ? 'On this device' : c.info.quality,
-        tag: auto && c.index == page.at ? 'Playing' : c.why ?? (best ? 'Best for you' : null),
-        detail: _detail([
-          ?bitrateOf(c.info, viewing.minutes),
-          ?c.info.size,
-          // Only languages the stream's name says, each in one word.
-          for (final l in c.info.languages) ?languageLabels[l],
-        ]),
-        chosen: !auto && c.index == page.at,
-        onTap: () => page.choose(c.index),
-      );
       final speed = app.netSpeed.value;
+      final current = page.stream;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -386,31 +351,13 @@ class _PlayerMenuState extends State<PlayerMenu> {
                     : 'Your connection: ${connectionMbps(speed)} Mbps',
               ),
             ),
-          if (page.order.length > 1) ...[
-            MenuOption(
-              label: 'Auto',
-              detail: 'Moves to the sharpest copy your speed can play without pausing',
-              chosen: auto && !page.maximumQuality,
-              onTap: () => page.chooseAuto(),
-            ),
-            MenuOption(
-              label: 'Maximum quality',
-              detail: 'Prioritizes the sharpest sustainable copy; may use more data',
-              chosen: auto && page.maximumQuality,
-              onTap: page.chooseMaximumQuality,
-            ),
-            const MenuLine(),
-            for (final c in best) option(c, best: c.index == topPick),
-            if (more.isNotEmpty)
-              MenuRow(
-                label: showMore ? 'Show fewer' : 'Show ${more.length} more',
-                opens: false,
-                onTap: () => setState(() => showMore = !showMore),
-              ),
-            if (showMore)
-              for (final c in more) option(c),
-            if (waiting > 0) MenuHelp('Checking $waiting more…'),
-          ],
+          MenuOption(
+            label: 'Auto',
+            tag: current == null ? null : streamQuality(current),
+            detail: 'Keeps looking for the sharpest copy your device can play smoothly',
+            chosen: true,
+            onTap: page.chooseAuto,
+          ),
         ],
       );
     },

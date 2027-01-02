@@ -15,6 +15,7 @@ import 'package:watcher/design/tokens.dart';
 import 'package:watcher/downloads/downloads.dart';
 import 'package:watcher/player/player_menu.dart' show LastInput;
 import 'package:watcher/player/prefs.dart';
+import 'package:watcher/player/torrents.dart';
 import 'package:watcher/shell/router.dart';
 import 'package:watcher/shell/settings_page.dart';
 import 'package:watcher/shell/update_check.dart';
@@ -37,7 +38,7 @@ const _holds = {
     'Intros',
     'Open films in fullscreen',
   ],
-  SettingsSection.data: ['Download folder'],
+  SettingsSection.data: ['Download folder', 'More torrent peers'],
   SettingsSection.notifications: ['New episodes'],
   SettingsSection.account: ['Change password', 'Sign out'],
   SettingsSection.about: ['Updates', 'Version 1.2.3', 'Controls', 'Licences'],
@@ -75,6 +76,7 @@ void main() {
   setUp(() {
     folder = Directory.systemTemp.createTempSync('watcher-settings-');
     notifiesHere = true;
+    Torrents.morePeers = false;
   });
   tearDown(() {
     notifiesHere = null;
@@ -252,6 +254,21 @@ void main() {
     // The row says the film chosen.
     expect(find.text('Heat'), findsOneWidget);
     expect(find.byType(TextField), findsNothing);
+  });
+
+  testWidgets('extra torrent trackers are opt-in and the choice is saved', (tester) async {
+    final router = await show(tester);
+    router.go('/settings/data');
+    await tester.pumpAndSettle();
+    final row = tester.widget<SettingsRow>(find.widgetWithText(SettingsRow, 'More torrent peers'));
+    expect(row.on, isFalse);
+    expect(find.textContaining('trackers see your IP'), findsOneWidget);
+
+    await tester.tap(find.text('More torrent peers'));
+    await tester.pumpAndSettle();
+
+    expect(settingsData().prefs.get<bool>('morePeers'), isTrue);
+    expect(Torrents.morePeers, isTrue);
   });
 
   testWidgets('keys: the first row has the focus, and Back puts it on the one opened', (
